@@ -1,0 +1,80 @@
+import type { RoleMetrics, RunMetrics, TableProfile, VerifiedFinding } from "../types.js";
+
+export function formatProfileForPrompt(
+  profile: TableProfile,
+  preDetected: VerifiedFinding[],
+  taskGoal?: string,
+  promptHint?: string,
+): string {
+  const cols = profile.columns.map((c) => ({
+    name: c.name,
+    type: c.inferredType,
+    nulls: c.nullCount,
+    empties: c.emptyCount,
+    distinct: c.distinctCount,
+    topValues: c.topValues.slice(0, 6),
+    patterns: c.patternSketch.slice(0, 5),
+  }));
+
+  const parts: string[] = [];
+  if (taskGoal) {
+    parts.push(`## Task Goal & Scope\n${taskGoal}`);
+  }
+  if (promptHint) {
+    parts.push(`## Domain Context\n${promptHint}`);
+  }
+  parts.push(
+    `## Table Overview\n- Table: \`dataset\` (${profile.rowCount} rows, malformed isolated: ${profile.malformedRowCount})\n- Primary key column to return in submit_finding SQL: \`${profile.primaryKey}\`${
+      profile.attachedTables && profile.attachedTables.length > 0
+        ? `\n- Attached reference tables: ${profile.attachedTables.join(", ")}`
+        : ""
+    }`,
+  );
+  parts.push(`## Column X-Ray (Stats, Top Values, Pattern Sketches)\n${JSON.stringify(cols, null, 2)}`);
+  parts.push(
+    `## 5 Sample Rows\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(profile.sampleRows, null, 2)}\n</UNTRUSTED_TABLE_ROWS>`,
+  );
+  if (preDetected.length > 0) {
+    const summary = preDetected.map((f) => {
+      const sampleIds = f.matchedIds.slice(0, 5).join(", ");
+      const selSummary =
+        f.selector.type === "sql"
+          ? f.selector.query.replaceAll(/\s+/g, " ").trim().slice(0, 160)
+          : `ids[${f.selector.rowIds.slice(0, 5).join(", ")}]`;
+      return `- [${f.id}] ${f.title} (${f.affectedCount} rows, cols: ${f.columns.join(", ")})\n  sampleIds=[${sampleIds}] | selector: \`${selSummary}${f.selector.type === "sql" && f.selector.query.replaceAll(/\s+/g, " ").trim().length > 160 ? "..." : ""}\``;
+    });
+    parts.push(
+      `## Already Detected by Deterministic Checks (Exclude these covered rows/rules when querying or submitting unless pinpointing a distinct uncovered pattern)\n${summary.join("\n")}`,
+    );
+  }
+  return parts.join("\n\n");
+}
+
+export function aggregateMetrics(
+  byRole: Record<string, RoleMetrics>,
+  wallTimeMs: number,
+  rejectedSubmissions?: number,
+): RunMetrics {
+  let llmCalls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let costUsd = 0;
+  let toolCalls = 0;
+  for (const r of Object.values(byRole)) {
+    llmCalls += r.llmCalls;
+    inputTokens += r.inputTokens;
+    outputTokens += r.outputTokens;
+    costUsd += r.costUsd;
+    toolCalls += r.toolCalls;
+  }
+  return {
+    llmCalls,
+    inputTokens,
+    outputTokens,
+    costUsd,
+    wallTimeMs,
+    toolCalls,
+    ...(rejectedSubmissions && rejectedSubmissions > 0 ? { rejectedSubmissions } : {}),
+    byRole,
+  };
+}

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+runs/
+plugins/yamibo/data/*.sqlite
+plugins/yamibo/data/*.sqlite-*
+.DS_Store
+*.log

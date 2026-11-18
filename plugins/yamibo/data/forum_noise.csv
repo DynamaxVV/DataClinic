@@ -1,0 +1,65 @@
+token,category,match_mode,note
+同人誌,attribute,exact,同人属性占位词
+同人志,attribute,exact,同人属性占位词
+原创同人,attribute,exact,同人属性占位词
+生肉,attribute,contains,生肉语言标记
+合集,attribute,exact,泛称合集词
+短篇,attribute,exact,体裁标记
+P站短篇,attribute,exact,来源与体裁占位词
+P站短漫,attribute,exact,来源与体裁占位词
+P站,attribute,exact,来源站标记
+布卡转载,group,exact,转载来源误入作者槽
+蜜柑船長催婚協會,group,exact,汉化组误入作者槽
+个人汉化,group,contains,汉化标记误入作者槽
+個人漢化,group,contains,汉化标记误入作者槽
+汉化组,group,contains,汉化组名误入作者槽
+漢化組,group,contains,汉化组名误入作者槽
+汉化版,attribute,contains,版本标记误入作者槽
+漢化版,attribute,contains,版本标记误入作者槽
+百合姬,magazine,contains,连载杂志名
+ひらり,magazine,contains,连载杂志名
+つぼみ,magazine,contains,连载杂志名
+Kirara,magazine,contains,连载杂志名
+小圆专刊,magazine,contains,同人专刊名
+魔法纪录同人,ip_tag,contains,IP同人占位标签
+聖母同人,ip_tag,contains,IP同人占位标签
+摇曳百合同人,ip_tag,contains,IP同人占位标签
+Blue Archive,ip_tag,exact,IP占位标签误并
+东方,ip_tag,exact,IP占位标签
+東方,ip_tag,exact,IP占位标签
+开播啦,promo,exact,活动/宣传标签
+动画,promo,exact,动画化宣传标签
+圣诞,promo,exact,节日标签
+完结,promo,exact,连载状态词
+完結,promo,exact,连载状态词
+连载,promo,exact,连载状态词
+連載,promo,exact,连载状态词
+特典,attribute,exact,单行本特典标记
+单行本,attribute,exact,单行本标记
+單行本,attribute,exact,单行本标记
+C75,event,exact,Comic Market展会期号
+C78,event,exact,Comic Market展会期号
+C80,event,exact,Comic Market展会期号
+C82,event,exact,Comic Market展会期号
+C84,event,exact,Comic Market展会期号
+C85,event,exact,Comic Market展会期号
+C86,event,exact,Comic Market展会期号
+C87,event,exact,Comic Market展会期号
+C88,event,exact,Comic Market展会期号
+C89,event,exact,Comic Market展会期号
+C90,event,exact,Comic Market展会期号
+C91,event,exact,Comic Market展会期号
+C92,event,exact,Comic Market展会期号
+C93,event,exact,Comic Market展会期号
+C94,event,exact,Comic Market展会期号
+C95,event,exact,Comic Market展会期号
+C96,event,exact,Comic Market展会期号
+C97,event,exact,Comic Market展会期号
+C98,event,exact,Comic Market展会期号
+C99,event,exact,Comic Market展会期号
+C100,event,exact,Comic Market展会期号
+C101,event,exact,Comic Market展会期号
+C102,event,exact,Comic Market展会期号
+C103,event,exact,Comic Market展会期号
+C104,event,exact,Comic Market展会期号
+C105,event,exact,Comic Market展会期号

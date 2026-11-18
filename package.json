@@ -1,0 +1,24 @@
+{
+  "name": "dataclinic",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight, read-only, plugin-based tabular data quality diagnostic tool",
+  "scripts": {
+    "diagnose": "tsx src/cli.ts diagnose",
+    "bench": "tsx src/cli.ts bench",
+    "prep:bangumi": "tsx plugins/yamibo/scripts/prep-bangumi.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mariozechner/pi-agent-core": "^0.73.1",
+    "@mariozechner/pi-ai": "^0.73.1",
+    "typebox": "^1.1.24"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}
