@@ -10,7 +10,9 @@
   - `W4-A`（S6 后端）→ `opencode / opencode-go/deepseek-v4.1-flash`（`high`），复审 → `antigravity / gemini-4-neon`（`high`）；
   - `W4-B`（Local Studio + `replay.html`）→ `antigravity / gemini-4-neon`（`high`），代码复审 → `opencode / opencode-go/deepseek-v4.1-flash`（`high`）；
   - **视觉验收安排（用户明确指示）**：`W4-B` 编码和代码 Review 合入后，**等 Codex 额度恢复（01:06 AM）再由 `codex / gpt-6.1-terra` 过客观视觉闸口，再嵌图给用户拍板**。
-- **当前活跃任务**：Wave 3 全部收官，即将并行启动 `W4-A` 与 `W4-B`
+- **当前活跃任务**（Wave 4 并行双路，2/2 满载）：
+  1. **`W4-A`（DeepSeek V4.1 Flash `high`, 独立 Worktree）**：`[Wave 4-A (W4-A): S6 哈希链编译、独立验真与黄金总测](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w4a-verify-eval-001)`
+  2. **`W4-B`（Gemini 4 Neon `high`, 独立 Worktree）**：`[Wave 4-B (W4-B): S6 Local Studio 审查台与离线 replay.html](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w4b-studio-replay-001)`
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（严禁推远端）
 - **当前主分支**：`master` @ `c1eabc1` + 本次检查点（Wave 1 + Wave 2 + Wave 3 全部过审合入，`89/89` 测试全绿）
 - **盘上保留的两个 Wave 3 Worktree（未丢失任何一行代码）**：
@@ -35,8 +37,8 @@
 | **Wave 2 (`W2-B`)** | **S2+S3**：状态机白名单 + `caseVersion` 乐观锁 + 守恒残差证明闸门 + `ambiguous_tie` + `clinic.playbook.yaml` + BM25 手册 + ADR 0009 | ✅ 已完成 | `codex/gpt-6-astra` | `gemini-4-neon xhigh`（2 轮+收口） | `e86e8e2` |
 | **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard ONNX 框架 + ADR 0010 | ✅ 已完成 | `codex/gpt-6-astra` + `gemini-4-neon` | `gemini-4-neon xhigh` + `deepseek-v4.1-flash` (2 轮过审) | `bbd9a3a` |
 | **Wave 3 (`W3-B`)** | **S5+Inspect**：全空列修复 + 实战探针 + 单 Agent 接出域钩子 + 5 类规则 Schema/`distill`/`backtest`/灰度 + GC-001/002/007 + ADR 0011 | ✅ 已完成 | `gemini-4-neon`（`8a0f65c`） | `deepseek-v4.1-flash` (`high`, 2 轮过审) | `c1eabc1` |
-| **Wave 4 (`W4-A`)** | **S6 后端**：哈希链编译 + 独立只读 `verify` / `verify-export` + `golden/run.ts`（`npm run eval`）+ GC-008 + ADR 0012 | 🔄 即将启动 | `opencode-go/deepseek-v4.1-flash` (`high`) | `gemini-4-neon` (`high`) | — |
-| **Wave 4 (`W4-B`)** | **S6 前端**：Local Studio 零依赖 HTTP+SSE 单页审查台 + 离线 `replay.html`（WebCrypto 断网重算哈希链）+ ADR 0013 | 🔄 即将启动 | `gemini-4-neon` (`high`) | `deepseek-v4.1-flash` (`high`) + 等 Codex 恢复后 `gpt-6.1-terra` 视觉验收 | — |
+| **Wave 4 (`W4-A`)** | **S6 后端**：哈希链编译 + 独立只读 `verify` / `verify-export` + `golden/run.ts`（`npm run eval`）+ GC-008 + ADR 0012 | 🔄 运行中 | `opencode-go/deepseek-v4.1-flash` (`high`) | `gemini-4-neon` (`high`) | — |
+| **Wave 4 (`W4-B`)** | **S6 前端**：Local Studio 零依赖 HTTP+SSE 单页审查台 + 离线 `replay.html`（WebCrypto 断网重算哈希链）+ ADR 0013 | 🔄 运行中 | `gemini-4-neon` (`high`) | `deepseek-v4.1-flash` (`high`) + 等 Codex 恢复后 `gpt-6.1-terra` 视觉验收 | — |
 
 ## 3. 精确断点接手清单（供恢复或切模型直接续跑）
 
