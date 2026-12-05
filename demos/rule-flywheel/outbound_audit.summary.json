@@ -1,0 +1,63 @@
+{
+  "generatedAt": "2026-12-05T07:45:28.756Z",
+  "track1": {
+    "dataset": "数据集-民生-浙江省中外合作办学项目信息表.csv",
+    "caseId": "case-004-nonai-sentinel-外方英文名称",
+    "targetColumn": "外方英文名称",
+    "model": "auto/deepseek-v4.1-flash",
+    "distillSource": "llm",
+    "ruleId": "rule-sentinel-override-mxa3xyp8",
+    "ruleType": "sentinel_override",
+    "backtestSummary": {
+      "passed": 1,
+      "failed": 0,
+      "contradictions": 0
+    },
+    "outboundAudit": {
+      "exists": true,
+      "distillSource": "llm",
+      "purpose": "rule_distill",
+      "modelId": "auto/deepseek-v4.1-flash",
+      "bytes": 34823,
+      "sha256": "d7e01bda03772774a1cee32a43e2248433e0f36685048e88cd77b8ee530a1af7",
+      "zeroRawRowsAsserted": true,
+      "redactedColumnsCount": 1,
+      "payloadContentsNote": "Redacted column metadata & non-PII top values with PII columns masked; zero full business rows",
+      "phoneLeaks": 0,
+      "idCardLeaks": 0,
+      "containsFullRowSamples": false
+    }
+  },
+  "track2": {
+    "shard01": "数据集-招投标-公共资源交易工程招投标合同信息-01.csv",
+    "shard02": "数据集-招投标-公共资源交易工程招投标合同信息-02.csv",
+    "caseId": "case-003-nonai-sentinel-质量要求",
+    "model": "auto/deepseek-v4.1-flash",
+    "distillSource": "llm",
+    "ruleId": "rule-sentinel-override-mxa3y68m",
+    "ruleType": "sentinel_override",
+    "backtestSummary": {
+      "passed": 1,
+      "failed": 0,
+      "contradictions": 0
+    },
+    "outboundAudit": {
+      "exists": true,
+      "distillSource": "llm",
+      "purpose": "rule_distill",
+      "modelId": "auto/deepseek-v4.1-flash",
+      "bytes": 27539,
+      "sha256": "613c9d87e263396f954a1816e985b90d3a1b79cb575402f5d621ac403f7a1973",
+      "zeroRawRowsAsserted": true,
+      "redactedColumnsCount": 2,
+      "payloadContentsNote": "Redacted column metadata & non-PII top values with PII columns masked; zero full business rows",
+      "phoneLeaks": 0,
+      "idCardLeaks": 0,
+      "containsFullRowSamples": false
+    },
+    "shard02EliminatedFindings": [
+      "nonai-sentinel-质量要求"
+    ],
+    "shard02LlmTokensUsed": 0
+  }
+}
