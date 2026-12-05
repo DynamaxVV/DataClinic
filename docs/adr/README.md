@@ -11,5 +11,7 @@ ADR 只记录已经进入代码、测试和可运行契约的决策，路线图�
 | [0005](0005-duckdb-gate-exclude-readonly-mcp.md) | DuckDB 闸门物理剥离与只读计量 MCP | 已采纳（含已知缺口） |
 | [0006](0006-offline-default-domestic-endpoints.md) | 默认离线，联网只许本地或境内端点 | 已采纳 |
 | [0007](0007-unified-contracts-and-engine.md) | TypeBox 统一契约、引擎门面与出口权限 | 已采纳（S0） |
+| [0008](0008-duckdb-ast-query-gate-and-semantic-layer.md) | DuckDB 原生 AST 五道关查询闸门与语义层 | 已采纳（S1+S8） |
+| [0009](0009-state-machine-and-proof-gate.md) | 案卷状态机乐观锁、守恒残差证明闸门与 Playbook | 已采纳（S2+S3） |
 
-尚未写 ADR 的设计（代码里还没有）：哈希链与独立验真、规则飞轮、守恒量残差闸门、HMAC 假名、本地 NER、AST 查询闸门、案卷乐观锁、回放页。
+尚未写 ADR 的设计（代码里还没有）：四层隐私与 HMAC 假名、本地 NER、规则飞轮、哈希链与独立验真、回放页。

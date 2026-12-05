@@ -5,15 +5,11 @@
 
 ## 1. 当前总进度
 
-- **当前阶段**：**Wave 2 并行双路运行中**（`W2-A`: S1+S8 查询闸门与语义层 & `W2-B`: S2+S3 状态机与证明闸门）
+- **当前阶段**：Wave 1 & Wave 2 全部过审合入，准备启动 **Wave 3 并行双路（`W3-A`: S4+S7 四层隐私与本地 NER & `W3-B`: S5 规则飞轮与 Inspect 升级）**
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（禁止推远端）
-- **当前主分支**：`master` @ `a794eb3`（Wave 1 已过审合入并收口）
-- **活跃子任务**（2/2 满载上限）：
-  - `W2-A`：`codex/gpt-6.1-sol` (`reasoningEffort: "high"`, `serviceTier: "default"`, `isolation: "worktree"`)
-    - Thread: `[Wave 2-A (W2-A): S1+S8 AST 查询闸门与语义层](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w2a-query-gate-001)`
-  - `W2-B`：`codex/gpt-6-astra` (`reasoningEffort: "high"`, `serviceTier: "default"`, `isolation: "worktree"`)
-    - Thread: `[Wave 2-B (W2-B): S2+S3 状态机与证明闸门](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w2b-state-prove-001)`
-- **测试基线**：`source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test` → 26/26 通过
+- **当前主分支**：`master` @ `63a4681`（+ 本次文档/HANDOFF 收口 commit）
+- **活跃子任务**：无（即将并行启动 `W3-A` 与 `W3-B`）
+- **测试基线**：`source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test` → 60/60 通过
 
 ## 2. 波次状态矩阵
 
@@ -21,10 +17,10 @@
 |---|---|---|---|---|---|
 | Phase 0 | 归档 `archive/v0.2-legacy` + 清理旧 UI/Critic | ✅ 已完成 | Lead (`gemini-4-neon`) | — | `f226e7b` |
 | **Wave 1 (`W1`)** | **S0**：`src/contracts/*`、`src/engine.ts`、`src/ingest/*`、`src/surfaces/cli.ts`、`contracts:check`、ADR 0007 | ✅ 已完成 | `codex/gpt-6.1-sol` (`high`, `default`) | `antigravity/gemini-4-neon` (`high`, 2 轮过审) | `dd67e4a` / `a794eb3` |
-| **Wave 2 (`W2-A`)** | **S1+S8**：DuckDB 原生 AST 五道关查询闸门 + 语义层（`clinic.semantic.yaml` + 已审核模板 + `provenance`）+ 对抗用例 + ADR 0008 | 🔄 运行中 | `codex/gpt-6.1-sol` (`high`, `default`) | `antigravity/gemini-4-neon` (`high`) | — |
-| **Wave 2 (`W2-B`)** | **S2+S3**：状态机白名单 + `caseVersion` 乐观锁 + 守恒量残差证明闸门 + `ambiguous_tie` + `clinic.playbook.yaml` + BM25 手册 + ADR 0009 | 🔄 运行中 | `codex/gpt-6-astra` (`high`, `default`) | `antigravity/gemini-4-neon` (`xhigh`) | — |
-| **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私检测 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard 37MB ONNX 本地 NER + ADR 0010 | 未开始 | `codex/gpt-6-astra` (`high`, `default`) | `antigravity/gemini-4-neon` (`xhigh`) | — |
-| **Wave 3 (`W3-B`)** | **S5+Inspect**：探针修复 + 单 Agent 接出域闸门 + 5 类规则 Schema / `distill` / `backtest` / 灰度强制 + ADR 0011 | 未开始 | `antigravity/gemini-4-neon` (`high`) | `codex/gpt-6.1-sol` (`high`, `default`) | — |
+| **Wave 2 (`W2-A`)** | **S1+S8**：DuckDB 原生 AST 五道关查询闸门 + 语义层（`clinic.semantic.yaml` + 已审核模板 + `provenance`）+ 对抗用例 + ADR 0008 | ✅ 已完成 | `codex/gpt-6.1-sol` (`high`, `default`) | `antigravity/gemini-4-neon` (`high`, 3 轮过审) | `63a4681` |
+| **Wave 2 (`W2-B`)** | **S2+S3**：状态机白名单 + `caseVersion` 乐观锁 + 守恒量残差证明闸门 + `ambiguous_tie` + `clinic.playbook.yaml` + BM25 手册 + ADR 0009 | ✅ 已完成 | `codex/gpt-6-astra` (`high`, `default`) | `antigravity/gemini-4-neon` (`xhigh`, 2 轮过审+主线程收口) | `e86e8e2` |
+| **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私检测 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard 37MB ONNX 本地 NER + ADR 0010 | 🔄 即将启动 | `codex/gpt-6-astra` (`high`, `default`) | `antigravity/gemini-4-neon` (`xhigh`) | — |
+| **Wave 3 (`W3-B`)** | **S5+Inspect**：探针修复 + 单 Agent 接出域闸门 + 5 类规则 Schema / `distill` / `backtest` / 灰度强制 + ADR 0011 | 🔄 即将启动 | `antigravity/gemini-4-neon` (`high`) | `codex/gpt-6.1-sol` (`high`, `default`) | — |
 | **Wave 4 (`W4-A`)** | **S6 后端**：哈希链编译 + 独立只读 `verify` / `verify-export` + `golden/run.ts`（`npm run eval`）+ ADR 0012 | 未开始 | `codex/gpt-6.1-sol` (`high`, `default`) | `antigravity/gemini-4-neon` (`high`) | — |
 | **Wave 4 (`W4-B`)** | **S6 前端**：Local Studio 零依赖 HTTP+SSE 单页审查台 + 离线 `replay.html`（WebCrypto 哈希链重算） | 未开始 | `antigravity/gemini-4-neon` (`high`) | `codex/gpt-6.1-sol` (`high`, `default`) + `codex/gpt-6.1-terra` 视觉闸口 | — |
 
