@@ -1,7 +1,10 @@
 node_modules/
 dist/
 runs/
+archive/
+ui/.observablehq
 plugins/yamibo/data/*.sqlite
 plugins/yamibo/data/*.sqlite-*
 .DS_Store
 *.log
+*.tmp

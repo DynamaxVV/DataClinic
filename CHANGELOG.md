@@ -1,7 +1,20 @@
 # 变更日志
 
-## 待定版本
+## v0.2.0（可信数据闸门闭环）
 
+- **Feature**：新增 [dsl.ts](src/dsl.ts) 与 [state-machine.ts](src/state-machine.ts)，落地封闭四算子 **HITL Repair DSL**（`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`QuarantineRows`）、基于 SQLite `SAVEPOINT` 的零副作用沙盒试算与单元格 Diff 预览、绑定源文件 `source_sha256` 的提案钉版锁（`SOURCE_HASH_DRIFT` 拦截）、处方三分法自动分流（跨行实体/约束冲突严禁猜值覆盖，强制路由至物理隔离）及人工裁决黄金回归集追加（`golden_regression.jsonl`）。
+- **Feature**：新增 [health-index.ts](src/health-index.ts)，纯确定性计算 `data_health_index`（0–100 分与 A–D 分级，涵盖元数据对齐、结构完整度、格式一致性与拓扑约束四项子指标，支持可选 `--catalog` 元数据目录对账并附带非持牌前置核查合规声明）。
+- **Feature**：引入 `@duckdb/node-api` 并新增 [duckdb-compiler.ts](src/gate/duckdb-compiler.ts) 与 `npm run gate` 命令，一键编译 **Verified DuckDB 四表/视图契约**（`raw_immutable_snapshot`、`quarantine_conflicts`、`audit_lineage_log`，以及利用 DuckDB 原生 `SELECT * EXCLUDE (...)` 物理剥离疑似 PII 敏感列与冗余列并剔除冲突行的 `clean_verified_view`），同时输出可即插即用的 `mcp_config.snippet.json`。
+- **Feature**：引入 `@modelcontextprotocol/sdk` 并新增 [read-only-server.ts](src/mcp/read-only-server.ts)、[metering.ts](src/mcp/metering.ts) 与 `npm run mcp` 命令，提供 **只读计量 MCP Server**（连接级 `READ_ONLY` + 词法与表级作用域双重守卫拦截直读 `raw_immutable_snapshot` / 外部文件函数 + `MAX_ROWS=50` 硬截断 + 每次响应携带 `data_gate_meta` 审计信封与本地 SQLite 调用计量回执 `metering_receipt`）。
+- **Test**：新增 [duckdb-mcp-gate.test.ts](tests/duckdb-mcp-gate.test.ts) 端到端协议测试，并将 `package.json` 脚本统一为 `node --no-warnings --import tsx/esm` 以消除受限沙箱下的 IPC 管道权限报错。
+
+## v0.1.0（诊断底座与可视化工作台）
+
+- **Feature**：新增基于 Observable Framework（`npm run ui` / `npm run ui:build`）的可视化体检与评测工作台，包含数据总览、病灶错例标红与「主系列桶 vs 散落碎片」并排对照卡、全表只读 SQLite 命中检索与 CSV 导出、同桶穿透查询以及 100 道基准题逐题核对表，并将构建缓存与暂存库统一落盘到 `/Volumes/E/cache/DataClinic/`。
+- **Improvement**：收紧 `runBoundedAgent` 错误处理逻辑，新增 `isQuotaExhaustedError` 识别配额或额度耗尽报错，遇到额度耗尽时立刻暂停报错而不重试或私自切换模型。
+- **Fix**：在 [csv-loader.ts](src/csv-loader.ts) 增加二进制伪装文件（OLE2 `.xls`、ZIP/XLSX、PDF、HTML）魔数前置拦截与 UTF-8 严格解码回退 `gb18030`；在 [non-ai.ts](src/strategies/non-ai.ts) 放宽小表门槛并新增单位混写（含小数+单位/百分号）、裸露 CDC 同步字段、同记录起止时间倒挂与占比列求和偏离 100% 确定性探针。
+- **Fix**：在 [with-critic.ts](src/strategies/with-critic.ts) 将 Critic 轮次耗尽超时兜底从静默 `PASS` 改为 `UNVERIFIED`（人工确认），同步更新 [ui-data.ts](src/ui-data.ts) 状态标签。
+- **Fix**：移除 [cli.ts](src/cli.ts) 与 [README.md](README.md) 中默认 `antigravity/gemini-3.8-flash` / `single:gemini` 配置；新增 [llm.ts](src/llm.ts) 境内/本地端点与模型白名单校验，以及 [redaction.ts](src/redaction.ts) 出域前敏感列与行内手机号/身份证号/邮箱脱敏拦截（覆盖 Prompt 拼装、`query_sql` 与 `sample_rows`）。
 - **Feature**：基于 Node.js 内置 `node:sqlite` 与 `worker_threads` 实现只读表格诊断工作区，支持大表分块导入、多列自动建索引、畸形 CSV/JSONL 行旁路隔离（`_malformed_rows`）、笛卡尔自连接拦截与 E 盘快照增量缓存（`:v2`）。
 - **Feature**：实现 `non-ai`、`single`、`lenses`（字段 / 拓扑 / 外部参考三视角）与 `withCritic`（头中尾 12 行分层抽样 + `PASS` / `NARROW` / `DOWNGRADE` / `REJECT`）可插拔诊断策略，支持提交宽限轮、参数自动归一、网关瞬时故障指数退避重试及五要素全量核验报告（Markdown + JSON）。
 - **Feature**：提供 `bench` 多策略黄金集评测命令（支持 `--resume` 断点续跑与 `--critic-model` 覆盖），统计 Precision、Recall、F1、干净样本误报率、Cohen's κ、耗时与 Token 消耗。

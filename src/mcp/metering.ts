@@ -1,0 +1,162 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { MeteringReceipt } from "../types.js";
+
+export interface RecordMeteringInput {
+  toolName: string;
+  datasetVersion: string;
+  sqlQuery?: string;
+  status: "ok" | "rejected";
+  errorMessage?: string;
+  rowsScanned: number;
+  rowsReturned: number;
+  responseChars: number;
+  estimatedRawCsvTokens: number;
+  latencyMs: number;
+}
+
+export interface MeteringLedgerSummary {
+  totalCalls: number;
+  okCalls: number;
+  rejectedCalls: number;
+  totalRowsScanned: number;
+  totalRowsReturned: number;
+  totalEstimatedTokens: number;
+  totalEstimatedRawTokensSaved: number;
+  recentCalls: {
+    callId: string;
+    occurredAt: string;
+    toolName: string;
+    status: string;
+    rowsReturned: number;
+    estimatedTokens: number;
+    latencyMs: number;
+  }[];
+}
+
+export class GateMeteringLedger {
+  readonly sqlitePath: string;
+  private readonly db: DatabaseSync;
+
+  constructor(sqlitePath: string) {
+    this.sqlitePath = sqlitePath === ":memory:" ? ":memory:" : path.resolve(sqlitePath);
+    if (this.sqlitePath !== ":memory:") {
+      fs.mkdirSync(path.dirname(this.sqlitePath), { recursive: true });
+    }
+    this.db = new DatabaseSync(this.sqlitePath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mcp_call_metering (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        call_id TEXT NOT NULL UNIQUE,
+        occurred_at TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        dataset_version TEXT NOT NULL,
+        sql_query TEXT,
+        status TEXT NOT NULL,
+        error_message TEXT,
+        rows_scanned INTEGER NOT NULL,
+        rows_returned INTEGER NOT NULL,
+        estimated_tokens INTEGER NOT NULL,
+        estimated_raw_tokens_saved INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL
+      );
+    `);
+  }
+
+  recordCall(input: RecordMeteringInput): MeteringReceipt {
+    const callId = `mc_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const occurredAt = new Date().toISOString();
+    const estimatedTokens = Math.max(1, Math.ceil(input.responseChars / 3.5));
+    const estimatedSaved =
+      input.status === "ok"
+        ? Math.max(0, input.estimatedRawCsvTokens - estimatedTokens)
+        : 0;
+    const latencyMs = Math.max(0, Math.round(input.latencyMs));
+
+    this.db
+      .prepare(
+        `INSERT INTO mcp_call_metering (
+           call_id, occurred_at, tool_name, dataset_version, sql_query,
+           status, error_message, rows_scanned, rows_returned,
+           estimated_tokens, estimated_raw_tokens_saved, latency_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        callId,
+        occurredAt,
+        input.toolName,
+        input.datasetVersion,
+        input.sqlQuery ?? null,
+        input.status,
+        input.errorMessage ?? null,
+        input.rowsScanned,
+        input.rowsReturned,
+        estimatedTokens,
+        estimatedSaved,
+        latencyMs,
+      );
+
+    return {
+      call_id: callId,
+      tool_name: input.toolName,
+      dataset_version: input.datasetVersion,
+      rows_scanned: input.rowsScanned,
+      rows_returned: input.rowsReturned,
+      estimated_tokens: estimatedTokens,
+      estimated_raw_tokens_saved: estimatedSaved,
+      latency_ms: latencyMs,
+    };
+  }
+
+  getSummary(limit = 10): MeteringLedgerSummary {
+    const agg = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_calls,
+           COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_calls,
+           COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected_calls,
+           COALESCE(SUM(rows_scanned), 0) AS total_scanned,
+           COALESCE(SUM(rows_returned), 0) AS total_returned,
+           COALESCE(SUM(estimated_tokens), 0) AS total_tokens,
+           COALESCE(SUM(estimated_raw_tokens_saved), 0) AS total_saved
+         FROM mcp_call_metering`,
+      )
+      .get() as Record<string, unknown>;
+
+    const recent = this.db
+      .prepare(
+        `SELECT call_id, occurred_at, tool_name, status, rows_returned, estimated_tokens, latency_ms
+         FROM mcp_call_metering
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(50, Math.floor(limit)))) as Record<string, unknown>[];
+
+    return {
+      totalCalls: Number(agg.total_calls ?? 0),
+      okCalls: Number(agg.ok_calls ?? 0),
+      rejectedCalls: Number(agg.rejected_calls ?? 0),
+      totalRowsScanned: Number(agg.total_scanned ?? 0),
+      totalRowsReturned: Number(agg.total_returned ?? 0),
+      totalEstimatedTokens: Number(agg.total_tokens ?? 0),
+      totalEstimatedRawTokensSaved: Number(agg.total_saved ?? 0),
+      recentCalls: recent.map((r) => ({
+        callId: String(r.call_id),
+        occurredAt: String(r.occurred_at),
+        toolName: String(r.tool_name),
+        status: String(r.status),
+        rowsReturned: Number(r.rows_returned ?? 0),
+        estimatedTokens: Number(r.estimated_tokens ?? 0),
+        latencyMs: Number(r.latency_ms ?? 0),
+      })),
+    };
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { resolveCacheRoot } from "../src/cache.js";
-import { applyCriticVerdict } from "../src/strategies/with-critic.js";
+import { applyCriticVerdict, buildTimeoutOutcome } from "../src/strategies/with-critic.js";
 import type { VerifiedFinding } from "../src/types.js";
 import { createWorkspace } from "../src/workspace.js";
 
@@ -138,5 +138,28 @@ describe("Critic 4-state verdict enforcement", () => {
     } finally {
       await ws.close();
     }
+  });
+
+  it("marks timeout verdicts as UNVERIFIED instead of silently passing", () => {
+    const sampleFinding: VerifiedFinding = {
+      id: "timeout-sample",
+      kind: "entity_topology",
+      tier: "hypothesis",
+      severity: "medium",
+      columns: ["title"],
+      title: "Sample finding",
+      selector: { type: "ids", rowIds: ["1"] },
+      rootCause: "Test",
+      suggestion: "Test",
+      affectedCount: 1,
+      affectedRatio: 0.2,
+      matchedIds: ["1"],
+      sampleRows: [{ tid: "1", title: "A" }],
+    };
+
+    const timedOut = buildTimeoutOutcome(sampleFinding);
+    assert.equal(timedOut.status, "kept");
+    assert.equal(timedOut.finding?.criticAction, "UNVERIFIED");
+    assert.notEqual(timedOut.finding?.criticAction, "PASS");
   });
 });

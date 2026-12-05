@@ -11,13 +11,85 @@ export function resolveApiKey(): string {
   return process.env.DATACLINIC_API_KEY || "magpie";
 }
 
+export function isQuotaExhaustedError(text: string | undefined): boolean {
+  return Boolean(
+    text &&
+      /(?:resource has been exhausted|insufficient_quota|quota exceeded|credit balance|配额耗尽|额度耗尽|余额不足)/i.test(
+        text,
+      ),
+  );
+}
+
+const ALLOWED_DOMESTIC_HOST_SUFFIXES = [
+  "api.deepseek.com",
+  "deepseek.com",
+  "open.bigmodel.cn",
+  "bigmodel.cn",
+  "dashscope.aliyuncs.com",
+  "aliyuncs.com",
+  "volces.com",
+  "api.siliconflow.cn",
+  "siliconflow.cn",
+  "api.moonshot.cn",
+  "moonshot.cn",
+  "baidubce.com",
+  "tencentcloudapi.com",
+  "hunyuan.cloud.tencent.com",
+  "xf-yun.com",
+  "minimaxi.com",
+];
+
+const DISALLOWED_MODEL_RE =
+  /^(?:antigravity|openrouter|openai|anthropic|google)\/|(?:^|\/)(?:gemini|gpt-|o1-|o3-|o4-|claude-)/i;
+
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+/**
+ * Enforce local/domestic endpoint and model compliance before constructing an LLM client.
+ */
+export function assertCompliantLlmConfig(baseUrl: string, modelId: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid DATACLINIC_BASE_URL: ${baseUrl}`);
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isDomestic = ALLOWED_DOMESTIC_HOST_SUFFIXES.some(
+    (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`),
+  );
+  if (!isLoopbackOrPrivateHost(hostname) && !isDomestic) {
+    throw new Error(
+      `Disallowed LLM endpoint '${hostname}': only localhost/private gateways or domestic compliant APIs are permitted.`,
+    );
+  }
+  if (DISALLOWED_MODEL_RE.test(modelId.trim())) {
+    throw new Error(
+      `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. opencode-go/deepseek-v4.1-flash).`,
+    );
+  }
+}
+
 export function createMagpieModel(modelId: string): Model<"openai-completions"> {
+  const baseUrl = resolveBaseUrl();
+  assertCompliantLlmConfig(baseUrl, modelId);
   return {
     id: modelId,
     name: modelId,
     api: "openai-completions",
     provider: "magpie",
-    baseUrl: resolveBaseUrl(),
+    baseUrl,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -181,7 +253,8 @@ export async function runBoundedAgent(
   const isRetryableError = (text: string | undefined): boolean =>
     Boolean(
       text &&
-        /(?:403|429|500|502|503|504|overloaded|rate|timeout|exhausted|quota|Verify your account|fetch failed|ECONNRESET)/i.test(
+        !isQuotaExhaustedError(text) &&
+        /(?:403|429|500|502|503|504|overloaded|rate|timeout|Verify your account|fetch failed|ECONNRESET)/i.test(
           text,
         ),
     );
@@ -197,7 +270,7 @@ export async function runBoundedAgent(
 
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const lastErr = errorMsg ?? agent.state.errorMessage;
-      if (!lastErr || !isRetryableError(lastErr)) break;
+      if (!lastErr || isQuotaExhaustedError(lastErr) || !isRetryableError(lastErr)) break;
 
       const msgs = agent.state.messages;
       const tail = msgs[msgs.length - 1] as { role?: string; stopReason?: string } | undefined;
@@ -226,10 +299,14 @@ export async function runBoundedAgent(
     unsub();
   }
 
-  if (errorMsg || agent.state.errorMessage) {
-    throw new Error(
-      `[${opts.roleName}] LLM failure (${opts.modelId}): ${errorMsg ?? agent.state.errorMessage}`,
-    );
+  const finalErr = errorMsg ?? agent.state.errorMessage;
+  if (finalErr) {
+    if (isQuotaExhaustedError(finalErr)) {
+      throw new Error(
+        `[${opts.roleName}] 模型额度耗尽或受限 (${opts.modelId})，已暂停且未切换模型: ${finalErr}`,
+      );
+    }
+    throw new Error(`[${opts.roleName}] LLM failure (${opts.modelId}): ${finalErr}`);
   }
 
   return {

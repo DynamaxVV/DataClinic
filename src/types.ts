@@ -14,6 +14,10 @@ export type EvidenceTier =
 
 export type Severity = "high" | "medium" | "low";
 
+export type PrivacyMode = "offline" | "redacted" | "local-llm";
+
+export type RoutingGate = "auto_recommend" | "hold_for_human";
+
 export type Selector =
   | { type: "sql"; query: string }
   | { type: "ids"; rowIds: (string | number)[] };
@@ -47,8 +51,9 @@ export interface VerifiedFinding extends FindingDraft {
   counterExampleRows?: Record<string, unknown>[];
   baselineDelta?: BaselineDelta;
   sourceRoles?: string[];
-  criticAction?: "PASS" | "NARROW" | "DOWNGRADE";
+  criticAction?: "PASS" | "NARROW" | "DOWNGRADE" | "UNVERIFIED";
   criticNote?: string;
+  routingGate?: RoutingGate;
 }
 
 export interface PatternBucket {
@@ -73,6 +78,7 @@ export interface TableProfile {
   tableName: string;
   sourcePath: string;
   sourceHash: string;
+  detectedEncoding?: string;
   rowCount: number;
   malformedRowCount: number;
   primaryKey: string;
@@ -100,7 +106,7 @@ export interface Workspace {
   fetchRowsByIds(ids: (string | number)[], limit?: number): Promise<Record<string, unknown>[]>;
   createBaseTools(
     onAccept: (finding: VerifiedFinding) => void,
-    options?: { allowSubmit?: boolean; onReject?: (reason: string) => void },
+    options?: { allowSubmit?: boolean; redactSensitive?: boolean; onReject?: (reason: string) => void },
   ): AgentTool<any>[];
   close(): Promise<void>;
 }
@@ -184,6 +190,26 @@ export interface SchemaDrift {
   rowCountAfter: number;
 }
 
+export interface DataHealthIndex {
+  data_health_index: number;
+  grade: "A" | "B" | "C" | "D";
+  sub_metrics: {
+    metadata_alignment: number;
+    schema_completeness: number;
+    format_consistency: number;
+    topology_integrity: number;
+  };
+  metadata_check?: {
+    catalog_matched: boolean;
+    declared_row_count?: number;
+    actual_row_count: number;
+    row_count_diff?: number;
+    header_mismatches: string[];
+    stale_warning?: string;
+  };
+  compliance_notice: string;
+}
+
 export interface DiagnosticReport {
   generatedAt: string;
   strategyId: string;
@@ -191,6 +217,8 @@ export interface DiagnosticReport {
   sourceHash: string;
   pluginName?: string;
   taskGoal?: string;
+  privacyMode?: PrivacyMode;
+  healthIndex?: DataHealthIndex;
   profile: TableProfile;
   metrics: RunMetrics;
   findings: VerifiedFinding[];
@@ -212,4 +240,124 @@ export interface IgnoreRule {
   kind?: IssueKind;
   titleContains?: string;
   column?: string;
+}
+
+/**
+ * Closed, reversible HITL Repair DSL (4 canonical operators).
+ * Cross-row entity/constraint conflicts MUST use QuarantineRows rather than guessing cell values.
+ */
+export type NormalizeRule =
+  | "strip_dot_zero"
+  | "trim_whitespace"
+  | "sentinel_to_null";
+
+export type RepairOp =
+  | {
+      op: "DropRedundantColumns";
+      findingId: string;
+      columns: string[];
+      reason: string;
+    }
+  | {
+      op: "NormalizeColumnFormat";
+      findingId: string;
+      column: string;
+      rule: NormalizeRule;
+      sentinelValues?: string[];
+      reason: string;
+    }
+  | {
+      op: "MapDictionaryValue";
+      findingId: string;
+      column: string;
+      mapping: Record<string, string | null>;
+      whereSql?: string;
+      reason: string;
+    }
+  | {
+      op: "QuarantineRows";
+      findingId: string;
+      conflictKind: IssueKind;
+      selector: Selector;
+      reason: string;
+    };
+
+export type CaseDispositionStatus =
+  | "pending_review"
+  | "approved_auto"
+  | "approved_human"
+  | "quarantined"
+  | "skipped";
+
+export interface CaseCandidateOption {
+  key: string;
+  label: string;
+  ops: RepairOp[];
+}
+
+export interface GateCaseFile {
+  caseId: string;
+  findingId: string;
+  sourceSha256: string;
+  kind: IssueKind;
+  severity: Severity;
+  routingGate: RoutingGate;
+  status: CaseDispositionStatus;
+  title: string;
+  columns: string[];
+  affectedCount: number;
+  options: CaseCandidateOption[];
+  selectedOptionKey: string | null;
+  approvedOps: RepairOp[];
+  actor: "deterministic-auto" | "human-operator" | "unassigned";
+  note?: string;
+  updatedAt: string;
+}
+
+export interface HumanCaseDecisionInput {
+  caseId?: string;
+  findingId?: string;
+  choiceKey: string;
+  customOps?: RepairOp[];
+  note?: string;
+}
+
+export interface GateDecisionManifest {
+  manifestVersion: "1.0";
+  sourcePath: string;
+  sourceSha256: string;
+  createdAt: string;
+  privacyMode: PrivacyMode;
+  cases: GateCaseFile[];
+}
+
+export interface DataGateMeta {
+  gate_version: string;
+  source_sha256: string;
+  source_file: string;
+  primary_key: string;
+  data_health_index: number;
+  health_grade: "A" | "B" | "C" | "D";
+  raw_row_count: number;
+  clean_row_count: number;
+  quarantined_conflict_rows: number;
+  malformed_syntax_rows: number;
+  excluded_sensitive_columns: string[];
+  dropped_redundant_columns: string[];
+  applied_repair_ops: number;
+  privacy_mode: PrivacyMode;
+  read_only_enforced: boolean;
+  max_rows_cap: number;
+  verified_at: string;
+}
+
+export interface MeteringReceipt {
+  call_id: string;
+  tool_name: string;
+  dataset_version: string;
+  rows_scanned: number;
+  rows_returned: number;
+  estimated_tokens: number;
+  estimated_raw_tokens_saved: number;
+  latency_ms: number;
 }

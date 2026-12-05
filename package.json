@@ -1,22 +1,29 @@
 {
   "name": "dataclinic",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Lightweight, read-only, plugin-based tabular data quality diagnostic tool",
+  "description": "Local-first Trusted Data Gate for AI Agents: Deterministic Profiling, HITL Repair DSL, Verified DuckDB & Read-Only Metering MCP",
   "scripts": {
-    "diagnose": "tsx src/cli.ts diagnose",
-    "bench": "tsx src/cli.ts bench",
-    "prep:bangumi": "tsx plugins/yamibo/scripts/prep-bangumi.ts",
-    "test": "tsx --test tests/*.test.ts",
+    "diagnose": "node --no-warnings --import tsx/esm src/cli.ts diagnose",
+    "gate": "node --no-warnings --import tsx/esm src/cli.ts gate",
+    "mcp": "node --no-warnings --import tsx/esm src/cli.ts mcp",
+    "bench": "node --no-warnings --import tsx/esm src/cli.ts bench",
+    "prep:bangumi": "node --no-warnings --import tsx/esm plugins/yamibo/scripts/prep-bangumi.ts",
+    "ui": "node --no-warnings --import tsx/esm scripts/prepare-ui-cache.ts && observable preview",
+    "ui:build": "node --no-warnings --import tsx/esm scripts/prepare-ui-cache.ts && observable build",
+    "test": "node --no-warnings --import tsx/esm --test tests/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@duckdb/node-api": "^1.5.2-r.1",
     "@mariozechner/pi-agent-core": "^0.73.1",
     "@mariozechner/pi-ai": "^0.73.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "typebox": "^1.1.24"
   },
   "devDependencies": {
+    "@observablehq/framework": "^1.13.4",
     "@types/node": "^24.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.8.0"

@@ -34,7 +34,7 @@ export function computeSnapshotKey(
   pluginSalt = "none",
 ): string {
   return createHash("sha256")
-    .update(`${absPath}:${size}:${mtimeMs}:${pluginSalt}:v2`)
+    .update(`${absPath}:${size}:${mtimeMs}:${pluginSalt}:v3`)
     .digest("hex")
     .slice(0, 24);
 }

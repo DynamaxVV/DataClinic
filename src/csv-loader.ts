@@ -22,6 +22,82 @@ export function stripNullBytes(text: string): string {
   return text.includes("\0") ? text.replaceAll("\0", "") : text;
 }
 
+const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
+
+function startsWithBytes(buf: Buffer, sig: number[]): boolean {
+  if (buf.length < sig.length) return false;
+  return sig.every((b, idx) => buf[idx] === b);
+}
+
+/**
+ * Reject binary archives or HTML error pages masquerading as CSV/JSONL.
+ */
+export function assertTextTableBuffer(rawBuffer: Buffer, sourcePath: string): void {
+  const fileName = path.basename(sourcePath);
+  if (startsWithBytes(rawBuffer, OLE2_MAGIC)) {
+    throw new Error(
+      `Disguised binary format: '${fileName}' is an OLE2 (.xls) binary file masquerading as a text table; convert to UTF-8 CSV or load its JSON export instead.`,
+    );
+  }
+  if (startsWithBytes(rawBuffer, ZIP_MAGIC)) {
+    throw new Error(
+      `Disguised binary format: '${fileName}' is a ZIP/XLSX binary archive masquerading as a text table; export as UTF-8 CSV first.`,
+    );
+  }
+  if (rawBuffer.subarray(0, 5).toString("ascii") === "%PDF-") {
+    throw new Error(
+      `Disguised binary format: '${fileName}' is a PDF file, not a CSV/JSONL table.`,
+    );
+  }
+  const headAscii = rawBuffer
+    .subarray(0, 512)
+    .toString("utf8")
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .toLowerCase();
+  if (headAscii.startsWith("<!doctype html") || headAscii.startsWith("<html")) {
+    throw new Error(
+      `Disguised HTML response: '${fileName}' contains an HTML page instead of CSV/JSONL data.`,
+    );
+  }
+}
+
+/**
+ * Decode raw file bytes as UTF-8 (strict) and fall back to GB18030 for legacy Chinese tables.
+ */
+export function decodeTextBuffer(rawBuffer: Buffer): { text: string; encoding: string } {
+  if (rawBuffer.length >= 3 && rawBuffer[0] === 0xef && rawBuffer[1] === 0xbb && rawBuffer[2] === 0xbf) {
+    return {
+      text: new TextDecoder("utf-8").decode(rawBuffer.subarray(3)),
+      encoding: "utf-8-sig",
+    };
+  }
+  if (rawBuffer.length >= 2 && rawBuffer[0] === 0xff && rawBuffer[1] === 0xfe) {
+    return {
+      text: new TextDecoder("utf-16le").decode(rawBuffer.subarray(2)),
+      encoding: "utf-16le",
+    };
+  }
+  if (rawBuffer.length >= 2 && rawBuffer[0] === 0xfe && rawBuffer[1] === 0xff) {
+    return {
+      text: new TextDecoder("utf-16be").decode(rawBuffer.subarray(2)),
+      encoding: "utf-16be",
+    };
+  }
+  try {
+    return {
+      text: new TextDecoder("utf-8", { fatal: true }).decode(rawBuffer),
+      encoding: "utf-8",
+    };
+  } catch {
+    return {
+      text: new TextDecoder("gb18030").decode(rawBuffer),
+      encoding: "gb18030",
+    };
+  }
+}
+
 export function parseCsvLineFields(record: string): { fields: string[]; unclosedQuote: boolean } {
   const fields: string[] = [];
   let current = "";
@@ -377,8 +453,10 @@ function createHelpfulIndexes(
 export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
   const absSource = path.resolve(options.sourcePath);
   const rawBuffer = fs.readFileSync(absSource);
+  assertTextTableBuffer(rawBuffer, absSource);
   const sourceHash = createHash("sha256").update(rawBuffer).digest("hex");
-  const lines = splitPhysicalLines(rawBuffer.toString("utf8"));
+  const { text: decodedText, encoding: detectedEncoding } = decodeTextBuffer(rawBuffer);
+  const lines = splitPhysicalLines(decodedText);
 
   const ext = path.extname(absSource).toLowerCase();
   const isJsonl = ext === ".jsonl" || ext === ".ndjson";
@@ -438,6 +516,7 @@ export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
         tableName: "dataset",
         sourcePath: absSource,
         sourceHash,
+        detectedEncoding,
         rowCount: rows.length,
         malformedRowCount: malformed.length,
         primaryKey,

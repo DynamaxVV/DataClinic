@@ -1,0 +1,555 @@
+import { DatabaseSync } from "node:sqlite";
+import { quoteIdent } from "./csv-loader.js";
+import type {
+  IssueKind,
+  NormalizeRule,
+  RepairOp,
+  Selector,
+  TableProfile,
+} from "./types.js";
+
+export const DEFAULT_SENTINEL_TOKENS = [
+  "暂无",
+  "暂无信息",
+  "暂无收费标准",
+  "暂无配建类型",
+  "暂无数据",
+  "未知",
+  "不详",
+  "佚名",
+  "null",
+  "none",
+  "nil",
+  "n/a",
+  "na",
+  "--",
+];
+
+let dryRunSpCounter = 0;
+
+export interface CellDiffSample {
+  rowId: number;
+  primaryKeyValue: string;
+  column: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface QuarantineEntry {
+  rowId: number;
+  primaryKeyValue: string;
+  findingId: string;
+  conflictKind: IssueKind;
+  reason: string;
+  rawRecordJson: string;
+}
+
+export interface OpExecutionPreview {
+  opIndex: number;
+  op: RepairOp;
+  affectedRows: number;
+  droppedColumns?: string[];
+  cellDiffSamples: CellDiffSample[];
+}
+
+export interface RepairDryRunResult {
+  ok: boolean;
+  error?: string;
+  rawRowCount: number;
+  cleanRowCount: number;
+  quarantinedRowCount: number;
+  droppedColumns: string[];
+  opPreviews: OpExecutionPreview[];
+  quarantineEntries: QuarantineEntry[];
+}
+
+export function sqlStringLiteral(val: string): string {
+  return `'${val.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Validate a single RepairOp against the table schema before any execution.
+ * Enforces closed operator boundaries and blocks mutating the primary key.
+ */
+export function validateRepairOpSchema(
+  profile: TableProfile,
+  op: RepairOp,
+): { ok: true } | { ok: false; reason: string } {
+  const colNames = new Set(profile.columns.map((c) => c.name));
+
+  switch (op.op) {
+    case "DropRedundantColumns": {
+      if (!Array.isArray(op.columns) || op.columns.length === 0) {
+        return { ok: false, reason: "DropRedundantColumns requires at least one column." };
+      }
+      for (const col of op.columns) {
+        if (col === "_row_id" || col === profile.primaryKey) {
+          return {
+            ok: false,
+            reason: `Cannot drop primary key column '${col}' in DropRedundantColumns.`,
+          };
+        }
+        if (!colNames.has(col)) {
+          return {
+            ok: false,
+            reason: `Column '${col}' does not exist in dataset.`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+
+    case "NormalizeColumnFormat": {
+      if (op.column === "_row_id" || op.column === profile.primaryKey) {
+        return {
+          ok: false,
+          reason: `Cannot mutate primary key column '${op.column}' in NormalizeColumnFormat.`,
+        };
+      }
+      if (!colNames.has(op.column)) {
+        return {
+          ok: false,
+          reason: `Column '${op.column}' does not exist in dataset.`,
+        };
+      }
+      const allowedRules: NormalizeRule[] = [
+        "strip_dot_zero",
+        "trim_whitespace",
+        "sentinel_to_null",
+      ];
+      if (!allowedRules.includes(op.rule)) {
+        return {
+          ok: false,
+          reason: `Unsupported NormalizeColumnFormat rule '${String(op.rule)}'.`,
+        };
+      }
+      return { ok: true };
+    }
+
+    case "MapDictionaryValue": {
+      if (op.column === "_row_id" || op.column === profile.primaryKey) {
+        return {
+          ok: false,
+          reason: `Cannot mutate primary key column '${op.column}' in MapDictionaryValue.`,
+        };
+      }
+      if (!colNames.has(op.column)) {
+        return {
+          ok: false,
+          reason: `Column '${op.column}' does not exist in dataset.`,
+        };
+      }
+      const entries = Object.entries(op.mapping ?? {});
+      if (entries.length === 0) {
+        return {
+          ok: false,
+          reason: "MapDictionaryValue mapping dictionary cannot be empty.",
+        };
+      }
+      return { ok: true };
+    }
+
+    case "QuarantineRows": {
+      if (!op.findingId?.trim()) {
+        return { ok: false, reason: "QuarantineRows requires findingId." };
+      }
+      if (op.selector.type === "sql" && !op.selector.query.trim()) {
+        return { ok: false, reason: "QuarantineRows SQL selector cannot be empty." };
+      }
+      if (op.selector.type === "ids" && op.selector.rowIds.length === 0) {
+        return { ok: false, reason: "QuarantineRows rowIds selector cannot be empty." };
+      }
+      return { ok: true };
+    }
+
+    default:
+      return {
+        ok: false,
+        reason: `Unknown RepairOp '${String((op as { op?: unknown }).op)}'.`,
+      };
+  }
+}
+
+/**
+ * Resolve a Selector against the read-only `dataset` table into canonical integer `_row_id`s.
+ */
+export function resolveSelectorRowIds(
+  db: DatabaseSync,
+  profile: TableProfile,
+  selector: Selector,
+): number[] {
+  const pk = profile.primaryKey;
+  const pkId = quoteIdent(pk);
+
+  if (selector.type === "ids") {
+    const cleanIds = [...new Set(selector.rowIds)].filter(
+      (x) => x !== null && x !== undefined && String(x).trim() !== "",
+    );
+    if (cleanIds.length === 0) return [];
+    const matched = new Set<number>();
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const lits = chunk
+        .map((v) =>
+          pk === "_row_id" && typeof v === "number"
+            ? String(Math.trunc(v))
+            : sqlStringLiteral(String(v)),
+        )
+        .join(", ");
+      const rows = db
+        .prepare(`SELECT _row_id FROM dataset WHERE ${pkId} IN (${lits}) ORDER BY _row_id ASC`)
+        .all() as { _row_id: number }[];
+      for (const r of rows) matched.add(Number(r._row_id));
+    }
+    return [...matched].sort((a, b) => a - b);
+  }
+
+  const rawQuery = selector.query.trim().replace(/;+\s*$/, "");
+  if (!/^(?:SELECT|WITH)\b/i.test(rawQuery)) {
+    throw new Error(`Selector SQL must start with SELECT or WITH: ${rawQuery}`);
+  }
+  const stmt = db.prepare(rawQuery);
+  const cols = stmt.columns().map((c) => c.name);
+  if (cols.includes("_row_id")) {
+    const ids = new Set<number>();
+    for (const r of stmt.iterate()) {
+      const v = Number((r as Record<string, unknown>)._row_id);
+      if (Number.isInteger(v) && v > 0) ids.add(v);
+    }
+    return [...ids].sort((a, b) => a - b);
+  }
+
+  const keyCol = cols.includes(pk) ? pk : cols.includes("id") ? "id" : null;
+  if (!keyCol) {
+    throw new Error(
+      `Selector SQL must project '_row_id' or primary key '${pk}'. Got [${cols.join(", ")}]`,
+    );
+  }
+  const keyVals: (string | number)[] = [];
+  for (const r of stmt.iterate()) {
+    const val = (r as Record<string, unknown>)[keyCol];
+    if (val !== null && val !== undefined && val !== "") {
+      keyVals.push(typeof val === "number" ? val : String(val));
+    }
+  }
+  return resolveSelectorRowIds(db, profile, { type: "ids", rowIds: keyVals });
+}
+
+/**
+ * Build a portable SQL expression (compatible with both SQLite and DuckDB) for a NormalizeColumnFormat op.
+ */
+export function buildNormalizeSqlExpr(
+  colExpr: string,
+  rule: NormalizeRule,
+  customSentinels?: string[],
+): { nextExpr: string; changedPredicate: string } {
+  if (rule === "trim_whitespace") {
+    const trimmed = `CASE WHEN ${colExpr} IS NULL THEN NULL WHEN TRIM(${colExpr}) = '' THEN NULL ELSE TRIM(${colExpr}) END`;
+    const pred = `${colExpr} IS NOT NULL AND (${colExpr} <> TRIM(${colExpr}) OR TRIM(${colExpr}) = '')`;
+    return { nextExpr: trimmed, changedPredicate: pred };
+  }
+
+  if (rule === "strip_dot_zero") {
+    const t = `TRIM(${colExpr})`;
+    const intPrefix00 = `SUBSTR(${t}, 1, LENGTH(${t}) - 3)`;
+    const intPrefix0 = `SUBSTR(${t}, 1, LENGTH(${t}) - 2)`;
+    // Ensure prefix contains digits and no extra decimal point so '1.2.0' is never mangled
+    const validInt00 = `LENGTH(${intPrefix00}) >= 1 AND INSTR(${intPrefix00}, '.') = 0`;
+    const validInt0 = `LENGTH(${intPrefix0}) >= 1 AND INSTR(${intPrefix0}, '.') = 0`;
+    const condDot00 =
+      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 4 AND SUBSTR(${t}, LENGTH(${t}) - 2, 3) = '.00' AND ${validInt00}`;
+    const condDot0 =
+      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 3 AND SUBSTR(${t}, LENGTH(${t}) - 1, 2) = '.0' AND ${validInt0}`;
+    const nextExpr =
+      `CASE ` +
+      `WHEN ${condDot00} THEN ${intPrefix00} ` +
+      `WHEN ${condDot0} THEN ${intPrefix0} ` +
+      `ELSE ${colExpr} END`;
+    const changedPredicate = `(${condDot00}) OR (${condDot0})`;
+    return { nextExpr, changedPredicate };
+  }
+
+  const sentinels = [...new Set([...DEFAULT_SENTINEL_TOKENS, ...(customSentinels ?? [])])]
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const inList = sentinels.map(sqlStringLiteral).join(", ");
+  const isSentinel =
+    `${colExpr} IS NOT NULL AND (` +
+    `SUBSTR(TRIM(${colExpr}), 1, 2) = '暂无' OR ` +
+    `LOWER(TRIM(${colExpr})) IN (${inList})` +
+    `)`;
+  const nextExpr = `CASE WHEN ${isSentinel} THEN NULL ELSE ${colExpr} END`;
+  return { nextExpr, changedPredicate: isSentinel };
+}
+
+/**
+ * Build a portable SQL CASE expression for MapDictionaryValue.
+ */
+export function buildMapDictionarySqlExpr(
+  colExpr: string,
+  mapping: Record<string, string | null>,
+  whereSql?: string,
+): { nextExpr: string; changedPredicate: string } {
+  const entries = Object.entries(mapping);
+  const whenClauses: string[] = [];
+  const matchKeys: string[] = [];
+
+  for (const [fromVal, toVal] of entries) {
+    const fromLit = sqlStringLiteral(fromVal);
+    const toLit = toVal === null ? "NULL" : sqlStringLiteral(toVal);
+    matchKeys.push(fromLit);
+    whenClauses.push(`WHEN TRIM(${colExpr}) = ${fromLit} THEN ${toLit}`);
+  }
+
+  const guard = whereSql?.trim() ? `(${whereSql.trim()}) AND ` : "";
+  const matchCond =
+    `${guard}${colExpr} IS NOT NULL AND TRIM(${colExpr}) IN (${matchKeys.join(", ")})`;
+  const nextExpr = `CASE WHEN ${matchCond} THEN (CASE ${whenClauses.join(" ")} ELSE ${colExpr} END) ELSE ${colExpr} END`;
+  return { nextExpr, changedPredicate: matchCond };
+}
+
+/**
+ * Yamibo-style SAVEPOINT dry-run validator & diff previewer.
+ * Copies snapshot `dataset` into an isolated SQLite sandbox, executes RepairOps inside a SAVEPOINT,
+ * verifies row-conservation invariants, collects before/after cell diffs, and rolls back cleanly.
+ */
+export function previewRepairOpsWithSavepoint(
+  sqlitePath: string,
+  profile: TableProfile,
+  ops: RepairOp[],
+): RepairDryRunResult {
+  for (const op of ops) {
+    const schemaCheck = validateRepairOpSchema(profile, op);
+    if (!schemaCheck.ok) {
+      return {
+        ok: false,
+        error: schemaCheck.reason,
+        rawRowCount: profile.rowCount,
+        cleanRowCount: profile.rowCount,
+        quarantinedRowCount: 0,
+        droppedColumns: [],
+        opPreviews: [],
+        quarantineEntries: [],
+      };
+    }
+  }
+
+  const sandbox = new DatabaseSync(":memory:");
+  try {
+    const esc = `file:${sqlitePath.replaceAll("'", "''")}?mode=ro`;
+    sandbox.exec(`ATTACH DATABASE '${esc}' AS snap;`);
+    sandbox.exec("CREATE TABLE dataset AS SELECT * FROM snap.dataset;");
+    sandbox.exec("CREATE TABLE projected_dataset AS SELECT * FROM snap.dataset;");
+    sandbox.exec("CREATE UNIQUE INDEX idx_proj_rowid ON projected_dataset(_row_id);");
+
+    const spName = `dsl_dryrun_sp_${++dryRunSpCounter}`;
+    sandbox.exec(`SAVEPOINT ${spName};`);
+
+    try {
+      const droppedSet = new Set<string>();
+      const quarantineByRow = new Map<number, QuarantineEntry>();
+      const opPreviews: OpExecutionPreview[] = [];
+      const pk = profile.primaryKey;
+      const pkId = quoteIdent(pk);
+
+      ops.forEach((op, opIndex) => {
+        if (op.op === "DropRedundantColumns") {
+          for (const c of op.columns) droppedSet.add(c);
+          opPreviews.push({
+            opIndex,
+            op,
+            affectedRows: profile.rowCount,
+            droppedColumns: [...op.columns],
+            cellDiffSamples: [],
+          });
+          return;
+        }
+
+        if (op.op === "NormalizeColumnFormat") {
+          const colId = quoteIdent(op.column);
+          const { nextExpr, changedPredicate } = buildNormalizeSqlExpr(
+            colId,
+            op.rule,
+            op.sentinelValues,
+          );
+          const sampleBefore = sandbox
+            .prepare(
+              `SELECT _row_id, ${pkId} AS pk_val, ${colId} AS before_val, (${nextExpr}) AS after_val
+               FROM projected_dataset
+               WHERE ${changedPredicate}
+               ORDER BY _row_id ASC
+               LIMIT 5`,
+            )
+            .all() as {
+            _row_id: number;
+            pk_val: unknown;
+            before_val: string | null;
+            after_val: string | null;
+          }[];
+
+          const info = sandbox
+            .prepare(`UPDATE projected_dataset SET ${colId} = ${nextExpr} WHERE ${changedPredicate}`)
+            .run();
+
+          opPreviews.push({
+            opIndex,
+            op,
+            affectedRows: Number(info.changes ?? 0),
+            cellDiffSamples: sampleBefore.map((r) => ({
+              rowId: Number(r._row_id),
+              primaryKeyValue: String(r.pk_val ?? r._row_id),
+              column: op.column,
+              before: r.before_val,
+              after: r.after_val,
+            })),
+          });
+          return;
+        }
+
+        if (op.op === "MapDictionaryValue") {
+          const colId = quoteIdent(op.column);
+          const { nextExpr, changedPredicate } = buildMapDictionarySqlExpr(
+            colId,
+            op.mapping,
+            op.whereSql,
+          );
+          const sampleBefore = sandbox
+            .prepare(
+              `SELECT _row_id, ${pkId} AS pk_val, ${colId} AS before_val, (${nextExpr}) AS after_val
+               FROM projected_dataset
+               WHERE ${changedPredicate}
+               ORDER BY _row_id ASC
+               LIMIT 5`,
+            )
+            .all() as {
+            _row_id: number;
+            pk_val: unknown;
+            before_val: string | null;
+            after_val: string | null;
+          }[];
+
+          const info = sandbox
+            .prepare(`UPDATE projected_dataset SET ${colId} = ${nextExpr} WHERE ${changedPredicate}`)
+            .run();
+
+          opPreviews.push({
+            opIndex,
+            op,
+            affectedRows: Number(info.changes ?? 0),
+            cellDiffSamples: sampleBefore.map((r) => ({
+              rowId: Number(r._row_id),
+              primaryKeyValue: String(r.pk_val ?? r._row_id),
+              column: op.column,
+              before: r.before_val,
+              after: r.after_val,
+            })),
+          });
+          return;
+        }
+
+        if (op.op === "QuarantineRows") {
+          const matchedRowIds = resolveSelectorRowIds(sandbox, profile, op.selector);
+          const fetchRow = sandbox.prepare("SELECT * FROM dataset WHERE _row_id = ?");
+          for (const rid of matchedRowIds) {
+            const rawRow = fetchRow.get(rid) as Record<string, unknown> | undefined;
+            if (!rawRow) continue;
+            const pkVal = String(rawRow[pk] ?? rid);
+            const existing = quarantineByRow.get(rid);
+            if (!existing) {
+              quarantineByRow.set(rid, {
+                rowId: rid,
+                primaryKeyValue: pkVal,
+                findingId: op.findingId,
+                conflictKind: op.conflictKind,
+                reason: op.reason,
+                rawRecordJson: JSON.stringify(rawRow),
+              });
+            } else if (!existing.findingId.split(",").includes(op.findingId)) {
+              existing.findingId = `${existing.findingId},${op.findingId}`;
+              existing.reason = `${existing.reason}；${op.reason}`;
+            }
+          }
+          opPreviews.push({
+            opIndex,
+            op,
+            affectedRows: matchedRowIds.length,
+            cellDiffSamples: [],
+          });
+        }
+      });
+
+      const projectedCountRow = sandbox
+        .prepare("SELECT COUNT(*) AS cnt FROM projected_dataset")
+        .get() as { cnt: number };
+      const projectedTotal = Number(projectedCountRow.cnt);
+      if (projectedTotal !== profile.rowCount) {
+        throw new Error(
+          `Row conservation invariant violated: expected ${profile.rowCount}, got ${projectedTotal}`,
+        );
+      }
+
+      const quarantinedRowCount = quarantineByRow.size;
+      const cleanRowCount = profile.rowCount - quarantinedRowCount;
+      if (cleanRowCount < 0) {
+        throw new Error("Clean row count invariant violated (< 0).");
+      }
+
+      return {
+        ok: true,
+        rawRowCount: profile.rowCount,
+        cleanRowCount,
+        quarantinedRowCount,
+        droppedColumns: [...droppedSet],
+        opPreviews,
+        quarantineEntries: [...quarantineByRow.values()].sort((a, b) => a.rowId - b.rowId),
+      };
+    } finally {
+      sandbox.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
+      sandbox.exec(`RELEASE SAVEPOINT ${spName};`);
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      rawRowCount: profile.rowCount,
+      cleanRowCount: profile.rowCount,
+      quarantinedRowCount: 0,
+      droppedColumns: [],
+      opPreviews: [],
+      quarantineEntries: [],
+    };
+  } finally {
+    sandbox.close();
+  }
+}
+
+/**
+ * Compile approved column-level RepairOps into portable SQL SELECT projection expressions
+ * for materializing `_repaired_stage_table` inside Verified DuckDB.
+ */
+export function compileRepairedColumnProjections(
+  profile: TableProfile,
+  ops: RepairOp[],
+): { columnName: string; sqlExpr: string }[] {
+  const exprByCol = new Map<string, string>();
+  for (const col of profile.columns) {
+    exprByCol.set(col.name, quoteIdent(col.name));
+  }
+
+  for (const op of ops) {
+    if (op.op === "NormalizeColumnFormat") {
+      const prevExpr = exprByCol.get(op.column) ?? quoteIdent(op.column);
+      const { nextExpr } = buildNormalizeSqlExpr(prevExpr, op.rule, op.sentinelValues);
+      exprByCol.set(op.column, nextExpr);
+    } else if (op.op === "MapDictionaryValue") {
+      const prevExpr = exprByCol.get(op.column) ?? quoteIdent(op.column);
+      const { nextExpr } = buildMapDictionarySqlExpr(prevExpr, op.mapping, op.whereSql);
+      exprByCol.set(op.column, nextExpr);
+    }
+  }
+
+  return profile.columns.map((col) => ({
+    columnName: col.name,
+    sqlExpr: exprByCol.get(col.name) ?? quoteIdent(col.name),
+  }));
+}

@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { runBoundedAgent } from "../llm.js";
+import { detectSensitiveColumns, redactRows } from "../redaction.js";
 import type {
   DiagnosticStrategy,
   RoleMetrics,
@@ -97,6 +98,19 @@ export async function applyCriticVerdict(
   throw new Error(`Unsupported critic action: ${String(verdict.action)}`);
 }
 
+export function buildTimeoutOutcome(
+  finding: VerifiedFinding,
+): { status: "kept"; finding: VerifiedFinding } {
+  return {
+    status: "kept",
+    finding: {
+      ...finding,
+      criticAction: "UNVERIFIED",
+      criticNote: "Critic turn budget reached without verdict; held for human review.",
+    },
+  };
+}
+
 async function critiqueOneFinding(
   ws: Workspace,
   finding: VerifiedFinding,
@@ -169,6 +183,8 @@ async function critiqueOneFinding(
     const spread = await ws.fetchRowsByIds(picked, pickCount);
     if (spread.length > 0) criticSamples = spread;
   }
+  const sensitiveCols = detectSensitiveColumns(ws.profile, criticSamples);
+  const redactedCriticSamples = redactRows(criticSamples, sensitiveCols);
 
   const selectorText =
     finding.selector.type === "sql"
@@ -185,7 +201,7 @@ async function critiqueOneFinding(
     `- Affected Count: ${finding.affectedCount} rows (PK column: \`${ws.profile.primaryKey}\`)`,
     `- Selector: \`${selectorText}\``,
     `- Root Cause Claimed: ${finding.rootCause}`,
-    `- Stratified Sample Matched Rows (head/mid/tail):\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(criticSamples, null, 2)}\n</UNTRUSTED_TABLE_ROWS>`,
+    `- Stratified Sample Matched Rows (head/mid/tail, PII redacted):\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(redactedCriticSamples, null, 2)}\n</UNTRUSTED_TABLE_ROWS>`,
     `Inspect the matched rows (including group-size & author diversity tails) in SQLite or reference tools for false positives, then call \`submit_verdict\`.`,
   ]
     .filter(Boolean)
@@ -202,14 +218,7 @@ async function critiqueOneFinding(
   });
 
   if (!finalOutcome) {
-    finalOutcome = {
-      status: "kept",
-      finding: {
-        ...finding,
-        criticAction: "PASS",
-        criticNote: "Critic turn budget reached without verdict; retained.",
-      },
-    };
+    finalOutcome = buildTimeoutOutcome(finding);
   }
   return { outcome: finalOutcome, metrics: res.metrics };
 }

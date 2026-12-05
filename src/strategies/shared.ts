@@ -1,3 +1,4 @@
+import { redactProfileForPrompt } from "../redaction.js";
 import type { RoleMetrics, RunMetrics, TableProfile, VerifiedFinding } from "../types.js";
 
 export function formatProfileForPrompt(
@@ -6,15 +7,7 @@ export function formatProfileForPrompt(
   taskGoal?: string,
   promptHint?: string,
 ): string {
-  const cols = profile.columns.map((c) => ({
-    name: c.name,
-    type: c.inferredType,
-    nulls: c.nullCount,
-    empties: c.emptyCount,
-    distinct: c.distinctCount,
-    topValues: c.topValues.slice(0, 6),
-    patterns: c.patternSketch.slice(0, 5),
-  }));
+  const redacted = redactProfileForPrompt(profile);
 
   const parts: string[] = [];
   if (taskGoal) {
@@ -25,14 +18,18 @@ export function formatProfileForPrompt(
   }
   parts.push(
     `## Table Overview\n- Table: \`dataset\` (${profile.rowCount} rows, malformed isolated: ${profile.malformedRowCount})\n- Primary key column to return in submit_finding SQL: \`${profile.primaryKey}\`${
+      redacted.sensitiveColumns.length > 0
+        ? `\n- Redacted PII columns (cell values masked to [REDACTED] in LLM views): ${redacted.sensitiveColumns.join(", ")}`
+        : ""
+    }${
       profile.attachedTables && profile.attachedTables.length > 0
         ? `\n- Attached reference tables: ${profile.attachedTables.join(", ")}`
         : ""
     }`,
   );
-  parts.push(`## Column X-Ray (Stats, Top Values, Pattern Sketches)\n${JSON.stringify(cols, null, 2)}`);
+  parts.push(`## Column X-Ray (Stats, Top Values, Pattern Sketches)\n${JSON.stringify(redacted.columns, null, 2)}`);
   parts.push(
-    `## 5 Sample Rows\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(profile.sampleRows, null, 2)}\n</UNTRUSTED_TABLE_ROWS>`,
+    `## 5 Sample Rows (PII Redacted)\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(redacted.sampleRows, null, 2)}\n</UNTRUSTED_TABLE_ROWS>`,
   );
   if (preDetected.length > 0) {
     const summary = preDetected.map((f) => {
