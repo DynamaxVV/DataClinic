@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Value } from 'typebox/value';
+import { CaseSchema, caseVersion } from '../src/contracts/case.js';
+import { GateReadOnlyEngine } from '../src/mcp/read-only-server.js';
+import { RuleStore } from '../src/rules/store.js';
+import { startStudioServer } from '../src/surfaces/studio/index.js';
+import { verifyExportFile, verifyGateSafe } from '../src/verify/index.js';
+import { createWorkspace } from '../src/workspace.js';
+import type { DiagnosticReport } from '../src/types.js';
+
+function cli(...args: string[]) {
+  const result = spawnSync(process.execPath, ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', ...args], {cwd: process.cwd(), encoding: 'utf8'});
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return result.stdout;
+}
+
+test('CLI gate, Studio rule flywheel and independent verification share one pipeline', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-cli-e2e-'));
+  const source = path.join(dir, 'input.csv'), scan = path.join(dir, 'scan'), out = path.join(dir, 'gate');
+  fs.writeFileSync(source, 'id,指标,指标值,备注,订单编号,Unnamed_0,附注\n1,人数,100,暂无信息,13800138000,无,电话13800138099\n1,人数,100,暂无信息,13800138000,无,电话13800138099\n2,增长率,20,暂无信息,13800138001,有效,普通\n3,人数,150,暂无信息,13800138002,有效,普通\n4,增长率,30,暂无信息,13800138003,有效,普通\n');
+  let ws: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+  let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+  let gate: Awaited<ReturnType<typeof GateReadOnlyEngine.open>> | undefined;
+  try {
+    cli('diagnose', source, '--mode', 'offline', '--out', scan);
+    const diagnosis = JSON.parse(fs.readFileSync(path.join(scan, 'report.json'), 'utf8')) as DiagnosticReport;
+    for (const id of ['nonai-all-sentinel-empty-col', 'nonai-exact-dup-rows', 'nonai-metric-mix-指标值']) assert.ok(diagnosis.findings.some((f) => f.id === id), id);
+    cli('gate', source, '--sensitive-cols', 'id', '--out', out);
+    const cases = JSON.parse(fs.readFileSync(path.join(out, 'cases_manifest.json'), 'utf8'));
+    assert.ok(Array.isArray(cases) && cases.every((c) => Value.Check(CaseSchema, c)));
+    assert.ok(fs.existsSync(path.join(out, 'clinic.semantic.yaml')));
+    const receipt = JSON.parse(fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8'));
+    assert.ok(receipt.excluded_sensitive_columns.includes('附注'));
+    assert.ok(!receipt.excluded_sensitive_columns.includes('订单编号'));
+    assert.deepEqual(receipt.row_conservation, {raw: 5, clean: 4, quarantined: 0, deduplicated: 1, balanced: true});
+    const roundtrip = path.join(dir, 'roundtrip');
+    const compiledCases = cases.map((c: any) => c.status === 'AUTO_APPROVED' ? {...c, status: 'COMPILED'} : c);
+    const compiledManifest = path.join(dir, 'compiled-cases.json');
+    fs.writeFileSync(compiledManifest, JSON.stringify(compiledCases));
+    cli('gate', source, '--no-auto-approve', '--decisions', compiledManifest, '--out', roundtrip);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(roundtrip, 'gate_receipt.json'), 'utf8')).row_conservation.deduplicated, 1);
+    assert.ok((await verifyGateSafe({duckdbPath: path.join(out, 'verified_gate.duckdb'), receiptPath: path.join(out, 'gate_receipt.json')})).ok);
+    ws = await createWorkspace({sourcePath: source});
+    const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8')) as DiagnosticReport;
+    studio = await startStudioServer({manifestPath: path.join(out, 'cases_manifest.json'), rulesDirOrPath: out, sourcePath: source, outDir: out, ws, findings: report.findings, includeCanary: true, extraSensitiveColumns: ['id']});
+    const headers = {'X-Studio-Token': studio.sessionToken, 'Content-Type': 'application/json'};
+    const post = async (route: string, body: object = {}) => {
+      const res = await fetch(studio!.url + route, {method: 'POST', headers, body: JSON.stringify(body)});
+      const json = await res.json() as any;
+      assert.equal(res.status, 200, JSON.stringify(json));
+      return json;
+    };
+    const pending = studio.caseStore.read().find((c) => c.findingId === 'nonai-unnamed-cols');
+    assert.ok(pending);
+    const distilled = await post('/api/rules/distill', {caseId: pending.caseId, reason: "列 Unnamed_0 中的 '无' 是有效业务含义，不是缺失值，保留", rejectFirst: true, sourceSha256: pending.sourceSha256, caseVersion: caseVersion(pending), autoBacktest: true});
+    assert.equal(distilled.data.rule.type, 'sentinel_override');
+    assert.equal(distilled.data.rule.stage, 'backtested');
+    await post(`/api/rules/${encodeURIComponent(distilled.data.ruleId)}/commit`, {caseId: pending.caseId, sourceSha256: pending.sourceSha256, caseVersion: distilled.data.caseVersion, stage: 'canary'});
+    const decided = path.join(dir, 'decided');
+    cli('gate', source, '--decisions', path.join(out, 'cases_manifest.json'), '--out', decided);
+    assert.ok(new RuleStore(decided).readRegressions().length > 0);
+    const compiled = await post('/api/compile');
+    assert.equal(compiled.conservation.deduplicated, 1);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8')).excluded_sensitive_columns.includes('id'));
+    assert.ok((await verifyGateSafe({duckdbPath: path.join(out, 'verified_gate.duckdb'), receiptPath: path.join(out, 'gate_receipt.json')})).ok);
+    const replay = await fetch(studio.url + '/api/export-replay', {headers});
+    assert.equal(replay.status, 200);
+    const replayPath = path.join(dir, 'replay.html');
+    fs.writeFileSync(replayPath, await replay.text());
+    assert.equal(verifyExportFile(replayPath).ok, true);
+    const second = path.join(dir, 'second');
+    const secondSource = path.join(dir, 'shard-two.csv');
+    fs.writeFileSync(secondSource, fs.readFileSync(source, 'utf8').replace('3,人数,150', '33,人数,150'));
+    cli('gate', secondSource, '--rules', out, '--include-canary', '--out', second);
+    const secondReport = JSON.parse(fs.readFileSync(path.join(second, 'report.json'), 'utf8')) as DiagnosticReport;
+    assert.ok(!secondReport.findings.some((f) => f.id === 'nonai-sentinel-Unnamed_0'));
+    gate = await GateReadOnlyEngine.open({duckdbPath: path.join(second, 'verified_gate.duckdb'), meteringPath: path.join(dir, 'meter.sqlite')});
+    await assert.rejects(() => gate!.queryVerifiedSql('SELECT SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view'), /metric_mix_guard/);
+    const result = await gate.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
+    assert.equal(result.rows.length, 2);
+    assert.ok((await verifyGateSafe({duckdbPath: path.join(second, 'verified_gate.duckdb'), receiptPath: path.join(second, 'gate_receipt.json')})).ok);
+    const head = fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8');
+    fs.appendFileSync(source, '5,人数,1,暂无信息,13800138004,有效,普通\n');
+    const drift = await fetch(studio.url + '/api/compile', {method: 'POST', headers, body: '{}'});
+    assert.equal(drift.status, 409);
+    assert.equal((await drift.json() as any).error.code, 'SOURCE_HASH_DRIFT');
+    assert.equal(fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8'), head);
+  } finally {
+    gate?.close();
+    await studio?.close();
+    await ws?.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('semantic guards accept quoted column names and remove stale generated metrics', async () => {
+  const {loadSemanticConfig, resolveQuery} = await import('../src/query-gate/semantic.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-semantic-review-'));
+  const mixed = path.join(dir, 'mixed.csv'), clean = path.join(dir, 'clean.csv'), out = path.join(dir, 'gate');
+  try {
+    fs.writeFileSync(mixed, 'id,指标,指标值(万元)\n1,人数,100\n2,增长率,20\n');
+    fs.writeFileSync(clean, 'id,指标,指标值(万元)\n1,人数,100\n2,人数,200\n');
+    cli('gate', mixed, '--out', out);
+    const semanticFile = path.join(out, 'clinic.semantic.yaml');
+    const generated = loadSemanticConfig(semanticFile);
+    assert.ok(Object.values(generated.metrics).some((m) => m.column === '指标值(万元)'));
+    const custom = {column: '值"额', dimensions: ['指标(类型)'], filters: {'指标(类型)': '人数'}};
+    fs.writeFileSync(semanticFile, JSON.stringify({metrics: {...generated.metrics, custom}, templates: {approved: {sql: 'SELECT 1', parameters: []}}}));
+    const config = loadSemanticConfig(semanticFile);
+    assert.equal(resolveQuery({metric: 'custom', filters: {}}, config).sql, 'SELECT SUM("值""额") AS value FROM clean_verified_view WHERE "指标(类型)" = $d0');
+    cli('gate', clean, '--out', out);
+    const refreshed = loadSemanticConfig(semanticFile);
+    assert.deepEqual(Object.keys(refreshed.metrics), ['custom']);
+    assert.deepEqual(refreshed.metrics.custom.filters, {'指标(类型)': '人数'});
+    assert.ok(refreshed.templates.approved);
+    fs.writeFileSync(semanticFile, JSON.stringify({metrics: {}, templates: {}}));
+    cli('gate', clean, '--out', out);
+    assert.equal(fs.existsSync(semanticFile), false);
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+});
+
+test('Studio decisions serialize with compile, canary privacy stays closed and reconciliation keeps new findings', async () => {
+  const {createRuleDraft} = await import('../src/rules/schema.js');
+  const {writeManifest} = await import('../src/cases/store.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-cli-review-'));
+  const source = path.join(dir, 'input.csv'), out = path.join(dir, 'gate'), rulesDir = path.join(dir, 'rules');
+  fs.writeFileSync(source, 'id,指标,指标值(万元),备注,联系电话\n1,人数,100,未知,13800138000\n1,人数,100,未知,13800138000\n2,增长率,10,有效,13800138001\n2,增长率,10,有效,13800138001\n3,人数,250,有效,13800138002\n4,增长率,20,有效,13800138003\n');
+  const store = new RuleStore(rulesDir);
+  const promote = (rule: ReturnType<typeof createRuleDraft>) => {
+    store.addDraft(rule);
+    store.transitionStage(rule.id, 'backtested', {backtestSummary: {passed: 1, failed: 0, contradictions: 0}});
+    store.transitionStage(rule.id, 'canary');
+  };
+  promote(createRuleDraft({id: 'hold-dup', type: 'conflict_routing_policy', findingPattern: 'nonai-exact-dup-rows', route: 'hold_for_human', rationale: '人工复核重复行'}));
+  let ws: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+  let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+  let gate: Awaited<ReturnType<typeof GateReadOnlyEngine.open>> | undefined;
+  try {
+    cli('gate', source, '--rules', rulesDir, '--include-canary', '--no-auto-approve', '--out', out);
+    const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8')) as DiagnosticReport;
+    ws = await createWorkspace({sourcePath: source});
+    studio = await startStudioServer({manifestPath: path.join(out, 'cases_manifest.json'), rulesDirOrPath: rulesDir, sourcePath: source, outDir: out, ws, findings: report.findings, includeCanary: true});
+    const headers = {'X-Studio-Token': studio.sessionToken, 'Content-Type': 'application/json'};
+    const post = async (route: string, body: object) => {
+      const response = await fetch(studio!.url + route, {method: 'POST', headers, body: JSON.stringify(body)});
+      return {response, json: await response.json() as any};
+    };
+    const initial = studio.caseStore.read();
+    const duplicate = initial.find((c) => c.findingId === 'nonai-exact-dup-rows');
+    const metric = initial.find((c) => c.findingId === 'nonai-metric-mix-指标值(万元)');
+    const sentinel = initial.find((c) => c.findingId === 'nonai-sentinel-备注');
+    assert.ok(duplicate && metric && sentinel);
+    assert.equal(duplicate.status, 'AWAITING_HUMAN');
+    const decide = (c: typeof duplicate, to: string) => post(`/api/cases/${encodeURIComponent(c.caseId)}/decide`, {to, sourceSha256: c.sourceSha256, caseVersion: caseVersion(c)});
+    const impossible = await decide(metric, 'QUARANTINED');
+    assert.equal(impossible.response.status, 400);
+    assert.equal(studio.caseStore.read().find((c) => c.caseId === metric.caseId)?.status, 'AWAITING_HUMAN');
+    assert.equal((await decide(metric, 'APPROVED')).response.status, 200);
+    assert.equal((await decide(duplicate, 'APPROVED')).response.status, 200);
+    assert.equal((await decide(sentinel, 'QUARANTINED')).response.status, 200);
+    const approvedDuplicate = studio.caseStore.read().find((c) => c.caseId === duplicate.caseId)!;
+    studio.caseStore.transition(duplicate.caseId, 'COMPILED', {actualSourceSha256: duplicate.sourceSha256, expectedSourceSha256: duplicate.sourceSha256, expectedCaseVersion: caseVersion(approvedDuplicate)});
+    promote(createRuleDraft({id: 'allow-phone', type: 'column_privacy_policy', column: '联系电话', decision: 'allow_expose', rationale: '灰度权限不得放行'}));
+    promote(createRuleDraft({id: 'hide-id', type: 'column_privacy_policy', column: 'id', decision: 'force_exclude', rationale: '测试新增排除列'}));
+    promote(createRuleDraft({id: 'numeric', type: 'numeric_guard', column: '指标值(万元)', max: 200, action: 'hold_for_human', rationale: '数值范围检查'}));
+    const {runAgentScan} = await import('../src/inspect/agent-scan.js');
+    await runAgentScan({ws, tools: [], pluginTools: [], budget: {maxTurnsPerAgent: 1}}, {
+      modelId: 'opencode-go/deepseek-v4.1-flash', rules: store.getActiveRules({includeCanary: true}), includeCanary: true,
+      agentRunner: async (opts) => {
+        assert.ok(!opts.userPrompt.includes('13800138000'));
+        const query = opts.tools.find((tool) => tool.name === 'query_sql')!;
+        await assert.rejects(() => query.execute('canary-privacy', {sql: 'SELECT "联系电话" FROM dataset'}), /Redaction guard/);
+        return {finalText: 'done', turnsUsed: 1, metrics: {model: opts.modelId, llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, wallTimeMs: 0}};
+      },
+    });
+    const current = studio.caseStore.read();
+    writeManifest(path.join(out, 'cases_manifest.json'), [...current, {caseId: 'archived-suppressed', findingId: 'suppressed-finding', status: 'ARCHIVED', sourceSha256: ws.profile.sourceHash, updatedAt: new Date().toISOString()}]);
+    const priorDecisions = path.join(dir, 'prior-decisions.json');
+    fs.copyFileSync(path.join(out, 'cases_manifest.json'), priorDecisions);
+    const compiled = await post('/api/compile', {});
+    assert.equal(compiled.response.status, 200, JSON.stringify(compiled.json));
+    assert.deepEqual(compiled.json.conservation, {raw: 6, clean: 2, quarantined: 3, deduplicated: 1});
+    assert.ok(studio.engine.auditEntries.some((entry) => entry.command === 'compile' && entry.ok));
+    const concurrent = await Promise.all([post('/api/compile', {}), post('/api/compile', {})]);
+    assert.deepEqual(concurrent.map((r) => r.response.status), [200, 200]);
+    assert.equal(Math.abs(concurrent[0].json.audit.seq - concurrent[1].json.audit.seq), 1);
+    const stateResponse = await fetch(studio.url + '/api/state', {headers});
+    const state = await stateResponse.json() as any;
+    assert.ok(state.excludedColumns.includes('id') && state.excludedColumns.includes('联系电话'));
+    assert.equal(typeof state.healthIndex.score, 'number');
+    assert.ok(state.cases.some((c: any) => c.findingId === 'rule-numeric-guard-numeric'));
+    const replayResponse = await fetch(studio.url + '/api/export-replay?format=json', {headers});
+    const replay = await replayResponse.json() as any;
+    assert.ok(replay.auditChain.entries.some((entry: any) => entry.command === 'compile' && entry.ok));
+    const second = path.join(dir, 'decisions');
+    cli('gate', source, '--rules', rulesDir, '--include-canary', '--decisions', priorDecisions, '--out', second);
+    const receipt = JSON.parse(fs.readFileSync(path.join(second, 'gate_receipt.json'), 'utf8'));
+    assert.ok(receipt.excluded_sensitive_columns.includes('联系电话'));
+    const secondCases = JSON.parse(fs.readFileSync(path.join(second, 'cases_manifest.json'), 'utf8')) as Array<{findingId: string}>;
+    assert.ok(secondCases.some((c) => c.findingId === 'rule-numeric-guard-numeric'));
+    gate = await GateReadOnlyEngine.open({duckdbPath: path.join(second, 'verified_gate.duckdb'), meteringPath: path.join(dir, 'meter.sqlite')});
+    await assert.rejects(() => gate!.queryVerifiedSql('SELECT SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view'), /metric_mix_guard/);
+    const grouped = await gate.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
+    assert.ok(grouped.rows.length > 0);
+    assert.ok((await verifyGateSafe({duckdbPath: path.join(second, 'verified_gate.duckdb'), receiptPath: path.join(second, 'gate_receipt.json')})).ok);
+    store.transitionStage('allow-phone', 'enforced', {actor: 'human-operator', confirmed: true});
+    const enforced = path.join(dir, 'enforced');
+    cli('gate', source, '--rules', rulesDir, '--include-canary', '--out', enforced);
+    assert.ok(!JSON.parse(fs.readFileSync(path.join(enforced, 'gate_receipt.json'), 'utf8')).excluded_sensitive_columns.includes('联系电话'));
+  } finally {
+    gate?.close();
+    await studio?.close();
+    await ws?.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});

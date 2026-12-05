@@ -290,7 +290,8 @@ export async function runDeterministicProbes(
   // Surface column_privacy_policy & metric_mix_guard policies up front
   const columnNames = new Set(profile.columns.map((c) => c.name));
   for (const rule of activeRules) {
-    if (rule.type === "column_privacy_policy" && columnNames.has(rule.column)) {
+    if (rule.type === "column_privacy_policy" && columnNames.has(rule.column) &&
+        (rule.decision !== "allow_expose" || rule.stage === "enforced")) {
       policyOverlays.columnPrivacy[rule.column] = {
         ruleId: rule.id,
         decision: rule.decision,

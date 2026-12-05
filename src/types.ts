@@ -218,6 +218,7 @@ export interface DiagnosticReport {
   pluginName?: string;
   taskGoal?: string;
   privacyMode?: PrivacyMode;
+  outboundPayloadHash?: string;
   healthIndex?: DataHealthIndex;
   profile: TableProfile;
   metrics: RunMetrics;
@@ -272,6 +273,12 @@ export type RepairOp =
       column: string;
       mapping: Record<string, string | null>;
       whereSql?: string;
+      reason: string;
+    }
+  | {
+      op: "DeduplicateExactRows";
+      findingId: string;
+      columns: string[];
       reason: string;
     }
   | {

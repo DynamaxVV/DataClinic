@@ -1,6 +1,14 @@
 import {createHash} from 'node:crypto';
 import {DataClinicEngine} from '../engine.js';
 import {caseVersion} from '../contracts/index.js';
+import type { Case } from '../contracts/case.js';
+import { Value } from 'typebox/value';
+import { CaseSchema } from '../contracts/case.js';
+import { writeManifest } from '../cases/store.js';
+import { RuleStore } from '../rules/store.js';
+import { computeRulesetSha256 } from '../rules/schema.js';
+import { runDeterministicProbes, type ProbePolicyOverlays } from '../inspect/probes.js';
+import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,9 +24,12 @@ import {
   applyHumanDecisions,
   buildGateCaseFiles,
   createDecisionManifest,
+  toStudioCases,
+  reconcileStudioCases,
 } from "../state-machine.js";
 import { createNonAiStrategy } from "../strategies/non-ai.js";
 import { createSingleAgentStrategy } from "../strategies/single-agent.js";
+import { readOutboundPayloadHash } from "../strategies/shared.js";
 import { createJsonlTraceWriter } from "../trace.js";
 import type {
   DiagnosticPlugin,
@@ -49,6 +60,8 @@ const SCAN_OPTIONS = {
       "max-turns": { type: "string", default: "10" },
       "cache-dir": { type: "string" },
       resume: { type: "boolean", default: false },
+      rules: { type: "string" },
+      "include-canary": { type: "boolean", default: false },
     } as const;
 
 const COMPILE_OPTIONS = {
@@ -68,6 +81,8 @@ const COMPILE_OPTIONS = {
       "no-auto-approve": { type: "boolean", default: false },
       "max-turns": { type: "string", default: "10" },
       "cache-dir": { type: "string" },
+      rules: { type: "string" },
+      "include-canary": { type: "boolean", default: false },
     } as const;
 
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
@@ -114,13 +129,16 @@ async function resolveStrategy(
   opts: {
     plugin?: DiagnosticPlugin;
     model: string;
+    rules?: ReturnType<RuleStore['getActiveRules']>;
+    includeCanary?: boolean;
+    outDir?: string;
   },
 ): Promise<DiagnosticStrategy> {
   if (spec === "non-ai") {
-    return createNonAiStrategy(opts.plugin);
+    return createNonAiStrategy(opts.plugin, {rules: opts.rules, includeCanary: opts.includeCanary});
   }
   if (spec === "single") {
-    return createSingleAgentStrategy(opts.model, opts.plugin);
+    return createSingleAgentStrategy(opts.model, opts.plugin, undefined, {rules: opts.rules, includeCanary: opts.includeCanary, outboundPayloadPath: opts.outDir ? path.join(opts.outDir, 'outbound_payload.json') : undefined});
   }
   throw new Error(
     `Unknown strategy '${spec}'. Available: non-ai, single`,
@@ -130,9 +148,15 @@ async function resolveStrategy(
 function parseHumanDecisionsFile(filePath: string): {
   pinnedSha256?: string;
   decisions: HumanCaseDecisionInput[];
+  studioCases?: Case[];
 } {
   const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
   if (Array.isArray(raw)) {
+    if (raw.length && raw.every((c) => Value.Check(CaseSchema, c))) {
+      const cases = raw as Case[];
+      if (new Set(cases.map((c) => c.sourceSha256)).size !== 1) throw new Error('Manifest contains multiple source hashes');
+      return {pinnedSha256: cases[0].sourceSha256, decisions: [], studioCases: cases};
+    }
     return { decisions: raw as HumanCaseDecisionInput[] };
   }
   if (raw && typeof raw === "object") {
@@ -166,6 +190,20 @@ function parseHumanDecisionsFile(filePath: string): {
   );
 }
 
+function activeRules(file: string | undefined, includeCanary: boolean) {
+  if (!file) return [];
+  const store = new RuleStore(file);
+  if (!fs.existsSync(store.rulesPath)) throw new Error(`Rules file not found: ${store.rulesPath}`);
+  return store.getActiveRules({includeCanary});
+}
+
+function mergeScanFindings(findings: VerifiedFinding[]): VerifiedFinding[] {
+  // Different deterministic probes can select the same rows but require different
+  // repairs (for example, an empty column and an exact duplicate). Do not merge them.
+  return [...findings.filter((f) => f.tier === 'deterministic'),
+    ...mergeFindings(findings.filter((f) => f.tier !== 'deterministic'))];
+}
+
 function renderGateSummaryMarkdown(params: {
   sourcePath: string;
   duckdbPath: string;
@@ -186,7 +224,7 @@ function renderGateSummaryMarkdown(params: {
     `| 数据健康度指数 | **${meta.data_health_index}** (${meta.health_grade} 级) ｜ 隐私档位 \`${meta.privacy_mode}\` |`,
   );
   lines.push(
-    `| 行级守恒核验 | 原始 ${meta.raw_row_count.toLocaleString()} 行 = 洁净供数 **${meta.clean_row_count.toLocaleString()}** 行 + 冲突物理隔离 **${meta.quarantined_conflict_rows.toLocaleString()}** 行（另语法坏行 ${meta.malformed_syntax_rows}） |`,
+    `| 行级守恒核验 | 原始 ${meta.raw_row_count.toLocaleString()} 行 = 洁净供数 **${meta.clean_row_count.toLocaleString()}** 行 + 冲突隔离 **${meta.quarantined_conflict_rows.toLocaleString()}** 行 + 精确去重 **${gateResult.deduplicatedRows.toLocaleString()}** 行（另语法坏行 ${meta.malformed_syntax_rows}） |`,
   );
   lines.push(
     `| 视图物理剥离列 | 敏感 PII 列: [${meta.excluded_sensitive_columns.join(", ") || "无"}] ｜ 冗余/技术列: [${meta.dropped_redundant_columns.join(", ") || "无"}] |`,
@@ -265,6 +303,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
   });
 
   const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, values.strategy);
+  const rules = activeRules(values.rules, values['include-canary']);
   const trace = createJsonlTraceWriter(path.join(outDir, "trace.jsonl"));
 
   try {
@@ -273,6 +312,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     const strategy = await resolveStrategy(values.strategy, {
       plugin,
       model: values.model,
+      rules, includeCanary: values['include-canary'], outDir,
     });
 
     const findingsAcc = [] as ReturnType<typeof mergeFindings>;
@@ -298,7 +338,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     };
 
     const result = await strategy.run(ctx);
-    const merged = mergeFindings(result.findings);
+    const merged = mergeScanFindings(result.findings);
     const metrics = {
       ...result.metrics,
       ...(rejectedCount > 0 ? { rejectedSubmissions: rejectedCount } : {}),
@@ -316,6 +356,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     });
 
     report.privacyMode = privacyMode;
+    if (values.strategy === 'single') report.outboundPayloadHash = (result as AgentScanResult).outboundAudit.payloadSha256;
     report.healthIndex = computeDataHealthIndex(
       ws.profile,
       report.findings,
@@ -369,8 +410,12 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     ? path.resolve(values.out)
     : defaultRunDir(filePath, `gate-${values.strategy}`);
   fs.mkdirSync(outDir, { recursive: true });
+  const rules = activeRules(values.rules, values['include-canary']);
+  let policyOverlays: ProbePolicyOverlays | undefined;
+  let outboundPayloadHash: string | undefined;
 
   try {
+    const setupRes = (await plugin?.setup?.(ws)) ?? {};
     let findings: VerifiedFinding[];
     if (values.report) {
       const existingReport = JSON.parse(
@@ -381,13 +426,21 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           `SOURCE_HASH_DRIFT: --report hash (${existingReport.sourceHash.slice(0, 12)}) does not match dataset (${ws.profile.sourceHash.slice(0, 12)}).`,
         );
       }
-      findings = existingReport.findings;
+      if (existingReport.outboundPayloadHash) {
+        const auditPath = path.join(path.dirname(path.resolve(values.report)), 'outbound_payload.json');
+        outboundPayloadHash = readOutboundPayloadHash(auditPath, ws.profile.sourceHash, existingReport.outboundPayloadHash);
+        const target = path.join(outDir, 'outbound_payload.json');
+        if (auditPath !== target) fs.copyFileSync(auditPath, target);
+      }
+      const probes = await runDeterministicProbes(ws, {plugin, rules, includeCanary: values['include-canary']});
+      findings = [...probes.findings, ...existingReport.findings.filter((f) => f.tier !== 'deterministic')];
+      policyOverlays = probes.policyOverlays;
     } else {
-      const setupRes = (await plugin?.setup?.(ws)) ?? {};
       const pluginTools = setupRes.tools ?? [];
       const strategy = await resolveStrategy(values.strategy, {
         plugin,
         model: values.model,
+        rules, includeCanary: values['include-canary'], outDir,
       });
       const baseTools = ws.createBaseTools(() => {}, {
         redactSensitive: privacyMode !== "local-llm",
@@ -400,7 +453,13 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         promptHint: setupRes.promptHint,
         budget: { maxTurnsPerAgent: Number(values["max-turns"]) || 10 },
       });
-      findings = mergeFindings(res.findings);
+      findings = mergeScanFindings(res.findings);
+      if (values.strategy === 'single') {
+        policyOverlays = (res as AgentScanResult).policyOverlays;
+        outboundPayloadHash = (res as AgentScanResult).outboundAudit.payloadSha256;
+      } else {
+        policyOverlays = (res as typeof res & {policyOverlays: ProbePolicyOverlays}).policyOverlays;
+      }
 
       await writeReportArtifacts(outDir, {
         ws,
@@ -413,14 +472,25 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
 
     const healthIndex = computeDataHealthIndex(ws.profile, findings, values.catalog);
+    const reportPath = path.join(outDir, 'report.json');
+    if (values.report && path.resolve(values.report) !== reportPath) fs.copyFileSync(path.resolve(values.report), reportPath);
+    const persistedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport;
+    persistedReport.sourcePath = path.resolve(filePath);
+    persistedReport.findings = findings;
+    persistedReport.privacyMode = privacyMode;
+    if (outboundPayloadHash) persistedReport.outboundPayloadHash = outboundPayloadHash;
+    persistedReport.healthIndex = healthIndex;
+    fs.writeFileSync(reportPath, JSON.stringify(persistedReport, null, 2));
     let cases = buildGateCaseFiles(ws.profile, findings, {
       autoApproveDeterministic: !values["no-auto-approve"],
       autoQuarantineConflicts: !values["no-auto-approve"],
+      rules,
     });
 
     if (values.decisions) {
       const parsedDec = parseHumanDecisionsFile(path.resolve(values.decisions));
-      cases = applyHumanDecisions(
+      if (parsedDec.studioCases && parsedDec.pinnedSha256 !== ws.profile.sourceHash) throw new Error('SOURCE_HASH_DRIFT: decision manifest does not match source');
+      cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
         ws.profile,
         cases,
         parsedDec.decisions,
@@ -434,7 +504,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
 
     const manifest = createDecisionManifest(ws.profile, privacyMode, cases);
     const manifestPath = path.join(outDir, "cases_manifest.json");
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+    writeManifest(manifestPath, toStudioCases(cases));
 
     const extraSensitiveColumns = values["sensitive-cols"]
       ? values["sensitive-cols"]
@@ -452,6 +522,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       privacyMode,
       duckdbPath,
       extraSensitiveColumns,
+      findings, policyOverlays, outboundPayloadHash, rulesSha256: computeRulesetSha256(rules),
     });
 
     const mcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
@@ -481,6 +552,9 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         {
           meta: gateResult.meta,
           healthIndex,
+          extraSensitiveColumns,
+          ...(values.rules ? {rulesPath: new RuleStore(values.rules).rulesPath} : {}),
+          includeCanary: values['include-canary'],
           cleanViewDdl: gateResult.cleanViewDdl,
           duckdbPath,
           mcpConfigPath,
@@ -683,28 +757,49 @@ async function cmdStudio(argv: string[]): Promise<void> {
     args: argv,
     allowPositionals: true,
     options: {
+      run: { type: "string" },
       rules: { type: "string" },
       source: { type: "string" },
+      "distill-mode": { type: "string", default: "offline" },
+      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      "include-canary": { type: "boolean", default: false },
       runbooks: { type: "string" },
       port: { type: "string", default: "0" },
       host: { type: "string", default: "127.0.0.1" },
     },
   });
-  const manifestPath = positionals[0];
+  const manifestPath = positionals[0] ?? (values.run ? path.join(values.run, 'cases_manifest.json') : undefined);
   if (!manifestPath) {
-    console.error("Usage: tsx src/cli.ts studio <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--port 0]");
+    console.error("Usage: studio --run <dir> | <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--distill-mode offline|redacted|local-llm] [--model id] [--port 0]");
     process.exitCode = 1;
     return;
   }
   const absManifest = path.resolve(manifestPath);
-  const rulesDirOrPath = values.rules ? path.resolve(values.rules) : path.dirname(absManifest);
-  const ws = values.source ? await createWorkspace({ sourcePath: path.resolve(values.source) }) : undefined;
+  const outDir = values.run ? path.resolve(values.run) : path.dirname(absManifest);
+  const reportPath = path.join(outDir, 'report.json');
+  const report = fs.existsSync(reportPath) ? JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport : undefined;
+  const summaryPath = path.join(outDir, 'gate_summary.json');
+  const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, 'utf8')) as {rulesPath?: string; includeCanary?: boolean; extraSensitiveColumns?: string[]; meta?: {raw_row_count: number; clean_row_count: number; quarantined_conflict_rows: number; deduplicated_rows: number; excluded_sensitive_columns: string[]}} : undefined;
+  const rulesDirOrPath = values.rules ? path.resolve(values.rules) : summary?.rulesPath ?? outDir;
+  const source = values.source ?? report?.sourcePath;
+  const sourcePath = source ? path.resolve(source) : undefined;
+  const plugin = await loadPlugin(report?.pluginName);
+  const ws = sourcePath ? await createWorkspace({ sourcePath, preferredPk: report?.profile?.primaryKey, plugin }) : undefined;
+  if (ws) await plugin?.setup?.(ws);
+  const distillMode = parsePrivacyMode(values['distill-mode']);
   const handle = await startStudioServer({
     manifestPath: absManifest,
     rulesDirOrPath,
-    sourcePath: values.source ? path.resolve(values.source) : undefined,
+    sourcePath,
     runbooksDir: values.runbooks ? path.resolve(values.runbooks) : undefined,
     ws,
+    plugin,
+    findings: report?.findings,
+    healthIndex: report?.healthIndex ? {score: report.healthIndex.data_health_index, grade: report.healthIndex.grade} : undefined,
+    excludedColumns: summary?.meta?.excluded_sensitive_columns,
+    extraSensitiveColumns: summary?.extraSensitiveColumns,
+    conservation: summary?.meta ? {raw: summary.meta.raw_row_count, clean: summary.meta.clean_row_count, quarantined: summary.meta.quarantined_conflict_rows, deduplicated: summary.meta.deduplicated_rows} : undefined,
+    outDir, privacyMode: report?.privacyMode ?? 'offline', outboundPayloadHash: report?.outboundPayloadHash, distillMode, modelId: values.model, includeCanary: values['include-canary'] || summary?.includeCanary,
     host: values.host,
     port: Number(values.port) || 0,
   });

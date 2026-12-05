@@ -1127,6 +1127,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     es.addEventListener("rule_distilled", refresh);
     es.addEventListener("rule_backtested", refresh);
     es.addEventListener("rule_committed", refresh);
+    es.addEventListener("gate_compiled", refresh);
     es.onerror = () => {
       if (dot) dot.className = "sse-dot";
       if (label) label.textContent = "重连中";
@@ -1164,6 +1165,18 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (reloadBtn) reloadBtn.addEventListener("click", () => { void loadState(); });
     const exportBtn = document.getElementById("export-replay");
     if (exportBtn) exportBtn.addEventListener("click", () => { void exportReplay(); });
+    const compileBtn = document.getElementById("compile-gate");
+    if (compileBtn) compileBtn.addEventListener("click", async () => {
+      compileBtn.disabled = true;
+      compileBtn.textContent = "编译中…";
+      try {
+        const {body} = await apiJson("/api/compile", {method: "POST"});
+        if (!body.ok) throw new Error(body.error?.message || "编译失败");
+        showToast("闸门已重新编译", "ok");
+        await loadState();
+      } catch (err) { showToast(err.message || "编译失败", "bad"); }
+      finally { compileBtn.disabled = false; compileBtn.textContent = "重新编译闸门"; }
+    });
     await loadState();
     connectSse();
   }
@@ -1205,6 +1218,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
       <span class="pill neutral" id="top-pending">待裁 0</span>
       <span class="pill neutral"><i class="sse-dot" id="sse-dot"></i><span id="sse-label">连接中</span></span>
       <button type="button" class="btn" id="export-replay">导出 replay.html</button>
+      <button type="button" class="btn" id="compile-gate">重新编译闸门</button>
       <button type="button" class="btn" id="theme-toggle" aria-label="切换主题">暗色</button>
     </div>
   </header>

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
@@ -10,7 +11,11 @@ import {
   sqlStringLiteral,
   type RepairDryRunResult,
 } from "../dsl.js";
-import { detectSensitiveColumns } from "../redaction.js";
+import { columnKind, columnRules } from "../privacy/detectors/column-rules.js";
+import { valueRules } from "../privacy/detectors/value-rules.js";
+import { KnownValues } from "../privacy/detectors/known-values.js";
+import type { ProbePolicyOverlays } from "../inspect/probes.js";
+import { loadSemanticConfig } from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
 import { collectApprovedRepairOps } from "../state-machine.js";
 import type {
@@ -19,6 +24,7 @@ import type {
   GateCaseFile,
   PrivacyMode,
   TableProfile,
+  VerifiedFinding,
 } from "../types.js";
 import {
   GATE_CHAIN_GENESIS,
@@ -50,6 +56,58 @@ export interface CompileDuckDbGateParams {
   /** Override the receipt destination; defaults to `gate_receipt.json` next to the DuckDB file. */
   receiptPath?: string;
   checkerName?: string;
+  policyOverlays?: ProbePolicyOverlays;
+  findings?: readonly VerifiedFinding[];
+}
+
+function sensitiveColumns(profile: TableProfile, overlays?: ProbePolicyOverlays): Set<string> {
+  const candidates = new Map(profile.columns.map((c) => [c.name, [
+    ...c.topValues.map((v) => v.value), ...c.patternSketch.flatMap((p) => p.examples),
+    ...profile.sampleRows.map((r) => String(r[c.name] ?? "")),
+  ]]));
+  const known = new KnownValues();
+  for (const [column, values] of candidates) for (const value of values) {
+    for (const hit of columnRules(value, column)) known.add(value.slice(hit.start, hit.end), hit.kind);
+  }
+  const sensitive = new Set<string>();
+  for (const [column, values] of candidates) {
+    if (columnKind(column) || values.some((value) =>
+      columnRules(value, column).length || valueRules(value, column).length || known.detect(value, column).length)) sensitive.add(column);
+    const policy = overlays?.columnPrivacy[column];
+    const decision = policy?.decision;
+    if (decision === "allow_expose" && policy?.stage === "enforced") sensitive.delete(column);
+    // Pseudonymization is unavailable in this view: exclude the column fail-closed.
+    if (decision === "force_exclude" || decision === "pseudonymize") sensitive.add(column);
+  }
+  return sensitive;
+}
+
+function writeSemanticGuards(duckdbPath: string, findings: readonly VerifiedFinding[], overlays?: ProbePolicyOverlays): void {
+  const pairs = [
+    ...findings.filter((f) => f.id.startsWith("nonai-metric-mix-") && f.columns.length >= 2)
+      .map((f) => ({dimension: f.columns[0], value: f.columns[1]})),
+    ...(overlays?.metricMixGuards ?? []).filter((g) => g.requireFilterOnAggregate)
+      .map((g) => ({dimension: g.dimensionColumn, value: g.valueColumn})),
+  ];
+  const file = path.join(path.dirname(duckdbPath), "clinic.semantic.yaml");
+  const previous = fs.existsSync(file) ? loadSemanticConfig(file) : {metrics: {}, templates: {}};
+  // `dc_auto_` is reserved for regenerated guards. Earlier versions used the
+  // column name as the key; unfiltered entries of that form are legacy guards.
+  const metrics: typeof previous.metrics = Object.fromEntries(Object.entries(previous.metrics).filter(([key, metric]) =>
+    metric.filters !== undefined || (!key.startsWith('dc_auto_') && key !== metric.column)));
+  for (const pair of pairs) {
+    const base = `dc_auto_${createHash('sha256').update(pair.value).digest('hex')}`;
+    const key = metrics[base]?.filters ? `${base}_guard` : base;
+    const metric = metrics[key] ??= {column: pair.value, dimensions: []};
+    if (!metric.dimensions.includes(pair.dimension)) metric.dimensions.push(pair.dimension);
+  }
+  if (!Object.keys(metrics).length && !Object.keys(previous.templates).length) {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    return;
+  }
+  // JSON is a supported YAML subset and safely preserves arbitrary Unicode names.
+  fs.writeFileSync(file, JSON.stringify({metrics, templates: previous.templates}, null, 2) + "\n");
+  loadSemanticConfig(file);
 }
 
 export interface GateContentHashes {
@@ -168,19 +226,8 @@ export async function compileVerifiedDuckDbGate(
     throw new Error(`Repair DSL validation failed during SAVEPOINT dry-run: ${dryRun.error}`);
   }
 
-  // Conservation four-tuple: deduplicated counts may only come from an explicit
-  // dedup operator's compiled statistics. The gate currently compiles no dedup
-  // operator, so it must be exactly 0 (never inferred from the residual).
-  const dedupOps = approvedOps.filter(
-    (op) => (op as { op: string }).op === "DeduplicateExactRows",
-  );
-  if (dedupOps.length > 0) {
-    throw new ContractError(
-      "CONSERVATION_VIOLATED",
-      "DeduplicateExactRows has no compiled statistics; cannot derive deduplicated_rows",
-    );
-  }
-  const deduplicatedRows = 0;
+  // Deduplicated rows come only from the explicit operator's SAVEPOINT preview.
+  const deduplicatedRows = dryRun.deduplicatedRowIds.length;
   if (
     profile.rowCount !==
     dryRun.cleanRowCount + dryRun.quarantinedRowCount + deduplicatedRows
@@ -192,15 +239,15 @@ export async function compileVerifiedDuckDbGate(
   }
 
   // Step 2: Compute physical column exclusions (sensitive PII columns + dropped redundant columns)
-  const detectedSensitive = detectSensitiveColumns(profile);
+  const detectedSensitive = sensitiveColumns(profile, params.policyOverlays);
   for (const col of extraSensitiveColumns) {
-    if (col !== "_row_id" && col !== profile.primaryKey) {
+    if (col !== "_row_id") {
       detectedSensitive.add(col);
     }
   }
   const excludedSensitiveCols = profile.columns
     .map((c) => c.name)
-    .filter((name) => detectedSensitive.has(name) && name !== profile.primaryKey);
+    .filter((name) => detectedSensitive.has(name));
 
   const droppedRedundantCols = profile.columns
     .map((c) => c.name)
@@ -319,7 +366,7 @@ export async function compileVerifiedDuckDbGate(
 
     for (const q of dryRun.quarantineEntries) {
       qTuples.push(
-        `(${q.rowId}, ${sqlStringLiteral(q.primaryKeyValue)}, ${sqlStringLiteral(q.findingId)}, ` +
+        `(${q.rowId}, ${sqlStringLiteral(detectedSensitive.has(profile.primaryKey) ? String(q.rowId) : q.primaryKeyValue)}, ${sqlStringLiteral(q.findingId)}, ` +
           `${sqlStringLiteral(q.conflictKind)}, ${sqlStringLiteral(q.reason)}, ` +
           `CAST(${sqlStringLiteral(verifiedAt)} AS TIMESTAMP), ${sqlStringLiteral(q.rawRecordJson)})`,
       );
@@ -358,6 +405,11 @@ export async function compileVerifiedDuckDbGate(
       FROM raw_immutable_snapshot;
     `);
 
+    await conn.run("CREATE TABLE _deduplicated_rows (_row_id BIGINT PRIMARY KEY);");
+    for (let i = 0; i < dryRun.deduplicatedRowIds.length; i += 500) {
+      await conn.run(`INSERT INTO _deduplicated_rows VALUES ${dryRun.deduplicatedRowIds.slice(i, i + 500).map((id) => `(${id})`).join(", ")}`);
+    }
+
     const excludeClause =
       allExcludedColumns.length > 0
         ? ` EXCLUDE (${allExcludedColumns.map(quoteIdent).join(", ")})`
@@ -367,7 +419,8 @@ export async function compileVerifiedDuckDbGate(
       `CREATE VIEW clean_verified_view AS\n` +
       `SELECT *${excludeClause}\n` +
       `FROM _repaired_stage_table\n` +
-      `WHERE _row_id NOT IN (SELECT DISTINCT _row_id FROM quarantine_conflicts);`;
+      `WHERE _row_id NOT IN (SELECT DISTINCT _row_id FROM quarantine_conflicts)\n` +
+      `AND _row_id NOT IN (SELECT _row_id FROM _deduplicated_rows);`;
 
     await conn.run(cleanViewDdl);
 
@@ -670,6 +723,8 @@ export async function compileVerifiedDuckDbGate(
       params.receiptPath ?? defaultReceiptPath(absDuckPath),
       receipt,
     );
+
+    writeSemanticGuards(absDuckPath, params.findings ?? [], params.policyOverlays);
 
     return {
       duckdbPath: absDuckPath,
