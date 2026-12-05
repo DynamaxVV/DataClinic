@@ -106,6 +106,9 @@ npm run diagnose -- /path/to/data.csv \
 # 编译 verified_gate.duckdb + gate_receipt.json + cases_manifest.json + mcp_config.snippet.json
 npm run gate -- /path/to/data.csv --mode offline --out runs/demo-gate
 
+# 应用已生效规则；需要试用 canary 时显式加 --include-canary
+npm run gate -- /path/to/data.csv --mode offline --rules runs/demo-gate/clinic.rules.json --include-canary --out runs/demo-rules
+
 # 复用已有诊断报告，或传入绑定 source_sha256 的人工裁决 JSON
 npm run gate -- /path/to/data.csv \
   --mode offline \
@@ -116,8 +119,8 @@ npm run gate -- /path/to/data.csv \
 # 物理隔离的独立只读验真（校哈希链、三表内容哈希、行守恒、视图 PII 剥离与凭单）
 npm run verify -- runs/demo-gate/verified_gate.duckdb --receipt runs/demo-gate/gate_receipt.json
 
-# 不依赖 DuckDB 离线验真导出的 replay.html 或 audit-chain JSON
-npm run verify:export -- runs/demo-gate/replay.html
+# 在 Studio 导出 replay.html 后，不依赖 DuckDB 验证该文件
+npm run verify:export -- /path/to/replay.html
 ```
 
 ### 3. 启动本地审查台与只读计量 MCP（`studio` / `mcp`）
@@ -125,6 +128,9 @@ npm run verify:export -- runs/demo-gate/replay.html
 ```bash
 # 启动零依赖 Local Studio 审查台（单键 A/Q/R 裁决、规则飞轮实时回测与导出 replay.html）
 npm run studio -- --run runs/demo-gate --source /path/to/data.csv
+
+# 指定规则库和提炼模式；也可用位置参数指定 cases_manifest.json
+npm run studio -- --run runs/demo-gate --rules runs/demo-gate/clinic.rules.json --distill-mode offline --port 0
 
 # 启动强制 READ_ONLY + AST 五道关 + MAX_ROWS=50 + 调用计量的 stdio MCP 服务
 npm run mcp -- --db runs/demo-gate/verified_gate.duckdb

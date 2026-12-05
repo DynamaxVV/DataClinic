@@ -58,6 +58,7 @@ export interface RepairDryRunResult {
   rawRowCount: number;
   cleanRowCount: number;
   quarantinedRowCount: number;
+  deduplicatedRowIds: number[];
   droppedColumns: string[];
   opPreviews: OpExecutionPreview[];
   quarantineEntries: QuarantineEntry[];
@@ -149,6 +150,14 @@ export function validateRepairOpSchema(
       return { ok: true };
     }
 
+    case "DeduplicateExactRows": {
+      const expected = profile.columns.map((c) => c.name).filter((c) => c !== "_row_id");
+      if (!op.findingId?.trim() || !expected.length || op.columns.length !== expected.length ||
+          new Set(op.columns).size !== expected.length || expected.some((c) => !op.columns.includes(c))) {
+        return { ok: false, reason: "Exact deduplication requires every business column." };
+      }
+      return { ok: true };
+    }
     case "QuarantineRows": {
       if (!op.findingId?.trim()) {
         return { ok: false, reason: "QuarantineRows requires findingId." };
@@ -327,6 +336,7 @@ export function previewRepairOpsWithSavepoint(
         rawRowCount: profile.rowCount,
         cleanRowCount: profile.rowCount,
         quarantinedRowCount: 0,
+        deduplicatedRowIds: [],
         droppedColumns: [],
         opPreviews: [],
         quarantineEntries: [],
@@ -349,10 +359,15 @@ export function previewRepairOpsWithSavepoint(
       const droppedSet = new Set<string>();
       const quarantineByRow = new Map<number, QuarantineEntry>();
       const opPreviews: OpExecutionPreview[] = [];
+      const dedupOps: {op: Extract<RepairOp, {op: "DeduplicateExactRows"}>; opIndex: number}[] = [];
       const pk = profile.primaryKey;
       const pkId = quoteIdent(pk);
 
       ops.forEach((op, opIndex) => {
+        if (op.op === "DeduplicateExactRows") {
+          dedupOps.push({op, opIndex});
+          return;
+        }
         if (op.op === "DropRedundantColumns") {
           for (const c of op.columns) droppedSet.add(c);
           opPreviews.push({
@@ -489,7 +504,19 @@ export function previewRepairOpsWithSavepoint(
       }
 
       const quarantinedRowCount = quarantineByRow.size;
-      const cleanRowCount = profile.rowCount - quarantinedRowCount;
+      const deduplicatedRowIds: number[] = [];
+      if (dedupOps.length) {
+        // Quarantine wins when a row matches both operations. Compare original values,
+        // not normalized projections, so repairs cannot manufacture duplicates.
+        sandbox.exec("CREATE TEMP TABLE quarantine_ids (_row_id INTEGER PRIMARY KEY)");
+        const insert = sandbox.prepare("INSERT INTO quarantine_ids VALUES (?)");
+        for (const id of quarantineByRow.keys()) insert.run(id);
+        const columns = dedupOps[0].op.columns.map(quoteIdent).join(", ");
+        const rows = sandbox.prepare(`SELECT _row_id FROM (SELECT _row_id, ROW_NUMBER() OVER (PARTITION BY ${columns} ORDER BY _row_id) AS n FROM dataset WHERE _row_id NOT IN (SELECT _row_id FROM quarantine_ids)) WHERE n > 1 ORDER BY _row_id`).all() as {_row_id: number}[];
+        deduplicatedRowIds.push(...rows.map((r) => Number(r._row_id)));
+        for (const [index, item] of dedupOps.entries()) opPreviews.push({opIndex: item.opIndex, op: item.op, affectedRows: index === 0 ? rows.length : 0, cellDiffSamples: []});
+      }
+      const cleanRowCount = profile.rowCount - quarantinedRowCount - deduplicatedRowIds.length;
       if (cleanRowCount < 0) {
         throw new Error("Clean row count invariant violated (< 0).");
       }
@@ -499,6 +526,7 @@ export function previewRepairOpsWithSavepoint(
         rawRowCount: profile.rowCount,
         cleanRowCount,
         quarantinedRowCount,
+        deduplicatedRowIds,
         droppedColumns: [...droppedSet],
         opPreviews,
         quarantineEntries: [...quarantineByRow.values()].sort((a, b) => a.rowId - b.rowId),
@@ -514,6 +542,7 @@ export function previewRepairOpsWithSavepoint(
       rawRowCount: profile.rowCount,
       cleanRowCount: profile.rowCount,
       quarantinedRowCount: 0,
+      deduplicatedRowIds: [],
       droppedColumns: [],
       opPreviews: [],
       quarantineEntries: [],

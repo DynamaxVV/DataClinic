@@ -1,10 +1,9 @@
 import { quoteIdent } from "../csv-loader.js";
+import { runDeterministicProbes, type RunProbesOptions } from "../inspect/probes.js";
 import type {
   DiagnosticPlugin,
   DiagnosticStrategy,
   FindingDraft,
-  StrategyContext,
-  StrategyResult,
   VerifiedFinding,
   Workspace,
 } from "../types.js";
@@ -426,23 +425,10 @@ export async function runDeterministicChecks(
   return findings;
 }
 
-export function createNonAiStrategy(plugin?: DiagnosticPlugin): DiagnosticStrategy {
-  return {
-    id: "non-ai",
-    async run(ctx: StrategyContext): Promise<StrategyResult> {
-      const started = Date.now();
-      const findings = await runDeterministicChecks(ctx.ws, plugin);
-      return {
-        findings,
-        metrics: {
-          llmCalls: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          costUsd: 0,
-          wallTimeMs: Date.now() - started,
-          toolCalls: 0,
-        },
-      };
-    },
-  };
+export function createNonAiStrategy(plugin?: DiagnosticPlugin, options?: RunProbesOptions): DiagnosticStrategy {
+  return {id: "non-ai", async run(ctx) {
+    const started = Date.now();
+    const result = await runDeterministicProbes(ctx.ws, {...options, plugin});
+    return {...result, metrics: {llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: Date.now() - started, toolCalls: 0}};
+  }};
 }

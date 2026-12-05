@@ -1,5 +1,20 @@
 import { redactProfileForPrompt } from "../redaction.js";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
 import type { RoleMetrics, RunMetrics, TableProfile, VerifiedFinding } from "../types.js";
+
+export function readOutboundPayloadHash(file: string, sourceHash: string, expectedHash?: string): string | undefined {
+  if (!fs.existsSync(file)) {
+    if (expectedHash) throw new Error("Outbound audit payload is missing");
+    return undefined;
+  }
+  const audit = JSON.parse(fs.readFileSync(file, "utf8")) as {source_sha256?: string; payload_sha256?: string; request_payload?: unknown};
+  const serialized = JSON.stringify(audit.request_payload);
+  if (!serialized || audit.source_sha256 !== sourceHash || audit.payload_sha256 !== createHash("sha256").update(serialized).digest("hex") || (expectedHash && audit.payload_sha256 !== expectedHash)) {
+    throw new Error("Outbound audit payload hash or source mismatch");
+  }
+  return audit.payload_sha256;
+}
 
 export function formatProfileForPrompt(
   profile: TableProfile,

@@ -490,7 +490,7 @@ function resolveEffectivePrivacyColumns(
   for (const [col, policy] of Object.entries(columnPrivacy)) {
     if (policy.decision === "force_exclude" || policy.decision === "pseudonymize") {
       sensitiveCols.add(col);
-    } else if (policy.decision === "allow_expose") {
+    } else if (policy.decision === "allow_expose" && policy.stage === "enforced") {
       sensitiveCols.delete(col);
       allowedExposedColumns.push(col);
     }

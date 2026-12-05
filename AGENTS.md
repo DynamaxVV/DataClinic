@@ -132,8 +132,10 @@ npm run diagnose -- /path/to/data.csv --mode offline --strategy non-ai --out run
 
 # 4. 编译可信数据闸门并执行物理隔离的独立验真
 npm run gate -- /path/to/data.csv --mode offline --out runs/demo-gate
+npm run gate -- /path/to/data.csv --mode offline --rules runs/demo-gate/clinic.rules.json --include-canary --out runs/demo-rules
 npm run verify -- runs/demo-gate/verified_gate.duckdb --receipt runs/demo-gate/gate_receipt.json
-npm run verify:export -- runs/demo-gate/replay.html
+# 在 Studio 导出 replay.html 后验证
+npm run verify:export -- /path/to/replay.html
 
 # 5. 启动 Local Studio 审查台 / 只读计量 MCP 服务
 npm run studio -- --run runs/demo-gate --source /path/to/data.csv

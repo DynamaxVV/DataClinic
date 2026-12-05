@@ -15,6 +15,7 @@ export function transitionCase(current: Case, to: CaseStatus, input: TransitionI
   if (input.expectedCaseVersion !== caseVersion(current)) throw new ContractError('STALE_CASE_VERSION', 'Case changed; reload before deciding');
   if (!allowed.includes(to)) throw new ContractError('ILLEGAL_TRANSITION', `${current.status} -> ${to}`);
   if (to === 'REJECTED' && !input.reason?.trim()) throw new ContractError('ILLEGAL_TRANSITION', 'Rejection requires a reason');
+  if (to === 'COMPILED') current.evidence = [...(current.evidence ?? []), {transition: 'COMPILED', from: current.status}];
   if (input.reason?.trim()) current.evidence = [...(current.evidence ?? []), { transition: to, reason: input.reason.trim() }];
   current.status = to; current.updatedAt = new Date().toISOString();
   return current;

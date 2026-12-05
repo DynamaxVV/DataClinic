@@ -2,7 +2,13 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
-import { CaseStore } from "../../cases/store.js";
+import { CaseStore, writeManifest } from "../../cases/store.js";
+import { compileVerifiedDuckDbGate } from "../../gate/duckdb-compiler.js";
+import { computeDataHealthIndex } from "../../health-index.js";
+import { runDeterministicProbes } from "../../inspect/probes.js";
+import { computeRulesetSha256 } from "../../rules/schema.js";
+import { buildGateCaseFiles, reconcileStudioCases, toStudioCases } from "../../state-machine.js";
+import { readOutboundPayloadHash } from "../../strategies/shared.js";
 import {
   ALLOWED_TRANSITIONS,
   CapabilityAuthority,
@@ -43,6 +49,7 @@ import type {
   TableProfile,
   VerifiedFinding,
   Workspace,
+  PrivacyMode,
 } from "../../types.js";
 import { renderStudioHtml } from "./template.js";
 
@@ -59,7 +66,8 @@ export interface StudioEvent {
     | "rule_distilled"
     | "rule_backtested"
     | "rule_committed"
-    | "replay_exported";
+    | "replay_exported"
+    | "gate_compiled";
   timestamp: string;
   payload: Record<string, unknown>;
 }
@@ -120,6 +128,7 @@ export interface StudioServerOptions {
   getConservation?: (cases: readonly Case[]) => Replay["conservation"];
   /** Optional excluded sensitive columns for replay export. */
   excludedColumns?: readonly string[];
+  extraSensitiveColumns?: string[];
   /** Optional metering summary for replay export. */
   meteringSummary?: Record<string, number>;
   /** Optional local directory of .md/.txt runbooks for read-only BM25 excerpts. */
@@ -130,6 +139,11 @@ export interface StudioServerOptions {
   plugin?: DiagnosticPlugin;
   /** Distillation mode (defaults to 'offline'). */
   distillMode?: "offline" | "redacted" | "local-llm";
+  modelId?: string;
+  outDir?: string;
+  outboundPayloadHash?: string;
+  privacyMode?: PrivacyMode;
+  includeCanary?: boolean;
   /** Optional local NER backend used during replay export. */
   nerBackend?: LocalNerBackend;
   /** Require local NER backend on replay export (default false). */
@@ -340,6 +354,9 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   }
 
   const backtestCache = new Map<string, BacktestReport>();
+  let latestConservation: Replay["conservation"] | undefined;
+  let latestExcludedColumns = [...(options.excludedColumns ?? [])];
+  let latestHealthIndex = options.healthIndex;
   const eventHistory: StudioEvent[] = [];
   let nextEventSeq = 0;
 
@@ -557,6 +574,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
   const computeConservation = (cases: readonly Case[]): Replay["conservation"] => {
     if (options.getConservation) return options.getConservation(cases);
+    if (latestConservation) return {...latestConservation};
     if (options.conservation) return { ...options.conservation };
     const raw = profile?.rowCount ?? 0;
     let quarantined = 0;
@@ -582,6 +600,47 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     authority,
     auditPath: options.auditPath,
     handlers: {
+      compile: async (cmd) => {
+        if (cmd.type !== "compile") throw new ContractError("SCHEMA_INVALID", "Expected compile");
+        if (!options.ws || !profile || !options.outDir || !options.sourcePath) throw new ContractError("SCHEMA_INVALID", "Compilation requires a source workspace and output directory");
+        let tempDir: string | undefined;
+        try {
+          const currentCases = caseStore.read();
+          const actualHash = computeActualSourceSha256();
+          if (cmd.sourcePath !== options.sourcePath || cmd.sourceSha256 !== profile.sourceHash || cmd.caseVersion !== caseVersion({sourceSha256: profile.sourceHash})) throw new ContractError("SOURCE_HASH_DRIFT", "Compile binding is stale");
+          if (actualHash !== profile.sourceHash || currentCases.some((c) => c.sourceSha256 !== actualHash)) throw new ContractError("SOURCE_HASH_DRIFT", "Source changed; rescan required");
+          const ruleFile = ruleStore.read();
+          const rules = ruleStore.getActiveRules({includeCanary: options.includeCanary});
+          const probes = await runDeterministicProbes(options.ws, {plugin: options.plugin, rules, includeCanary: options.includeCanary});
+          const findings = [...probes.findings, ...(options.findings ?? []).filter((f) => f.tier !== 'deterministic')];
+          const baseline = buildGateCaseFiles(profile, findings, {rules});
+          const {cases, newCases} = reconcileStudioCases(currentCases, baseline);
+          const healthIndex = computeDataHealthIndex(profile, findings);
+          fs.mkdirSync(options.outDir, {recursive: true});
+          tempDir = fs.mkdtempSync(path.join(options.outDir, '.compile-'));
+          const oldSemantic = path.join(options.outDir, 'clinic.semantic.yaml');
+          if (fs.existsSync(oldSemantic)) fs.copyFileSync(oldSemantic, path.join(tempDir, 'clinic.semantic.yaml'));
+          const outboundPayloadHash = options.outboundPayloadHash ? readOutboundPayloadHash(path.join(options.outDir, 'outbound_payload.json'), actualHash, options.outboundPayloadHash) : undefined;
+          const result = await compileVerifiedDuckDbGate({sqlitePath: options.ws.sqlitePath, profile, healthIndex, cases, privacyMode: options.privacyMode ?? 'offline', duckdbPath: path.join(tempDir, 'verified_gate.duckdb'), findings, policyOverlays: probes.policyOverlays, rulesSha256: computeRulesetSha256(rules), outboundPayloadHash, extraSensitiveColumns: options.extraSensitiveColumns});
+          if (computeActualSourceSha256() !== actualHash || JSON.stringify(caseStore.read()) !== JSON.stringify(currentCases) || ruleStore.read().rules_sha256 !== ruleFile.rules_sha256) throw new ContractError("SOURCE_HASH_DRIFT", "Source, cases or rules changed during compilation; retry");
+          const summary = {meta: result.meta, healthIndex, extraSensitiveColumns: options.extraSensitiveColumns ?? [], rulesPath: ruleStore.rulesPath, includeCanary: options.includeCanary ?? false, cleanViewDdl: result.cleanViewDdl, duckdbPath: path.join(options.outDir, 'verified_gate.duckdb'), mcpConfigPath: path.join(options.outDir, 'mcp_config.snippet.json')};
+          fs.writeFileSync(path.join(tempDir, 'gate_summary.json'), JSON.stringify(summary, null, 2));
+          if (newCases.length) writeManifest(options.manifestPath, [...currentCases, ...toStudioCases(newCases)]);
+          for (const name of ['verified_gate.duckdb', 'gate_receipt.json', 'clinic.semantic.yaml', 'gate_summary.json']) {
+            const file = path.join(tempDir, name);
+            if (fs.existsSync(file)) fs.renameSync(file, path.join(options.outDir, name));
+            else if (name === 'clinic.semantic.yaml') fs.rmSync(path.join(options.outDir, name), {force: true});
+          }
+          latestConservation = {raw: result.meta.raw_row_count, clean: result.meta.clean_row_count, quarantined: result.meta.quarantined_conflict_rows, deduplicated: result.deduplicatedRows};
+          for (const finding of findings) findingsById.set(finding.id, finding);
+          latestExcludedColumns = [...result.meta.excluded_sensitive_columns];
+          latestHealthIndex = {score: healthIndex.data_health_index, grade: healthIndex.grade};
+          return {...result, conservation: latestConservation};
+        } finally {
+          if (tempDir) fs.rmSync(tempDir, {recursive: true, force: true});
+        }
+      },
+
       get_case_evidence: (cmd) => {
         if (cmd.type !== "get_case_evidence") throw new ContractError("SCHEMA_INVALID", "Expected get_case_evidence");
         const ev = caseStore.getCaseEvidence(cmd.caseId);
@@ -595,6 +654,13 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       decide: (cmd) => {
         if (cmd.type !== "decide") throw new ContractError("SCHEMA_INVALID", "Expected decide");
         const actualSourceSha256 = computeActualSourceSha256(cmd.sourceSha256);
+        const current = caseStore.read().find((item) => item.caseId === cmd.caseId);
+        if (current && cmd.to === "QUARANTINED") {
+          const choices = current.uiHints?.options;
+          const affected = current.uiHints?.affectedCount;
+          const hasQuarantine = Array.isArray(choices) && choices.some((option) => option && typeof option === "object" && Array.isArray(option.ops) && option.ops.some((op: {op?: string}) => op.op === "QuarantineRows"));
+          if ((Array.isArray(choices) && !hasQuarantine) || (profile && typeof affected === "number" && affected >= profile.rowCount)) throw new ContractError("ILLEGAL_TRANSITION", "This case has no quarantine option");
+        }
         const updated = caseStore.transition(cmd.caseId, cmd.to, {
           actualSourceSha256,
           expectedSourceSha256: cmd.sourceSha256,
@@ -681,6 +747,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
                 rationale: cmd.reason,
                 columnHint,
                 mode: distillMode,
+                modelId: options.modelId,
+                outboundPayloadPath: options.outDir ? path.join(options.outDir, 'distill_outbound_payload.json') : undefined,
               });
 
         // Pre-check semantic duplicate before mutating caseStore so neither store gets half-updated
@@ -818,13 +886,13 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       sourceFile: sourceDisplayName,
       sourceSha256: liveSourceSha256,
       sourceDrift,
-      healthIndex: options.healthIndex ?? null,
+      healthIndex: latestHealthIndex ?? null,
       conservation: computeConservation(rawCases),
       cases,
       rules: rulesFile.rules,
       rulesSha256: rulesFile.rules_sha256,
       backtests,
-      excludedColumns: [...(options.excludedColumns ?? [])],
+      excludedColumns: [...latestExcludedColumns],
       meteringSummary: { ...(options.meteringSummary ?? {}) },
       auditSummary: {
         entryCount: chainCheck.entryCount,
@@ -915,6 +983,16 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
       if (method === "GET" && pathname === "/api/state") {
         sendJson(res, 200, await buildStudioState());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/compile") {
+        const sourceHash = profile?.sourceHash ?? "0".repeat(64);
+        const env = await engine.execute({type: "compile", sourcePath: options.sourcePath ?? "missing-source", caseId: "studio-run", sourceSha256: sourceHash, caseVersion: caseVersion({sourceSha256: sourceHash})}, "human-operator");
+        if (!env.ok) { sendJson(res, httpStatusForErrorCode(env.error.code), env); return; }
+        const data = env.data as {conservation: Replay["conservation"]};
+        broadcast('gate_compiled', {conservation: data.conservation, auditSeq: env.audit.seq});
+        sendJson(res, 200, {ok: true, conservation: data.conservation, audit: env.audit});
         return;
       }
 
@@ -1292,7 +1370,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
             cases: rawCases,
             auditEntries: engine.auditEntries,
             conservation: computeConservation(rawCases),
-            excludedColumns: options.excludedColumns ?? [],
+            excludedColumns: latestExcludedColumns,
             meteringSummary: options.meteringSummary ?? {},
           },
           {
@@ -1330,8 +1408,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const safeHeader = await redactReplayData({ sourceFile: sourceDisplayName });
         const html = renderReplayHtml(replayResult.payload, {
           sourceFile: safeHeader.data.sourceFile,
-          healthScore: options.healthIndex?.score,
-          healthGrade: options.healthIndex?.grade,
+          healthScore: latestHealthIndex?.score,
+          healthGrade: latestHealthIndex?.grade,
         });
 
         res.writeHead(200, {

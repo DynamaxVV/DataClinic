@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import {parseUniqueJson} from './config-json.js';
 import type {DuckDBValue} from '@duckdb/node-api';
 import {type Ast, reject, walk} from './parse.js';
+import {quoteIdent} from '../csv-loader.js';
 export type Provenance='verified'|'metric'|'free_sql';
 export interface Metric {column:string; dimensions:string[]; filters?:Record<string,string|number|boolean>}
 export interface SemanticConfig {metrics:Record<string,Metric>; templates:Record<string,{sql:string; parameters:string[]}>}
@@ -46,6 +47,7 @@ export function parseConfigText(text:string):unknown {
   return result;
 }
 const ident=(s:unknown):s is string=>typeof s==='string' && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s);
+const columnName=(s:unknown):s is string=>typeof s==='string' && s.trim().length>0 && !/[\u0000-\u001f]/.test(s);
 export function loadSemanticConfig(file:string):SemanticConfig {
   try {
     const raw=parseConfigText(fs.readFileSync(file,'utf8')) as SemanticConfig;
@@ -54,8 +56,9 @@ export function loadSemanticConfig(file:string):SemanticConfig {
     for(const section of [raw.metrics??{},raw.templates??{}])
       if(!section || typeof section!=='object' || Array.isArray(section)) throw new Error('Semantic sections must be maps');
     const config:SemanticConfig={metrics:raw.metrics??{},templates:raw.templates??{}};
+    if(!Object.keys(config.metrics).every(ident) || !Object.keys(config.templates).every(ident)) throw new Error('Invalid metric or template key');
     for(const m of Object.values(config.metrics)) {
-      if(!m || Object.keys(m).some(k=>!['column','dimensions','filters'].includes(k)) || !ident(m.column) || !Array.isArray(m.dimensions) || !m.dimensions.length || !m.dimensions.every(ident))
+      if(!m || Object.keys(m).some(k=>!['column','dimensions','filters'].includes(k)) || !columnName(m.column) || !Array.isArray(m.dimensions) || !m.dimensions.length || !m.dimensions.every(columnName))
         throw new Error('Metric requires column and nonempty dimensions');
       if(m.filters!==undefined && m.filters!==null &&
         (typeof m.filters!=='object' || Array.isArray(m.filters))) throw new Error('Metric filters must be a map');
@@ -86,8 +89,8 @@ export function resolveQuery(request:QueryRequest,config?:SemanticConfig):{sql:s
   if(m.dimensions.some(k=>!Object.hasOwn(filters,k))) reject('semantic','Metric requires all dimension filters',{dimensions:m.dimensions});
   validateLiterals(filters);
   const values:Record<string,DuckDBValue>={};
-  const where=m.dimensions.map((key,i)=>{values['d'+i]=filters[key];return '"'+key+'" = $d'+i;}).join(' AND ');
-  return {sql:'SELECT SUM("'+m.column+'") AS value FROM clean_verified_view WHERE '+where,values,provenance:'metric'};
+  const where=m.dimensions.map((key,i)=>{values['d'+i]=filters[key];return quoteIdent(key)+' = $d'+i;}).join(' AND ');
+  return {sql:'SELECT SUM('+quoteIdent(m.column)+') AS value FROM clean_verified_view WHERE '+where,values,provenance:'metric'};
 }
 function validateLiterals(values:Record<string,DuckDBValue>):void {
   if(Object.values(values).some(v=>v===null || !['string','number','boolean'].includes(typeof v) || (typeof v==='number' && !Number.isFinite(v))))
