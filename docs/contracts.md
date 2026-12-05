@@ -565,7 +565,8 @@
           "const": "sentinel_override"
         },
         "column": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "excludeTokens": {
           "type": "array",
@@ -649,7 +650,8 @@
           "const": "numeric_guard"
         },
         "column": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "min": {
           "type": "number"
@@ -739,7 +741,8 @@
           "const": "column_privacy_policy"
         },
         "column": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "decision": {
           "enum": [
@@ -818,7 +821,8 @@
           "const": "conflict_routing_policy"
         },
         "findingPattern": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "route": {
           "enum": [
@@ -899,10 +903,12 @@
           "const": "metric_mix_guard"
         },
         "valueColumn": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "dimensionColumn": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "requireFilterOnAggregate": {
           "type": "boolean"

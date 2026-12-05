@@ -651,8 +651,12 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
   try {
    const {sourcePath,args}=parseLegacyIngestArgs(cmd,rest);
    if(!sourcePath || !fs.statSync(sourcePath).isFile()) throw new Error('Expected an input file');
-   const sourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
-   command=cmd==='diagnose'?{type:'scan',sourcePath,args}:{type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
+   if(cmd==='diagnose') {
+    command={type:'scan',sourcePath,args};
+   } else {
+    const sourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
+    command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
+   }
   } catch {command=null;}
  }
  const result=await executeCliCommand(engine,command);

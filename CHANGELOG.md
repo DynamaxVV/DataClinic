@@ -1,5 +1,10 @@
 # 变更日志
 
+## 待定版本
+
+- **Feature**：新增 TypeBox 唯一事实源契约层 [src/contracts/](src/contracts/) 与统一执行门面 [src/engine.ts](src/engine.ts)，统一 11 个错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链，并新增 `npm run contracts:gen` / `npm run contracts:check` 文档漂移校验；CLI 与 MCP 共享契约校验与错误码信封，`ingest` 模块迁入 [src/ingest/](src/ingest/)。
+- **Removed**：移除旧 Observable 静态查看台（`ui/`、`src/ui-data.ts`、`observablehq.config.js`）与负收益多 Agent 诊断实验（`ma-lenses`、`with-critic`），历史快照完整保留于本地 `archive/v0.2-legacy` 分支。
+
 ## v0.2.0（可信数据闸门闭环）
 
 - **Feature**：新增 [dsl.ts](src/dsl.ts) 与 [state-machine.ts](src/state-machine.ts)，落地封闭四算子 **HITL Repair DSL**（`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`QuarantineRows`）、基于 SQLite `SAVEPOINT` 的零副作用沙盒试算与单元格 Diff 预览、绑定源文件 `source_sha256` 的提案钉版锁（`SOURCE_HASH_DRIFT` 拦截）、处方三分法自动分流（跨行实体/约束冲突严禁猜值覆盖，强制路由至物理隔离）及人工裁决黄金回归集追加（`golden_regression.jsonl`）。

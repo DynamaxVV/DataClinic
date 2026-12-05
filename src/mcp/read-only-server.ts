@@ -514,7 +514,8 @@ function mcpToolDescriptions(maxRows:number):Record<keyof typeof MCP_COMMANDS,st
  };
 }
 export function createGateFacade(gate:GateReadOnlyEngine, options:{auditPath?:string}={}):DataClinicEngine {
- return new DataClinicEngine({auditPath:options.auditPath??path.join(path.dirname(gate.metering.sqlitePath),'engine_audit.jsonl'),handlers:{
+ const defaultAuditPath = gate.metering.sqlitePath === ':memory:' ? undefined : path.join(path.dirname(gate.metering.sqlitePath),'engine_audit.jsonl');
+ return new DataClinicEngine({auditPath:options.auditPath??defaultAuditPath,handlers:{
   query:command=>command.type==='query'?gate.queryVerifiedSql(command.sql,command.limit):undefined,
   inspect_gate_schema:()=>gate.inspectSchema(),
   get_case_evidence:()=>{throw new ContractError('ILLEGAL_TRANSITION','Case evidence handler is not installed in S0');},
