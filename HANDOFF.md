@@ -3,12 +3,19 @@
 > 用途：跨模型/跨会话断点续跑文件。任何模型接手时先读本文件与 `DECISIONS.md`，再看 `git log -n 5 --oneline` 和 `git worktree list`，无需重扫整仓。
 > 架构唯一事实源：`docs/architecture/GOLDEN_SKELETON.md`（冲突时优先于 `DESIGN.md`）。
 
-## 1. 当前暂停断点（Codex Plus 额度触顶）
+## 1. 当前进度（方案 A 续跑：Antigravity Neon + OpenCode DeepSeek V4.1 Flash）
 
-- **时间点**：2026-12-04 22:21（EST）
-- **原因**：`codex` provider 触发 Plus 用量上限，官方提示重置时间：**2026-12-05 01:06 AM**。
-- **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master` @ `a2a3657` + 本次 HANDOFF 检查点（Wave 1 + Wave 2 全部过审合入，`60/60` 测试全绿）
+- **时间点**：2026-12-04 22:41（EST）
+- **模型路由更新（用户拍板）**：Codex Plus 额度于 `2026-12-05 01:06 AM` 重置前改走 **方案 A**：
+  - `W3-A` Round 1 返修 → `antigravity / gemini-4-neon`（`high`），复审 → `opencode / opencode-go/deepseek-v4.1-flash`（`high`）；
+  - `W3-B` 跨家族 Review → `opencode / opencode-go/deepseek-v4.1-flash`（`high`）；
+  - `W4-A`（S6 后端）→ `opencode / opencode-go/deepseek-v4.1-flash`（`high`），复审 → `antigravity / gemini-4-neon`（`high`）；
+  - `W4-B`（Local Studio + `replay.html`）→ `antigravity / gemini-4-neon`（`high`），复审 → `opencode / opencode-go/deepseek-v4.1-flash`（`high`），视觉验收由主线程直接嵌图给用户看。
+- **当前活跃任务**：
+  1. **`W3-A` Round 1 返修（Neon `high`, 独立 Worktree）**：`[Wave 3-A Round 1 Fix (Neon high)](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w3a-fix-neon-001)`
+  2. **`W3-B` 跨家族只读 Review（DeepSeek V4.1 Flash `high`）**：`[Wave 3-B Cross-Family Review (DeepSeek V4.1 Flash)](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w3b-review-ds41f-001)`
+- **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（严禁推远端）
+- **当前主分支**：`master` @ `a2a3657` + HANDOFF 检查点（Wave 1 + Wave 2 全部过审合入，`60/60` 测试全绿）
 - **盘上保留的两个 Wave 3 Worktree（未丢失任何一行代码）**：
   1. **`W3-A`（S4+S7 四层隐私与本地 NER）**：
      - Worktree：`/Users/vv/.t3/worktrees/DataClinic/t3-7cda3ee2-93e631bf591279b1`
