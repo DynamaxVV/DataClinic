@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "1.0",
+  "version": 4,
+  "updatedAt": "2026-12-05T07:45:25.501Z",
+  "rules_sha256": "6a29e4dcbc6d52c02f83d5fd477d15ed107cc234828bd86d835213fda98bdcd0",
+  "rules": [
+    {
+      "type": "sentinel_override",
+      "column": "质量要求",
+      "excludeTokens": [
+        "无"
+      ],
+      "rationale": "「无」在「质量要求」列中表示合同未额外约定特殊质量条款，是合法业务取值而非缺失占位符，应保留原值不转为空。",
+      "id": "rule-sentinel-override-mxa3y68m",
+      "enabled": true,
+      "stage": "enforced",
+      "createdAt": "2026-12-05T07:45:22.198Z",
+      "sourceCaseId": "case-003-nonai-sentinel-质量要求",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      }
+    }
+  ]
+}

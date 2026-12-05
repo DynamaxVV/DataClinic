@@ -1,12 +1,21 @@
 # 工程演示与对比验证（`demos/`）
 
-本目录按路演和工程验收的四条核心演示主线预留，每条演示独立成目录，确保可一键复现、不污染主源码与原始数据集。
+本目录沉淀了三条基于真实政务/科创公共数据表的端到端复现演示（临时 DuckDB 与运行产物统一写入 gitignored 的 `runs/demos/`，提交物仅含脱敏汇总与脚本）。
 
-| 目录 | 演示主题 | 预期产出物 |
-|---|---|---|
-| `ai-failure-vs-mcp/` | **AI 翻车对比**：同一业务问题，脏表直喂模型 vs 经 DataClinic 编译后走只读 MCP | 对比脚本、同屏提问与输出记录、口径说明 |
-| `rule-flywheel/` | **错题本跨分片复诊**：分片 01 驳回写理由 → 提炼规则并回测 → 拔网线对分片 02 自动生效 | 输入配置、`clinic.rules.json`、`golden_regression.jsonl`、离线日志 |
-| `tamper-verify/` | **哈希链防篡改验真**：正常通过 `verify` → 手动改动 DuckDB 一行 → 再次 `verify` 报错定位 | 复现脚本与终端输出留档 |
-| `clinic-cases/` | **现场「数据门诊」真实案例**：赛期帮其他队伍免费扫表产出的脱敏体检单与整改前后对比 | 脱敏案例摘要（严禁放入原始 PII 明文） |
+## 运行前置条件
 
-> 约束：所有演示输入必须保持对原始数据源只读，提交到 Git 的案例文件不得包含任何未脱敏的真实个人敏感信息。
+- 共享缓存：`source /Volumes/E/cache-env.sh`（导出 `CRAFT_CACHE_ROOT=/Volumes/E/cache`）
+- 赛事只读数据目录：默认 `/Users/vv/Code/第五元素创新赛`，可通过 `DATACLINIC_COMPETITION_DATA_DIR=/path/to/data` 覆盖（脚本全程只读，严禁修改原表）
+- 国产合规模型网关：Magpie 本地网关（默认 `DATACLINIC_BASE_URL=http://127.0.0.1:3425/v1`、`DATACLINIC_API_KEY=magpie`、模型 `auto/deepseek-v4.1-flash`）
+- 本地 ONNX NER 权重目录：默认 `/Volumes/E/cache/dataclinic/models/astrlink-guard`，可通过 `DATACLINIC_NER_MODEL_DIR` 覆盖
+
+## 演示总览与实测指标
+
+| 目录 | 演示主题 | 一键复现命令 | 实测关键指标 |
+| :--- | :--- | :--- | :--- |
+| [`ai-failure-vs-mcp/`](./ai-failure-vs-mcp/RESULTS.md) | **AI 翻车对比 + 单 Agent 语义发现 + ONNX NER** | `source /Volumes/E/cache-env.sh && npx tsx demos/ai-failure-vs-mcp/run.ts` | 第三产业表零手动规则自动生成 `clinic.semantic.yaml`（受护 8 列）；同口径 16 行片段直喂模型将真值 751,716 算错为 847,976（2556ms）；全表 MCP 拦截未分组 `SUM`（`QUERY_REJECTED [semantic]`），绝对量纲分组 5ms 返回并节省 349,141 tokens，5,286 行同比增幅仅做 AVG/MIN/MAX 统计（5ms）。上市企业科技投入表单 Agent 发现 6 项跨列语义病灶且 `outbound_payload.json` 零 PII 泄露。AstrLink CPU ONNX NER 衢州 30 行（210 单元格）命中 `ADDRESS:121, NAME:56`（0.22 ms/cell），临平专利阴性对照 50 行（250 单元格）**0 误报**（0.26 ms/cell）。 |
+| [`rule-flywheel/`](./rule-flywheel/RESULTS.md) | **错题本实调提炼 + 跨分片离线复诊** | `source /Volumes/E/cache-env.sh && npx tsx demos/rule-flywheel/run.ts` | Track 1 中外合作办学表（`外方英文名称` 列）经 Studio 纯中文理由实调 LLM（2385ms）提炼 `sentinel_override`、真快照与 `golden_regression.jsonl` 回测 `passed=1, contradictions=0`、一次性能力令牌生效并重编译 6 项验真通过（病灶 12→11）；Track 2 招投标分片 01 走完整 Studio 治理流程（纯中文理由 3731ms 提炼、`passed=1, contradictions=0`、能力令牌生效）后，分片 02 纯离线（0 网络 / 0 LLM Token）1600ms 消除 `nonai-sentinel-质量要求`（病灶 5→4）。 |
+| [`tamper-verify/`](./tamper-verify/RESULTS.md) | **魔数拦截 + 哈希链防篡改 + 离线 `replay.html`** | `source /Volumes/E/cache-env.sh && npx tsx demos/tamper-verify/run.ts` | 镇海区伪装 `.xls` 被拦截返回 `SCHEMA_INVALID` 并写入审计链；江山市 GB18030 表 6 项独立验真通过（`56 = 56 + 0 + 0`）；单单元格篡改报 `CHAIN_BROKEN`、删 1 行报 `CONSERVATION_VIOLATED`；零外链 `replay.html`（27,941 bytes）原件验真通过，篡改 1 字节报 `CHAIN_BROKEN`。 |
+| `clinic-cases/` | **现场「数据门诊」真实案例** | （预留，待赛期现场案例脱敏归档） | 就绪 |
+
+> 约束：所有演示输入必须保持对原始数据源只读，提交到 Git 的案例文件严禁包含任何未脱敏的真实个人敏感信息。
