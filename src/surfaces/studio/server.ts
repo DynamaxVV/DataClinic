@@ -517,10 +517,20 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       };
     }
 
+    const filteredUiHints = rawUiHints
+      ? Object.fromEntries(
+          Object.entries(rawUiHints).filter(
+            ([k]) => k !== "conflictSamples" && k !== "trialDiffs",
+          ),
+        )
+      : undefined;
+
     const safeFields = await redactReplayData(
       {
         title: rest.title,
-        ...(rawUiHints ? { uiHints: rawUiHints } : {}),
+        ...(filteredUiHints && Object.keys(filteredUiHints).length > 0
+          ? { uiHints: filteredUiHints }
+          : {}),
         ...(rest.trialDiffs ? { trialDiffs: rest.trialDiffs } : {}),
       },
       { pseudonymKey: summaryPseudonymKey },
@@ -1295,10 +1305,25 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           payloadSha256: replayResult.payloadSha256,
           entryCount: replayResult.chainVerification.entryCount,
           caseCount: replayResult.payload.cases.length,
+          nerEnabled: replayResult.nerEnabled,
+          privacyWarnings: replayResult.privacyWarnings,
         });
 
+        const warningHeader =
+          replayResult.privacyWarnings.length > 0
+            ? { "X-Privacy-Warnings": encodeURIComponent(replayResult.privacyWarnings.join(" | ")) }
+            : {};
+
         if (parsedUrl.searchParams.get("format") === "json") {
-          sendJson(res, 200, replayResult.payload);
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            ...warningHeader,
+          });
+          res.end(JSON.stringify(replayResult.payload));
           return;
         }
 
@@ -1316,6 +1341,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           "X-Content-Type-Options": "nosniff",
           "X-Frame-Options": "DENY",
           "Cross-Origin-Resource-Policy": "same-origin",
+          ...warningHeader,
           "Content-Security-Policy":
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
         });

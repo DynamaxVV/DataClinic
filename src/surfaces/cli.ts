@@ -31,6 +31,8 @@ import type {
   VerifiedFinding,
 } from "../types.js";
 import { createWorkspace } from "../workspace.js";
+import { verifyGateSafe, verifyExportFile, ExportVerifyError } from "../verify/index.js";
+import { startStudioServer } from "./studio/index.js";
 
 const SCAN_OPTIONS = {
       plugin: { type: "string" },
@@ -632,13 +634,100 @@ export function parseLegacyIngestArgs(cmd:'diagnose'|'gate',args:string[]) {
  const source=parsed.tokens.find(token=>token.kind==='positional');
  return {sourcePath:source?.value,args:args.filter((_,index)=>index!==source?.index)};
 }
+async function cmdVerify(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      receipt: { type: "string" },
+    },
+  });
+  const duckdbPath = positionals[0];
+  if (!duckdbPath) {
+    console.error("Usage: tsx src/cli.ts verify <verified_gate.duckdb> [--receipt gate_receipt.json]");
+    process.exitCode = 1;
+    return;
+  }
+  const result = await verifyGateSafe({
+    duckdbPath: path.resolve(duckdbPath),
+    receiptPath: values.receipt ? path.resolve(values.receipt) : undefined,
+  });
+  if (result.ok) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.error(JSON.stringify(result, null, 2));
+    process.exitCode = 1;
+  }
+}
+
+async function cmdVerifyExport(argv: string[]): Promise<void> {
+  const filePath = argv[0];
+  if (!filePath) {
+    console.error("Usage: tsx src/cli.ts verify-export <audit-chain.json|replay.json|replay.html>");
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const result = verifyExportFile(path.resolve(filePath));
+    console.log(JSON.stringify(result, null, 2));
+  } catch (err) {
+    const code = err instanceof ExportVerifyError ? err.code : "CHAIN_BROKEN";
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(JSON.stringify({ ok: false, code, message }, null, 2));
+    process.exitCode = 1;
+  }
+}
+
+async function cmdStudio(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      rules: { type: "string" },
+      source: { type: "string" },
+      runbooks: { type: "string" },
+      port: { type: "string", default: "0" },
+      host: { type: "string", default: "127.0.0.1" },
+    },
+  });
+  const manifestPath = positionals[0];
+  if (!manifestPath) {
+    console.error("Usage: tsx src/cli.ts studio <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--port 0]");
+    process.exitCode = 1;
+    return;
+  }
+  const absManifest = path.resolve(manifestPath);
+  const rulesDirOrPath = values.rules ? path.resolve(values.rules) : path.dirname(absManifest);
+  const ws = values.source ? await createWorkspace({ sourcePath: path.resolve(values.source) }) : undefined;
+  const handle = await startStudioServer({
+    manifestPath: absManifest,
+    rulesDirOrPath,
+    sourcePath: values.source ? path.resolve(values.source) : undefined,
+    runbooksDir: values.runbooks ? path.resolve(values.runbooks) : undefined,
+    ws,
+    host: values.host,
+    port: Number(values.port) || 0,
+  });
+  console.log(`DataClinic Local Studio listening on ${handle.url}`);
+  const shutdown = async () => {
+    await handle.close();
+    await ws?.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
 export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
- // Read-only MCP and benchmark processes must not need a writable current directory.
+ // Read-only MCP, verify and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
  if(cmd==='bench'){await cmdBench(rest);return;}
+ if(cmd==='verify'){await cmdVerify(rest);return;}
+ if(cmd==='verify-export'){await cmdVerifyExport(rest);return;}
+ if(cmd==='studio'){await cmdStudio(rest);return;}
  if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
-  console.error('Usage: tsx src/cli.ts <diagnose|gate|mcp|bench|execute> ...');
+  console.error('Usage: tsx src/cli.ts <diagnose|gate|verify|verify-export|studio|mcp|bench|execute> ...');
   process.exitCode=1;return;
  }
  fs.mkdirSync('runs',{recursive:true});

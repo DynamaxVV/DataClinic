@@ -15,5 +15,7 @@ ADR 只记录已经进入代码、测试和可运行契约的决策，路线图�
 | [0009](0009-state-machine-and-proof-gate.md) | 案卷状态机乐观锁、守恒残差证明闸门与 Playbook | 已采纳（S2+S3） |
 | [0010](0010-layered-privacy-and-local-ner.md) | 四层隐私检测、HMAC 假名、Fail-Closed 出域闸门与本地 NER 框架 | 已采纳（S4+S7 框架） |
 | [0011](0011-rule-flywheel-and-inspect-upgrade.md) | 五类封闭规则飞轮、历史矛盾回测与探针/单 Agent 安全升级 | 已采纳（S5+Inspect） |
+| [0012](0012-hash-chain-and-independent-verify.md) | 审计哈希链编译、物理隔离只读验真与黄金总测 | 已采纳（S6 后端） |
+| [0013](0013-local-studio-and-offline-replay.md) | 零依赖 Local Studio HTTP+SSE 审查台与单文件离线回放页 | 已采纳（S6 前端） |
 
-尚未写 ADR 的设计（代码里还没有）：哈希链与独立验真、Local Studio 审查台与离线回放页。
+v0.3 黄金骨架 S0–S8 全部核心决策均已落入代码并完成对应 ADR。
