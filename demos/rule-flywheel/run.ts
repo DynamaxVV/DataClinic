@@ -15,7 +15,7 @@ const REPO_ROOT = path.resolve(__dirname, "../..");
 const RUN_ROOT = path.join(REPO_ROOT, "runs/demos/rule-flywheel");
 
 const DATA_DIR =
-  process.env.DATACLINIC_COMPETITION_DATA_DIR || "/Users/vv/Code/第五元素创新赛";
+  process.env.DATACLINIC_COMPETITION_DATA_DIR || path.resolve(REPO_ROOT, "../第五元素创新赛");
 const MODEL_DISTILL = process.env.DATACLINIC_DEMO_MODEL || "auto/deepseek-v4.1-flash";
 
 const PATHS = {

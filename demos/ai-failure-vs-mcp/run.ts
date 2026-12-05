@@ -15,7 +15,7 @@ const REPO_ROOT = path.resolve(__dirname, "../..");
 const RUN_ROOT = path.join(REPO_ROOT, "runs/demos/ai-failure-vs-mcp");
 
 const DATA_DIR =
-  process.env.DATACLINIC_COMPETITION_DATA_DIR || "/Users/vv/Code/第五元素创新赛";
+  process.env.DATACLINIC_COMPETITION_DATA_DIR || path.resolve(REPO_ROOT, "../第五元素创新赛");
 const MODEL_FAST = process.env.DATACLINIC_DEMO_MODEL || "auto/deepseek-v4.1-flash";
 const MODEL_AGENT = process.env.DATACLINIC_DEMO_AGENT_MODEL || MODEL_FAST;
 const NER_MODEL_DIR =

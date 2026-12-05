@@ -17,12 +17,14 @@ import {
 import { DataClinicEngine } from "../src/engine.js";
 import { runDeterministicProbes } from "../src/inspect/probes.js";
 import type { LocalNerBackend } from "../src/privacy/index.js";
+import { RuleStore } from "../src/rules/index.js";
 import {
   buildReplayPayload,
   renderReplayHtml,
   verifyAuditChain,
 } from "../src/replay/index.js";
 import { startStudioServer } from "../src/surfaces/studio/index.js";
+import { verifyExportFile } from "../src/verify/index.js";
 import { createWorkspace } from "../src/workspace.js";
 
 function makeTempDir(prefix: string): string {
@@ -1108,6 +1110,1081 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(updated?.status, "STALE");
     } finally {
       await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replay.html pure-JS SHA-256 fallback matches Node crypto on ASCII/Chinese/emoji when crypto.subtle is unavailable", async () => {
+    const { engine, sourceSha } = await makeSampleEngineChain();
+    const cases: Case[] = [
+      {
+        caseId: "case-fallback-1",
+        sourceSha256: sourceSha,
+        status: "APPROVED",
+        findingId: "nonai-sentinel-备注",
+        updatedAt: "2026-12-04T10:00:00.000Z",
+        evidence: [{ 备注: "正常营业，无异常🚀" }],
+        uiHints: { title: "离线纯JS验真测试" },
+      },
+    ];
+    const built = await buildReplayPayload({
+      cases,
+      auditEntries: engine.auditEntries,
+      conservation: { raw: 10, clean: 10, quarantined: 0, deduplicated: 0 },
+    });
+    const html = renderReplayHtml(built.payload, { sourceFile: "fallback.csv" });
+    assertZeroExternalUrls(html);
+
+    // Ensure verifyExportFile keeps passing on the generated single-file replay.html
+    const dir = makeTempDir("dataclinic-replay-fallback-");
+    try {
+      const replayPath = path.join(dir, "replay.html");
+      fs.writeFileSync(replayPath, html, "utf8");
+      const exportedCheck = verifyExportFile(replayPath);
+      assert.equal(exportedCheck.ok, true);
+      assert.equal(exportedCheck.entryCount, 3);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const extracted = extractEmbeddedReplay(html);
+
+    // Run verifier inside a sandbox where `crypto.subtle` is explicitly undefined
+    const sandbox: Record<string, unknown> = {
+      crypto: { subtle: undefined },
+      TextEncoder,
+      Uint8Array,
+      Array,
+      Object,
+      JSON,
+      Set,
+      Number,
+      String,
+      TypeError,
+      Error,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(extracted.verifierScript, sandbox, { filename: "replay-fallback.js" });
+    const verifier = sandbox.DataClinicReplayVerifier as {
+      sha256Hex: (text: string) => Promise<string>;
+      verifyAuditChain: (
+        chain: unknown,
+        anchor?: { entryCount?: string | number; headHash?: string },
+      ) => Promise<{
+        valid: boolean;
+        code: string | null;
+        firstBrokenSeq: number | null;
+        headHash: string;
+        entryCount: number;
+      }>;
+    };
+
+    const testVectors = [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      "a".repeat(128),
+      "“数诊”DataClinic：本地可信数据闸门！100% 离线验真。",
+      "🛡️📊🚀👨‍👩‍👧‍👦 surrogate-pair emoji + 中文混排",
+    ];
+    for (const vec of testVectors) {
+      const expected = createHash("sha256").update(vec, "utf8").digest("hex");
+      const actual = await verifier.sha256Hex(vec);
+      assert.equal(actual, expected, `pure-JS sha256 mismatch on vector: ${vec.slice(0, 24)}`);
+    }
+
+    const intact = await verifier.verifyAuditChain(extracted.payload.auditChain, extracted.anchor);
+    assert.equal(intact.valid, true);
+    assert.equal(intact.code, null);
+    assert.equal(intact.entryCount, 3);
+
+    const tampered = structuredClone(extracted.payload.auditChain);
+    tampered.entries[1].command = "distilX";
+    const broken = await verifier.verifyAuditChain(tampered, extracted.anchor);
+    assert.equal(broken.valid, false);
+    assert.equal(broken.code, "CHAIN_BROKEN");
+    assert.equal(broken.firstBrokenSeq, 2);
+
+    // No-TextEncoder fallback must replace lone UTF-16 surrogates with U+FFFD (EF BF BD)
+    const noTeSandbox: Record<string, unknown> = {
+      crypto: undefined,
+      TextEncoder: undefined,
+      Uint8Array,
+      Array,
+      Object,
+      JSON,
+      Set,
+      Number,
+      String,
+      TypeError,
+      Error,
+    };
+    noTeSandbox.globalThis = noTeSandbox;
+    vm.runInNewContext(extracted.verifierScript, noTeSandbox, { filename: "replay-no-te.js" });
+    const noTeVerifier = noTeSandbox.DataClinicReplayVerifier as {
+      sha256Hex: (text: string) => Promise<string>;
+    };
+    const loneSurrogateStr = "A\ud800B\udfffC\ud83d\ude80";
+    const expectedReplacementHash = createHash("sha256")
+      .update(new TextEncoder().encode(loneSurrogateStr))
+      .digest("hex");
+    assert.equal(await noTeVerifier.sha256Hex(loneSurrogateStr), expectedReplacementHash);
+  });
+
+  it("Step-3 trust delivery (/api/outbound, /api/verify, /api/probe-query), P1-P99 histogram & presenter defaults", async () => {
+    const dir = makeTempDir("dataclinic-studio-step3-");
+    const csvPath = path.join(dir, "metrics.csv");
+    const manifestPath = path.join(dir, "cases_manifest.json");
+    const rulesDir = path.join(dir, "rules");
+
+    const rows = ["编号,联系电话,金额,备注"];
+    for (let i = 1; i <= 24; i += 1) {
+      const amt = i === 24 ? "1.66e12" : i % 5 === 0 ? `${i * 10}.0` : `${i * 10}`;
+      const note = i % 6 === 0 ? "无" : "正常";
+      rows.push(`R${String(i).padStart(3, "0")},1381234${String(1000 + i)},${amt},${note}`);
+    }
+    fs.writeFileSync(csvPath, rows.join("\n") + "\n", "utf8");
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      preferredPk: "编号",
+      cacheDir: path.join(dir, "cache"),
+    });
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+
+    try {
+      const sourceSha = sha256File(csvPath);
+      const probeRes = await runDeterministicProbes(ws);
+      const sciFinding = probeRes.findings.find((f) => f.id === "nonai-sci-notation-金额");
+      const sentinelFinding = probeRes.findings.find((f) => f.id === "nonai-sentinel-备注");
+      assert.ok(sciFinding, "expected scientific notation finding on 金额");
+      assert.ok(sentinelFinding, "expected sentinel finding on 备注");
+
+      const cases: Case[] = [
+        {
+          caseId: "case-amount-sci",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: sciFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          evidence: [{ 编号: "R024", 金额: "1.66e12" }],
+          uiHints: {
+            title: sciFinding.title,
+            columns: ["金额"],
+            affectedCount: sciFinding.affectedCount,
+            routingGate: "hold_for_human",
+          },
+        },
+        {
+          caseId: "case-note-sentinel",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: sentinelFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          evidence: [{ 编号: "R006", 备注: "无" }],
+          uiHints: {
+            title: sentinelFinding.title,
+            columns: ["备注"],
+            affectedCount: sentinelFinding.affectedCount,
+          },
+        },
+        {
+          caseId: "case-phone-pii",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          evidence: [{ 编号: "R001", 联系电话: "13812341001" }],
+          uiHints: {
+            title: "敏感列脱敏确认",
+            columns: ["联系电话"],
+            affectedCount: 24,
+          },
+        },
+      ];
+      writeManifest(manifestPath, cases);
+
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: rulesDir,
+        sourcePath: csvPath,
+        ws,
+        findings: probeRes.findings,
+        outDir: dir,
+        privacyMode: "offline",
+        excludedColumns: ["联系电话"],
+        port: 0,
+      });
+
+      const token = studio.sessionToken;
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": token,
+      };
+
+      // B1 token enforcement on all new endpoints
+      assert.equal((await fetch(`${studio.url}/api/outbound`)).status, 403);
+      assert.equal((await fetch(`${studio.url}/api/verify`)).status, 403);
+      assert.equal(
+        (
+          await fetch(`${studio.url}/api/probe-query`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sql: "SELECT 1" }),
+          })
+        ).status,
+        403,
+      );
+
+      // HTML checks: light default, presenter toggle, anti-bias labels, Step-3 controls, zero external URLs
+      const homeHtml = await (await fetch(`${studio.url}/`)).text();
+      assertZeroExternalUrls(homeHtml);
+      assert.ok(homeHtml.includes('data-theme="light"'));
+      assert.ok(homeHtml.includes('id="presenter-toggle"'));
+      assert.ok(homeHtml.includes("高危待裁（YOUR CALL）"));
+      assert.ok(homeHtml.includes("确定性自动归一"));
+      assert.ok(homeHtml.includes("查看出域 JSON"));
+      assert.ok(homeHtml.includes("复制 mcp.json"));
+      assert.ok(homeHtml.includes("一键验真"));
+      assert.equal(homeHtml.includes("/Users/"), false);
+
+      // /api/state returns sanitized mcpSnippet with placeholders (no local home path)
+      const stateBody = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceFile: string;
+        mcpSnippet: { mcpServers: Record<string, { args: string[] }> };
+        probePresets: Array<{ id: string; sql: string }>;
+      };
+      assert.equal(stateBody.sourceFile, "metrics.csv");
+      const mcpJsonStr = JSON.stringify(stateBody.mcpSnippet);
+      assert.ok(mcpJsonStr.includes("<DATACLINIC_ROOT>"));
+      assert.ok(mcpJsonStr.includes("<GATE_DB>"));
+      assert.equal(mcpJsonStr.includes("/Users/"), false);
+      assert.ok(stateBody.probePresets.length >= 2);
+
+      // Numeric column summary: P1-P99 clipping separates 1.66e12 into outlierHighCount >= 1
+      const numEv = (await (
+        await fetch(`${studio.url}/api/cases/case-amount-sci/evidence`, { headers })
+      ).json()) as {
+        ok: boolean;
+        data: {
+          columnSummary?: {
+            qualityBar: { validPct: number; anomalyPct: number; missingOrSentinelPct: number; totalRows: number };
+            distribution: {
+              kind: string;
+              p1: number;
+              p99: number;
+              max: number;
+              outlierHighCount: number;
+              bins: Array<{ beforeCount: number; afterCount: number }>;
+            };
+          };
+        };
+      };
+      assert.equal(numEv.ok, true);
+      assert.ok(numEv.data.columnSummary);
+      const qb = numEv.data.columnSummary.qualityBar;
+      assert.equal(qb.totalRows, 24);
+      assert.ok(Math.abs(qb.validPct + qb.anomalyPct + qb.missingOrSentinelPct - 100) < 0.2);
+      assert.equal(numEv.data.columnSummary.distribution.kind, "numeric");
+      assert.equal(numEv.data.columnSummary.distribution.bins.length, 10);
+      assert.ok(numEv.data.columnSummary.distribution.p99 < 1000, "P99 must clip 1.66e12 outlier");
+      assert.ok(numEv.data.columnSummary.distribution.outlierHighCount >= 1);
+
+      // Categorical column summary flags sentinel "无"
+      const catEv = (await (
+        await fetch(`${studio.url}/api/cases/case-note-sentinel/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            distribution: { kind: string; topValues: Array<{ value: string; isSentinel: boolean }> };
+          };
+        };
+      };
+      assert.equal(catEv.data.columnSummary?.distribution.kind, "categorical");
+      assert.ok(
+        catEv.data.columnSummary?.distribution.topValues.some((t) => t.value === "无" && t.isSentinel),
+      );
+
+      // Sensitive PII column scrubs topValues to [REDACTED]
+      const piiEv = (await (
+        await fetch(`${studio.url}/api/cases/case-phone-pii/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            isSensitive: boolean;
+            distribution: { kind: string; topValues: Array<{ value: string }> };
+          };
+        };
+      };
+      assert.equal(piiEv.data.columnSummary?.isSensitive, true);
+      assert.equal(piiEv.data.columnSummary?.distribution.kind, "categorical");
+      for (const tv of piiEv.data.columnSummary?.distribution.topValues ?? []) {
+        assert.equal(tv.value, "[REDACTED]");
+      }
+
+      // /api/outbound in pure offline mode -> 0 files, 0 bytes
+      const outEmpty = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+        ok: boolean;
+        mode: string;
+        totalBytes: number;
+        files: unknown[];
+      };
+      assert.equal(outEmpty.ok, true);
+      assert.equal(outEmpty.mode, "offline");
+      assert.equal(outEmpty.totalBytes, 0);
+      assert.equal(outEmpty.files.length, 0);
+
+      // Write a distill_outbound_payload.json and verify /api/outbound returns metadata & scrubbed preview
+      fs.writeFileSync(
+        path.join(dir, "distill_outbound_payload.json"),
+        JSON.stringify({
+          purpose: "rule_distill",
+          model: "auto/deepseek-v4.1-flash",
+          zero_raw_rows_asserted: true,
+          redacted_columns: ["联系电话"],
+          request_payload: { note: "测试脱敏载荷", path_hint: `${os.homedir()}/secret.csv` },
+        }),
+        "utf8",
+      );
+      const outPopulated = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+        ok: boolean;
+        totalBytes: number;
+        files: Array<{
+          exists: boolean;
+          filename: string;
+          sha256: string;
+          bytes: number;
+          purpose: string;
+          model: string | null;
+          zeroRawRowsAsserted: boolean;
+          redactedColumns: string[];
+          previewJson: string;
+        }>;
+      };
+      assert.equal(outPopulated.ok, true);
+      assert.equal(outPopulated.files.length, 1);
+      assert.equal(outPopulated.files[0].filename, "distill_outbound_payload.json");
+      assert.equal(outPopulated.files[0].zeroRawRowsAsserted, true);
+      assert.deepEqual(outPopulated.files[0].redactedColumns, ["联系电话"]);
+      assert.equal(outPopulated.files[0].previewJson.includes(os.homedir()), false);
+
+      // Compile gate via /api/compile
+      const compileRes = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      assert.equal(compileRes.status, 200);
+
+      // /api/verify checks audit chain + all 6 DuckDB read-only checks
+      const verifyBody = (await (await fetch(`${studio.url}/api/verify`, { headers })).json()) as {
+        ok: boolean;
+        valid: boolean;
+        entryCount: number;
+        nodes: Array<{ seq: number; command: string; shortHash: string }>;
+        gate: { available: boolean; ok: boolean; checks: Array<{ name: string; passed: boolean }> };
+      };
+      assert.equal(verifyBody.ok, true);
+      assert.equal(verifyBody.valid, true);
+      assert.ok(verifyBody.nodes.length >= 1);
+      assert.equal(verifyBody.gate.available, true);
+      assert.equal(verifyBody.gate.ok, true);
+      assert.equal(verifyBody.gate.checks.length, 6);
+      assert.ok(verifyBody.gate.checks.every((ch) => ch.passed));
+
+      // /api/probe-query blocks raw_immutable_snapshot with 400 QUERY_REJECTED
+      const blockedProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sql: "SELECT * FROM raw_immutable_snapshot LIMIT 5" }),
+      });
+      assert.equal(blockedProbe.status, 400);
+      const blockedJson = (await blockedProbe.json()) as {
+        ok: boolean;
+        error: { code: string; stage: string; message: string };
+      };
+      assert.equal(blockedJson.ok, false);
+      assert.equal(blockedJson.error.code, "QUERY_REJECTED");
+
+      // /api/probe-query allows clean_verified_view and returns metering receipt without PII column
+      const allowedProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sql: "SELECT * FROM clean_verified_view LIMIT 5" }),
+      });
+      assert.equal(allowedProbe.status, 200);
+      const allowedJson = (await allowedProbe.json()) as {
+        ok: boolean;
+        columns: string[];
+        rows: unknown[];
+        metering_receipt: { latency_ms: number; estimated_raw_tokens_saved: number };
+        data_gate_meta: { clean_row_count: number; quarantined_conflict_rows: number };
+      };
+      assert.equal(allowedJson.ok, true);
+      assert.equal(allowedJson.rows.length, 5);
+      assert.equal(allowedJson.columns.includes("联系电话"), false);
+      assert.equal(typeof allowedJson.metering_receipt.latency_ms, "number");
+      assert.equal(typeof allowedJson.data_gate_meta.clean_row_count, "number");
+
+      // Re-compiling after probe-query MUST succeed (proving DuckDB lock was released in finally)
+      const recompileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      assert.equal(recompileRes.status, 200);
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Review hardening: outbound symlink/non-JSON/PII/multi-OS paths, GET Origin, PK PII masking, dedup 2->1, honest verify & artifact lock concurrency", async () => {
+    const dir = makeTempDir("dataclinic-studio-hardening-");
+    const csvPath = path.join(dir, "hardening.csv");
+    const manifestPath = path.join(dir, "cases_manifest.json");
+    const rulesDir = path.join(dir, "rules");
+
+    // Table with PII primary key (`姓名`), `extraSensitiveColumns` (`内部备注`),
+    // non-numeric `1-2` in `金额`, exact duplicate rows (`李四` repeated twice with 金额=100), and sentinel `无`
+    const csvLines = [
+      "姓名,金额,备注,内部备注",
+      "张三,10,正常,机密A",
+      "李四,100,正常,机密B",
+      "李四,100,正常,机密B",
+      "王五,20,无,机密C",
+      "赵六,30,正常,机密D",
+      "孙七,40,正常,机密E",
+      "周八,1-2,无,机密F",
+      "吴九,60,正常,机密G",
+    ];
+    fs.writeFileSync(csvPath, csvLines.join("\n") + "\n", "utf8");
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      preferredPk: "姓名",
+      cacheDir: path.join(dir, "cache"),
+    });
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+
+    try {
+      const sourceSha = sha256File(csvPath);
+      const probeRes = await runDeterministicProbes(ws);
+      const dupFinding = probeRes.findings.find((f) => f.id === "nonai-exact-dup-rows");
+      const sentinelFinding = probeRes.findings.find((f) => f.id === "nonai-sentinel-备注");
+      assert.ok(dupFinding, "expected exact duplicate row finding");
+      assert.ok(sentinelFinding, "expected sentinel finding on 备注");
+
+      const cases: Case[] = [
+        {
+          caseId: "case-dup-amount",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: dupFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          evidence: [{ 姓名: "李四", 金额: "100" }],
+          uiHints: {
+            title: dupFinding.title,
+            column: "金额",
+            columns: ["金额"],
+            affectedCount: dupFinding.affectedCount,
+            options: [
+              {
+                key: "A",
+                label: "精确去重",
+                ops: [
+                  {
+                    op: "DeduplicateExactRows",
+                    findingId: dupFinding.id,
+                    columns: ["姓名", "金额", "备注", "内部备注"],
+                    reason: "去重",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          caseId: "case-sentinel-mut-excl",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: sentinelFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          evidence: [{ 备注: "无" }],
+          uiHints: {
+            title: sentinelFinding.title,
+            columns: ["备注"],
+            affectedCount: sentinelFinding.affectedCount,
+          },
+        },
+        {
+          caseId: "case-pk-name",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "主键姓名敏感核查", columns: ["姓名"] },
+        },
+        {
+          caseId: "case-extra-sensitive",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "额外敏感列核查", columns: ["内部备注"] },
+        },
+      ];
+      writeManifest(manifestPath, cases);
+
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: rulesDir,
+        sourcePath: csvPath,
+        ws,
+        findings: probeRes.findings,
+        outDir: dir,
+        privacyMode: "offline",
+        extraSensitiveColumns: ["内部备注"],
+        port: 0,
+      });
+
+      const token = studio.sessionToken;
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": token,
+      };
+
+      // Minor #2: Cross-origin GET /api/* with Origin header MUST be rejected with 403
+      const badGetOrigin = await rawHttpRequest({
+        hostname: "127.0.0.1",
+        port: studio.port,
+        path: "/api/state",
+        method: "GET",
+        headers: {
+          Host: `127.0.0.1:${studio.port}`,
+          Origin: "http://evil.example",
+          "X-Studio-Token": token,
+        },
+      });
+      assert.equal(badGetOrigin.statusCode, 403);
+
+      // Blocking #2: PK column named `姓名` and `extraSensitiveColumns` MUST be masked to [REDACTED]
+      for (const cid of ["case-pk-name", "case-extra-sensitive"]) {
+        const res = (await (await fetch(`${studio.url}/api/cases/${cid}/evidence`, { headers })).json()) as {
+          data: { columnSummary?: { isSensitive: boolean; distribution: { kind: string; topValues: Array<{ value: string }> } } };
+        };
+        assert.equal(res.data.columnSummary?.isSensitive, true, `${cid} must be marked sensitive`);
+        assert.equal(res.data.columnSummary?.distribution.kind, "categorical");
+        for (const tv of res.data.columnSummary?.distribution.topValues ?? []) {
+          assert.equal(tv.value, "[REDACTED]");
+        }
+      }
+
+      // Blocking #3 & #6: Strict numeric SQL rejects `1-2` (totalNumeric === 7, not 8),
+      // DeduplicateExactRows keeps 1 copy of 100 (sum before = 7, sum after = 6, NEVER 5!),
+      // and undecided case reports afterMode === "trial_preview"
+      const dupEv = (await (await fetch(`${studio.url}/api/cases/case-dup-amount/evidence`, { headers })).json()) as {
+        data: {
+          columnSummary?: {
+            distribution: {
+              kind: string;
+              totalNumeric: number;
+              hasAfterDelta: boolean;
+              afterMode: string;
+              bins: Array<{ beforeCount: number; afterCount: number }>;
+            };
+          };
+        };
+      };
+      const numDist = dupEv.data.columnSummary?.distribution;
+      assert.ok(numDist && numDist.kind === "numeric");
+      assert.equal(numDist.totalNumeric, 7, "strict numeric SQL must exclude '1-2'");
+      assert.equal(numDist.afterMode, "trial_preview");
+      assert.equal(numDist.hasAfterDelta, true);
+      const sumBefore = numDist.bins.reduce((s, b) => s + b.beforeCount, 0);
+      const sumAfter = numDist.bins.reduce((s, b) => s + b.afterCount, 0);
+      assert.equal(sumBefore, 7);
+      assert.equal(sumAfter, 6, "DeduplicateExactRows must keep 1 copy (2->1), not drop both (2->0)");
+
+      // Blocking #6: Mutually exclusive qualityBar — pure sentinel finding has anomalyPct === 0
+      const sentEv = (await (await fetch(`${studio.url}/api/cases/case-sentinel-mut-excl/evidence`, { headers })).json()) as {
+        data: {
+          columnSummary?: {
+            qualityBar: { validPct: number; anomalyPct: number; missingOrSentinelPct: number; totalRows: number };
+          };
+        };
+      };
+      const sqb = sentEv.data.columnSummary?.qualityBar;
+      assert.ok(sqb);
+      assert.equal(sqb.anomalyPct, 0, "sentinel rows must not be double-counted as red anomalies");
+      assert.equal(sqb.missingOrSentinelPct, 25);
+      assert.equal(sqb.validPct, 75);
+
+      // Blocking #1: /api/outbound rejects symlinks, rejects non-JSON fail-closed, scrubs PII & multi-OS paths
+      const externalSecret = path.join(os.tmpdir(), `dc-secret-${Date.now()}.json`);
+      fs.writeFileSync(externalSecret, JSON.stringify({ secret: "DO_NOT_READ_SYMLINK" }), "utf8");
+      try {
+        fs.symlinkSync(externalSecret, path.join(dir, "outbound_payload.json"));
+        fs.writeFileSync(path.join(dir, "distill_outbound_payload.json"), "RAW_NON_JSON_SECRET_13812345678", "utf8");
+
+        const badOut = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+          files: Array<{ filename: string; valid: boolean; previewJson: string | null }>;
+        };
+        const symEntry = badOut.files.find((f) => f.filename === "outbound_payload.json");
+        const nonJsonEntry = badOut.files.find((f) => f.filename === "distill_outbound_payload.json");
+        assert.equal(symEntry?.valid, false);
+        assert.equal(symEntry?.previewJson, null);
+        assert.equal(nonJsonEntry?.valid, false);
+        assert.equal(nonJsonEntry?.previewJson, null);
+        assert.equal(JSON.stringify(badOut).includes("DO_NOT_READ_SYMLINK"), false);
+        assert.equal(JSON.stringify(badOut).includes("RAW_NON_JSON_SECRET"), false);
+      } finally {
+        fs.rmSync(path.join(dir, "outbound_payload.json"), { force: true });
+        fs.rmSync(externalSecret, { force: true });
+      }
+
+      // Valid JSON with PII + multi-OS paths -> all scrubbed by PrivacyChain + scrubLocalPaths
+      fs.writeFileSync(
+        path.join(dir, "distill_outbound_payload.json"),
+        JSON.stringify({
+          purpose: "rule_distill from /Users/alice/work/a.csv",
+          model: "deepseek /Volumes/E/models/m",
+          zero_raw_rows_asserted: true,
+          redacted_columns: ["姓名"],
+          request_payload: {
+            姓名: "张三",
+            note: "联系 zhangsan@example.org 路径 /home/bob/data.csv /tmp/foo.csv /var/run/x C:\\Users\\alice\\data.csv",
+          },
+        }),
+        "utf8",
+      );
+      const scrubbedOut = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+        files: Array<{ valid: boolean; purpose: string; model: string; previewJson: string }>;
+      };
+      assert.equal(scrubbedOut.files.length, 1);
+      assert.equal(scrubbedOut.files[0].valid, true);
+      const outBlob = JSON.stringify(scrubbedOut.files[0]);
+      for (const forbidden of [
+        "张三",
+        "zhangsan@example.org",
+        "/Users/alice",
+        "/home/bob",
+        "/Volumes/E",
+        "/tmp/foo",
+        "/var/run",
+        "C:\\\\Users\\\\alice",
+      ]) {
+        assert.equal(outBlob.includes(forbidden), false, `outbound response leaked: ${forbidden}`);
+      }
+
+      // Compile first so verified_gate.duckdb + gate_receipt.json exist
+      const c0 = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      assert.equal(c0.status, 200);
+
+      // Blocking #5: Overlapping concurrent compile + verify + probe-query serialized via shared artifact lock
+      const [rCompile, rVerify, rProbe1, rProbe2] = await Promise.all([
+        fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" }),
+        fetch(`${studio.url}/api/verify`, { headers }),
+        fetch(`${studio.url}/api/probe-query`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sql: "SELECT * FROM clean_verified_view LIMIT 3" }),
+        }),
+        fetch(`${studio.url}/api/probe-query`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sql: "SELECT * FROM raw_immutable_snapshot LIMIT 1" }),
+        }),
+      ]);
+      assert.equal(rCompile.status, 200);
+      assert.equal(rVerify.status, 200);
+      assert.equal(rProbe1.status, 200);
+      assert.equal(rProbe2.status, 400);
+      const vConc = (await rVerify.json()) as { gate: { ok: boolean; allChecksPassed: boolean } };
+      assert.equal(vConc.gate.ok, true);
+      assert.equal(vConc.gate.allChecksPassed, true);
+
+      // Blocking #4: Missing gate_receipt.json -> receipt check is "missing" and allChecksPassed === false
+      fs.rmSync(path.join(dir, "gate_receipt.json"), { force: true });
+      const vNoReceipt = (await (await fetch(`${studio.url}/api/verify`, { headers })).json()) as {
+        gate: {
+          ok: boolean;
+          status: string;
+          allChecksPassed: boolean;
+          checks: Array<{ name: string; status: string; passed: boolean }>;
+        };
+      };
+      assert.equal(vNoReceipt.gate.ok, true);
+      assert.equal(vNoReceipt.gate.status, "partial");
+      assert.equal(vNoReceipt.gate.allChecksPassed, false);
+      const receiptCheck = vNoReceipt.gate.checks.find((ch) => ch.name === "gate_receipt.json anchors");
+      assert.equal(receiptCheck?.status, "missing");
+      assert.equal(receiptCheck?.passed, false);
+
+      // Blocking #4: Corrupt DuckDB -> gate.ok === false, status === "failed", ZERO fabricated "pass" checks
+      fs.writeFileSync(path.join(dir, "verified_gate.duckdb"), "corrupt-bytes", "utf8");
+      const vCorrupt = (await (await fetch(`${studio.url}/api/verify`, { headers })).json()) as {
+        gate: {
+          ok: boolean;
+          status: string;
+          allChecksPassed: boolean;
+          checks: Array<{ status: string; passed: boolean }>;
+        };
+      };
+      assert.equal(vCorrupt.gate.ok, false);
+      assert.equal(vCorrupt.gate.status, "failed");
+      assert.equal(vCorrupt.gate.allChecksPassed, false);
+      assert.equal(
+        vCorrupt.gate.checks.some((ch) => ch.status === "pass" || ch.passed),
+        false,
+        "failed verification must never fabricate passed checks",
+      );
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 2 review fixes: outbound no-NER & purpose/redacted_columns, extraSensitive > allow_expose + summary mask, quarantine-before-dedup + MapDictionaryValue, afterMode compile gate, 暂无% prefix", async () => {
+    const dir = makeTempDir("dataclinic-studio-r2-");
+    const csvPath = path.join(dir, "r2.csv");
+    const manifestPath = path.join(dir, "cases_manifest.json");
+    const rulesDir = path.join(dir, "rules");
+
+    // 8 rows:
+    // - PK `姓名` (PII)
+    // - `内部备注` (extraSensitiveColumns, tested against an enforced allow_expose rule)
+    // - `金额`: rows 2 & 3 are identical (`李四,100,正常,密B`), row 1 is `10`, row 4 is `20`, row 5 is `30`, row 6 is `40`, row 7 is `50`, row 8 is `一百` (for numeric MapDictionaryValue)
+    // - `备注`: row 4 has `暂无座位` (tests 暂无% prefix rule in qualityBar)
+    const csvLines = [
+      "姓名,金额,备注,内部备注",
+      "张三,10,正常,密A",
+      "李四,100,正常,密B",
+      "李四,100,正常,密B",
+      "王五,20,暂无座位,密C",
+      "赵六,30,暂无座位,密D",
+      "孙七,40,正常,密E",
+      "周八,50,正常,密F",
+      "吴九,一百,正常,密G",
+    ];
+    fs.writeFileSync(csvPath, csvLines.join("\n") + "\n", "utf8");
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      preferredPk: "姓名",
+      cacheDir: path.join(dir, "cache"),
+    });
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+
+    try {
+      const sourceSha = sha256File(csvPath);
+      const probeRes = await runDeterministicProbes(ws);
+      const sentinelFinding = probeRes.findings.find((f) => f.id === "nonai-sentinel-备注");
+      assert.ok(sentinelFinding, "expected sentinel finding matching 暂无座位");
+
+      // Pre-seed an enforced `allow_expose` rule on `内部备注` via RuleStore to verify extraSensitiveColumns STILL wins
+      const seedStore = new RuleStore(rulesDir);
+      seedStore.addDraft({
+        id: "rule-allow-internal",
+        type: "column_privacy_policy",
+        column: "内部备注",
+        decision: "allow_expose",
+        enabled: true,
+        stage: "draft",
+        rationale: "尝试放开",
+        sourceCaseId: "seed",
+        createdAt: "2026-12-04T12:00:00.000Z",
+      });
+      seedStore.transitionStage("rule-allow-internal", "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+      seedStore.transitionStage("rule-allow-internal", "canary", {
+        actor: "human-operator",
+        confirmed: true,
+      });
+      seedStore.transitionStage("rule-allow-internal", "enforced", {
+        actor: "human-operator",
+        confirmed: true,
+      });
+
+      const cases: Case[] = [
+        {
+          // Approved case BEFORE compile with empty `approvedOps: []` -> must fall through to options,
+          // apply quarantine (row 2) BEFORE dedup (rows 2 & 3 identical -> row 3 survives: 7 -> 6, NOT 5!),
+          // AND report afterMode === "trial_preview" until POST /api/compile succeeds!
+          caseId: "case-q-before-dedup",
+          sourceSha256: sourceSha,
+          status: "APPROVED",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: "先隔离再精确去重",
+            column: "金额",
+            columns: ["金额"],
+            approvedOps: [],
+            selectedOptionKey: "A",
+            options: [
+              {
+                key: "A",
+                label: "隔离行2并精确去重",
+                ops: [
+                  {
+                    op: "QuarantineRows",
+                    findingId: "q-row-2",
+                    conflictKind: "entity_topology",
+                    selector: { type: "sql", query: "SELECT _row_id FROM dataset WHERE _row_id = 2" },
+                    reason: "隔离首条重复行",
+                  },
+                  {
+                    op: "DeduplicateExactRows",
+                    findingId: "nonai-exact-dup-rows",
+                    columns: ["姓名", "金额", "备注", "内部备注"],
+                    reason: "去重",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          // Numeric MapDictionaryValue: maps "一百" -> "100" so numeric count grows 7 -> 8
+          caseId: "case-map-dict-num",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: "中文数字映射",
+            column: "金额",
+            columns: ["金额"],
+            options: [
+              {
+                key: "A",
+                label: "映射 一百 -> 100",
+                ops: [
+                  {
+                    op: "MapDictionaryValue",
+                    findingId: "map-hundred",
+                    column: "金额",
+                    mapping: { 一百: "100" },
+                    reason: "归一化中文数字",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          caseId: "case-zanwu-prefix",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: sentinelFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: sentinelFinding.title,
+            column: "备注",
+            columns: ["备注"],
+            affectedCount: sentinelFinding.affectedCount,
+          },
+        },
+        {
+          caseId: "case-summary-pk",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "主键姓名", column: "姓名", columns: ["姓名"] },
+        },
+        {
+          caseId: "case-summary-extra",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "额外敏感列", column: "内部备注", columns: ["内部备注"] },
+        },
+      ];
+      writeManifest(manifestPath, cases);
+
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: rulesDir,
+        sourcePath: csvPath,
+        ws,
+        findings: probeRes.findings,
+        outDir: dir,
+        privacyMode: "offline",
+        extraSensitiveColumns: ["内部备注"],
+        // Deliberately NO nerBackend to test no-NER fail-closed outbound preview
+        port: 0,
+      });
+
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+      };
+
+      // Fix #1: /api/outbound closed purpose allowlist, redacted_columns scrubbing, and no-NER free-text redaction
+      fs.writeFileSync(
+        path.join(dir, "distill_outbound_payload.json"),
+        JSON.stringify({
+          purpose: "evil_free_text 王小明 /Users/alice/x",
+          model: "auto/deepseek-v4.1-flash",
+          zero_raw_rows_asserted: true,
+          redacted_columns: ["姓名", "/Users/alice/secret.csv", "13812345678", "联系人王小明住西湖区"],
+          request_payload: {
+            human_rationale: "请核对客户王小明住在浙江省杭州市西湖区文三路90号",
+            table_schema_summary: [{ name: "金额", inferredType: "int" }],
+          },
+        }),
+        "utf8",
+      );
+      const outRes = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+        files: Array<{
+          valid: boolean;
+          purpose: string;
+          redactedColumns: string[];
+          previewJson: string;
+        }>;
+      };
+      assert.equal(outRes.files.length, 1);
+      assert.equal(outRes.files[0].valid, true);
+      assert.equal(outRes.files[0].purpose, "unknown", "arbitrary purpose must collapse to 'unknown'");
+      assert.ok(outRes.files[0].redactedColumns.includes("姓名"));
+      const outText = JSON.stringify(outRes.files[0]);
+      for (const secret of ["王小明", "西湖区", "文三路", "/Users/alice", "13812345678"]) {
+        assert.equal(outText.includes(secret), false, `no-NER outbound response leaked: ${secret}`);
+      }
+      assert.ok(outRes.files[0].previewJson.includes("[REDACTED_FREE_TEXT_NO_NER]"));
+
+      // Fix #2: extraSensitiveColumns wins over enforced allow_expose AND /api/cases summary masks BOTH PK & extraSensitiveColumns
+      const summaryCasesRes = (await (await fetch(`${studio.url}/api/cases`, { headers })).json()) as {
+        cases: Array<{ caseId: string; columnProfile?: { name: string; topValues: Array<{ value: string }>; patternSketch: Array<{ examples: string[] }> } }>;
+      };
+      const summaryRaw = JSON.stringify(summaryCasesRes);
+      for (const leak of ["张三", "李四", "密A", "密B"]) {
+        assert.equal(summaryRaw.includes(leak), false, `/api/cases summary leaked PII/extraSensitive value: ${leak}`);
+      }
+      for (const cid of ["case-summary-pk", "case-summary-extra"]) {
+        const sc = summaryCasesRes.cases.find((c) => c.caseId === cid);
+        assert.ok(sc?.columnProfile);
+        for (const tv of sc.columnProfile.topValues) {
+          assert.equal(tv.value, "[REDACTED]");
+        }
+        const ev = (await (await fetch(`${studio.url}/api/cases/${cid}/evidence`, { headers })).json()) as {
+          data: { columnSummary?: { isSensitive: boolean; distribution: { kind: string; topValues: Array<{ value: string }> } } };
+        };
+        assert.equal(ev.data.columnSummary?.isSensitive, true);
+        for (const tv of ev.data.columnSummary?.distribution.topValues ?? []) {
+          assert.equal(tv.value, "[REDACTED]");
+        }
+      }
+
+      // Fix #3 & #4: Quarantine-before-dedup (rows 2 & 3 -> row 2 quarantined, row 3 survives -> 7 -> 6, NOT 5!),
+      // empty approvedOps falls through to options, and APPROVED before compile is still `trial_preview`!
+      const qdEvBeforeCompile = (await (
+        await fetch(`${studio.url}/api/cases/case-q-before-dedup/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            distribution: {
+              kind: string;
+              afterMode: string;
+              hasAfterDelta: boolean;
+              bins: Array<{ beforeCount: number; afterCount: number }>;
+            };
+          };
+        };
+      };
+      const qdDist = qdEvBeforeCompile.data.columnSummary?.distribution;
+      assert.ok(qdDist && qdDist.kind === "numeric");
+      assert.equal(qdDist.afterMode, "trial_preview", "APPROVED before compile must remain trial_preview");
+      assert.equal(qdDist.hasAfterDelta, true);
+      assert.equal(qdDist.bins.reduce((s, b) => s + b.beforeCount, 0), 7);
+      assert.equal(
+        qdDist.bins.reduce((s, b) => s + b.afterCount, 0),
+        6,
+        "quarantine before dedup must keep the non-quarantined twin row (2->1, total 7->6)",
+      );
+
+      // Fix #3: Numeric MapDictionaryValue ("一百" -> "100") increases numeric count from 7 -> 8
+      const mapEv = (await (
+        await fetch(`${studio.url}/api/cases/case-map-dict-num/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            distribution: {
+              kind: string;
+              hasAfterDelta: boolean;
+              bins: Array<{ beforeCount: number; afterCount: number }>;
+            };
+          };
+        };
+      };
+      const mapDist = mapEv.data.columnSummary?.distribution;
+      assert.ok(mapDist && mapDist.kind === "numeric");
+      assert.equal(mapDist.hasAfterDelta, true);
+      assert.equal(mapDist.bins.reduce((s, b) => s + b.beforeCount, 0), 7);
+      assert.equal(mapDist.bins.reduce((s, b) => s + b.afterCount, 0), 8);
+
+      // Fix #5: `暂无座位` matches `暂无%` prefix rule -> gray missingOrSentinel, NOT red anomaly
+      const zwEv = (await (
+        await fetch(`${studio.url}/api/cases/case-zanwu-prefix/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            qualityBar: { validPct: number; anomalyPct: number; missingOrSentinelPct: number; totalRows: number };
+            distribution: { kind: string; topValues: Array<{ value: string; isSentinel: boolean }> };
+          };
+        };
+      };
+      assert.equal(zwEv.data.columnSummary?.qualityBar.anomalyPct, 0);
+      assert.equal(zwEv.data.columnSummary?.qualityBar.missingOrSentinelPct, 25);
+      assert.equal(zwEv.data.columnSummary?.qualityBar.validPct, 75);
+      assert.ok(
+        zwEv.data.columnSummary?.distribution.topValues.some((t) => t.value === "暂无座位" && t.isSentinel),
+      );
+
+      // Fix #4: After POST /api/compile succeeds with no subsequent edits, APPROVED case becomes `applied`
+      // (Note: reconcileStudioCases requires every non-archived case with a finding to match; remove synthetic cases without findings before compile)
+      const compileableCases: Case[] = [
+        {
+          caseId: "case-compiled-check",
+          sourceSha256: sourceSha,
+          status: "APPROVED",
+          findingId: sentinelFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: "编译后状态校验",
+            column: "金额",
+            columns: ["金额"],
+            options: [
+              {
+                key: "A",
+                label: "映射 一百 -> 100",
+                ops: [
+                  {
+                    op: "MapDictionaryValue",
+                    findingId: sentinelFinding.id,
+                    column: "金额",
+                    mapping: { 一百: "100" },
+                    reason: "测试",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ];
+      writeManifest(manifestPath, compileableCases);
+      const beforeComp = (await (
+        await fetch(`${studio.url}/api/cases/case-compiled-check/evidence`, { headers })
+      ).json()) as { data: { columnSummary?: { distribution: { afterMode: string } } } };
+      assert.equal(beforeComp.data.columnSummary?.distribution.afterMode, "trial_preview");
+
+      const compResp = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      assert.equal(compResp.status, 200);
+
+      const afterComp = (await (
+        await fetch(`${studio.url}/api/cases/case-compiled-check/evidence`, { headers })
+      ).json()) as { data: { columnSummary?: { distribution: { afterMode: string } } } };
+      assert.equal(afterComp.data.columnSummary?.distribution.afterMode, "applied");
+    } finally {
+      await studio?.close();
+      await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
