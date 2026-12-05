@@ -5,7 +5,7 @@
 ## 运行前置条件
 
 - 共享缓存：`source /Volumes/E/cache-env.sh`（导出 `CRAFT_CACHE_ROOT=/Volumes/E/cache`）
-- 赛事只读数据目录：默认 `/Users/vv/Code/第五元素创新赛`，可通过 `DATACLINIC_COMPETITION_DATA_DIR=/path/to/data` 覆盖（脚本全程只读，严禁修改原表）
+- 赛事只读数据目录：默认相对仓库根目录的 `../第五元素创新赛`，可通过 `DATACLINIC_COMPETITION_DATA_DIR=/path/to/data` 覆盖（脚本全程只读，严禁修改原表）
 - 国产合规模型网关：Magpie 本地网关（默认 `DATACLINIC_BASE_URL=http://127.0.0.1:3425/v1`、`DATACLINIC_API_KEY=magpie`、模型 `auto/deepseek-v4.1-flash`）
 - 本地 ONNX NER 权重目录：默认 `/Volumes/E/cache/dataclinic/models/astrlink-guard`，可通过 `DATACLINIC_NER_MODEL_DIR` 覆盖
 

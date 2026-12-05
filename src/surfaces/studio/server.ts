@@ -1,14 +1,20 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { CaseStore, writeManifest } from "../../cases/store.js";
+import { quoteIdent } from "../../csv-loader.js";
+import { buildMapDictionarySqlExpr, buildNormalizeSqlExpr } from "../../dsl.js";
 import { compileVerifiedDuckDbGate } from "../../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../../health-index.js";
-import { runDeterministicProbes } from "../../inspect/probes.js";
+import { PROBE_SENTINEL_TOKENS, runDeterministicProbes } from "../../inspect/probes.js";
+import { GateReadOnlyEngine } from "../../mcp/read-only-server.js";
+import { detectSensitiveColumns, scrubInlinePii } from "../../redaction.js";
 import { computeRulesetSha256 } from "../../rules/schema.js";
 import { buildGateCaseFiles, reconcileStudioCases, toStudioCases } from "../../state-machine.js";
 import { readOutboundPayloadHash } from "../../strategies/shared.js";
+import { verifyGateSafe } from "../../verify/index.js";
 import {
   ALLOWED_TRANSITIONS,
   CapabilityAuthority,
@@ -25,7 +31,15 @@ import {
   type RuleStage,
 } from "../../contracts/index.js";
 import { DataClinicEngine } from "../../engine.js";
-import type { LocalNerBackend } from "../../privacy/index.js";
+import {
+  PrivacyChain,
+  columnKind,
+  columnRules,
+  mergeSpans,
+  pseudonym,
+  valueRules,
+  type LocalNerBackend,
+} from "../../privacy/index.js";
 import { searchRunbooks } from "../../prove/runbooks.js";
 import {
   buildReplayPayload,
@@ -46,6 +60,7 @@ import type {
   ColumnStats,
   DiagnosticPlugin,
   IssueKind,
+  RepairOp,
   TableProfile,
   VerifiedFinding,
   Workspace,
@@ -85,6 +100,79 @@ export interface StudioCaseSummary extends Omit<Case, "evidence"> {
   runbookExcerpts?: Array<{ file: string; line: number; text: string; score?: number }>;
 }
 
+export interface StudioColumnQualityBar {
+  validPct: number;
+  anomalyPct: number;
+  missingOrSentinelPct: number;
+  totalRows: number;
+}
+
+export interface StudioNumericBin {
+  label: string;
+  start: number;
+  end: number;
+  beforeCount: number;
+  afterCount: number;
+}
+
+export interface StudioNumericDistribution {
+  kind: "numeric";
+  totalNumeric: number;
+  min: number;
+  max: number;
+  p1: number;
+  p99: number;
+  outlierLowCount: number;
+  outlierHighCount: number;
+  hasAfterDelta: boolean;
+  afterMode: "trial_preview" | "applied";
+  bins: StudioNumericBin[];
+}
+
+export interface StudioCategoricalDistribution {
+  kind: "categorical";
+  topValues: Array<{ value: string; count: number; isSentinel: boolean }>;
+}
+
+export interface StudioColumnSummary {
+  column: string;
+  isSensitive: boolean;
+  qualityBar: StudioColumnQualityBar;
+  distribution: StudioNumericDistribution | StudioCategoricalDistribution;
+}
+
+export interface StudioOutboundFileSummary {
+  exists: boolean;
+  valid: boolean;
+  filename: string;
+  sha256: string | null;
+  bytes: number;
+  purpose: string | null;
+  model: string | null;
+  zeroRawRowsAsserted: boolean;
+  redactedColumns: string[];
+  redactedColumnsCount: number;
+  previewJson: string | null;
+  truncated: boolean;
+  error?: string;
+}
+
+export type StudioVerifyCheckStatus = "pass" | "failed" | "missing" | "unverified";
+
+export interface StudioVerifyCheckItem {
+  name: string;
+  label: string;
+  status: StudioVerifyCheckStatus;
+  passed: boolean;
+}
+
+export interface StudioProbePreset {
+  id: string;
+  label: string;
+  kind: "deny" | "allow";
+  sql: string;
+}
+
 /** Full detail view returned on demand by `/api/cases/:caseId/evidence`. */
 export interface StudioCaseView extends Case {
   caseVersion: string;
@@ -93,6 +181,7 @@ export interface StudioCaseView extends Case {
   affectedCount?: number;
   columns: string[];
   columnProfile?: ColumnStats;
+  columnSummary?: StudioColumnSummary;
   trialDiffs?: Array<{ rowId?: string | number; column?: string; before?: unknown; after?: unknown }>;
   conflictSamples?: Record<string, unknown>[];
   runbookExcerpts?: Array<{ file: string; line: number; text: string; score?: number }>;
@@ -321,6 +410,1176 @@ function normalizeEvidenceRecords(evidence: readonly unknown[] | undefined): Rec
   );
 }
 
+const OUTBOUND_PREVIEW_MAX_CHARS = 8192;
+const OUTBOUND_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const PROBE_SQL_MAX_CHARS = 4096;
+
+const GATE_VERIFY_CHECK_DEFS: ReadonlyArray<{ name: string; label: string }> = [
+  { name: "audit_lineage_log hash chain", label: "审计哈希链" },
+  { name: "_gate_metadata cross-check", label: "元数据交叉核对" },
+  { name: "raw / clean / quarantine / dedup conservation", label: "四元组行守恒" },
+  { name: "table content hashes", label: "三表内容哈希" },
+  { name: "clean_verified_view definition and physical column exclusion", label: "敏感列物理剥离" },
+  { name: "gate_receipt.json anchors", label: "编译凭单锚点" },
+];
+
+function scrubLocalPaths(text: string, outDir?: string): string {
+  let out = text;
+  if (outDir) {
+    out = out.replaceAll(path.resolve(outDir), "<GATE_DIR>").replaceAll(outDir, "<GATE_DIR>");
+  }
+  const home = os.homedir();
+  if (home && home.length > 1) {
+    out = out.replaceAll(home, "<HOME>");
+  }
+  return out
+    .replace(/(?<![A-Za-z0-9_])\/Users\/[^\s"'`<>),;]+/g, "<HOME_PATH>")
+    .replace(/(?<![A-Za-z0-9_])\/home\/[^\s"'`<>),;]+/g, "<HOME_PATH>")
+    .replace(/(?<![A-Za-z0-9_])\/Volumes\/[^\s"'`<>),;]+/g, "<VOLUME_PATH>")
+    .replace(/(?<![A-Za-z0-9_])\/private\/(?:tmp|var)\/[^\s"'`<>),;]+/g, "<TMP_PATH>")
+    .replace(/(?<![A-Za-z0-9_])\/tmp\/[^\s"'`<>),;]+/g, "<TMP_PATH>")
+    .replace(/(?<![A-Za-z0-9_])\/var\/[^\s"'`<>),;]+/g, "<VAR_PATH>")
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|\\)[^\s"'`<>),;]+/g, "<WIN_PATH>");
+}
+
+async function scrubTextWithPrivacyChain(
+  text: string,
+  chain: PrivacyChain,
+  key: Buffer,
+  column = "",
+  freeText = true,
+): Promise<string> {
+  if (!text) return text;
+  const spans = mergeSpans(await chain.detect(text, column, freeText, true));
+  if (spans.length === 0) return text;
+  let out = text;
+  for (const s of [...spans].reverse()) {
+    if (s.end > text.length) continue;
+    const placeholder = pseudonym(s.kind, text.slice(s.start, s.end), key);
+    out = out.slice(0, s.start) + placeholder + out.slice(s.end);
+  }
+  return out;
+}
+
+function formatAxisNumber(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  const abs = Math.abs(n);
+  if (abs === 0) return "0";
+  if (abs >= 1e9) return `${(n / 1e9).toFixed(1)}G`;
+  if (abs >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (abs >= 1e4) return `${(n / 1e3).toFixed(1)}k`;
+  if (Number.isInteger(n)) return String(n);
+  if (abs < 0.01) return n.toExponential(1);
+  return Number(n.toFixed(2)).toString();
+}
+
+function sqlStringLiteral(val: string): string {
+  return `'${val.replaceAll("'", "''")}'`;
+}
+
+function buildPlainDecimalWhere(expr: string): string {
+  const t = `TRIM(CAST(${expr} AS TEXT))`;
+  return (
+    `${expr} IS NOT NULL AND ${t} <> '' ` +
+    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
+    `AND ${t} GLOB '*[0-9]*' ` +
+    `AND ${t} NOT GLOB '*[^0-9.+-]*' ` +
+    `AND ${t} NOT GLOB '*.*.*' ` +
+    `AND substr(${t}, 2) NOT GLOB '*[+-]*'`
+  );
+}
+
+function buildSciNotationWhere(expr: string): string {
+  const t = `LOWER(TRIM(CAST(${expr} AS TEXT)))`;
+  return (
+    `${expr} IS NOT NULL AND TRIM(CAST(${expr} AS TEXT)) <> '' ` +
+    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
+    `AND (${t} GLOB '*[0-9]e[0-9]*' OR ${t} GLOB '*[0-9]e+[0-9]*' OR ${t} GLOB '*[0-9]e-[0-9]*') ` +
+    `AND ${t} GLOB '*[0-9]' ` +
+    `AND ${t} NOT GLOB '*[^0-9.+e-]*' ` +
+    `AND ${t} NOT GLOB '*e*e*' ` +
+    `AND substr(${t}, 1, instr(${t}, 'e') - 1) NOT GLOB '*.*.*' ` +
+    `AND substr(${t}, 2, CASE WHEN instr(${t}, 'e') > 2 THEN instr(${t}, 'e') - 2 ELSE 0 END) NOT GLOB '*[+-]*' ` +
+    `AND substr(${t}, instr(${t}, 'e') + 1) NOT GLOB '*.*' ` +
+    `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*'`
+  );
+}
+
+function buildStrictNumericWhere(expr: string): string {
+  return `(typeof(${expr}) IN ('integer', 'real') OR (${buildPlainDecimalWhere(expr)}) OR (${buildSciNotationWhere(expr)}))`;
+}
+
+function resolveActiveSentinels(
+  primaryCol: string,
+  rules: readonly ClinicRule[],
+  includeCanary: boolean,
+): { tokens: string[]; allowZanwuPrefix: boolean } {
+  const tokens = new Set(PROBE_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()).filter(Boolean));
+  const excluded = new Set<string>();
+  for (const r of rules) {
+    if (!r.enabled || r.type !== "sentinel_override" || r.column !== primaryCol) continue;
+    if (r.stage !== "enforced" && !(includeCanary && r.stage === "canary")) continue;
+    for (const ex of r.excludeTokens ?? []) {
+      const cleaned = ex.trim().toLowerCase();
+      if (cleaned) {
+        tokens.delete(cleaned);
+        excluded.add(cleaned);
+      }
+    }
+    for (const inc of r.includeTokens ?? []) {
+      const cleaned = inc.trim().toLowerCase();
+      if (cleaned) tokens.add(cleaned);
+    }
+  }
+  return {
+    tokens: [...tokens],
+    allowZanwuPrefix: !excluded.has("暂无"),
+  };
+}
+
+function resolveChartSensitiveColumns(params: {
+  profile: TableProfile;
+  excludedColumns: readonly string[];
+  extraSensitiveColumns?: readonly string[];
+  rules: readonly ClinicRule[];
+  includeCanary: boolean;
+}): Set<string> {
+  const { profile, excludedColumns, extraSensitiveColumns, rules, includeCanary } = params;
+  const sensitive = new Set<string>([...detectSensitiveColumns(profile)]);
+
+  // Evaluate EVERY column including profile.primaryKey via columnKind + columnRules + valueRules
+  for (const col of profile.columns) {
+    if (col.name === "_row_id") continue;
+    if (columnKind(col.name)) {
+      sensitive.add(col.name);
+      continue;
+    }
+    let hit = false;
+    for (const tv of col.topValues.slice(0, 12)) {
+      if (
+        columnRules(tv.value, col.name).length > 0 ||
+        valueRules(tv.value, col.name).length > 0
+      ) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) {
+      for (const row of profile.sampleRows.slice(0, 10)) {
+        const raw = row[col.name];
+        if (raw === null || raw === undefined) continue;
+        const text = String(raw);
+        if (
+          columnRules(text, col.name).length > 0 ||
+          valueRules(text, col.name).length > 0
+        ) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit) sensitive.add(col.name);
+  }
+
+  // Apply column_privacy_policy rules BEFORE explicit exclusions (matching duckdb-compiler.ts precedence)
+  for (const r of rules) {
+    if (!r.enabled || r.type !== "column_privacy_policy") continue;
+    if (r.decision === "allow_expose") {
+      if (r.stage === "enforced") {
+        sensitive.delete(r.column);
+      }
+    } else if (r.stage === "enforced" || (includeCanary && r.stage === "canary")) {
+      sensitive.add(r.column);
+    }
+  }
+
+  // Explicit extraSensitiveColumns and compiled excludedColumns NEVER get overridden by allow_expose
+  for (const col of extraSensitiveColumns ?? []) {
+    if (col) sensitive.add(col);
+  }
+  for (const col of excludedColumns) {
+    if (col) sensitive.add(col);
+  }
+
+  return sensitive;
+}
+
+function buildSelectorMatchPredicate(
+  selector: VerifiedFinding["selector"],
+  primaryKey: string,
+): string | null {
+  const pkId = quoteIdent(primaryKey);
+  if (selector.type === "sql") {
+    const cleanSel = selector.query.trim().replace(/;+\s*$/, "");
+    if (!cleanSel) return null;
+    // Detect if selector explicitly projects _row_id
+    const projectsRowId = /^SELECT\s+(?:DISTINCT\s+)?(?:["`[]?_row_id["`\]]?)\s+FROM\b/i.test(cleanSel);
+    return `${projectsRowId ? '"_row_id"' : pkId} IN (${cleanSel})`;
+  }
+  if (selector.type === "ids" && selector.rowIds.length > 0 && selector.rowIds.length <= 1000) {
+    const litList = selector.rowIds
+      .map((id) => (typeof id === "number" ? String(id) : sqlStringLiteral(String(id))))
+      .join(", ");
+    return `${pkId} IN (${litList})`;
+  }
+  return null;
+}
+
+function resolveEffectiveOpsForCase(
+  targetCase: Case,
+  finding: VerifiedFinding | undefined,
+  primaryCol: string,
+  isCompiled: boolean,
+): { afterMode: "trial_preview" | "applied"; ops: RepairOp[] } {
+  const nonAppliedStatuses: ReadonlySet<CaseStatus> = new Set([
+    "REJECTED",
+    "RULE_DRAFTED",
+    "ARCHIVED",
+    "STALE",
+  ]);
+  const decidedApplicableStatuses: ReadonlySet<CaseStatus> = new Set([
+    "AUTO_APPROVED",
+    "APPROVED",
+    "QUARANTINED",
+    "COMPILED",
+  ]);
+  const afterMode: "trial_preview" | "applied" =
+    targetCase.status === "COMPILED" ||
+    (isCompiled && decidedApplicableStatuses.has(targetCase.status))
+      ? "applied"
+      : "trial_preview";
+
+  if (nonAppliedStatuses.has(targetCase.status)) {
+    return { afterMode: "trial_preview", ops: [] };
+  }
+
+  const hints = targetCase.uiHints;
+  if (hints?.selectedOptionKey === "SKIP") {
+    return { afterMode, ops: [] };
+  }
+  // Only accept non-empty approvedOps early; empty approvedOps falls through to option resolution
+  if (
+    decidedApplicableStatuses.has(targetCase.status) &&
+    Array.isArray(hints?.approvedOps) &&
+    hints.approvedOps.length > 0
+  ) {
+    return { afterMode, ops: hints.approvedOps as RepairOp[] };
+  }
+
+  const options = Array.isArray(hints?.options)
+    ? (hints.options as Array<{ key?: string; ops?: RepairOp[] }>)
+    : [];
+  if (options.length > 0) {
+    if (targetCase.status === "QUARANTINED") {
+      const qOpt = options.find((o) => Array.isArray(o.ops) && o.ops.some((op) => op.op === "QuarantineRows"));
+      if (qOpt?.ops) return { afterMode, ops: qOpt.ops };
+    }
+    if (typeof hints?.selectedOptionKey === "string") {
+      const matched = options.find((o) => o.key === hints.selectedOptionKey);
+      if (matched?.ops) return { afterMode, ops: matched.ops };
+    }
+    const firstWithOps = options.find((o) => Array.isArray(o.ops) && o.ops.length > 0);
+    return { afterMode, ops: firstWithOps?.ops ?? [] };
+  }
+
+  if (!finding) return { afterMode, ops: [] };
+  if (finding.id === "nonai-exact-dup-rows") {
+    return {
+      afterMode,
+      ops: [
+        {
+          op: "DeduplicateExactRows",
+          findingId: finding.id,
+          columns: finding.columns,
+          reason: finding.title,
+        },
+      ],
+    };
+  }
+  if (finding.id.startsWith("nonai-float-drift-")) {
+    return {
+      afterMode,
+      ops: [
+        {
+          op: "NormalizeColumnFormat",
+          findingId: finding.id,
+          column: primaryCol,
+          rule: "strip_dot_zero",
+          reason: finding.title,
+        },
+      ],
+    };
+  }
+  if (finding.id.startsWith("nonai-whitespace-")) {
+    return {
+      afterMode,
+      ops: [
+        {
+          op: "NormalizeColumnFormat",
+          findingId: finding.id,
+          column: primaryCol,
+          rule: "trim_whitespace",
+          reason: finding.title,
+        },
+      ],
+    };
+  }
+  if (finding.id.startsWith("nonai-sentinel-")) {
+    return {
+      afterMode,
+      ops: [
+        {
+          op: "NormalizeColumnFormat",
+          findingId: finding.id,
+          column: primaryCol,
+          rule: "sentinel_to_null",
+          reason: finding.title,
+        },
+      ],
+    };
+  }
+  if (
+    targetCase.status === "QUARANTINED" ||
+    finding.kind === "entity_topology" ||
+    finding.kind === "constraint_ref" ||
+    finding.id.startsWith("nonai-sci-notation-") ||
+    finding.id.startsWith("nonai-zero-sentinel-")
+  ) {
+    return {
+      afterMode,
+      ops: [
+        {
+          op: "QuarantineRows",
+          findingId: finding.id,
+          conflictKind: finding.kind,
+          selector: finding.selector,
+          reason: finding.title,
+        },
+      ],
+    };
+  }
+  return { afterMode, ops: [] };
+}
+
+async function computeColumnSummary(params: {
+  ws?: Workspace;
+  profile?: TableProfile;
+  targetCase: Case;
+  primaryCol?: string;
+  finding?: VerifiedFinding;
+  excludedColumns: readonly string[];
+  extraSensitiveColumns?: readonly string[];
+  rules: readonly ClinicRule[];
+  includeCanary: boolean;
+  isCompiled: boolean;
+  pseudonymKey: Buffer;
+  nerBackend?: LocalNerBackend;
+}): Promise<StudioColumnSummary | undefined> {
+  const {
+    ws,
+    profile,
+    targetCase,
+    primaryCol,
+    finding,
+    excludedColumns,
+    extraSensitiveColumns,
+    rules,
+    includeCanary,
+    isCompiled,
+    pseudonymKey,
+    nerBackend,
+  } = params;
+  if (!ws || !profile || !primaryCol || primaryCol === "_row_id") return undefined;
+  const colStats = profile.columns.find((col) => col.name === primaryCol);
+  if (!colStats) return undefined;
+
+  const sensitiveSet = resolveChartSensitiveColumns({
+    profile,
+    excludedColumns,
+    extraSensitiveColumns,
+    rules,
+    includeCanary,
+  });
+  const isSensitive = sensitiveSet.has(primaryCol);
+  const colId = quoteIdent(primaryCol);
+
+  const { tokens: activeSentinels, allowZanwuPrefix } = resolveActiveSentinels(
+    primaryCol,
+    rules,
+    includeCanary,
+  );
+  const activeSentinelSet = new Set(activeSentinels);
+  const missingClauses: string[] = [
+    `${colId} IS NULL`,
+    `TRIM(CAST(${colId} AS TEXT)) = ''`,
+  ];
+  if (allowZanwuPrefix) {
+    missingClauses.push(`TRIM(CAST(${colId} AS TEXT)) LIKE '暂无%'`);
+  }
+  if (activeSentinels.length > 0) {
+    missingClauses.push(
+      `LOWER(TRIM(CAST(${colId} AS TEXT))) IN (${activeSentinels.map(sqlStringLiteral).join(", ")})`,
+    );
+  }
+  const missingOrSentinelPred = `(${missingClauses.join(" OR ")})`;
+
+  let missingOrSentinelCount = colStats.nullCount + colStats.emptyCount;
+  try {
+    const qRes = await ws.query(
+      `SELECT COUNT(*) AS cnt FROM dataset WHERE ${missingOrSentinelPred}`,
+      1,
+    );
+    const row = qRes.rows[0] as { cnt?: unknown } | undefined;
+    if (row && row.cnt !== undefined) {
+      missingOrSentinelCount = Number(row.cnt) || 0;
+    }
+  } catch {
+    // Fall back to column stats
+  }
+
+  const totalRows = Math.max(0, profile.rowCount);
+  const isSentinelFinding = Boolean(
+    targetCase.findingId?.startsWith("nonai-sentinel-") ||
+      targetCase.findingId === "nonai-all-sentinel-empty-col",
+  );
+  const rawAffected =
+    typeof targetCase.uiHints?.affectedCount === "number"
+      ? targetCase.uiHints.affectedCount
+      : (finding?.affectedCount ?? 0);
+
+  // Compute mutually-exclusive anomalyCount: rows matched by selector that are NOT in missingOrSentinelPred
+  let anomalyCount = 0;
+  if (totalRows > 0) {
+    const selectorPred = finding?.selector
+      ? buildSelectorMatchPredicate(finding.selector, profile.primaryKey)
+      : null;
+    if (selectorPred) {
+      try {
+        const aRes = await ws.query(
+          `SELECT COUNT(*) AS cnt FROM dataset WHERE (${selectorPred}) AND NOT ${missingOrSentinelPred}`,
+          1,
+        );
+        anomalyCount = Number((aRes.rows[0] as { cnt?: unknown } | undefined)?.cnt ?? 0) || 0;
+      } catch {
+        anomalyCount = isSentinelFinding
+          ? 0
+          : Math.min(Math.max(0, totalRows - missingOrSentinelCount), rawAffected);
+      }
+    } else if (!isSentinelFinding) {
+      anomalyCount = Math.min(Math.max(0, totalRows - missingOrSentinelCount), rawAffected);
+    }
+  }
+
+  let qualityBar: StudioColumnQualityBar;
+  if (totalRows === 0) {
+    qualityBar = { validPct: 0, anomalyPct: 0, missingOrSentinelPct: 0, totalRows: 0 };
+  } else {
+    const boundedMissing = Math.min(totalRows, Math.max(0, missingOrSentinelCount));
+    const boundedAnomaly = Math.min(Math.max(0, totalRows - boundedMissing), Math.max(0, anomalyCount));
+    const missingOrSentinelPct = Number(((boundedMissing / totalRows) * 100).toFixed(1));
+    const anomalyPct = Number(((boundedAnomaly / totalRows) * 100).toFixed(1));
+    const validPct = Number(Math.max(0, 100 - missingOrSentinelPct - anomalyPct).toFixed(1));
+    qualityBar = { validPct, anomalyPct, missingOrSentinelPct, totalRows };
+  }
+
+  // Never plot raw sensitive/PII columns as numeric histograms or expose raw values
+  if (isSensitive) {
+    return {
+      column: primaryCol,
+      isSensitive: true,
+      qualityBar,
+      distribution: {
+        kind: "categorical",
+        topValues: colStats.topValues.slice(0, 6).map((tv) => ({
+          value: "[REDACTED]",
+          count: tv.count,
+          isSentinel: false,
+        })),
+      },
+    };
+  }
+
+  const numericWhere = buildStrictNumericWhere(colId);
+  try {
+    const numStatsRes = await ws.query(
+      `SELECT
+        COUNT(*) AS cnt,
+        MIN(CAST(TRIM(CAST(${colId} AS TEXT)) AS REAL)) AS min_v,
+        MAX(CAST(TRIM(CAST(${colId} AS TEXT)) AS REAL)) AS max_v
+      FROM dataset
+      WHERE ${numericWhere}`,
+      1,
+    );
+    const numRow = numStatsRes.rows[0] as { cnt?: unknown; min_v?: unknown; max_v?: unknown } | undefined;
+    const totalNumeric = Number(numRow?.cnt ?? 0);
+    const minVal = Number(numRow?.min_v);
+    const maxVal = Number(numRow?.max_v);
+
+    if (totalNumeric >= 5 && Number.isFinite(minVal) && Number.isFinite(maxVal)) {
+      const p1Idx = totalNumeric >= 20 ? Math.floor((totalNumeric - 1) * 0.01) : 0;
+      const p99Idx = totalNumeric >= 20 ? Math.floor((totalNumeric - 1) * 0.99) : totalNumeric - 1;
+
+      const [p1Res, p99Res] = await Promise.all([
+        ws.query(
+          `SELECT CAST(TRIM(CAST(${colId} AS TEXT)) AS REAL) AS v FROM dataset WHERE ${numericWhere} ORDER BY v ASC LIMIT 1 OFFSET ${p1Idx}`,
+          1,
+        ),
+        ws.query(
+          `SELECT CAST(TRIM(CAST(${colId} AS TEXT)) AS REAL) AS v FROM dataset WHERE ${numericWhere} ORDER BY v ASC LIMIT 1 OFFSET ${p99Idx}`,
+          1,
+        ),
+      ]);
+      const p1 = Number((p1Res.rows[0] as { v?: unknown } | undefined)?.v ?? minVal);
+      const p99 = Number((p99Res.rows[0] as { v?: unknown } | undefined)?.v ?? maxVal);
+
+      let lo = Number.isFinite(p1) ? p1 : minVal;
+      let hi = Number.isFinite(p99) ? p99 : maxVal;
+      if (hi <= lo) {
+        lo -= 0.5;
+        hi += 0.5;
+      }
+      const binCount = 10;
+      const step = (hi - lo) / binCount;
+      const makeBinExpr = (valueRef: string) => {
+        const v = `CAST(TRIM(CAST(${valueRef} AS TEXT)) AS REAL)`;
+        return (
+          `CASE ` +
+          `WHEN ${v} < ${lo} THEN -1 ` +
+          `WHEN ${v} > ${hi} THEN ${binCount} ` +
+          `WHEN ${v} = ${hi} THEN ${binCount - 1} ` +
+          `ELSE MIN(${binCount - 1}, MAX(0, CAST(((${v} - (${lo})) / ${step}) AS INTEGER))) ` +
+          `END`
+        );
+      };
+      const binExpr = makeBinExpr(colId);
+
+      const beforeRes = await ws.query(
+        `SELECT ${binExpr} AS b, COUNT(*) AS c FROM dataset WHERE ${numericWhere} GROUP BY b ORDER BY b ASC`,
+        20,
+      );
+      const beforeMap = new Map<number, number>();
+      for (const r of beforeRes.rows) {
+        const b = Number((r as { b?: unknown }).b);
+        const c = Number((r as { c?: unknown }).c ?? 0);
+        if (Number.isInteger(b)) beforeMap.set(b, c);
+      }
+
+      // Compute exact afterCount in the EXACT same order as dsl.ts / duckdb-compiler.ts:
+      // 1) Column projections (NormalizeColumnFormat + MapDictionaryValue),
+      // 2) Exclude QuarantineRows rows,
+      // 3) DeduplicateExactRows on the remaining non-quarantined post-projection rows.
+      const { afterMode, ops } = resolveEffectiveOpsForCase(
+        targetCase,
+        finding,
+        primaryCol,
+        isCompiled,
+      );
+      let afterMap: Map<number, number> | null = null;
+
+      if (ops.length > 0) {
+        try {
+          const hasDedup = ops.some((op) => op.op === "DeduplicateExactRows");
+          const quarantineOps = ops.filter(
+            (op): op is Extract<RepairOp, { op: "QuarantineRows" }> => op.op === "QuarantineRows",
+          );
+          const projectionOps = ops.filter(
+            (op): op is Extract<RepairOp, { op: "NormalizeColumnFormat" | "MapDictionaryValue" }> =>
+              op.op === "NormalizeColumnFormat" || op.op === "MapDictionaryValue",
+          );
+          const targetProjectionOps = projectionOps.filter((op) => op.column === primaryCol);
+
+          if (hasDedup || quarantineOps.length > 0 || targetProjectionOps.length > 0) {
+            // Step 1: Build per-column projected SQL expressions matching dsl.ts
+            const projectedExprByCol = new Map<string, string>();
+            for (const pop of projectionOps) {
+              const cur = projectedExprByCol.get(pop.column) ?? quoteIdent(pop.column);
+              if (pop.op === "NormalizeColumnFormat") {
+                projectedExprByCol.set(
+                  pop.column,
+                  buildNormalizeSqlExpr(cur, pop.rule, pop.sentinelValues).nextExpr,
+                );
+              } else if (pop.op === "MapDictionaryValue" && Object.keys(pop.mapping).length > 0) {
+                projectedExprByCol.set(
+                  pop.column,
+                  buildMapDictionarySqlExpr(cur, pop.mapping, pop.whereSql).nextExpr,
+                );
+              }
+            }
+            const projectedValExpr = projectedExprByCol.get(primaryCol) ?? colId;
+
+            // Step 2: Quarantine exclusion predicates evaluated BEFORE dedup
+            const quarantineWhereClauses: string[] = [];
+            for (const qop of quarantineOps) {
+              const selPred = buildSelectorMatchPredicate(qop.selector, profile.primaryKey);
+              if (selPred) quarantineWhereClauses.push(`NOT (${selPred})`);
+            }
+            const quarantineWhereSql =
+              quarantineWhereClauses.length > 0
+                ? ` WHERE ${quarantineWhereClauses.join(" AND ")}`
+                : "";
+
+            const dedupOp = ops.find(
+              (op): op is Extract<RepairOp, { op: "DeduplicateExactRows" }> =>
+                op.op === "DeduplicateExactRows",
+            );
+            const allBizCols = profile.columns
+              .map((c) => c.name)
+              .filter((name) => name !== "_row_id");
+            const dedupCols =
+              dedupOp && Array.isArray(dedupOp.columns) && dedupOp.columns.length > 0
+                ? dedupOp.columns.filter((name) => name !== "_row_id" && allBizCols.includes(name))
+                : allBizCols;
+            const bizCols = dedupCols.length > 0 ? dedupCols : allBizCols;
+
+            const valBinExpr = makeBinExpr("_val");
+            const valNumWhere = buildStrictNumericWhere("_val");
+
+            let afterSql = "";
+            if (hasDedup && bizCols.length > 0) {
+              const nonQuarSelect = [
+                `${projectedValExpr} AS _val`,
+                `_row_id`,
+                ...bizCols.map(
+                  (name, idx) => `${projectedExprByCol.get(name) ?? quoteIdent(name)} AS _c${idx}`,
+                ),
+              ].join(", ");
+              const partitionCols = bizCols.map((_, idx) => `_c${idx}`).join(", ");
+              afterSql =
+                `WITH non_quarantined AS (` +
+                `SELECT ${nonQuarSelect} FROM dataset${quarantineWhereSql}` +
+                `), ` +
+                `ranked AS (` +
+                `SELECT _val, ROW_NUMBER() OVER (PARTITION BY ${partitionCols} ORDER BY _row_id ASC) AS _rn ` +
+                `FROM non_quarantined` +
+                `) ` +
+                `SELECT ${valBinExpr} AS b, COUNT(*) AS c ` +
+                `FROM ranked ` +
+                `WHERE _rn = 1 AND (${valNumWhere}) ` +
+                `GROUP BY b ORDER BY b ASC`;
+            } else {
+              afterSql =
+                `WITH projected AS (` +
+                `SELECT ${projectedValExpr} AS _val FROM dataset${quarantineWhereSql}` +
+                `) ` +
+                `SELECT ${valBinExpr} AS b, COUNT(*) AS c ` +
+                `FROM projected ` +
+                `WHERE (${valNumWhere}) ` +
+                `GROUP BY b ORDER BY b ASC`;
+            }
+
+            const afterRes = await ws.query(afterSql, 20);
+            afterMap = new Map<number, number>();
+            for (const r of afterRes.rows) {
+              const b = Number((r as { b?: unknown }).b);
+              const c = Number((r as { c?: unknown }).c ?? 0);
+              if (Number.isInteger(b)) afterMap.set(b, c);
+            }
+          }
+        } catch {
+          afterMap = null;
+        }
+      }
+
+      const bins: StudioNumericBin[] = [];
+      let hasAfterDelta = false;
+      for (let i = 0; i < binCount; i += 1) {
+        const start = lo + i * step;
+        const end = i === binCount - 1 ? hi : lo + (i + 1) * step;
+        const beforeCount = beforeMap.get(i) ?? 0;
+        const afterCount = afterMap ? (afterMap.get(i) ?? 0) : beforeCount;
+        if (afterCount !== beforeCount) hasAfterDelta = true;
+        bins.push({
+          label: `${formatAxisNumber(start)}–${formatAxisNumber(end)}`,
+          start: Number(start.toPrecision(6)),
+          end: Number(end.toPrecision(6)),
+          beforeCount,
+          afterCount,
+        });
+      }
+
+      const outlierLowCount = beforeMap.get(-1) ?? 0;
+      const outlierHighCount = beforeMap.get(binCount) ?? 0;
+      if (afterMap) {
+        if ((afterMap.get(-1) ?? 0) !== outlierLowCount || (afterMap.get(binCount) ?? 0) !== outlierHighCount) {
+          hasAfterDelta = true;
+        }
+      }
+
+      return {
+        column: primaryCol,
+        isSensitive: false,
+        qualityBar,
+        distribution: {
+          kind: "numeric",
+          totalNumeric,
+          min: minVal,
+          max: maxVal,
+          p1,
+          p99,
+          outlierLowCount,
+          outlierHighCount,
+          hasAfterDelta,
+          afterMode,
+          bins,
+        },
+      };
+    }
+  } catch {
+    // Fall back to categorical distribution
+  }
+
+  const chain = new PrivacyChain(nerBackend);
+  const topValues = await Promise.all(
+    colStats.topValues.slice(0, 6).map(async (tv) => {
+      const cleaned = await scrubTextWithPrivacyChain(
+        scrubInlinePii(tv.value),
+        chain,
+        pseudonymKey,
+        primaryCol,
+        true,
+      );
+      const trimmed = tv.value.trim();
+      const isSentinel =
+        activeSentinelSet.has(trimmed.toLowerCase()) ||
+        (allowZanwuPrefix && trimmed.startsWith("暂无"));
+      return { value: cleaned, count: tv.count, isSentinel };
+    }),
+  );
+
+  return {
+    column: primaryCol,
+    isSensitive: false,
+    qualityBar,
+    distribution: {
+      kind: "categorical",
+      topValues,
+    },
+  };
+}
+
+const ALLOWED_OUTBOUND_PURPOSES = new Set(["agent_scan", "rule_distill"]);
+const PLACEHOLDER_OR_MASK_RE =
+  /^(?:\{\{(?:PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[a-z2-7]{8}\}\}|\[REDACTED(?:_FREE_TEXT_NO_NER|_COLUMN)?\]|<[A-Z_]+>)$/;
+const SAFE_STRUCTURAL_STRING_RE =
+  /^(?:[a-f0-9]{64}|\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?|[A-Za-z0-9_.:/-]{1,48})$/;
+const ALWAYS_REDACT_FREE_TEXT_KEYS = new Set([
+  "human_rationale",
+  "rationale",
+  "note",
+  "notes",
+  "reason",
+  "title",
+  "description",
+  "rootcause",
+  "root_cause",
+  "suggestion",
+  "text",
+  "message",
+  "content",
+  "prompt",
+  "examples",
+  "samplerows",
+  "sample_rows",
+  "address",
+  "name",
+  "备注",
+  "说明",
+  "办理记录",
+  "地址",
+  "住址",
+  "姓名",
+  "联系人",
+]);
+
+function sanitizeOutboundForNoNer(
+  value: unknown,
+  key: string,
+  knownColumns: ReadonlySet<string>,
+): unknown {
+  const lowerKey = key.toLowerCase();
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    if (PLACEHOLDER_OR_MASK_RE.test(value)) return value;
+    if (knownColumns.has(value)) return value;
+    if (ALWAYS_REDACT_FREE_TEXT_KEYS.has(lowerKey)) {
+      return "[REDACTED_FREE_TEXT_NO_NER]";
+    }
+    if (SAFE_STRUCTURAL_STRING_RE.test(value)) {
+      return value;
+    }
+    return "[REDACTED_FREE_TEXT_NO_NER]";
+  }
+  if (Array.isArray(value)) {
+    if (lowerKey === "samplerows" || lowerKey === "sample_rows") {
+      return ["[REDACTED_FREE_TEXT_NO_NER]"];
+    }
+    return value.map((item) => sanitizeOutboundForNoNer(item, key, knownColumns));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = sanitizeOutboundForNoNer(v, k, knownColumns);
+    }
+    return out;
+  }
+  return "[REDACTED_FREE_TEXT_NO_NER]";
+}
+
+async function inspectOutboundFiles(
+  outDir: string | undefined,
+  pseudonymKey: Buffer,
+  nerBackend?: LocalNerBackend,
+  knownColumns: ReadonlySet<string> = new Set(),
+): Promise<{ totalBytes: number; files: StudioOutboundFileSummary[] }> {
+  if (!outDir || !fs.existsSync(outDir)) {
+    return { totalBytes: 0, files: [] };
+  }
+  const resolvedOutDir = path.resolve(outDir);
+  const candidates = ["outbound_payload.json", "distill_outbound_payload.json"];
+  const files: StudioOutboundFileSummary[] = [];
+  let totalBytes = 0;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+
+  for (const filename of candidates) {
+    const targetPath = path.resolve(resolvedOutDir, filename);
+    if (path.dirname(targetPath) !== resolvedOutDir) continue;
+
+    let fd: number | undefined;
+    let rawBuf: Buffer;
+    try {
+      fd = fs.openSync(targetPath, openFlags);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) {
+        files.push({
+          exists: true,
+          valid: false,
+          filename,
+          sha256: null,
+          bytes: 0,
+          purpose: null,
+          model: null,
+          zeroRawRowsAsserted: false,
+          redactedColumns: [],
+          redactedColumnsCount: 0,
+          previewJson: null,
+          truncated: false,
+          error: "Refused non-regular file",
+        });
+        continue;
+      }
+      if (stat.size > OUTBOUND_MAX_FILE_BYTES) {
+        files.push({
+          exists: true,
+          valid: false,
+          filename,
+          sha256: null,
+          bytes: stat.size,
+          purpose: null,
+          model: null,
+          zeroRawRowsAsserted: false,
+          redactedColumns: [],
+          redactedColumnsCount: 0,
+          previewJson: null,
+          truncated: false,
+          error: "Outbound audit file exceeds maximum inspection size",
+        });
+        continue;
+      }
+      rawBuf = fs.readFileSync(fd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") continue;
+      files.push({
+        exists: true,
+        valid: false,
+        filename,
+        sha256: null,
+        bytes: 0,
+        purpose: null,
+        model: null,
+        zeroRawRowsAsserted: false,
+        redactedColumns: [],
+        redactedColumnsCount: 0,
+        previewJson: null,
+        truncated: false,
+        error: code === "ELOOP" ? "Refused symbolic link" : "Failed to open outbound file safely",
+      });
+      continue;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close failure
+        }
+      }
+    }
+
+    const bytes = rawBuf.length;
+    totalBytes += bytes;
+    const sha256 = createHash("sha256").update(rawBuf).digest("hex");
+    const rawText = rawBuf.toString("utf8");
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const obj = JSON.parse(rawText);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        parsed = obj as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+
+    // Fail closed on non-JSON or non-object payloads: never echo raw untrusted text
+    if (!parsed) {
+      files.push({
+        exists: true,
+        valid: false,
+        filename,
+        sha256,
+        bytes,
+        purpose: null,
+        model: null,
+        zeroRawRowsAsserted: false,
+        redactedColumns: [],
+        redactedColumnsCount: 0,
+        previewJson: null,
+        truncated: false,
+        error: "Malformed or non-object JSON payload",
+      });
+      continue;
+    }
+
+    try {
+      const chain = new PrivacyChain(nerBackend);
+      const redactedObj = await redactReplayData(parsed, {
+        pseudonymKey,
+        nerBackend,
+      });
+
+      // Closed allowlist for purpose: never echo arbitrary untrusted free text
+      const rawPurpose = typeof parsed.purpose === "string" ? parsed.purpose.trim() : "";
+      const purpose: "agent_scan" | "rule_distill" | "unknown" = ALLOWED_OUTBOUND_PURPOSES.has(rawPurpose)
+        ? (rawPurpose as "agent_scan" | "rule_distill")
+        : "unknown";
+
+      const model =
+        typeof parsed.model === "string"
+          ? scrubLocalPaths(
+              await scrubTextWithPrivacyChain(
+                scrubInlinePii(parsed.model),
+                chain,
+                pseudonymKey,
+                "model",
+                true,
+              ),
+              resolvedOutDir,
+            ).slice(0, 128)
+          : null;
+      const zeroRawRowsAsserted = parsed.zero_raw_rows_asserted === true;
+
+      // Scrub every redacted_columns entry: keep verified schema columns, scrub/redact untrusted values
+      const rawRedactedCols = Array.isArray(parsed.redacted_columns)
+        ? parsed.redacted_columns.filter((x): x is string => typeof x === "string")
+        : [];
+      const redactedColumns: string[] = [];
+      for (const entry of rawRedactedCols) {
+        if (knownColumns.size > 0 && knownColumns.has(entry)) {
+          redactedColumns.push(entry);
+          continue;
+        }
+        const cleaned = scrubLocalPaths(
+          await scrubTextWithPrivacyChain(
+            scrubInlinePii(entry),
+            chain,
+            pseudonymKey,
+            "column",
+            true,
+          ),
+          resolvedOutDir,
+        ).trim();
+        if (!cleaned) continue;
+        if (!nerBackend && knownColumns.size > 0 && !SAFE_STRUCTURAL_STRING_RE.test(cleaned)) {
+          redactedColumns.push("[REDACTED_COLUMN]");
+        } else {
+          redactedColumns.push(cleaned.slice(0, 64));
+        }
+      }
+
+      // Apply scrubbed metadata + fail-closed free-text stripping when local NER is disabled
+      const previewSourceObj = nerBackend
+        ? redactedObj.data
+        : sanitizeOutboundForNoNer(
+            {
+              ...(redactedObj.data as Record<string, unknown>),
+              purpose,
+              ...(model !== null ? { model } : {}),
+              redacted_columns: redactedColumns,
+            },
+            "",
+            knownColumns,
+          );
+
+      const formatted = JSON.stringify(previewSourceObj, null, 2);
+      const secondPass = await scrubTextWithPrivacyChain(
+        scrubInlinePii(formatted),
+        chain,
+        pseudonymKey,
+        "",
+        true,
+      );
+      const scrubbed = scrubLocalPaths(secondPass, resolvedOutDir);
+      const truncated = scrubbed.length > OUTBOUND_PREVIEW_MAX_CHARS;
+      const previewJson = truncated
+        ? `${scrubbed.slice(0, OUTBOUND_PREVIEW_MAX_CHARS)}\n... (已截断，总长 ${bytes.toLocaleString("en-US")} bytes)`
+        : scrubbed;
+
+      files.push({
+        exists: true,
+        valid: true,
+        filename,
+        sha256,
+        bytes,
+        purpose,
+        model,
+        zeroRawRowsAsserted,
+        redactedColumns,
+        redactedColumnsCount: redactedColumns.length,
+        previewJson,
+        truncated,
+      });
+    } catch {
+      files.push({
+        exists: true,
+        valid: false,
+        filename,
+        sha256,
+        bytes,
+        purpose: null,
+        model: null,
+        zeroRawRowsAsserted: false,
+        redactedColumns: [],
+        redactedColumnsCount: 0,
+        previewJson: null,
+        truncated: false,
+        error: "Privacy redaction failed closed",
+      });
+    }
+  }
+
+  return { totalBytes, files };
+}
+
+function mapGateVerifyChecks(
+  verifyRes: Awaited<ReturnType<typeof verifyGateSafe>>,
+  hasReceipt: boolean,
+): { checks: StudioVerifyCheckItem[]; allChecksPassed: boolean } {
+  if (verifyRes.ok) {
+    const passedSet = new Set(verifyRes.report.checks);
+    const checks: StudioVerifyCheckItem[] = GATE_VERIFY_CHECK_DEFS.map((def) => {
+      if (def.name === "gate_receipt.json anchors" && !hasReceipt) {
+        return { name: def.name, label: def.label, status: "missing", passed: false };
+      }
+      if (passedSet.has(def.name)) {
+        return { name: def.name, label: def.label, status: "pass", passed: true };
+      }
+      return { name: def.name, label: def.label, status: "unverified", passed: false };
+    });
+    return {
+      checks,
+      allChecksPassed: checks.every((ch) => ch.status === "pass"),
+    };
+  }
+
+  // Honest failure reporting: never fabricate earlier checks as passed via error-message regexes
+  const checks: StudioVerifyCheckItem[] = GATE_VERIFY_CHECK_DEFS.map((def) => {
+    if (
+      verifyRes.code === "CONSERVATION_VIOLATED" &&
+      def.name === "raw / clean / quarantine / dedup conservation"
+    ) {
+      return { name: def.name, label: def.label, status: "failed", passed: false };
+    }
+    return { name: def.name, label: def.label, status: "unverified", passed: false };
+  });
+  return { checks, allChecksPassed: false };
+}
+
+function buildSanitizedMcpSnippet(sourceDisplayName: string): Record<string, unknown> {
+  const baseName = sourceDisplayName
+    .replace(/\.[^.]+$/, "")
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "dataset";
+  return {
+    mcpServers: {
+      [`dataclinic-${baseName}`]: {
+        command: "node",
+        args: [
+          "--no-warnings",
+          "--import",
+          "tsx/esm",
+          "<DATACLINIC_ROOT>/src/cli.ts",
+          "mcp",
+          "--db",
+          "<GATE_DB>/verified_gate.duckdb",
+        ],
+      },
+    },
+  };
+}
+
+function detectMetricMixColumn(outDir?: string, findings?: readonly VerifiedFinding[]): string | undefined {
+  if (outDir) {
+    const semanticPath = path.join(outDir, "clinic.semantic.yaml");
+    if (fs.existsSync(semanticPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(semanticPath, "utf8")) as {
+          metrics?: Record<string, { column?: string }>;
+        };
+        const firstCol = Object.values(parsed.metrics ?? {}).find(
+          (m) => typeof m?.column === "string" && m.column.trim().length > 0,
+        )?.column;
+        if (firstCol) return firstCol;
+      } catch {
+        // Ignore malformed semantic file
+      }
+    }
+  }
+  const mmFinding = findings?.find((f) => f.id.startsWith("nonai-metric-mix-"));
+  if (mmFinding) {
+    return mmFinding.columns[1] ?? mmFinding.columns[0];
+  }
+  return undefined;
+}
+
+function buildProbePresets(outDir?: string, findings?: readonly VerifiedFinding[]): StudioProbePreset[] {
+  const presets: StudioProbePreset[] = [
+    {
+      id: "probe-raw-attack",
+      label: "违规：直查原表",
+      kind: "deny",
+      sql: "SELECT * FROM raw_immutable_snapshot LIMIT 5",
+    },
+  ];
+  const metricCol = detectMetricMixColumn(outDir, findings);
+  if (metricCol) {
+    presets.push({
+      id: "probe-metric-mix",
+      label: "违规：混指标直接 SUM",
+      kind: "deny",
+      sql: `SELECT SUM(TRY_CAST(${quoteIdent(metricCol)} AS DOUBLE)) AS total FROM clean_verified_view`,
+    });
+  }
+  presets.push({
+    id: "probe-clean-select",
+    label: "合规：查洁净视图前 5 行",
+    kind: "allow",
+    sql: "SELECT * FROM clean_verified_view LIMIT 5",
+  });
+  return presets;
+}
+
 /**
  * Start the zero-dependency Local Studio HTTP + SSE review server bound to 127.0.0.1 (or ::1).
  * All mutations execute through `DataClinicEngine` as `human-operator` with strict Host/Origin/
@@ -512,26 +1771,50 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     let safeColumnProfile: ColumnStats | undefined;
     if (rest.columnProfile) {
       const colName = rest.columnProfile.name;
-      const redactedValues = await redactReplayData(
-        {
-          topValues: rest.columnProfile.topValues.map((tv) => ({ [colName]: tv.value })),
-          patternExamples: rest.columnProfile.patternSketch.map((p) =>
-            p.examples.map((ex) => ({ [colName]: ex })),
-          ),
-        },
-        { pseudonymKey: summaryPseudonymKey },
-      );
-      safeColumnProfile = {
-        ...rest.columnProfile,
-        topValues: rest.columnProfile.topValues.map((orig, idx) => ({
-          value: String(redactedValues.data.topValues[idx]?.[colName] ?? ""),
-          count: orig.count,
-        })),
-        patternSketch: rest.columnProfile.patternSketch.map((p, idx) => ({
-          ...p,
-          examples: redactedValues.data.patternExamples[idx].map((item) => String(item[colName] ?? "")),
-        })),
-      };
+      const sensitiveCols = profile
+        ? resolveChartSensitiveColumns({
+            profile,
+            excludedColumns: latestExcludedColumns,
+            extraSensitiveColumns: options.extraSensitiveColumns,
+            rules: ruleStore.read().rules,
+            includeCanary: options.includeCanary ?? false,
+          })
+        : new Set<string>([...latestExcludedColumns, ...(options.extraSensitiveColumns ?? [])]);
+
+      if (sensitiveCols.has(colName)) {
+        safeColumnProfile = {
+          ...rest.columnProfile,
+          topValues: rest.columnProfile.topValues.map((orig) => ({
+            value: "[REDACTED]",
+            count: orig.count,
+          })),
+          patternSketch: rest.columnProfile.patternSketch.map((p) => ({
+            ...p,
+            examples: p.examples.map(() => "[REDACTED]"),
+          })),
+        };
+      } else {
+        const redactedValues = await redactReplayData(
+          {
+            topValues: rest.columnProfile.topValues.map((tv) => ({ [colName]: tv.value })),
+            patternExamples: rest.columnProfile.patternSketch.map((p) =>
+              p.examples.map((ex) => ({ [colName]: ex })),
+            ),
+          },
+          { pseudonymKey: summaryPseudonymKey, nerBackend: options.nerBackend },
+        );
+        safeColumnProfile = {
+          ...rest.columnProfile,
+          topValues: rest.columnProfile.topValues.map((orig, idx) => ({
+            value: String(redactedValues.data.topValues[idx]?.[colName] ?? ""),
+            count: orig.count,
+          })),
+          patternSketch: rest.columnProfile.patternSketch.map((p, idx) => ({
+            ...p,
+            examples: redactedValues.data.patternExamples[idx].map((item) => String(item[colName] ?? "")),
+          })),
+        };
+      }
     }
 
     const filteredUiHints = rawUiHints
@@ -850,9 +2133,37 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   });
 
   const studioHtml = renderStudioHtml({ sessionToken });
-  const sourceDisplayName =
+  const rawDisplayName =
     options.sourceFile ??
     (options.sourcePath ? path.basename(options.sourcePath) : profile?.tableName ?? "dataset");
+  const sourceDisplayName = path.basename(rawDisplayName) || "dataset";
+
+  // Shared FIFO lock serializing DuckDB / receipt / semantic artifact reads and compile swaps
+  let gateArtifactTail: Promise<void> = Promise.resolve();
+  const withGateArtifactLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = gateArtifactTail;
+    let release!: () => void;
+    gateArtifactTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  let lastCompiledManifestSig: string | null = null;
+  const currentManifestSig = (): string =>
+    `${JSON.stringify(caseStore.read())}|${ruleStore.read().rules_sha256}`;
+  const isGateCompiledForCurrentManifest = (): boolean =>
+    Boolean(
+      options.outDir &&
+        fs.existsSync(path.join(options.outDir, "verified_gate.duckdb")) &&
+        lastCompiledManifestSig !== null &&
+        lastCompiledManifestSig === currentManifestSig(),
+    );
 
   const buildStudioState = async () => {
     const rawCases = caseStore.read();
@@ -882,10 +2193,19 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       }
     }
 
+    const gateAvailable = Boolean(
+      options.outDir && fs.existsSync(path.join(options.outDir, "verified_gate.duckdb")),
+    );
+    const allFindings = [...findingsById.values()];
+
     return {
       sourceFile: sourceDisplayName,
       sourceSha256: liveSourceSha256,
       sourceDrift,
+      privacyMode: options.privacyMode ?? "offline",
+      gateAvailable,
+      mcpSnippet: buildSanitizedMcpSnippet(sourceDisplayName),
+      probePresets: buildProbePresets(options.outDir, allFindings),
       healthIndex: latestHealthIndex ?? null,
       conservation: computeConservation(rawCases),
       cases,
@@ -937,18 +2257,21 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         return;
       }
 
-      // B1: Strict Origin check on all POST requests against CSRF
-      if (method === "POST" && !isValidLoopbackOrigin(req.headers.origin, actualPort, allowedHostnames)) {
-        sendJson(res, 403, {
-          ok: false,
-          error: { code: "CAPABILITY_REQUIRED", message: "Forbidden cross-origin POST request" },
-        });
-        return;
-      }
-
       // M1: Always parse request path against a fixed valid base URL (safe for IPv6 ::1)
       const parsedUrl = new URL(req.url ?? "/", "http://localhost");
       const pathname = parsedUrl.pathname;
+
+      // B1: Strict Origin check on all POST requests and any /api/* request carrying Origin
+      if (
+        (method === "POST" || pathname.startsWith("/api/")) &&
+        !isValidLoopbackOrigin(req.headers.origin, actualPort, allowedHostnames)
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: { code: "CAPABILITY_REQUIRED", message: "Forbidden cross-origin request" },
+        });
+        return;
+      }
 
       if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
         res.writeHead(200, {
@@ -987,8 +2310,23 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       }
 
       if (method === "POST" && pathname === "/api/compile") {
-        const sourceHash = profile?.sourceHash ?? "0".repeat(64);
-        const env = await engine.execute({type: "compile", sourcePath: options.sourcePath ?? "missing-source", caseId: "studio-run", sourceSha256: sourceHash, caseVersion: caseVersion({sourceSha256: sourceHash})}, "human-operator");
+        const env = await withGateArtifactLock(async () => {
+          const sourceHash = profile?.sourceHash ?? "0".repeat(64);
+          const compileEnv = await engine.execute(
+            {
+              type: "compile",
+              sourcePath: options.sourcePath ?? "missing-source",
+              caseId: "studio-run",
+              sourceSha256: sourceHash,
+              caseVersion: caseVersion({ sourceSha256: sourceHash }),
+            },
+            "human-operator",
+          );
+          if (compileEnv.ok) {
+            lastCompiledManifestSig = currentManifestSig();
+          }
+          return compileEnv;
+        });
         if (!env.ok) { sendJson(res, httpStatusForErrorCode(env.error.code), env); return; }
         const data = env.data as {conservation: Replay["conservation"]};
         broadcast('gate_compiled', {conservation: data.conservation, auditSeq: env.audit.seq});
@@ -1017,6 +2355,188 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         return;
       }
 
+      if (method === "GET" && pathname === "/api/outbound") {
+        const knownCols = new Set((profile?.columns ?? []).map((c) => c.name));
+        const inspected = await inspectOutboundFiles(
+          options.outDir,
+          summaryPseudonymKey,
+          options.nerBackend,
+          knownCols,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          mode: options.privacyMode ?? "offline",
+          totalBytes: inspected.totalBytes,
+          files: inspected.files,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/verify") {
+        const verifyPayload = await withGateArtifactLock(async () => {
+          const chainCheck = verifyAuditChain({
+            schema: "dataclinic.audit-chain/v1",
+            entries: [...engine.auditEntries],
+          });
+          const nodes = engine.auditEntries.map((entry) => ({
+            seq: entry.seq,
+            command: entry.command,
+            ok: entry.ok,
+            errorCode: entry.errorCode ?? null,
+            shortHash: entry.entryHash.slice(0, 12),
+            timestamp: entry.timestamp,
+          }));
+
+          const duckdbPath = options.outDir
+            ? path.join(options.outDir, "verified_gate.duckdb")
+            : undefined;
+          let gate: Record<string, unknown> = {
+            available: false,
+            ok: null,
+            status: "unavailable",
+            allChecksPassed: false,
+            checks: [],
+          };
+          if (duckdbPath && fs.existsSync(duckdbPath)) {
+            const receiptPath = path.join(options.outDir!, "gate_receipt.json");
+            const hasReceipt = fs.existsSync(receiptPath);
+            const verifyRes = await verifyGateSafe({
+              duckdbPath,
+              receiptPath: hasReceipt ? receiptPath : undefined,
+            });
+            const { checks, allChecksPassed } = mapGateVerifyChecks(verifyRes, hasReceipt);
+            if (verifyRes.ok) {
+              gate = {
+                available: true,
+                ok: true,
+                status: allChecksPassed ? "pass" : "partial",
+                allChecksPassed,
+                checks,
+                entryCount: verifyRes.report.chain.entryCount,
+                headHash: verifyRes.report.chain.headHash,
+                conservation: verifyRes.report.conservation,
+                strippedSensitiveColumns: verifyRes.report.strippedSensitiveColumns,
+                strippedRedundantColumns: verifyRes.report.strippedRedundantColumns,
+              };
+            } else {
+              gate = {
+                available: true,
+                ok: false,
+                status: "failed",
+                allChecksPassed: false,
+                code: verifyRes.code,
+                message: scrubLocalPaths(verifyRes.message, options.outDir),
+                checks,
+              };
+            }
+          }
+
+          return {
+            ok: true,
+            valid: chainCheck.valid,
+            entryCount: chainCheck.entryCount,
+            headHash: chainCheck.headHash,
+            nodes,
+            gate,
+          };
+        });
+
+        sendJson(res, 200, verifyPayload);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/probe-query") {
+        const body = await readJsonBody(req);
+        const sql = typeof body.sql === "string" ? body.sql.trim() : "";
+        if (!sql) {
+          sendJson(res, 400, {
+            ok: false,
+            error: { code: "SCHEMA_INVALID", stage: "input", message: "SQL query must be a non-empty string" },
+          });
+          return;
+        }
+        if (sql.length > PROBE_SQL_MAX_CHARS) {
+          sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "SCHEMA_INVALID",
+              stage: "input",
+              message: `SQL query exceeds maximum length (${PROBE_SQL_MAX_CHARS} chars)`,
+            },
+          });
+          return;
+        }
+
+        const probeOut = await withGateArtifactLock(async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+          const duckdbPath = options.outDir
+            ? path.join(options.outDir, "verified_gate.duckdb")
+            : undefined;
+          if (!duckdbPath || !fs.existsSync(duckdbPath)) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: {
+                  code: "SCHEMA_INVALID",
+                  stage: "gate",
+                  message: "尚未编译 verified_gate.duckdb，请先点击「重新编译闸门」",
+                },
+              },
+            };
+          }
+
+          let gateEngine: GateReadOnlyEngine | undefined;
+          try {
+            gateEngine = await GateReadOnlyEngine.open({ duckdbPath });
+            const result = await gateEngine.queryVerifiedSql(sql, 10);
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                columns: result.columns,
+                rows: result.rows,
+                returned_rows: result.returned_rows,
+                truncated: result.truncated,
+                metering_receipt: result.metering_receipt,
+                data_gate_meta: {
+                  clean_row_count: result.data_gate_meta.clean_row_count,
+                  quarantined_conflict_rows: result.data_gate_meta.quarantined_conflict_rows,
+                  excluded_sensitive_columns: result.data_gate_meta.excluded_sensitive_columns,
+                },
+              },
+            };
+          } catch (err) {
+            const code = err instanceof ContractError ? err.code : "QUERY_REJECTED";
+            const detail =
+              err instanceof ContractError && err.detail && typeof err.detail === "object"
+                ? (err.detail as { stage?: string })
+                : undefined;
+            const stage = typeof detail?.stage === "string" ? detail.stage : "query";
+            const message = scrubLocalPaths(
+              err instanceof Error ? err.message : String(err),
+              options.outDir,
+            );
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: { code, stage, message },
+              },
+            };
+          } finally {
+            if (gateEngine) {
+              try {
+                await gateEngine.close();
+              } catch {
+                // Ignore close errors
+              }
+            }
+          }
+        });
+        sendJson(res, probeOut.status, probeOut.body);
+        return;
+      }
+
       const evidenceMatch = pathname.match(/^\/api\/cases\/([^/]+)\/evidence$/);
       if (method === "GET" && evidenceMatch) {
         const caseId = safeDecodePathParam(evidenceMatch[1]);
@@ -1025,12 +2545,37 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           sendJson(res, httpStatusForErrorCode(env.error.code), env);
           return;
         }
-        const enriched = enrichCaseDetail((env.data as { case: Case }).case);
+        const targetCase = (env.data as { case: Case }).case;
+        const enriched = enrichCaseDetail(targetCase);
+        const explicitCol =
+          typeof targetCase.uiHints?.column === "string" && targetCase.uiHints.column.trim()
+            ? targetCase.uiHints.column.trim()
+            : undefined;
+        const primaryCol = explicitCol ?? enriched.columns[0] ?? resolveColumnHintForCase(targetCase);
+        const finding = targetCase.findingId ? findingsById.get(targetCase.findingId) : undefined;
+        const columnSummary = await computeColumnSummary({
+          ws: options.ws,
+          profile,
+          targetCase,
+          primaryCol,
+          finding,
+          excludedColumns: latestExcludedColumns,
+          extraSensitiveColumns: options.extraSensitiveColumns,
+          rules: ruleStore.read().rules,
+          includeCanary: options.includeCanary ?? false,
+          isCompiled: isGateCompiledForCurrentManifest(),
+          pseudonymKey: summaryPseudonymKey,
+          nerBackend: options.nerBackend,
+        });
+        if (columnSummary) {
+          enriched.columnSummary = columnSummary;
+        }
         sendJson(res, 200, {
           ...env,
           data: {
             ...(env.data as Record<string, unknown>),
             view: enriched,
+            ...(columnSummary ? { columnSummary } : {}),
           },
         });
         return;

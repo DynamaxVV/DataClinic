@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { decodeTextBuffer } from '../src/ingest/csv-loader.js';
 import {
   ASTRLINK_MANIFEST,
@@ -523,10 +524,14 @@ test(
   },
 );
 
+const competitionDataDir =
+  process.env.DATACLINIC_COMPETITION_DATA_DIR ||
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../第五元素创新赛');
+
 const realDatasets = [
   {
     name: 'quzhou-bidding',
-    path: '/Users/vv/Code/第五元素创新赛/data_extra/01_精选必补包/数据集-跨表宽表-衢州市招投标招标公告信息-01.csv',
+    path: join(competitionDataDir, 'data_extra/01_精选必补包/数据集-跨表宽表-衢州市招投标招标公告信息-01.csv'),
     maxRows: 30,
     columns: [
       '项目概况',
@@ -542,13 +547,13 @@ const realDatasets = [
   },
   {
     name: 'medical-device-filing',
-    path: '/Users/vv/Code/第五元素创新赛/data_extra/02_扩展补充包/数据集-医疗药械-第二类医疗器械经营备案信息-01.csv',
+    path: join(competitionDataDir, 'data_extra/02_扩展补充包/数据集-医疗药械-第二类医疗器械经营备案信息-01.csv'),
     maxRows: 30,
     columns: ['库房地址', '住所', '经营场所', '经营范围'],
   },
   {
     name: 'linping-patent-neg-ctrl',
-    path: '/Users/vv/Code/第五元素创新赛/data_extra/01_精选必补包/数据集-科创跨表-临平区知识产权专利公共开放信息-01.csv',
+    path: join(competitionDataDir, 'data_extra/01_精选必补包/数据集-科创跨表-临平区知识产权专利公共开放信息-01.csv'),
     maxRows: 50,
     columns: ['名称', '公司名称'],
   },

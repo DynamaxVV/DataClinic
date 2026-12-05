@@ -24,7 +24,7 @@ const NER_MODEL_DIR =
   "/Volumes/E/cache/dataclinic/models/astrlink-guard";
 
 const DATA_DIR =
-  process.env.DATACLINIC_COMPETITION_DATA_DIR || "/Users/vv/Code/第五元素创新赛";
+  process.env.DATACLINIC_COMPETITION_DATA_DIR || path.resolve(REPO_ROOT, "../第五元素创新赛");
 
 const PATHS = {
   zhenhaiDisguisedXls: path.join(
