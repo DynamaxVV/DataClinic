@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -19,6 +19,7 @@ import {
   type RuleStage,
 } from "../../contracts/index.js";
 import { DataClinicEngine } from "../../engine.js";
+import type { LocalNerBackend } from "../../privacy/index.js";
 import { searchRunbooks } from "../../prove/runbooks.js";
 import {
   buildReplayPayload,
@@ -30,6 +31,7 @@ import {
   backtestRule,
   distillRule,
   distillRuleOffline,
+  ruleFingerprint,
   RuleStore,
   type BacktestReport,
   type GoldenRegressionInput,
@@ -62,6 +64,20 @@ export interface StudioEvent {
   payload: Record<string, unknown>;
 }
 
+/** Redacted summary view returned by `/api/state` and `/api/cases` (raw `evidence` omitted). */
+export interface StudioCaseSummary extends Omit<Case, "evidence"> {
+  caseVersion: string;
+  allowedTransitions: readonly CaseStatus[];
+  title: string;
+  affectedCount?: number;
+  columns: string[];
+  evidenceCount: number;
+  columnProfile?: ColumnStats;
+  trialDiffs?: Array<{ rowId?: string | number; column?: string; before?: unknown; after?: unknown }>;
+  runbookExcerpts?: Array<{ file: string; line: number; text: string; score?: number }>;
+}
+
+/** Full detail view returned on demand by `/api/cases/:caseId/evidence`. */
 export interface StudioCaseView extends Case {
   caseVersion: string;
   allowedTransitions: readonly CaseStatus[];
@@ -114,6 +130,10 @@ export interface StudioServerOptions {
   plugin?: DiagnosticPlugin;
   /** Distillation mode (defaults to 'offline'). */
   distillMode?: "offline" | "redacted" | "local-llm";
+  /** Optional local NER backend used during replay export. */
+  nerBackend?: LocalNerBackend;
+  /** Require local NER backend on replay export (default false). */
+  requireNerOnReplay?: boolean;
   /** Optional CapabilityAuthority instance (defaults to a fresh session authority). */
   authority?: CapabilityAuthority;
   /** Loopback bind host (defaults to '127.0.0.1'). */
@@ -131,6 +151,8 @@ export interface StudioServerHandle {
   host: string;
   port: number;
   url: string;
+  /** Random 32-byte hex session token required on `/api/*` via `X-Studio-Token` (or `?token=` for SSE/download). */
+  sessionToken: string;
   engine: DataClinicEngine;
   authority: CapabilityAuthority;
   caseStore: CaseStore;
@@ -138,7 +160,8 @@ export interface StudioServerHandle {
   close(): Promise<void>;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LOOPBACK_URL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const VALID_ISSUE_KINDS = new Set<IssueKind>([
   "schema_slice",
   "format_type",
@@ -169,8 +192,67 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Cross-Origin-Resource-Policy": "same-origin",
   });
   res.end(payload);
+}
+
+function safeDecodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new ContractError("SCHEMA_INVALID", "Malformed URL percent-encoding in path parameter");
+  }
+}
+
+function constantTimeTokenMatch(expected: string, supplied: string | undefined): boolean {
+  if (!supplied) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(supplied, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function isValidHostHeader(
+  hostHeader: string | undefined,
+  actualPort: number,
+  allowedHostnames: ReadonlySet<string>,
+): boolean {
+  if (!hostHeader || /[\s/\\@]/.test(hostHeader)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${hostHeader}`);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    return false;
+  }
+  const effectivePort = parsed.port || "80";
+  if (effectivePort !== String(actualPort)) return false;
+  return allowedHostnames.has(parsed.hostname.toLowerCase());
+}
+
+function isValidLoopbackOrigin(
+  originHeader: string | undefined,
+  actualPort: number,
+  allowedHostnames: ReadonlySet<string>,
+): boolean {
+  if (originHeader === undefined) return true;
+  if (!originHeader || originHeader === "null") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    return false;
+  }
+  const effectivePort = parsed.port || "80";
+  if (effectivePort !== String(actualPort)) return false;
+  return allowedHostnames.has(parsed.hostname.toLowerCase());
 }
 
 async function readJsonBody(
@@ -201,11 +283,6 @@ async function readJsonBody(
   return parsed as Record<string, unknown>;
 }
 
-function writeSse(res: ServerResponse, event: StudioEvent): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-}
-
 function statusToRegressionDecision(
   status: CaseStatus,
 ): GoldenRegressionInput["decision"] | null {
@@ -231,24 +308,27 @@ function normalizeEvidenceRecords(evidence: readonly unknown[] | undefined): Rec
 }
 
 /**
- * Start the zero-dependency Local Studio HTTP + SSE review server bound to 127.0.0.1.
- * All mutations execute through `DataClinicEngine` as `human-operator` with strict
- * `caseVersion` optimistic locking, live `sourceSha256` verification, and SSE event broadcasting.
+ * Start the zero-dependency Local Studio HTTP + SSE review server bound to 127.0.0.1 (or ::1).
+ * All mutations execute through `DataClinicEngine` as `human-operator` with strict Host/Origin/
+ * `X-Studio-Token` protection, `caseVersion` optimistic locking, live `sourceSha256` drift detection,
+ * and SSE event broadcasting.
  */
 export async function startStudioServer(options: StudioServerOptions): Promise<StudioServerHandle> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 0;
-  if (!options.allowNonLoopback && !LOOPBACK_HOSTS.has(host)) {
+  if (!options.allowNonLoopback && !LOOPBACK_BIND_HOSTS.has(host)) {
     throw new ContractError(
       "CAPABILITY_REQUIRED",
       `Refusing to bind Local Studio to non-loopback host '${host}' without allowNonLoopback=true`,
     );
   }
 
+  const sessionToken = randomBytes(32).toString("hex");
+  const summaryPseudonymKey = randomBytes(32);
   const authority = options.authority ?? new CapabilityAuthority();
   const caseStore = new CaseStore(options.manifestPath);
-  // Note: DataClinicEngine already verifies & consumes one-time capability tokens before
-  // invoking handlers; RuleStore runs without a second authority to avoid double-consumption.
+  // DataClinicEngine verifies & consumes one-time capability tokens before invoking handlers;
+  // RuleStore runs without a second authority to avoid double-consumption of the same jti.
   const ruleStore = new RuleStore(options.rulesDirOrPath, {
     regressionPath: options.regressionPath,
   });
@@ -269,6 +349,27 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   }
   const sseClients = new Set<SseClient>();
 
+  const dropSseClient = (client: SseClient): void => {
+    sseClients.delete(client);
+    try {
+      if (!client.res.destroyed) client.res.destroy();
+    } catch {
+      // Ignore socket close races
+    }
+  };
+
+  const writeSse = (client: SseClient, event: StudioEvent): void => {
+    if (client.res.writableEnded || client.res.destroyed) {
+      dropSseClient(client);
+      return;
+    }
+    try {
+      client.res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    } catch {
+      dropSseClient(client);
+    }
+  };
+
   const broadcast = (type: StudioEvent["type"], payload: Record<string, unknown>): StudioEvent => {
     nextEventSeq += 1;
     const ev: StudioEvent = {
@@ -279,18 +380,28 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     };
     eventHistory.push(ev);
     if (eventHistory.length > 500) eventHistory.shift();
-    for (const client of sseClients) {
+    for (const client of [...sseClients]) {
       if (ev.seq > client.lastSeq) {
         client.lastSeq = ev.seq;
-        writeSse(client.res, ev);
+        writeSse(client, ev);
       }
     }
     return ev;
   };
 
+  /**
+   * Compute live source SHA-256 on the server.
+   * When `options.sourcePath` is configured and the file is missing/deleted, Fail-Closed with `SOURCE_HASH_DRIFT`.
+   */
   const computeActualSourceSha256 = (fallback?: string): string => {
     if (options.getSourceSha256) return options.getSourceSha256();
-    if (options.sourcePath && fs.existsSync(options.sourcePath)) {
+    if (options.sourcePath) {
+      if (!fs.existsSync(options.sourcePath)) {
+        throw new ContractError(
+          "SOURCE_HASH_DRIFT",
+          `Source file missing or deleted: ${path.basename(options.sourcePath)}`,
+        );
+      }
       return createHash("sha256").update(fs.readFileSync(options.sourcePath)).digest("hex");
     }
     if (options.sourceSha256) return options.sourceSha256;
@@ -311,7 +422,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     return undefined;
   };
 
-  const enrichCase = (c: Case): StudioCaseView => {
+  const enrichCaseDetail = (c: Case): StudioCaseView => {
     const finding = c.findingId ? findingsById.get(c.findingId) : undefined;
     const hintCols = Array.isArray(c.uiHints?.columns)
       ? c.uiHints.columns.filter((x): x is string => typeof x === "string")
@@ -371,6 +482,69 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     };
   };
 
+  /** Build redacted summary for `/api/state` and `/api/cases` (raw `evidence` and `conflictSamples` excluded). */
+  const enrichCaseSummary = async (c: Case): Promise<StudioCaseSummary> => {
+    const detail = enrichCaseDetail(c);
+    const {
+      evidence: rawEvidence,
+      conflictSamples: _rawSamples,
+      uiHints: rawUiHints,
+      ...rest
+    } = detail;
+
+    let safeColumnProfile: ColumnStats | undefined;
+    if (rest.columnProfile) {
+      const colName = rest.columnProfile.name;
+      const redactedValues = await redactReplayData(
+        {
+          topValues: rest.columnProfile.topValues.map((tv) => ({ [colName]: tv.value })),
+          patternExamples: rest.columnProfile.patternSketch.map((p) =>
+            p.examples.map((ex) => ({ [colName]: ex })),
+          ),
+        },
+        { pseudonymKey: summaryPseudonymKey },
+      );
+      safeColumnProfile = {
+        ...rest.columnProfile,
+        topValues: rest.columnProfile.topValues.map((orig, idx) => ({
+          value: String(redactedValues.data.topValues[idx]?.[colName] ?? ""),
+          count: orig.count,
+        })),
+        patternSketch: rest.columnProfile.patternSketch.map((p, idx) => ({
+          ...p,
+          examples: redactedValues.data.patternExamples[idx].map((item) => String(item[colName] ?? "")),
+        })),
+      };
+    }
+
+    const safeFields = await redactReplayData(
+      {
+        title: rest.title,
+        ...(rawUiHints ? { uiHints: rawUiHints } : {}),
+        ...(rest.trialDiffs ? { trialDiffs: rest.trialDiffs } : {}),
+      },
+      { pseudonymKey: summaryPseudonymKey },
+    );
+
+    return {
+      caseId: rest.caseId,
+      sourceSha256: rest.sourceSha256,
+      status: rest.status,
+      ...(rest.findingId !== undefined ? { findingId: rest.findingId } : {}),
+      updatedAt: rest.updatedAt,
+      ...(safeFields.data.uiHints !== undefined ? { uiHints: safeFields.data.uiHints } : {}),
+      caseVersion: rest.caseVersion,
+      allowedTransitions: rest.allowedTransitions,
+      title: safeFields.data.title,
+      ...(rest.affectedCount !== undefined ? { affectedCount: rest.affectedCount } : {}),
+      columns: rest.columns,
+      evidenceCount: Array.isArray(rawEvidence) ? rawEvidence.length : 0,
+      ...(safeColumnProfile ? { columnProfile: safeColumnProfile } : {}),
+      ...(safeFields.data.trialDiffs ? { trialDiffs: safeFields.data.trialDiffs } : {}),
+      ...(rest.runbookExcerpts ? { runbookExcerpts: rest.runbookExcerpts } : {}),
+    };
+  };
+
   const computeConservation = (cases: readonly Case[]): Replay["conservation"] => {
     if (options.getConservation) return options.getConservation(cases);
     if (options.conservation) return { ...options.conservation };
@@ -393,9 +567,6 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     const clean = Math.max(0, raw - boundedQuar - boundedDedup);
     return { raw, clean, quarantined: boundedQuar, deduplicated: boundedDedup };
   };
-
-  // Pending per-distill optional columnHint passed from HTTP body into engine handler.
-  let pendingColumnHint: string | undefined;
 
   const engine = new DataClinicEngine({
     authority,
@@ -454,11 +625,33 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         if (cmd.type !== "distill") throw new ContractError("SCHEMA_INVALID", "Expected distill");
         const c = caseStore.read().find((item) => item.caseId === cmd.caseId);
         if (!c) throw new ContractError("SCHEMA_INVALID", `Unknown case '${cmd.caseId}'`);
+
+        // Live source hash check before mutating anything
+        const actualSourceSha256 = computeActualSourceSha256(c.sourceSha256);
+        if (actualSourceSha256 !== c.sourceSha256) {
+          // Trigger standard CaseStore drift handling so nonterminal cases become STALE
+          caseStore.transition(c.caseId, "RULE_DRAFTED", {
+            actualSourceSha256,
+            expectedSourceSha256: c.sourceSha256,
+            expectedCaseVersion: caseVersion(c),
+          });
+        }
+
+        // Strict state-machine gate: only REJECTED cases may be distilled into rule drafts
+        if (c.status !== "REJECTED") {
+          throw new ContractError(
+            "ILLEGAL_TRANSITION",
+            `Only REJECTED cases may be distilled into rule drafts (current status: ${c.status})`,
+          );
+        }
+
         if (!profile) {
           throw new ContractError("SCHEMA_INVALID", "Table profile is required to distill rules");
         }
+
+        // Stateless deterministic column resolution (zero shared mutable state across concurrent requests)
         const finding = c.findingId ? findingsById.get(c.findingId) : undefined;
-        const columnHint = pendingColumnHint ?? resolveColumnHintForCase(c);
+        const columnHint = resolveColumnHintForCase(c);
         const distillMode = options.distillMode ?? "offline";
         const distilled =
           distillMode === "offline"
@@ -480,18 +673,29 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
                 mode: distillMode,
               });
 
-        const { rule } = ruleStore.addDraft(distilled.rule);
-
-        if (c.status === "REJECTED") {
-          const actualSourceSha256 = computeActualSourceSha256(c.sourceSha256);
-          caseStore.transition(c.caseId, "RULE_DRAFTED", {
-            actualSourceSha256,
-            expectedSourceSha256: c.sourceSha256,
-            expectedCaseVersion: caseVersion(c),
-            reason: `Rule drafted: ${rule.id}`,
-          });
+        // Pre-check semantic duplicate before mutating caseStore so neither store gets half-updated
+        const fp = ruleFingerprint(distilled.rule);
+        const existingRules = ruleStore.read().rules;
+        if (existingRules.some((r) => r.id === distilled.rule.id)) {
+          throw new ContractError("SCHEMA_INVALID", `Rule id '${distilled.rule.id}' already exists`);
+        }
+        const dup = existingRules.find((r) => r.stage !== "archived" && ruleFingerprint(r) === fp);
+        if (dup) {
+          throw new ContractError(
+            "SCHEMA_INVALID",
+            `Semantically duplicate rule already exists ('${dup.id}', fingerprint ${fp})`,
+          );
         }
 
+        // Atomically transition case REJECTED -> RULE_DRAFTED FIRST; if this fails, zero orphan draft is written
+        caseStore.transition(c.caseId, "RULE_DRAFTED", {
+          actualSourceSha256,
+          expectedSourceSha256: c.sourceSha256,
+          expectedCaseVersion: caseVersion(c),
+          reason: `Rule drafted: ${distilled.rule.id}`,
+        });
+
+        const { rule } = ruleStore.addDraft(distilled.rule);
         return { ruleId: rule.id };
       },
 
@@ -500,29 +704,31 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const draftRule = ruleStore.getRule(cmd.ruleId);
         if (!draftRule) throw new ContractError("SCHEMA_INVALID", `Unknown rule '${cmd.ruleId}'`);
 
-        let summary: { passed: number; failed: number; contradictions: number };
-        if (options.ws) {
-          const existingRules = ruleStore.read().rules.filter((r) => r.id !== draftRule.id);
-          const regressionEntries = ruleStore.readRegressions();
-          const report = await backtestRule({
-            ws: options.ws,
-            draftRule,
-            existingRules,
-            regressionEntries,
-            datasetKey: options.datasetKey,
-            plugin: options.plugin,
-          });
-          backtestCache.set(draftRule.id, report);
-          summary = report.summary;
-        } else {
-          summary = { passed: 0, failed: 0, contradictions: 0 };
+        // Fail-Closed when no read-only Workspace is attached: never fabricate a 0/0/0 backtest pass
+        if (!options.ws) {
+          throw new ContractError(
+            "ILLEGAL_TRANSITION",
+            "Read-only Workspace is required to backtest rules against snapshot data",
+          );
         }
+
+        const existingRules = ruleStore.read().rules.filter((r) => r.id !== draftRule.id);
+        const regressionEntries = ruleStore.readRegressions();
+        const report = await backtestRule({
+          ws: options.ws,
+          draftRule,
+          existingRules,
+          regressionEntries,
+          datasetKey: options.datasetKey,
+          plugin: options.plugin,
+        });
+        backtestCache.set(draftRule.id, report);
 
         if (draftRule.stage === "draft") {
-          ruleStore.transitionStage(draftRule.id, "backtested", { backtestSummary: summary });
+          ruleStore.transitionStage(draftRule.id, "backtested", { backtestSummary: report.summary });
         }
 
-        return summary;
+        return report.summary;
       },
 
       commit_rule: (cmd) => {
@@ -565,14 +771,14 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     },
   });
 
-  const studioHtml = renderStudioHtml();
+  const studioHtml = renderStudioHtml({ sessionToken });
   const sourceDisplayName =
     options.sourceFile ??
     (options.sourcePath ? path.basename(options.sourcePath) : profile?.tableName ?? "dataset");
 
-  const buildStudioState = () => {
+  const buildStudioState = async () => {
     const rawCases = caseStore.read();
-    const cases = rawCases.map(enrichCase);
+    const cases = await Promise.all(rawCases.map(enrichCaseSummary));
     const rulesFile = ruleStore.read();
     const chainCheck = verifyAuditChain({
       schema: "dataclinic.audit-chain/v1",
@@ -582,9 +788,26 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     for (const [id, report] of backtestCache.entries()) {
       backtests[id] = report;
     }
+
+    let liveSourceSha256 = rawCases[0]?.sourceSha256 ?? "0".repeat(64);
+    let sourceDrift = false;
+    try {
+      liveSourceSha256 = computeActualSourceSha256(rawCases[0]?.sourceSha256);
+      if (rawCases.some((c) => c.sourceSha256 !== liveSourceSha256)) {
+        sourceDrift = true;
+      }
+    } catch (err) {
+      if (err instanceof ContractError && err.code === "SOURCE_HASH_DRIFT") {
+        sourceDrift = true;
+      } else {
+        throw err;
+      }
+    }
+
     return {
       sourceFile: sourceDisplayName,
-      sourceSha256: computeActualSourceSha256(rawCases[0]?.sourceSha256),
+      sourceSha256: liveSourceSha256,
+      sourceDrift,
       healthIndex: options.healthIndex ?? null,
       conservation: computeConservation(rawCases),
       cases,
@@ -602,18 +825,51 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   };
 
   const keepAliveTimer = setInterval(() => {
-    for (const client of sseClients) {
-      if (!client.res.writableEnded && !client.res.destroyed) {
+    for (const client of [...sseClients]) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        dropSseClient(client);
+        continue;
+      }
+      try {
         client.res.write(": keepalive\n\n");
+      } catch {
+        dropSseClient(client);
       }
     }
   }, options.keepAliveMs ?? 15_000);
   keepAliveTimer.unref();
 
+  let actualPort = port;
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const allowedHostnames = new Set<string>(LOOPBACK_URL_HOSTNAMES);
+  if (options.allowNonLoopback) {
+    allowedHostnames.add(formattedHost.toLowerCase());
+  }
+
   const server = createServer(async (req, res) => {
     try {
       const method = req.method ?? "GET";
-      const parsedUrl = new URL(req.url ?? "/", `http://${host}:${port || 80}`);
+
+      // B1: Strict Host header validation against DNS Rebinding before any routing
+      if (!isValidHostHeader(req.headers.host, actualPort, allowedHostnames)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: { code: "CAPABILITY_REQUIRED", message: "Forbidden Host header" },
+        });
+        return;
+      }
+
+      // B1: Strict Origin check on all POST requests against CSRF
+      if (method === "POST" && !isValidLoopbackOrigin(req.headers.origin, actualPort, allowedHostnames)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: { code: "CAPABILITY_REQUIRED", message: "Forbidden cross-origin POST request" },
+        });
+        return;
+      }
+
+      // M1: Always parse request path against a fixed valid base URL (safe for IPv6 ::1)
+      const parsedUrl = new URL(req.url ?? "/", "http://localhost");
       const pathname = parsedUrl.pathname;
 
       if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
@@ -621,6 +877,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Cross-Origin-Resource-Policy": "same-origin",
           "Content-Security-Policy":
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'self'",
         });
@@ -628,30 +886,58 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         return;
       }
 
+      // B1: Require per-session X-Studio-Token on every /api/* route
+      if (pathname.startsWith("/api/")) {
+        const headerRaw = req.headers["x-studio-token"];
+        const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+        const allowQueryToken =
+          method === "GET" && (pathname === "/api/events" || pathname === "/api/export-replay");
+        const queryToken = allowQueryToken ? (parsedUrl.searchParams.get("token") ?? undefined) : undefined;
+        const suppliedToken = headerToken ?? queryToken;
+        if (!constantTimeTokenMatch(sessionToken, suppliedToken)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: { code: "CAPABILITY_REQUIRED", message: "Missing or invalid X-Studio-Token" },
+          });
+          return;
+        }
+      }
+
       if (method === "GET" && pathname === "/api/state") {
-        sendJson(res, 200, buildStudioState());
+        sendJson(res, 200, await buildStudioState());
         return;
       }
 
       if (method === "GET" && pathname === "/api/cases") {
         const rawCases = caseStore.read();
+        const cases = await Promise.all(rawCases.map(enrichCaseSummary));
+        let liveSha = rawCases[0]?.sourceSha256 ?? "0".repeat(64);
+        let sourceDrift = false;
+        try {
+          liveSha = computeActualSourceSha256(rawCases[0]?.sourceSha256);
+          if (rawCases.some((c) => c.sourceSha256 !== liveSha)) sourceDrift = true;
+        } catch (err) {
+          if (err instanceof ContractError && err.code === "SOURCE_HASH_DRIFT") sourceDrift = true;
+          else throw err;
+        }
         sendJson(res, 200, {
           ok: true,
-          sourceSha256: computeActualSourceSha256(rawCases[0]?.sourceSha256),
-          cases: rawCases.map(enrichCase),
+          sourceSha256: liveSha,
+          sourceDrift,
+          cases,
         });
         return;
       }
 
       const evidenceMatch = pathname.match(/^\/api\/cases\/([^/]+)\/evidence$/);
       if (method === "GET" && evidenceMatch) {
-        const caseId = decodeURIComponent(evidenceMatch[1]);
+        const caseId = safeDecodePathParam(evidenceMatch[1]);
         const env = await engine.execute({ type: "get_case_evidence", caseId }, "human-operator");
         if (!env.ok) {
           sendJson(res, httpStatusForErrorCode(env.error.code), env);
           return;
         }
-        const enriched = enrichCase((env.data as { case: Case }).case);
+        const enriched = enrichCaseDetail((env.data as { case: Case }).case);
         sendJson(res, 200, {
           ...env,
           data: {
@@ -664,7 +950,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
       const decideMatch = pathname.match(/^\/api\/cases\/([^/]+)\/decide$/);
       if (method === "POST" && decideMatch) {
-        const caseId = decodeURIComponent(decideMatch[1]);
+        const caseId = safeDecodePathParam(decideMatch[1]);
         const body = await readJsonBody(req);
         const to = body.to as CaseStatus;
         const sourceSha256 = body.sourceSha256 as string;
@@ -735,15 +1021,18 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const caseId = typeof body.caseId === "string" ? body.caseId : "";
         const reason = typeof body.reason === "string" ? body.reason.trim() : "";
         const rejectFirst = body.rejectFirst === true;
-        const autoBacktest = body.autoBacktest !== false;
+        const autoBacktest =
+          body.autoBacktest === undefined ? Boolean(options.ws) : body.autoBacktest === true;
+        const suppliedSourceSha = typeof body.sourceSha256 === "string" ? body.sourceSha256 : "";
+        const suppliedCaseVersion = typeof body.caseVersion === "string" ? body.caseVersion : "";
 
         if (rejectFirst) {
           const rejectEnv = await engine.execute(
             {
               type: "decide",
               caseId,
-              sourceSha256: body.sourceSha256,
-              caseVersion: body.caseVersion,
+              sourceSha256: suppliedSourceSha,
+              caseVersion: suppliedCaseVersion,
               to: "REJECTED",
               reason,
             },
@@ -759,18 +1048,44 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
             caseVersion: rejectEnv.caseVersion,
             auditSeq: rejectEnv.audit.seq,
           });
+        } else {
+          // M2: Enforce sourceSha256 + caseVersion optimistic lock before executing distill
+          const targetCase = caseStore.read().find((item) => item.caseId === caseId);
+          if (!targetCase) {
+            sendJson(res, 400, {
+              ok: false,
+              error: { code: "SCHEMA_INVALID", message: `Unknown case '${caseId}'` },
+            });
+            return;
+          }
+          const actualSha = computeActualSourceSha256(targetCase.sourceSha256);
+          if (actualSha !== targetCase.sourceSha256) {
+            sendJson(res, 409, {
+              ok: false,
+              error: { code: "SOURCE_HASH_DRIFT", message: "Source changed; rescan required" },
+            });
+            return;
+          }
+          if (!suppliedSourceSha || suppliedSourceSha !== targetCase.sourceSha256) {
+            sendJson(res, 409, {
+              ok: false,
+              error: { code: "SOURCE_HASH_DRIFT", message: "Client source binding is missing or stale" },
+            });
+            return;
+          }
+          if (!suppliedCaseVersion || suppliedCaseVersion !== caseVersion(targetCase)) {
+            sendJson(res, 409, {
+              ok: false,
+              error: { code: "STALE_CASE_VERSION", message: "Case changed; reload before distilling" },
+            });
+            return;
+          }
         }
 
-        pendingColumnHint = typeof body.columnHint === "string" ? body.columnHint : undefined;
-        let distillEnv: Envelope<{ ruleId: string }>;
-        try {
-          distillEnv = (await engine.execute(
-            { type: "distill", caseId, reason },
-            "human-operator",
-          )) as Envelope<{ ruleId: string }>;
-        } finally {
-          pendingColumnHint = undefined;
-        }
+        const distillEnv = (await engine.execute(
+          { type: "distill", caseId, reason },
+          "human-operator",
+        )) as Envelope<{ ruleId: string }>;
 
         if (!distillEnv.ok) {
           sendJson(res, httpStatusForErrorCode(distillEnv.error.code), distillEnv);
@@ -817,7 +1132,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
       const backtestMatch = pathname.match(/^\/api\/rules\/([^/]+)\/backtest$/);
       if (method === "POST" && backtestMatch) {
-        const ruleId = decodeURIComponent(backtestMatch[1]);
+        const ruleId = safeDecodePathParam(backtestMatch[1]);
         const env = (await engine.execute({ type: "backtest", ruleId }, "human-operator")) as Envelope<{
           passed: number;
           failed: number;
@@ -842,7 +1157,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
       const commitMatch = pathname.match(/^\/api\/rules\/([^/]+)\/commit$/);
       if (method === "POST" && commitMatch) {
-        const ruleId = decodeURIComponent(commitMatch[1]);
+        const ruleId = safeDecodePathParam(commitMatch[1]);
         const body = await readJsonBody(req);
         const caseId = body.caseId as string;
         const sourceSha256 = body.sourceSha256 as string;
@@ -931,37 +1246,50 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
           "X-Accel-Buffering": "no",
+          "Cross-Origin-Resource-Policy": "same-origin",
         });
-        res.write("retry: 1500\n");
-        res.write(
-          `event: connected\ndata: ${JSON.stringify({ lastSeq: nextEventSeq, timestamp: new Date().toISOString() })}\n\n`,
-        );
 
         const client: SseClient = { res, lastSeq: sinceSeq };
+        res.on("error", () => dropSseClient(client));
+        res.on("close", () => sseClients.delete(client));
+        req.on("close", () => sseClients.delete(client));
+
+        try {
+          res.write("retry: 1500\n");
+          res.write(
+            `event: connected\ndata: ${JSON.stringify({ lastSeq: nextEventSeq, timestamp: new Date().toISOString() })}\n\n`,
+          );
+        } catch {
+          dropSseClient(client);
+          return;
+        }
+
         sseClients.add(client);
 
         for (const ev of eventHistory) {
           if (ev.seq > client.lastSeq) {
             client.lastSeq = ev.seq;
-            writeSse(res, ev);
+            writeSse(client, ev);
           }
         }
-
-        req.on("close", () => {
-          sseClients.delete(client);
-        });
         return;
       }
 
       if ((method === "GET" || method === "POST") && pathname === "/api/export-replay") {
         const rawCases = caseStore.read();
-        const replayResult = await buildReplayPayload({
-          cases: rawCases,
-          auditEntries: engine.auditEntries,
-          conservation: computeConservation(rawCases),
-          excludedColumns: options.excludedColumns ?? [],
-          meteringSummary: options.meteringSummary ?? {},
-        });
+        const replayResult = await buildReplayPayload(
+          {
+            cases: rawCases,
+            auditEntries: engine.auditEntries,
+            conservation: computeConservation(rawCases),
+            excludedColumns: options.excludedColumns ?? [],
+            meteringSummary: options.meteringSummary ?? {},
+          },
+          {
+            nerBackend: options.nerBackend,
+            requireNer: options.requireNerOnReplay,
+          },
+        );
 
         broadcast("replay_exported", {
           payloadSha256: replayResult.payloadSha256,
@@ -986,6 +1314,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           "Content-Disposition": 'attachment; filename="replay.html"',
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Cross-Origin-Resource-Policy": "same-origin",
           "Content-Security-Policy":
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
         });
@@ -1030,8 +1360,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const formattedHost = host.includes(":") ? `[${host}]` : host;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
   const url = `http://${formattedHost}:${actualPort}`;
 
   return {
@@ -1039,18 +1368,15 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     host,
     port: actualPort,
     url,
+    sessionToken,
     engine,
     authority,
     caseStore,
     ruleStore,
     async close() {
       clearInterval(keepAliveTimer);
-      for (const client of sseClients) {
-        try {
-          client.res.end();
-        } catch {
-          // Ignore already-closed stream
-        }
+      for (const client of [...sseClients]) {
+        dropSseClient(client);
       }
       sseClients.clear();
       server.closeAllConnections?.();

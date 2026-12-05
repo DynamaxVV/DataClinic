@@ -19,6 +19,7 @@ import {
   mergeSpans,
   pseudonym,
   valueRules,
+  type LocalNerBackend,
   type OutboundDetector,
   type PrivacyAudit,
   type RuntimeDetection,
@@ -50,7 +51,11 @@ export interface BuildReplayOptions {
   pseudonymKey?: Buffer;
   /** Optional custom detector chain (defaults to PrivacyChain). */
   chain?: OutboundDetector;
-  /** Columns treated as free text for NER / inline scanning. */
+  /** Optional local NER backend passed to PrivacyChain for free-text PII scanning. */
+  nerBackend?: LocalNerBackend;
+  /** Fail closed with OUTBOUND_BLOCKED if true and no local NER backend / custom chain is provided. */
+  requireNer?: boolean;
+  /** Additional columns treated as free text for NER / inline scanning. */
   freeTextColumns?: ReadonlySet<string>;
 }
 
@@ -59,6 +64,8 @@ export interface BuildReplayResult {
   privacyAudit: PrivacyAudit[];
   chainVerification: AuditChainVerificationResult;
   payloadSha256: string;
+  nerEnabled: boolean;
+  privacyWarnings: string[];
 }
 
 type JsonPrimitive = null | boolean | number | string;
@@ -74,7 +81,8 @@ export function computeAuditEntryHash(body: Omit<AuditEntry, "entryHash">): stri
 
 /**
  * Deterministically verify a `dataclinic.audit-chain/v1` hash chain.
- * Mirrors `src/engine.ts:41-44` (`ZERO = '0'.repeat(64)`, strict seq continuity, canonicalJson body hash).
+ * Mirrors `src/engine.ts:41-44` (`ZERO = '0'.repeat(64)`, strict seq continuity, canonicalJson body hash)
+ * and rejects empty chains (`entries.length === 0`) as `CHAIN_BROKEN`.
  */
 export function verifyAuditChain(chain: unknown): AuditChainVerificationResult {
   if (!isJsonInput(chain) || !chain || typeof chain !== "object" || Array.isArray(chain)) {
@@ -100,6 +108,17 @@ export function verifyAuditChain(chain: unknown): AuditChainVerificationResult {
   }
 
   const entries = obj.entries as unknown[];
+  if (entries.length === 0) {
+    return {
+      valid: false,
+      entryCount: 0,
+      headHash: AUDIT_CHAIN_ZERO_HASH,
+      firstBrokenSeq: 1,
+      errorCode: "CHAIN_BROKEN",
+      reason: "Empty audit chain is not permitted",
+    };
+  }
+
   let prevHash = AUDIT_CHAIN_ZERO_HASH;
 
   for (let i = 0; i < entries.length; i += 1) {
@@ -164,8 +183,8 @@ export function verifyAuditChain(chain: unknown): AuditChainVerificationResult {
 }
 
 /**
- * Wrap engine `AuditEntry[]` into a verified `dataclinic.audit-chain/v1` structure.
- * Fails closed with `CHAIN_BROKEN` if continuity or hashes do not match.
+ * Wrap engine `AuditEntry[]` into a verified non-empty `dataclinic.audit-chain/v1` structure.
+ * Fails closed with `CHAIN_BROKEN` if empty, broken, or tampered.
  */
 export function buildAuditChain(entries: readonly AuditEntry[]): AuditChain {
   if (!isJsonInput(entries) || !Array.isArray(entries)) {
@@ -190,7 +209,8 @@ export function buildAuditChain(entries: readonly AuditEntry[]): AuditChain {
   return chain;
 }
 
-const FREE_TEXT_COL_RE = /备注|说明|办理记录|reason|rationale|note|comment|detail|excerpt|text/i;
+export const FREE_TEXT_COL_RE =
+  /备注|说明|办理记录|理由|标题|摘要|正文|详情|描述|title|reason|rationale|excerpt|text|detail|note|comment|summary|description|message/i;
 
 function isStructuralHashField(key: string, value?: string): boolean {
   const isHashKey =
@@ -319,7 +339,7 @@ export async function redactReplayData<T>(
     if (key.length < 32) {
       throw new Error("Pseudonym key must contain at least 32 bytes");
     }
-    const chain = options.chain ?? new PrivacyChain();
+    const chain = options.chain ?? new PrivacyChain(options.nerBackend);
     const audit: PrivacyAudit[] = [];
     const snapshot = JSON.parse(JSON.stringify(input)) as JsonValue;
 
@@ -441,9 +461,10 @@ export async function redactReplayData<T>(
 
 /**
  * Construct a schema-validated, PII-redacted `dataclinic.replay/v1` payload ready for offline HTML embedding.
- * - Verifies `auditChain` continuity and every `entryHash` against `src/engine.ts:42-43` rules.
+ * - Verifies `auditChain` non-emptiness, continuity, and every `entryHash` against `src/engine.ts:42-43` rules.
  * - Redacts `cases` (`evidence`, `uiHints`, `findingId`) and `excludedColumns` through `src/privacy/`
  *   without touching immutable `auditChain` hashes.
+ * - When `requireNer: true` is set without a local NER backend, fails closed with `OUTBOUND_BLOCKED`.
  * - Strictly asserts `Value.Check(ReplaySchema, payload)`.
  */
 export async function buildReplayPayload(
@@ -452,6 +473,14 @@ export async function buildReplayPayload(
 ): Promise<BuildReplayResult> {
   if (!isJsonInput(input)) {
     throw new ContractError("SCHEMA_INVALID", "Replay input must be plain JSON data");
+  }
+
+  const nerEnabled = Boolean(options.nerBackend);
+  if (options.requireNer && !options.nerBackend && !options.chain) {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      "Local NER backend is required for replay export when requireNer=true",
+    );
   }
 
   const rawCases = input.cases;
@@ -472,7 +501,7 @@ export async function buildReplayPayload(
   }
 
   const key = options.pseudonymKey ?? randomBytes(32);
-  const chain = options.chain ?? new PrivacyChain();
+  const chain = options.chain ?? new PrivacyChain(options.nerBackend);
 
   const redactTarget = {
     cases: rawCases.map((c) => ({
@@ -518,6 +547,13 @@ export async function buildReplayPayload(
     throw new ContractError("SCHEMA_INVALID", "Constructed replay payload failed ReplaySchema validation");
   }
 
+  const privacyWarnings: string[] = [];
+  if (!nerEnabled && !options.chain) {
+    privacyWarnings.push(
+      "未启用本地 NER 后端：已对结构化敏感字段与已知值脱敏，自由文本中的未标注人名或地址仍可能残留，外发前请人工抽检。",
+    );
+  }
+
   const payloadSha256 = createHash("sha256").update(canonicalJson(payload)).digest("hex");
-  return { payload, privacyAudit, chainVerification, payloadSha256 };
+  return { payload, privacyAudit, chainVerification, payloadSha256, nerEnabled, privacyWarnings };
 }

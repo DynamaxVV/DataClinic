@@ -1,7 +1,8 @@
-import { escapeHtml } from "../../replay/template.js";
+import { escapeHtml, serializeEmbeddedJson } from "../../replay/template.js";
 
 export interface StudioTemplateOptions {
   title?: string;
+  sessionToken?: string;
 }
 
 const STUDIO_STYLES = `:root {
@@ -463,10 +464,23 @@ const STUDIO_APP_SCRIPT = `(() => {
     STALE: "已过期"
   };
 
+  function readSessionToken() {
+    const cfg = document.getElementById("dataclinic-studio-config");
+    if (!cfg) return "";
+    try {
+      const parsed = JSON.parse(cfg.textContent || "{}");
+      return typeof parsed.sessionToken === "string" ? parsed.sessionToken : "";
+    } catch {
+      return "";
+    }
+  }
+
+  const SESSION_TOKEN = readSessionToken();
   let state = null;
   let selectedCaseId = null;
   let activeDraft = null;
   let toastTimer = null;
+  const evidenceCache = new Map();
 
   function el(tag, attrs, children) {
     const node = document.createElement(tag);
@@ -551,6 +565,10 @@ const STUDIO_APP_SCRIPT = `(() => {
     return state.cases.find((c) => c.caseId === selectedCaseId) || state.cases[0] || null;
   }
 
+  function canRejectCase(c) {
+    return Boolean(c && (c.status === "AWAITING_HUMAN" || c.status === "REJECTED"));
+  }
+
   function renderTopbar() {
     if (!state) return;
     const fileEl = document.getElementById("source-file");
@@ -567,6 +585,9 @@ const STUDIO_APP_SCRIPT = `(() => {
       const pending = state.cases.filter((c) => c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED").length;
       pendingPill.textContent = "待裁 " + pending;
       pendingPill.className = "pill " + (pending > 0 ? "warn" : "ok");
+    }
+    if (state.sourceDrift) {
+      showAlertBanner("SOURCE_HASH_DRIFT · 源文件已变更或丢失，请重新扫描");
     }
   }
 
@@ -671,6 +692,7 @@ const STUDIO_APP_SCRIPT = `(() => {
             selectedCaseId = c.caseId;
             renderQueue();
             renderDetail();
+            void loadEvidenceFor(c.caseId);
           }
         }, [
           el("span", { className: "q-bar " + statusTone(c.status) }),
@@ -761,13 +783,17 @@ const STUDIO_APP_SCRIPT = `(() => {
     const pane = document.getElementById("detail-panel");
     if (!pane) return;
     clearNode(pane);
-    const c = activeCase();
-    if (!c) {
+    const summaryCase = activeCase();
+    if (!summaryCase) {
       pane.appendChild(el("div", { className: "empty", textContent: "选择左侧案卷查看证据" }));
       return;
     }
 
+    const detail = evidenceCache.get(summaryCase.caseId);
+    const c = detail ? { ...summaryCase, ...detail } : summaryCase;
     const canDecide = c.status === "AWAITING_HUMAN";
+    const allowReject = canRejectCase(c);
+
     pane.appendChild(el("div", { className: "detail-head" }, [
       el("div", { className: "detail-title-wrap" }, [
         el("h1", { className: "detail-title", textContent: c.title || c.findingId || c.caseId }),
@@ -863,7 +889,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       el("button", {
         type: "button",
         className: "btn bad",
-        disabled: !canDecide && c.status !== "REJECTED",
+        disabled: !allowReject,
         onClick: () => { openRejectBox(); }
       }, ["驳回并提炼规则", el("span", { className: "kbd", textContent: "R" })])
     ]);
@@ -904,6 +930,8 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   function openRejectBox() {
+    const c = activeCase();
+    if (!canRejectCase(c)) return;
     const box = document.getElementById("reject-box");
     const input = document.getElementById("reject-reason");
     if (!box || !input) return;
@@ -912,18 +940,36 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   async function apiJson(url, options) {
-    const res = await fetch(url, {
-      headers: { "Content-Type": "application/json" },
-      ...options
-    });
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Studio-Token": SESSION_TOKEN,
+      ...(options && options.headers ? options.headers : {})
+    };
+    const res = await fetch(url, { ...options, headers });
     const body = await res.json();
     return { status: res.status, body };
+  }
+
+  async function loadEvidenceFor(caseId) {
+    if (!caseId) return;
+    try {
+      const { body } = await apiJson("/api/cases/" + encodeURIComponent(caseId) + "/evidence");
+      if (body && body.ok && body.data && body.data.view) {
+        evidenceCache.set(caseId, body.data.view);
+        if (activeCase() && activeCase().caseId === caseId) {
+          renderDetail();
+        }
+      }
+    } catch {
+      // Ignore transient load error
+    }
   }
 
   async function loadState() {
     hideAlertBanner();
     const { body } = await apiJson("/api/state");
     state = body;
+    evidenceCache.clear();
     if (!selectedCaseId || !state.cases.some((c) => c.caseId === selectedCaseId)) {
       const next = state.cases.find((c) => c.status === "AWAITING_HUMAN") || state.cases[0];
       selectedCaseId = next ? next.caseId : null;
@@ -932,6 +978,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     renderSummary();
     renderQueue();
     renderDetail();
+    if (selectedCaseId) {
+      void loadEvidenceFor(selectedCaseId);
+    }
   }
 
   async function decideActive(to) {
@@ -960,7 +1009,7 @@ const STUDIO_APP_SCRIPT = `(() => {
   async function submitRejectAndDistill() {
     const c = activeCase();
     const input = document.getElementById("reject-reason");
-    if (!c || !input) return;
+    if (!canRejectCase(c) || !input) return;
     const reason = input.value.trim();
     if (!reason) {
       showToast("请填写驳回理由", "bad");
@@ -1022,15 +1071,37 @@ const STUDIO_APP_SCRIPT = `(() => {
     await loadState();
   }
 
-  function exportReplay() {
-    window.location.href = "/api/export-replay";
+  async function exportReplay() {
+    try {
+      const res = await fetch("/api/export-replay", {
+        headers: { "X-Studio-Token": SESSION_TOKEN }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showToast((err && err.error && err.error.message) || "导出 replay.html 失败", "bad");
+        return;
+      }
+      const html = await res.text();
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = "replay.html";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+      showToast("已导出脱敏 replay.html", "ok");
+    } catch {
+      showToast("导出 replay.html 失败", "bad");
+    }
   }
 
   function connectSse() {
     const dot = document.getElementById("sse-dot");
     const label = document.getElementById("sse-label");
     if (typeof EventSource === "undefined") return;
-    const es = new EventSource("/api/events");
+    const es = new EventSource("/api/events?token=" + encodeURIComponent(SESSION_TOKEN));
     es.addEventListener("connected", () => {
       if (dot) dot.className = "sse-dot live";
       if (label) label.textContent = "实时同步";
@@ -1048,6 +1119,7 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function initShortcuts() {
     document.addEventListener("keydown", (ev) => {
+      if (ev.repeat) return;
       const target = ev.target;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
@@ -1061,6 +1133,8 @@ const STUDIO_APP_SCRIPT = `(() => {
         ev.preventDefault();
         void decideActive("QUARANTINED");
       } else if (key === "r") {
+        const c = activeCase();
+        if (!canRejectCase(c)) return;
         ev.preventDefault();
         openRejectBox();
       }
@@ -1073,7 +1147,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     const reloadBtn = document.getElementById("alert-reload");
     if (reloadBtn) reloadBtn.addEventListener("click", () => { void loadState(); });
     const exportBtn = document.getElementById("export-replay");
-    if (exportBtn) exportBtn.addEventListener("click", exportReplay);
+    if (exportBtn) exportBtn.addEventListener("click", () => { void exportReplay(); });
     await loadState();
     connectSse();
   }
@@ -1087,10 +1161,12 @@ const STUDIO_APP_SCRIPT = `(() => {
 
 /**
  * Render the zero-dependency, single-page Local Studio HTML UI.
- * Uses only inline styles/scripts, supports Dark/Light theme and 390px mobile responsiveness.
+ * Uses only inline styles/scripts, injects the per-session token safely for `X-Studio-Token`,
+ * and supports Dark/Light theme and 390px mobile responsiveness.
  */
 export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
   const title = escapeHtml(options.title?.trim() || "数诊 DataClinic · Local Studio");
+  const configJson = serializeEmbeddedJson({ sessionToken: options.sessionToken ?? "" });
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1149,6 +1225,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script id="dataclinic-studio-config" type="application/json">${configJson}</script>
 <script id="dataclinic-studio-app">${STUDIO_APP_SCRIPT}</script>
 </body>
 </html>

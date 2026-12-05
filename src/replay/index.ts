@@ -1,5 +1,6 @@
 export {
   AUDIT_CHAIN_ZERO_HASH,
+  FREE_TEXT_COL_RE,
   buildAuditChain,
   buildReplayPayload,
   computeAuditEntryHash,

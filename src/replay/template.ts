@@ -79,7 +79,7 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
-  async function verifyAuditChain(auditChain) {
+  async function verifyAuditChain(auditChain, anchor) {
     if (!auditChain || typeof auditChain !== "object" || Array.isArray(auditChain)) {
       return { valid: false, code: "CHAIN_BROKEN", firstBrokenSeq: 1, headHash: ZERO_HASH, entryCount: 0, reason: "Missing auditChain object" };
     }
@@ -87,6 +87,9 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
       return { valid: false, code: "CHAIN_BROKEN", firstBrokenSeq: 1, headHash: ZERO_HASH, entryCount: 0, reason: "Invalid auditChain schema" };
     }
     const entries = auditChain.entries;
+    if (entries.length === 0) {
+      return { valid: false, code: "CHAIN_BROKEN", firstBrokenSeq: 1, headHash: ZERO_HASH, entryCount: 0, reason: "Empty audit chain is not permitted" };
+    }
     let prevHash = ZERO_HASH;
 
     for (let i = 0; i < entries.length; i += 1) {
@@ -110,6 +113,33 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
         return { valid: false, code: "CHAIN_BROKEN", firstBrokenSeq: entry.seq, headHash: prevHash, entryCount: entries.length, reason: "entryHash digest mismatch at seq #" + entry.seq };
       }
       prevHash = entryHash;
+    }
+
+    if (anchor && typeof anchor === "object") {
+      const expectedCount = Number(anchor.entryCount);
+      if (!Number.isInteger(expectedCount) || expectedCount < 1 || entries.length !== expectedCount) {
+        const brokenSeq = Number.isInteger(expectedCount) && expectedCount > entries.length
+          ? entries.length + 1
+          : entries.length;
+        return {
+          valid: false,
+          code: "CHAIN_BROKEN",
+          firstBrokenSeq: brokenSeq,
+          headHash: prevHash,
+          entryCount: entries.length,
+          reason: "Audit chain truncated or resized against export anchor (expected " + String(anchor.entryCount) + ", got " + entries.length + ")"
+        };
+      }
+      if (typeof anchor.headHash !== "string" || !SHA256_RE.test(anchor.headHash) || prevHash !== anchor.headHash) {
+        return {
+          valid: false,
+          code: "CHAIN_BROKEN",
+          firstBrokenSeq: entries.length,
+          headHash: prevHash,
+          entryCount: entries.length,
+          reason: "Chain head hash mismatch against export anchor"
+        };
+      }
     }
 
     return { valid: true, code: null, firstBrokenSeq: null, headHash: prevHash, entryCount: entries.length, reason: null };
@@ -370,7 +400,7 @@ const REPLAY_APP_SCRIPT = `(() => {
       banner.setAttribute("data-verify-state", "verified");
       badge.className = "pill ok";
       badge.textContent = "哈希链已离线验真";
-      detail.textContent = "已使用 WebCrypto SHA-256 校验 " + result.entryCount + " 条审计记录";
+      detail.textContent = "已离线重算 " + result.entryCount + " 条记录并核对导出锚点（可检出未重算哈希的就地篡改与尾截断）";
       head.textContent = "链头 " + result.headHash;
     } else {
       banner.className = "verify-banner bad";
@@ -407,9 +437,13 @@ const REPLAY_APP_SCRIPT = `(() => {
     renderCases(Array.isArray(replay.cases) ? replay.cases : []);
 
     const verifier = globalThis.DataClinicReplayVerifier;
+    const anchor = {
+      entryCount: dataEl.dataset ? dataEl.dataset.entryCount : dataEl.getAttribute("data-entry-count"),
+      headHash: dataEl.dataset ? dataEl.dataset.headHash : dataEl.getAttribute("data-head-hash")
+    };
     let verification;
     try {
-      verification = await verifier.verifyAuditChain(replay.auditChain);
+      verification = await verifier.verifyAuditChain(replay.auditChain, anchor);
     } catch (err) {
       verification = {
         valid: false,
@@ -699,7 +733,12 @@ export function renderReplayHtml(
   if (!Value.Check(ReplaySchema, payload)) {
     throw new ContractError("SCHEMA_INVALID", "Cannot render replay.html: payload failed ReplaySchema");
   }
+  if (payload.auditChain.entries.length === 0) {
+    throw new ContractError("CHAIN_BROKEN", "Cannot render replay.html with an empty audit chain");
+  }
 
+  const entryCount = payload.auditChain.entries.length;
+  const headHash = payload.auditChain.entries[entryCount - 1].entryHash;
   const pageTitle = escapeHtml(options.title?.trim() || "数诊 DataClinic · 离线回放");
   const sourceFile = options.sourceFile?.trim() ? escapeHtml(options.sourceFile.trim()) : "";
   const healthBadge =
@@ -777,7 +816,7 @@ export function renderReplayHtml(
   </section>
 </div>
 
-<script id="dataclinic-replay-data" type="application/json">${embeddedJson}</script>
+<script id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${escapeHtml(headHash)}">${embeddedJson}</script>
 <script id="dataclinic-replay-verifier">${REPLAY_VERIFIER_SCRIPT}</script>
 <script id="dataclinic-replay-app">${REPLAY_APP_SCRIPT}</script>
 </body>

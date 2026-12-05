@@ -1,5 +1,6 @@
 export {
   startStudioServer,
+  type StudioCaseSummary,
   type StudioCaseView,
   type StudioEvent,
   type StudioHealthSummary,
