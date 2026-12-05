@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve, sep } from 'node:path';
 
@@ -96,14 +96,41 @@ function check(data: Buffer, file: ModelManifest['files'][number]): void {
   }
 }
 
-async function readRegularFileNoFollow(target: string): Promise<Buffer> {
+async function readRegularFileNoFollow(target: string, expectedSize?: number): Promise<Buffer> {
   const f = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await f.stat();
     if (!stat.isFile()) throw new Error('Local NER model file must be a regular file');
+    if (expectedSize !== undefined && stat.size !== expectedSize) {
+      throw new Error('Local NER model integrity check failed');
+    }
     return await f.readFile();
   } finally {
     await f.close();
+  }
+}
+
+function readRegularFileNoFollowSync(target: string, expectedSize?: number): Buffer {
+  const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Local NER model file must be a regular file');
+    if (expectedSize !== undefined && stat.size !== expectedSize) {
+      throw new Error('Local NER model integrity check failed');
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function atomicWriteBuffer(target: string, data: Buffer): Promise<void> {
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, data, { mode: 0o600, flag: 'wx' });
+    await rename(tmp, target);
+  } finally {
+    await rm(tmp, { force: true });
   }
 }
 
@@ -141,13 +168,54 @@ async function readBounded(response: Response, maxBytes: number): Promise<Buffer
   return Buffer.concat(chunks, total);
 }
 
+/**
+ * Read and verify all manifest files once (single O_NOFOLLOW read + size/SHA-256 check per file),
+ * returning in-memory Buffers keyed by filename to prevent TOCTOU races on reload.
+ */
+export async function readVerifiedAstrLinkModel(
+  dir: string,
+  manifest: ModelManifest = ASTRLINK_MANIFEST,
+): Promise<Map<string, Buffer>> {
+  const files = new Map<string, Buffer>();
+  for (const { entry, name, target } of validateManifest(dir, manifest)) {
+    const data = await readRegularFileNoFollow(target, entry.size);
+    check(data, entry);
+    files.set(name, data);
+  }
+  return files;
+}
+
 export async function verifyAstrLinkModel(
   dir: string,
   manifest: ModelManifest = ASTRLINK_MANIFEST,
 ): Promise<void> {
+  await readVerifiedAstrLinkModel(dir, manifest);
+}
+
+export function verifyAstrLinkModelSync(
+  dir: string,
+  manifest: ModelManifest = ASTRLINK_MANIFEST,
+): void {
   for (const { entry, target } of validateManifest(dir, manifest)) {
-    check(await readRegularFileNoFollow(target), entry);
+    check(readRegularFileNoFollowSync(target, entry.size), entry);
   }
+}
+
+/** Explicit local-copy operation only. Verifies source and target integrity with zero network access. */
+export async function copyAstrLinkModelFromLocal(
+  fromDir: string,
+  toDir: string,
+  manifest: ModelManifest = ASTRLINK_MANIFEST,
+): Promise<void> {
+  const srcFiles = validateManifest(fromDir, manifest);
+  const dstFiles = validateManifest(toDir, manifest);
+  await mkdir(toDir, { recursive: true });
+  for (let i = 0; i < srcFiles.length; i++) {
+    const data = await readRegularFileNoFollow(srcFiles[i].target, srcFiles[i].entry.size);
+    check(data, srcFiles[i].entry);
+    await atomicWriteBuffer(dstFiles[i].target, data);
+  }
+  await verifyAstrLinkModel(toDir, manifest);
 }
 
 /** Explicit models-pull operation only. Runtime never calls this function. */
@@ -168,13 +236,7 @@ export async function pullAstrLinkModel(
     if (!response.ok) throw new Error('Local NER model download failed');
     const data = await readBounded(response, entry.size);
     check(data, entry);
-    const tmp = `${target}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(tmp, data, { mode: 0o600, flag: 'wx' });
-      await rename(tmp, target);
-    } finally {
-      await rm(tmp, { force: true });
-    }
+    await atomicWriteBuffer(target, data);
   }
   await verifyAstrLinkModel(dir, manifest);
 }

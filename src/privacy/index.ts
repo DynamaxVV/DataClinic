@@ -43,3 +43,4 @@ export * from './outbound.js';
 export * from './ner/manifest.js';
 export * from './ner/runtime.js';
 export * from './ner/cache.js';
+export * from './ner/tokenizer.js';

@@ -19,10 +19,12 @@
     "contracts:check": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts --check"
   },
   "dependencies": {
-    "@duckdb/node-api": "^1.5.2-r.1",
+    "@duckdb/node-api": "^2.0.1-r.1",
     "@mariozechner/pi-agent-core": "^0.73.1",
     "@mariozechner/pi-ai": "^0.73.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "onnxruntime-node": "^1.31.1",
+    "tokenizers": "^0.23.2",
     "typebox": "^1.1.24"
   },
   "devDependencies": {
