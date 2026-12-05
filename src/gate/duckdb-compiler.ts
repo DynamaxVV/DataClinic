@@ -10,6 +10,7 @@ import {
   type RepairDryRunResult,
 } from "../dsl.js";
 import { detectSensitiveColumns } from "../redaction.js";
+import { computeRulesetSha256 } from "../rules/schema.js";
 import { collectApprovedRepairOps } from "../state-machine.js";
 import type {
   DataGateMeta,
@@ -18,8 +19,15 @@ import type {
   PrivacyMode,
   TableProfile,
 } from "../types.js";
+import { GATE_CHAIN_GENESIS, computeGateEntryHash } from "./hash-chain.js";
+import {
+  buildGateReceipt,
+  defaultReceiptPath,
+  writeGateReceipt,
+  type GateReceipt,
+} from "./receipt.js";
 
-export const GATE_VERSION = "0.2.0";
+export const GATE_VERSION = "0.3.0";
 export const DEFAULT_MAX_MCP_ROWS = 50;
 
 export interface CompileDuckDbGateParams {
@@ -31,14 +39,31 @@ export interface CompileDuckDbGateParams {
   duckdbPath: string;
   extraSensitiveColumns?: string[];
   outboundPayloadHash?: string;
+  /** Active ruleset digest; defaults to the canonical empty ruleset. */
+  rulesSha256?: string;
+  /** Override the receipt destination; defaults to `gate_receipt.json` next to the DuckDB file. */
+  receiptPath?: string;
+  checkerName?: string;
+}
+
+export interface GateChainMeta {
+  chain_head_hash: string;
+  rules_sha256: string;
+  deduplicated_rows: number;
+  audit_entry_count: number;
 }
 
 export interface CompileDuckDbGateResult {
   duckdbPath: string;
-  meta: DataGateMeta;
+  meta: DataGateMeta & GateChainMeta;
   dryRun: RepairDryRunResult;
   cleanViewDdl: string;
   estimatedRawCsvTokens: number;
+  receipt: GateReceipt;
+  receiptPath: string;
+  chainHeadHash: string;
+  rulesSha256: string;
+  deduplicatedRows: number;
 }
 
 interface AuditLogEntry {
@@ -84,12 +109,19 @@ export async function compileVerifiedDuckDbGate(
   } = params;
 
   const approvedOps = collectApprovedRepairOps(cases);
+  const rulesSha256 = params.rulesSha256 ?? computeRulesetSha256([]);
 
   // Step 1: Validate & preview all approved ops in a SQLite SAVEPOINT sandbox first
   const dryRun = previewRepairOpsWithSavepoint(sqlitePath, profile, approvedOps);
   if (!dryRun.ok) {
     throw new Error(`Repair DSL validation failed during SAVEPOINT dry-run: ${dryRun.error}`);
   }
+
+  // Conservation four-tuple: raw = clean + quarantined + deduplicated.
+  const deduplicatedRows = Math.max(
+    0,
+    profile.rowCount - dryRun.cleanRowCount - dryRun.quarantinedRowCount,
+  );
 
   // Step 2: Compute physical column exclusions (sensitive PII columns + dropped redundant columns)
   const detectedSensitive = detectSensitiveColumns(profile);
@@ -265,17 +297,21 @@ export async function compileVerifiedDuckDbGate(
       );
     }
 
-    // 4. Create & populate `audit_lineage_log`
+    // 4. Create & populate `audit_lineage_log` with a SHA-256 hash chain
     await conn.run(`
       CREATE TABLE audit_lineage_log (
         seq_id BIGINT PRIMARY KEY,
+        seq BIGINT NOT NULL,
         occurred_at TIMESTAMP NOT NULL,
+        occurred_at_iso VARCHAR NOT NULL,
         stage VARCHAR NOT NULL,
         actor VARCHAR NOT NULL,
         source_sha256 VARCHAR NOT NULL,
         action_op VARCHAR NOT NULL,
         affected_rows BIGINT NOT NULL,
-        detail_json VARCHAR NOT NULL
+        detail_json VARCHAR NOT NULL,
+        prev_hash VARCHAR NOT NULL,
+        entry_hash VARCHAR NOT NULL
       );
     `);
 
@@ -334,25 +370,53 @@ export async function compileVerifiedDuckDbGate(
       detail: {
         cleanRowCount,
         quarantinedConflictRows: dryRun.quarantinedRowCount,
+        deduplicatedRows,
         excludedSensitiveColumns: excludedSensitiveCols,
         droppedRedundantColumns: droppedRedundantCols,
         cleanViewDdl,
       },
     });
 
-    for (let i = 0; i < logs.length; i += 1) {
-      const entry = logs[i];
+    let previousHash = GATE_CHAIN_GENESIS;
+    let chainHeadHash = GATE_CHAIN_GENESIS;
+    const chainedLogs = logs.map((entry, index) => {
+      const seq = index + 1;
+      const detailJson = JSON.stringify(entry.detail);
+      const entryHash = computeGateEntryHash({
+        seq,
+        occurredAtIso: entry.occurredAt,
+        stage: entry.stage,
+        actor: entry.actor,
+        sourceSha256: profile.sourceHash,
+        actionOp: entry.actionOp,
+        affectedRows: entry.affectedRows,
+        detailJson,
+        prevHash: previousHash,
+      });
+      const link = { entry, seq, detailJson, prevHash: previousHash, entryHash };
+      previousHash = entryHash;
+      chainHeadHash = entryHash;
+      return link;
+    });
+
+    for (const link of chainedLogs) {
+      const { entry, seq, detailJson, prevHash, entryHash } = link;
       await conn.run(
-        `INSERT INTO audit_lineage_log VALUES (` +
-          `${i + 1}, CAST(${sqlStringLiteral(entry.occurredAt)} AS TIMESTAMP), ` +
+        `INSERT INTO audit_lineage_log (` +
+          `seq_id, seq, occurred_at, occurred_at_iso, stage, actor, source_sha256, ` +
+          `action_op, affected_rows, detail_json, prev_hash, entry_hash` +
+          `) VALUES (` +
+          `${seq}, ${seq}, CAST(${sqlStringLiteral(entry.occurredAt)} AS TIMESTAMP), ` +
+          `${sqlStringLiteral(entry.occurredAt)}, ` +
           `${sqlStringLiteral(entry.stage)}, ${sqlStringLiteral(entry.actor)}, ` +
           `${sqlStringLiteral(profile.sourceHash)}, ${sqlStringLiteral(entry.actionOp)}, ` +
-          `${entry.affectedRows}, ${sqlStringLiteral(JSON.stringify(entry.detail))}` +
+          `${entry.affectedRows}, ${sqlStringLiteral(detailJson)}, ` +
+          `${sqlStringLiteral(prevHash)}, ${sqlStringLiteral(entryHash)}` +
           `);`,
       );
     }
 
-    const meta: DataGateMeta = {
+    const meta: DataGateMeta & GateChainMeta = {
       gate_version: GATE_VERSION,
       source_sha256: profile.sourceHash,
       source_file: path.basename(profile.sourcePath),
@@ -370,6 +434,10 @@ export async function compileVerifiedDuckDbGate(
       read_only_enforced: true,
       max_rows_cap: DEFAULT_MAX_MCP_ROWS,
       verified_at: verifiedAt,
+      chain_head_hash: chainHeadHash,
+      rules_sha256: rulesSha256,
+      deduplicated_rows: deduplicatedRows,
+      audit_entry_count: logs.length,
     };
 
     // Embed self-contained metadata so `dataclinic mcp --db verified_gate.duckdb` works standalone
@@ -377,19 +445,50 @@ export async function compileVerifiedDuckDbGate(
       CREATE TABLE _gate_metadata (
         meta_json VARCHAR NOT NULL,
         clean_view_ddl VARCHAR NOT NULL,
-        estimated_raw_csv_tokens BIGINT NOT NULL
+        estimated_raw_csv_tokens BIGINT NOT NULL,
+        chain_head_hash VARCHAR NOT NULL,
+        rules_sha256 VARCHAR NOT NULL,
+        deduplicated_rows BIGINT NOT NULL
       );
     `);
     await conn.run(
       `INSERT INTO _gate_metadata VALUES (` +
         `${sqlStringLiteral(JSON.stringify(meta))}, ` +
         `${sqlStringLiteral(cleanViewDdl)}, ` +
-        `${estimatedRawCsvTokens}` +
+        `${estimatedRawCsvTokens}, ` +
+        `${sqlStringLiteral(chainHeadHash)}, ` +
+        `${sqlStringLiteral(rulesSha256)}, ` +
+        `${deduplicatedRows}` +
         `);`,
     );
 
     await conn.run("COMMIT;");
     await conn.run("CHECKPOINT;");
+
+    const receipt = buildGateReceipt({
+      gateVersion: GATE_VERSION,
+      verifiedAt,
+      sourceFile: path.basename(profile.sourcePath),
+      sourceSha256: profile.sourceHash,
+      rulesSha256,
+      outboundPayloadSha256: outboundPayloadHash,
+      chainHeadHash,
+      auditEntryCount: logs.length,
+      rawRows: profile.rowCount,
+      cleanRows: cleanRowCount,
+      quarantinedRows: dryRun.quarantinedRowCount,
+      deduplicatedRows,
+      excludedSensitiveColumns: excludedSensitiveCols,
+      droppedRedundantColumns: droppedRedundantCols,
+      appliedRepairOps: approvedOps.length,
+      privacyMode,
+      humanReviewedCases: cases.filter((c) => c.actor === "human-operator").length,
+      checker: params.checkerName,
+    });
+    const receiptPath = writeGateReceipt(
+      params.receiptPath ?? defaultReceiptPath(absDuckPath),
+      receipt,
+    );
 
     return {
       duckdbPath: absDuckPath,
@@ -397,6 +496,11 @@ export async function compileVerifiedDuckDbGate(
       dryRun,
       cleanViewDdl,
       estimatedRawCsvTokens,
+      receipt,
+      receiptPath,
+      chainHeadHash,
+      rulesSha256,
+      deduplicatedRows,
     };
   } catch (err) {
     try {

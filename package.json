@@ -9,6 +9,7 @@
     "gate": "node --no-warnings --import tsx/esm src/cli.ts gate",
     "mcp": "node --no-warnings --import tsx/esm src/cli.ts mcp",
     "bench": "node --no-warnings --import tsx/esm src/cli.ts bench",
+    "eval": "node --no-warnings --import tsx/esm golden/run.ts",
     "test": "node --no-warnings --import tsx/esm --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "contracts:gen": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts",
