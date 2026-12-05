@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="DataClinic v0.3.0 Local Trusted Data Gate Architecture">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .frame { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.25; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 12px; font-weight: 500; fill: #475569; }
+      .card-title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .card-item { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 11px; font-weight: 500; fill: #334155; }
+      .badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #475569; }
+      .arrow { stroke: #64748b; stroke-width: 1.8; fill: none; }
+      .arrow-accent { stroke: #0f766e; stroke-width: 1.8; fill: none; }
+    </style>
+    <marker id="arrowHead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowHeadTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1120" height="430" rx="16" class="bg"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="428.5" rx="15.5" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="title">DataClinic v0.3.0 · 本地可信数据闸门架构（Local Trusted Data Gate）</text>
+  <text x="32" y="58" class="subtitle">TypeBox 唯一事实源契约 · 离线默认零外网 · 守恒残差证明 · DuckDB AST 五道关 MCP · 物理隔离独立验真</text>
+  <rect x="878" y="22" width="210" height="28" rx="14" fill="#ecfdf5" stroke="#10b981" stroke-width="1"/>
+  <text x="983" y="40" text-anchor="middle" class="badge-text" fill="#047857">raw = clean + quar + dedup</text>
+
+  <!-- Main 4-Layer Pipeline -->
+  <!-- L1: Ingest -->
+  <g transform="translate(32, 82)">
+    <rect width="234" height="176" rx="12" class="frame"/>
+    <rect width="234" height="6" rx="3" fill="#2563eb"/>
+    <rect x="14" y="18" width="44" height="20" rx="10" fill="#eff6ff"/>
+    <text x="36" y="32" text-anchor="middle" class="badge-text" fill="#1d4ed8">L1</text>
+    <text x="66" y="33" class="card-title">只读接入与防伪</text>
+    <text x="16" y="60" class="card-item">• 魔数拦截 (.xls / ZIP / PDF / HTML)</text>
+    <text x="16" y="82" class="card-item">• UTF-8 严格解码 + GB18030 回退</text>
+    <text x="16" y="104" class="card-item">• 畸形行旁路隔离 (_malformed_rows)</text>
+    <text x="16" y="126" class="card-item">• 只读 SQLite 快照 + 源 SHA-256 钉版</text>
+    <text x="16" y="156" class="mono">src/ingest · src/contracts</text>
+  </g>
+
+  <!-- Arrow L1 -> L2 -->
+  <line x1="266" y1="170" x2="298" y2="170" class="arrow" marker-end="url(#arrowHead)"/>
+
+  <!-- L2: Inspect & Privacy -->
+  <g transform="translate(306, 82)">
+    <rect width="244" height="176" rx="12" class="frame"/>
+    <rect width="244" height="6" rx="3" fill="#7c3aed"/>
+    <rect x="14" y="18" width="44" height="20" rx="10" fill="#f5f3ff"/>
+    <text x="36" y="32" text-anchor="middle" class="badge-text" fill="#6d28d9">L2</text>
+    <text x="66" y="33" class="card-title">确定性探查 + 四层隐私</text>
+    <text x="16" y="60" class="card-item">• 全空/伪空/混指标/时间倒挂/浮点漂移</text>
+    <text x="16" y="82" class="card-item">• 校验位(Mod-11/Luhn) + Unicode 防绕过</text>
+    <text x="16" y="104" class="card-item">• AstrLink Guard 本地 ONNX CPU NER</text>
+    <text x="16" y="126" class="card-item">• HMAC Base32 假名 + Fail-Closed 出域</text>
+    <text x="16" y="156" class="mono">src/inspect · src/privacy</text>
+  </g>
+
+  <!-- Arrow L2 -> L3 -->
+  <line x1="550" y1="170" x2="582" y2="170" class="arrow" marker-end="url(#arrowHead)"/>
+
+  <!-- L3: Cases, Proof & Flywheel -->
+  <g transform="translate(590, 82)">
+    <rect width="244" height="176" rx="12" class="frame"/>
+    <rect width="244" height="6" rx="3" fill="#d97706"/>
+    <rect x="14" y="18" width="44" height="20" rx="10" fill="#fffbeb"/>
+    <text x="36" y="32" text-anchor="middle" class="badge-text" fill="#b45309">L3</text>
+    <text x="66" y="33" class="card-title">证明闸门与规则飞轮</text>
+    <text x="16" y="60" class="card-item">• 案卷状态机白名单 + caseVersion 锁</text>
+    <text x="16" y="82" class="card-item">• 5 封闭算子 SAVEPOINT 试算与残差核验</text>
+    <text x="16" y="104" class="card-item">• 冲突/打平严禁猜值，强制隔离或人工</text>
+    <text x="16" y="126" class="card-item">• 驳回提炼 5 类规则 → 历史零误伤回测</text>
+    <text x="16" y="156" class="mono">src/cases · src/prove · src/rules</text>
+  </g>
+
+  <!-- Arrow L3 -> L4 -->
+  <line x1="834" y1="170" x2="866" y2="170" class="arrow" marker-end="url(#arrowHead)"/>
+
+  <!-- L4: Verified DuckDB & AST MCP -->
+  <g transform="translate(874, 82)">
+    <rect width="214" height="176" rx="12" class="frame"/>
+    <rect width="214" height="6" rx="3" fill="#059669"/>
+    <rect x="14" y="18" width="44" height="20" rx="10" fill="#ecfdf5"/>
+    <text x="36" y="32" text-anchor="middle" class="badge-text" fill="#047857">L4</text>
+    <text x="66" y="33" class="card-title">DuckDB + AST MCP</text>
+    <text x="16" y="60" class="card-item">• 四表/视图 + 流式内容哈希上链</text>
+    <text x="16" y="82" class="card-item">• SELECT * EXCLUDE 剥离敏感列</text>
+    <text x="16" y="104" class="card-item">• DuckDB AST 五道关 + 语义护栏</text>
+    <text x="16" y="126" class="card-item">• READ_ONLY · MAX_ROWS=50 计量</text>
+    <text x="16" y="156" class="mono">src/gate · query-gate · mcp</text>
+  </g>
+
+  <!-- Vertical Connectors from L3/L4 to Delivery Surfaces -->
+  <path d="M 712 258 L 712 280 L 294 280 L 294 294" class="arrow-accent" marker-end="url(#arrowHeadTeal)"/>
+  <path d="M 981 258 L 981 280 L 826 280 L 826 294" class="arrow-accent" marker-end="url(#arrowHeadTeal)"/>
+
+  <!-- Bottom Left: Local Studio + Offline Replay -->
+  <g transform="translate(32, 302)">
+    <rect width="518" height="104" rx="12" class="frame"/>
+    <rect x="14" y="16" width="128" height="22" rx="11" fill="#eff6ff"/>
+    <text x="78" y="31" text-anchor="middle" class="badge-text" fill="#1d4ed8">Studio &amp; Replay</text>
+    <text x="154" y="32" class="card-title">零依赖本地演播室审查台 + 断网自验 replay.html</text>
+    <text x="16" y="58" class="card-item">• 127.0.0.1 令牌防 DNS Rebinding · 单键 A/Q/R 裁决 · P1–P99 内联直方图 · 投屏/暗色/移动适配</text>
+    <text x="16" y="80" class="card-item">• Step-3 实时验真与红/绿盾 MCP 试探 · 零外链 replay.html（WebCrypto + 纯 JS SHA-256 兜底）</text>
+  </g>
+
+  <!-- Bottom Right: Independent Verify + Downstream AI -->
+  <g transform="translate(570, 302)">
+    <rect width="518" height="104" rx="12" class="frame"/>
+    <rect x="14" y="16" width="142" height="22" rx="11" fill="#fef2f2"/>
+    <text x="85" y="31" text-anchor="middle" class="badge-text" fill="#b91c1c">Isolated Verify</text>
+    <text x="168" y="32" class="card-title">物理隔离独立验真（src/verify/）与凭单锚定</text>
+    <text x="16" y="58" class="card-item">• 零导入 src/gate 编译器代码 · 独立重算审计哈希链、三表流式内容哈希、视图剥离与四元组守恒</text>
+    <text x="16" y="80" class="card-item">• 6 项绿勾核对 gate_receipt.json · 支持无 DuckDB 离线核验 replay.html 单字节篡改与尾截断</text>
+  </g>
+</svg>

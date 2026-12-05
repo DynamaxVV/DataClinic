@@ -27,6 +27,7 @@
 |---|---|
 | [showcase/README.md](./showcase/README.md) | 路演 PPT、5 分钟演示脚本、公共数据开放改进建议（冲特别建议奖）与截图录屏存放约定 |
 | [showcase/DEMO_SAMPLES_AND_MCP_HUB.md](./showcase/DEMO_SAMPLES_AND_MCP_HUB.md) | 路线 B AI 边界与出域口径、赛方 `hzdata` 精确对账（46/47 命中）、路演核心标靶表与「补全版赛方数据 MCP 集」分层设计 |
+| `assets/` | 矢量架构图（`architecture.svg`）与实表 Local Studio 多视角实拍图（浅色直方图、Step-3 红盾拦截、投屏暗色、390px 移动端） |
 
 ## 4. 根目录核心索引文件
 

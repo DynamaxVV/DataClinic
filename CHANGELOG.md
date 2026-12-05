@@ -1,6 +1,6 @@
 # 变更日志
 
-## 待定版本
+## v0.3.0（可信数据闸门演播室、AstrLink 本地 NER 与实表闭环）
 
 - **Feature**：新增 TypeBox 唯一事实源契约层 [src/contracts/](src/contracts/) 与统一执行门面 [src/engine.ts](src/engine.ts)，统一 11 个错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链，并新增 `npm run contracts:gen` / `npm run contracts:check` 文档漂移校验；CLI 与 MCP 共享契约校验与错误码信封，`ingest` 模块迁入 [src/ingest/](src/ingest/)。
 - **Feature**：新增 [src/query-gate/](src/query-gate/) 以 DuckDB 原生 `extractStatements`、`json_serialize_sql` AST 白名单与引擎硬锁（`enable_external_access=false` / `lock_configuration=true`）替换旧词法扫描器，落地 `clinic.semantic.yaml` 混指标护栏、已审核模板参数绑定、`provenance` 来源分档计量与 54+ 条对抗评测集（`golden/adversarial/query-gate.yaml`、`GC-005`）。

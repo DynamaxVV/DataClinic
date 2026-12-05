@@ -101,19 +101,19 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
 
 协作修改前请严格区分现状与计划，勿将未实现项当作现成功能引用：
 
-- **已实现并通过全量验证（`contracts:check`、`typecheck`、105 项单测、9 项黄金总测与视觉验收）**：
+- **已实现并通过全量验证（`contracts:check`、`typecheck`、124 项单测、9 项黄金总测与视觉验收）**：
   - S0 TypeBox 统一契约、`src/engine.ts`、3 类 `principal` 鉴权、一次性 `DC1.*` 能力令牌与拒绝审计哈希链（`src/contracts/`、`scripts/gen-contracts.ts`）；
   - L1 只读接入、魔数拦截、`gb18030` 回退、`_malformed_rows` 隔离、大表笛卡尔自连接拦截（`src/ingest/`）；
-  - S1+S8 DuckDB 原生 AST 五道关查询闸门、引擎硬锁、`clinic.semantic.yaml` 混指标护栏与模板化查询、`provenance` 分档计量、54 条对抗 SQL 评测集（`src/query-gate/`、`src/mcp/`）；
+  - S1+S8 DuckDB 原生 AST 五道关查询闸门、引擎硬锁、`clinic.semantic.yaml` 混指标护栏（含单位括号/百分比文本列自动生成）与模板化查询、`provenance` 分档计量、54 条对抗 SQL 评测集（`src/query-gate/`、`src/mcp/`）；
   - S2+S3 案卷状态机白名单、`caseVersion` 乐观锁、源哈希漂移锁、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算、独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 检索（`src/cases/`、`src/prove/`）；
-  - S4+S7 四层隐私检测链、Unicode 等长索引防护、`<8B` 已知值追踪、确定性 HMAC 假名、Fail-Closed 出域闸门与 `outbound_payload.json` 留档、`AstrLink Guard` 本地 ONNX 运行时与无明文哈希缓存框架（`src/privacy/`）；
+  - S4+S7 四层隐私检测链、Unicode 等长索引防护、`<8B` 已知值追踪、确定性 HMAC 假名、Fail-Closed 出域闸门与 `outbound_payload.json` 留档、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理运行时、模型拉取/校验脚本与无明文哈希缓存（`src/privacy/`、`scripts/pull-ner-model.ts`）；
   - S5+Inspect 确定性探针升级、加固单 Agent 诊断、5 类封闭规则飞轮（`distill` / `backtest` / `store` / 灰度生命周期）与 `golden_regression.jsonl` 哈希链回归账本（`src/inspect/`、`src/rules/`）；
-  - S6 流式表内容哈希链编译、`gate_receipt.json`、物理隔离只读验真（`src/verify/`）、一键黄金总测（`golden/run.ts`）、零依赖 Local Studio HTTP+SSE 审查台（`src/surfaces/studio/`）与零外链单文件离线 `replay.html`（`src/replay/`）。
+  - S6 流式表内容哈希链编译、`gate_receipt.json`、物理隔离只读验真（`src/verify/`）、一键黄金总测（`golden/run.ts`）、零依赖 Local Studio HTTP+SSE 演播室审查台（Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图叠加、投屏/暗色/移动适配，`src/surfaces/studio/`）与零外链单文件离线 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底，`src/replay/`）；
+  - 实表端到端演示与客户端配置：3 套实表可复现 Demo（`demos/ai-failure-vs-mcp/`、`demos/rule-flywheel/`、`demos/tamper-verify/`）及跨工作目录即插即用客户端 MCP 配置模板（`examples/mcp-configs/`）。
 - **尚未实现（后续按需开发）**：
-  - `AstrLink Guard` ONNX 权重包下载与离线推理模型文件随包分发（代码框架与哈希清单校验已就位）；
   - `Shield for Data` 自由文本未授权数字硬熔断（结构化计数字段已由 SQL 确定性回算，模型自由文本 `rootCause` 尚未做数字白名单拦截）；
-  - `plugins/export-adapters/` 下的四类合规文书导出插件与赛事在线 REST API 拉取脚本；
-  - `demos/` 与 `examples/` 目录下的可一键运行演示脚本与最小样例文件填充。
+  - `plugins/export-adapters/` 下的合规文书导出插件与赛事在线 REST API 拉取脚本；
+  - `examples/sample-data/` 与 `examples/rules/` 下的最小合成样例与规则模板文件填充。
 
 ## 7. 关键命令与工程约束
 
