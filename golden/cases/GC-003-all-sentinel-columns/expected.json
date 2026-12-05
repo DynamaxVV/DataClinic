@@ -1,0 +1,1 @@
+{"input":"input.csv","expected":{"residual":0,"status":"AUTO_APPROVED","droppedColumns":["note"]}}
