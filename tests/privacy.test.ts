@@ -1,0 +1,691 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { Value } from 'typebox/value';
+import { DetectionSchema, PlaceholderSchema } from '../src/contracts/privacy.js';
+import { ContractError } from '../src/contracts/envelope.js';
+import {
+  aggregateBio,
+  applyColumnDecision,
+  buildRedactedOutboundPayload,
+  columnKind,
+  columnRules,
+  createAstrLinkRuntime,
+  KnownValues,
+  loadOrCreateKey,
+  mergeSpans,
+  ner,
+  NerCache,
+  PrivacyChain,
+  pseudonym,
+  pseudonymizeColumn,
+  pullAstrLinkModel,
+  runSlidingWindowInference,
+  toContractDetection,
+  validBankCard,
+  validIdCard,
+  validPhone,
+  valueRules,
+  verifyAstrLinkModel,
+  wordPiece,
+  type RuntimeDetection,
+} from '../src/privacy/index.js';
+
+const key = Buffer.alloc(32, 7);
+const temp = () => mkdtemp(join(tmpdir(), 'dc-privacy-'));
+
+test('real checksum/date/leap-year/segment validation and numeric negative controls', () => {
+  assert.ok(validIdCard('11010519491231002X'));
+  assert.ok(!validIdCard('110105194912310021'));
+  assert.ok(!validIdCard('110105199902300023'));
+  // Leap year validation: 2000-02-29 is valid; 1900-02-29 has valid mod-11 check digit but is not a leap year.
+  assert.ok(validIdCard('110105200002290021'));
+  assert.ok(!validIdCard('110105190002290025'));
+
+  assert.ok(validBankCard('4111111111111111'));
+  assert.ok(!validBankCard('4111111111111112'));
+  assert.ok(validPhone('13800138000'));
+  assert.ok(!validPhone('14100138000'));
+
+  for (const c of ['订单号', '证书号', '金额', '哈希', 'amount', 'certificate', '数量']) {
+    assert.deepEqual(columnRules('13800138000', c), [], c);
+    assert.deepEqual(valueRules('13800138000', c), [], c);
+  }
+  for (const t of [
+    '订单号：13800138000',
+    '证书号13800138000',
+    '13800138000元',
+    'ab13800138000cd',
+    '13800138000 位',
+    '/users/13800138000',
+    'https://example.com/users/13800138000',
+    'order no. 13800138000',
+    'trace id: 13800138000',
+  ]) {
+    assert.deepEqual(valueRules(t), [], t);
+  }
+  assert.equal(valueRules('电话13800138000')[0].kind, 'PHONE');
+  assert.equal(valueRules('固话010-12345678')[0].kind, 'PHONE');
+  assert.equal(columnRules('4111111111111111', '银行卡')[0].kind, 'BANK_CARD');
+});
+
+test('B1: composite PII columns, strong ID_CARD immunity, and quote-free contextOK', async () => {
+  // Composite PII columns must not be swallowed by nonPiiColumn, while non-PII suffixes remain excluded.
+  assert.equal(columnKind('身份证编号'), 'ID_CARD');
+  assert.equal(columnKind('银行卡编号'), 'BANK_CARD');
+  assert.equal(columnKind('手机号编号'), 'PHONE');
+  assert.equal(columnKind('订单联系人姓名'), 'NAME');
+  assert.equal(columnKind('订单手机号'), 'PHONE');
+  for (const nonPii of ['身份证类型', '手机号状态', '联系人数量', '手机覆盖率', '银行卡金额', 'phone_type', 'hotel_id']) {
+    assert.equal(columnKind(nonPii), undefined, nonPii);
+  }
+
+  assert.equal(columnRules('11010519491231002X', '身份证编号')[0]?.kind, 'ID_CARD');
+  assert.equal(columnRules('4111111111111111', '银行卡编号')[0]?.kind, 'BANK_CARD');
+  assert.equal(columnRules('13800138000', '手机号编号')[0]?.kind, 'PHONE');
+  assert.equal(columnRules('张三丰', '订单联系人姓名')[0]?.kind, 'NAME');
+  assert.equal(columnRules('13800138000', '订单手机号')[0]?.kind, 'PHONE');
+
+  // Strong checksum ID_CARD is never exempted by nonPiiColumn or contextOK / quantityUnits.
+  assert.equal(valueRules('11010519491231002X', '订单号')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('编号：11010519491231002X')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('11010519491231002X 位')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('11010519491231002X元')[0]?.kind, 'ID_CARD');
+
+  // ASCII quote must not allow crossing JSON key boundaries like 编号":"13800138000.
+  assert.equal(valueRules('{"身份证编号":"13800138000"}')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('编号":"13800138000')[0]?.kind, 'PHONE');
+
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload(
+    {
+      身份证编号: '11010519491231002X',
+      银行卡编号: '4111111111111111',
+      手机号编号: '13800138000',
+      订单联系人姓名: '张三丰',
+      订单手机号: '13900139000',
+      订单号: '110105200002290021',
+    },
+    { key, outDir: dir },
+  );
+  for (const raw of ['11010519491231002X', '4111111111111111', '13800138000', '张三丰', '13900139000', '110105200002290021']) {
+    assert.ok(!res.json.includes(raw), `leaked ${raw}`);
+  }
+});
+
+test('B2: Unicode dotted-I index drift cannot bypass valueRules and empty marker throws', () => {
+  const pad = 'İ'.repeat(500);
+  const phoneHits = valueRules(`${pad}13800138000`);
+  assert.equal(phoneHits.length, 1);
+  assert.equal(phoneHits[0].kind, 'PHONE');
+  assert.equal(phoneHits[0].start, 500);
+  assert.equal(phoneHits[0].end, 511);
+
+  const idHits = valueRules(`${pad}11010519491231002X`);
+  assert.equal(idHits.length, 1);
+  assert.equal(idHits[0].kind, 'ID_CARD');
+  assert.equal(idHits[0].start, 500);
+  assert.equal(idHits[0].end, 518);
+
+  const emailHits = valueRules(`${pad}Alice@Example.COM`);
+  assert.equal(emailHits.length, 1);
+  assert.equal(emailHits[0].kind, 'EMAIL');
+  assert.equal(emailHits[0].start, 500);
+  assert.equal(emailHits[0].end, 517);
+
+  const cardHits = valueRules(`${pad}BANK 4111111111111111`);
+  assert.equal(cardHits.length, 1);
+  assert.equal(cardHits[0].kind, 'BANK_CARD');
+  assert.equal(cardHits[0].start, 505);
+  assert.equal(cardHits[0].end, 521);
+
+  assert.throws(
+    () => valueRules('13800138000', '', [{ kind: 'PHONE', re: /1\d{10}/g, markers: [''], back: 0, ahead: 11 }]),
+    /Empty value rule marker/,
+  );
+});
+
+test('B3: tightened contextOK, slash contacts, Chinese nouns, and international/formatted phones', () => {
+  // Word boundaries and explicit PII cues.
+  assert.equal(valueRules('valid 11010519491231002X')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('valid 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('said 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('phone no. 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('mobile id: 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('tel no. 010-12345678')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('bank card no. 4111111111111111')[0]?.kind, 'BANK_CARD');
+
+  // Slash-separated contacts must not be mistaken for URL paths.
+  const slashName = valueRules('张三/13800138000');
+  assert.equal(slashName.length, 1);
+  assert.equal(slashName[0].kind, 'PHONE');
+  const slashPair = valueRules('13800138000/13900139000');
+  assert.equal(slashPair.length, 2);
+  assert.deepEqual(
+    slashPair.map((s) => '13800138000/13900139000'.slice(s.start, s.end)),
+    ['13800138000', '13900139000'],
+  );
+
+  // Common Chinese nouns must not trigger quantityUnits suppression.
+  for (const text of ['13800138000个人', '13800138000人员', '13800138000人次', '13800138000次日']) {
+    assert.equal(valueRules(text)[0]?.kind, 'PHONE', text);
+  }
+
+  // Formatted and +86/86- phones in both valueRules and columnRules.
+  for (const phone of ['+8613800138000', '86-13800138000', '138-0013-8000', '138 0013 8000']) {
+    assert.ok(validPhone(phone), phone);
+    assert.equal(columnRules(phone, '手机号')[0]?.kind, 'PHONE', phone);
+    const hits = valueRules(`联系 ${phone}`);
+    assert.equal(hits.length, 1, phone);
+    assert.equal(hits[0].kind, 'PHONE', phone);
+    assert.equal(`联系 ${phone}`.slice(hits[0].start, hits[0].end), phone);
+  }
+
+  // Explicit +86 / 86- phones apply even inside nonPiiColumn.
+  assert.equal(valueRules('+8613800138000', '订单号')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('86-13800138000', 'amount')[0]?.kind, 'PHONE');
+});
+
+test('B4: NER suspected hits never pollute KnownValues and outbound whole-JSON skips freeText NER', async () => {
+  const seenCalls: Array<{ text: string; column: string; freeText: boolean }> = [];
+  const backend = {
+    async infer(text: string) {
+      const idx = text.indexOf('西湖风景区');
+      return idx >= 0 ? [{ kind: 'ADDRESS' as const, start: idx, end: idx + 5, confidence: 0.92 }] : [];
+    },
+  };
+  const chain = new PrivacyChain(backend);
+  const freeHits = await chain.detect('位于西湖风景区附近', '备注', true);
+  assert.equal(freeHits.length, 1);
+  assert.equal(freeHits[0].by, 'ner');
+  assert.equal(freeHits[0].suspected, true);
+  // Must NOT propagate to non-free-text columns via KnownValues.
+  assert.deepEqual(await chain.detect('位于西湖风景区附近', '景点名称', false), []);
+
+  // Outbound whole-JSON recheck must pass freeText=false while per-leaf verify passes real column freeText.
+  const spyingChain = {
+    async detect(text: string, column = '', freeText = false): Promise<RuntimeDetection[]> {
+      seenCalls.push({ text, column, freeText });
+      return chain.detect(text, column, freeText);
+    },
+  };
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload({ 备注: '位于西湖风景区附近', 景点名称: '西湖风景区' }, { key, outDir: dir, chain: spyingChain });
+  const wholeJsonCalls = seenCalls.filter((c) => c.text.startsWith('{'));
+  assert.equal(wholeJsonCalls.length, 1);
+  assert.equal(wholeJsonCalls[0].freeText, false);
+  const parsed = JSON.parse(res.json) as Record<string, string>;
+  assert.ok(!parsed['备注'].includes('西湖风景区'));
+  assert.equal(parsed['景点名称'], '西湖风景区');
+});
+
+test('M1 & M2: trimmed placeholder exemption and KnownValues word boundaries + placeholder skipping', async () => {
+  // M1: whitespace-padded PII in a PII column must pass outbound re-verification.
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload({ 姓名: ' 张三丰 ' }, { key, outDir: dir });
+  const parsed = JSON.parse(res.json) as { 姓名: string };
+  assert.ok(Value.Check(PlaceholderSchema, parsed.姓名.trim()));
+  assert.ok(!res.json.includes('张三丰'));
+  // Fake placeholder with invalid PiiKind must NOT be exempted.
+  assert.equal(columnRules(' {{FAKE_aaaaaaaa}} ', '姓名').length, 1);
+  assert.deepEqual(columnRules(' {{NAME_aaaaaaaa}} ', '姓名'), []);
+
+  // M2: KnownValues respects UTF-8 threshold, ASCII/digit boundaries, Chinese adjacency, and skips placeholders.
+  const known = new KnownValues();
+  known.add('张三', 'NAME');
+  known.add('张三丰', 'NAME');
+  known.add('13800138000', 'PHONE');
+  known.add('11010519491231002X', 'ID_CARD');
+  known.add('BANK_CARD', 'ACCOUNT');
+  known.add('abcdefgh', 'ACCOUNT');
+
+  assert.deepEqual(known.detect('张三'), []);
+  assert.equal(known.detect('张三丰')[0].kind, 'NAME');
+  assert.equal(known.detect('编号13800138000')[0].kind, 'PHONE');
+  assert.equal(known.detect('11010519491231002X')[0].kind, 'ID_CARD');
+  assert.deepEqual(known.detect('ab13800138000cd'), []);
+  assert.deepEqual(known.detect('{{BANK_CARD_abcdefgh}}'), []);
+  assert.equal(known.detect('use BANK_CARD now')[0]?.kind, 'ACCOUNT');
+
+  const chain = new PrivacyChain();
+  await chain.detect('13800138000', '手机号');
+  assert.equal((await chain.detect('编号13800138000', '备注'))[0].by, 'known-values');
+  assert.deepEqual(await chain.detect('ab13800138000cd', '哈希'), []);
+});
+
+test('M3: negative columns do not self-block outbound; landline area code tightened; postfix bank card marker', async () => {
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload(
+    {
+      amount: '13800138000',
+      certificate: '13900139000',
+      数量: 13800138001,
+      哈希: 'ab13800138000cd',
+      订单号: '13900139002',
+    },
+    { key, outDir: dir },
+  );
+  const parsed = JSON.parse(res.json) as Record<string, unknown>;
+  assert.equal(parsed.amount, '13800138000');
+  assert.equal(parsed.certificate, '13900139000');
+  assert.equal(parsed['数量'], 13800138001);
+  assert.equal(parsed['哈希'], 'ab13800138000cd');
+
+  // Tightened landline area code rejects zero-padded codes and invalid 01x prefixes.
+  assert.deepEqual(valueRules('0000000000'), []);
+  assert.deepEqual(valueRules('000-00000000'), []);
+  assert.deepEqual(valueRules('011-12345678'), []);
+  assert.deepEqual(columnRules('0000000000', '电话'), []);
+  assert.equal(valueRules('010-12345678')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('021-87654321')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('0571-88886666')[0]?.kind, 'PHONE');
+
+  // Bank card supports postfix marker (back window) and 卡号 marker.
+  assert.equal(valueRules('4111111111111111（银行卡）')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('4111 1111 1111 1111（银行卡）')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('卡号：4111111111111111')[0]?.kind, 'BANK_CARD');
+});
+
+test('span merge earliest start wins, ties longest', () => {
+  const base = { kind: 'PHONE' as const, by: 'value-rules' as const, column: '', confidence: 1 };
+  assert.deepEqual(
+    mergeSpans([
+      { ...base, start: 2, end: 8 },
+      { ...base, start: 0, end: 3 },
+      { ...base, start: 0, end: 5 },
+      { ...base, start: 8, end: 10 },
+    ]).map((s) => [s.start, s.end]),
+    [
+      [0, 5],
+      [8, 10],
+    ],
+  );
+});
+
+test('HMAC schema, atomic key mode/symlink checks, collision detection, decisions and SQL distinct conservation', async () => {
+  const dir = await temp();
+  const path = join(dir, 'key');
+  // Concurrent key creation must never hit a 0-byte race and must return the same key.
+  const keys = await Promise.all(Array.from({ length: 8 }, () => loadOrCreateKey(path)));
+  for (const k of keys) assert.deepEqual(k, keys[0]);
+  assert.equal((await stat(path)).mode & 0o7777, 0o600);
+
+  // Symlink key path must be rejected.
+  const linkPath = join(dir, 'key-link');
+  await symlink(path, linkPath);
+  await assert.rejects(loadOrCreateKey(linkPath));
+
+  for (const kind of ['PHONE', 'EMAIL', 'ID_CARD', 'BANK_CARD', 'NAME', 'ADDRESS', 'ACCOUNT'] as const) {
+    assert.ok(Value.Check(PlaceholderSchema, pseudonym(kind, 'test', key)));
+  }
+  assert.notEqual(pseudonym('NAME', ' x', key), pseudonym('NAME', 'x', key));
+  assert.notEqual(pseudonym('NAME', 'x', key), pseudonym('PHONE', 'x', key));
+
+  // Real 40-bit truncation collision pair under key=Buffer.alloc(32,7), kind='ACCOUNT'.
+  assert.equal(pseudonym('ACCOUNT', 'v1740020', key), pseudonym('ACCOUNT', 'v1881249', key));
+  assert.throws(
+    () => pseudonymizeColumn(['v1740020', 'v1881249'], 'ACCOUNT', key),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED',
+  );
+  // Identical duplicate values must NOT trigger collision.
+  assert.equal(pseudonymizeColumn(['v1740020', 'v1740020'], 'ACCOUNT', key).length, 2);
+
+  const values = ['13800138000', '13900139000', '13800138000', null, ''];
+  const ps = pseudonymizeColumn(values, 'PHONE', key);
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE t(raw TEXT,pseudo TEXT)');
+    values.forEach((v, i) => db.prepare('INSERT INTO t VALUES (?,?)').run(v, ps[i]));
+    const row = db.prepare('SELECT COUNT(DISTINCT raw) a,COUNT(DISTINCT pseudo) b FROM t').get()!;
+    assert.equal(row.a, row.b);
+  } finally {
+    db.close();
+  }
+
+  assert.equal(applyColumnDecision(values, 'PHONE', 'force_exclude', key), undefined);
+  assert.throws(() => applyColumnDecision(values, 'PHONE', 'allow_expose', key));
+  let authorized = false;
+  assert.deepEqual(
+    applyColumnDecision(values, 'PHONE', 'allow_expose', key, () => {
+      authorized = true;
+    }),
+    values,
+  );
+  assert.ok(authorized);
+
+  // Special mode bits (sticky 0o1600) and loose mode (0o644) must both be rejected.
+  await chmod(path, 0o1600);
+  await assert.rejects(loadOrCreateKey(path), /0600/);
+  await chmod(path, 0o644);
+  await assert.rejects(loadOrCreateKey(path), /0600/);
+});
+
+test('outbound audit fields, circular payload rejection, and detector errors fail closed with no raw error', async () => {
+  const dir = await temp();
+  const result = await buildRedactedOutboundPayload({ 手机号: '13800138000', 备注: '请联系13800138000' }, { key, outDir: dir });
+  const files = await readdir(dir);
+  assert.deepEqual(files.sort(), ['outbound_audit.json', 'outbound_payload.json', 'outbound_payload.sha256']);
+  for (const f of files) {
+    assert.ok(!(await readFile(join(dir, f), 'utf8')).includes('13800138000'), f);
+  }
+  assert.equal(result.sha256, createHash('sha256').update(result.json).digest('hex'));
+
+  // Validate outbound_audit.json exact fields and absence of raw plaintext.
+  const auditOnDisk = JSON.parse(await readFile(join(dir, 'outbound_audit.json'), 'utf8')) as Array<Record<string, unknown>>;
+  assert.equal(auditOnDisk.length, 2);
+  for (const entry of auditOnDisk) {
+    assert.deepEqual(Object.keys(entry).sort(), ['by', 'kind', 'len', 'placeholder']);
+    assert.equal(entry.kind, 'PHONE');
+    assert.equal(entry.len, 11);
+    assert.ok(Value.Check(PlaceholderSchema, entry.placeholder));
+  }
+
+  // Circular reference must fail closed with OUTBOUND_BLOCKED instead of stack overflow.
+  const circular: Record<string, unknown> = { a: '13800138000' };
+  circular.self = circular;
+  const circDir = await temp();
+  await assert.rejects(
+    buildRedactedOutboundPayload(circular, { key, outDir: circDir }),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED' && !e.message.includes('13800138000'),
+  );
+  assert.deepEqual(await readdir(circDir), []);
+
+  for (const chain of [
+    {
+      async detect(t: string) {
+        return t.startsWith('{') ? [{ kind: 'PHONE' as const, by: 'value-rules' as const, column: '', start: 1, end: 2, confidence: 1 }] : [];
+      },
+    },
+    {
+      async detect() {
+        throw new Error('13800138000');
+      },
+    },
+  ]) {
+    const path = await temp();
+    await assert.rejects(
+      buildRedactedOutboundPayload({ leak: '13800138000' }, { key, outDir: path, chain }),
+      (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED' && !e.message.includes('13800138000'),
+    );
+    assert.deepEqual(await readdir(path), []);
+  }
+});
+
+test('M4 & offline injected NER: free text only, threshold cache isolation, atomic concurrent cache, close()', async () => {
+  let calls = 0;
+  let closed = false;
+  const dir = await temp();
+  const backend = {
+    async infer() {
+      calls++;
+      return [{ kind: 'NAME' as const, start: 0, end: 3, confidence: 0.95 }];
+    },
+    async close() {
+      closed = true;
+    },
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('Network forbidden');
+  };
+  try {
+    const cache = new NerCache(dir, 'test-v1');
+    const runtime = await createAstrLinkRuntime('/no/model', { mode: 'offline', backend, cache });
+    assert.deepEqual(await ner('张三丰', '代码', false, runtime), []);
+    const spans = await ner('张三丰', '备注', true, runtime);
+    assert.equal(spans[0].suspected, true);
+    assert.ok(!Value.Check(DetectionSchema, spans[0]));
+    assert.ok(Value.Check(DetectionSchema, toContractDetection(spans[0])));
+    assert.deepEqual(await ner('张三丰', '备注', true, runtime, 0.99), []);
+    assert.equal(calls, 1);
+
+    // Different threshold gets its own cache namespace so low-threshold runtime never reuses high-threshold cache.
+    const lowRuntime = await createAstrLinkRuntime('/no/model', { mode: 'offline', backend, cache, threshold: 0.5 });
+    await ner('张三丰', '备注', true, lowRuntime, 0.5);
+    assert.equal(calls, 2);
+
+    // Atomic NerCache.set survives heavy concurrent writes and reads without JSON truncation.
+    const stressCache = new NerCache(await temp(), 'concurrent');
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        stressCache.set('张三丰很长文本', [{ kind: 'NAME', start: 0, end: 3, confidence: 0.8 + (i % 10) * 0.01 }]),
+      ),
+    );
+    const readBack = await Promise.all(Array.from({ length: 10 }, () => stressCache.get('张三丰很长文本')));
+    for (const r of readBack) {
+      assert.equal(r?.length, 1);
+      assert.equal(r?.[0].kind, 'NAME');
+    }
+
+    for (const sub of await readdir(dir)) {
+      for (const f of await readdir(join(dir, sub))) {
+        assert.ok(!(await readFile(join(dir, sub, f), 'utf8')).includes('张三丰'));
+      }
+    }
+    await runtime.close();
+    assert.ok(closed);
+
+    await assert.rejects(pullAstrLinkModel(dir, { mode: 'offline' }), /offline/);
+    // Fail-closed: any mode other than 'online' is rejected.
+    await assert.rejects(pullAstrLinkModel(dir, { mode: 'redacted' as 'offline' }), /offline/);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('M6: manifest validation rejects path traversal, bad repo/revision, duplicates, oversized stream, and symlinks', async () => {
+  const dir = await temp();
+  const data = Buffer.from('model');
+  const sha = createHash('sha256').update(data).digest('hex');
+  const manifest = {
+    repository: 'test/model',
+    revision: 'fixed',
+    files: [{ path: 'int8/model.onnx', size: data.length, sha256: sha }],
+  };
+  let calls = 0;
+  const fetcher = (async () => {
+    calls++;
+    return new Response(data);
+  }) as typeof fetch;
+
+  await pullAstrLinkModel(dir, { mode: 'online', manifest, fetcher });
+  await verifyAstrLinkModel(dir, manifest);
+  assert.equal(calls, 1);
+
+  // Corrupted or oversized responses are rejected (stream capped at file.size).
+  await assert.rejects(
+    pullAstrLinkModel(await temp(), { mode: 'online', manifest, fetcher: (async () => new Response('bad')) as typeof fetch }),
+    /integrity/,
+  );
+  await assert.rejects(
+    pullAstrLinkModel(await temp(), {
+      mode: 'online',
+      manifest,
+      fetcher: (async () => new Response('way-too-large-payload')) as typeof fetch,
+    }),
+    /integrity/,
+  );
+
+  // Symlink inside model directory must be rejected by verifyAstrLinkModel.
+  const symDir = await temp();
+  const outside = join(await temp(), 'real.onnx');
+  await writeFile(outside, data);
+  await symlink(outside, join(symDir, 'model.onnx'));
+  await assert.rejects(verifyAstrLinkModel(symDir, manifest));
+
+  // Invalid manifest path / repo / revision / duplicate basename must be rejected before fetching.
+  const badManifests = [
+    { ...manifest, repository: '../evil/repo' },
+    { ...manifest, repository: 'test/model?token=1' },
+    { ...manifest, revision: '../main' },
+    { ...manifest, revision: 'v1?foo=bar' },
+    { ...manifest, files: [{ path: '../escape.onnx', size: data.length, sha256: sha }] },
+    { ...manifest, files: [{ path: 'int8/..', size: data.length, sha256: sha }] },
+    { ...manifest, files: [{ path: 'int8/a\\b.onnx', size: data.length, sha256: sha }] },
+    {
+      ...manifest,
+      files: [
+        { path: 'a/model.onnx', size: data.length, sha256: sha },
+        { path: 'b/model.onnx', size: data.length, sha256: sha },
+      ],
+    },
+  ];
+  for (const bad of badManifests) {
+    let fetched = false;
+    await assert.rejects(
+      pullAstrLinkModel(await temp(), {
+        mode: 'online',
+        manifest: bad,
+        fetcher: (async () => {
+          fetched = true;
+          return new Response(data);
+        }) as typeof fetch,
+      }),
+    );
+    assert.equal(fetched, false);
+  }
+});
+
+test('M5: WordPiece prototype safety, BIO raw-label boundary, and sliding-window overlap dedup', async () => {
+  assert.deepEqual(wordPiece('hello', { he: 1, '##llo': 2 }), [
+    { id: 1, start: 0, end: 2 },
+    { id: 2, start: 2, end: 5 },
+  ]);
+  // Prototype keys must never leak functions as token IDs.
+  assert.deepEqual(wordPiece('constructor toString valueOf', { he: 1 }, 100), [
+    { id: 100, start: 0, end: 11 },
+    { id: 100, start: 12, end: 20 },
+    { id: 100, start: 21, end: 28 },
+  ]);
+
+  // Matching B-private_person(19) + I-private_person(20) merges into one span.
+  const logitsSame = Array(42).fill(-20);
+  logitsSame[19] = 20;
+  logitsSame[21 + 20] = 20;
+  assert.deepEqual(
+    aggregateBio(
+      [
+        { id: 1, start: 0, end: 1 },
+        { id: 2, start: 1, end: 3 },
+      ],
+      logitsSame,
+    ).map((s) => [s.kind, s.start, s.end]),
+    [['NAME', 0, 3]],
+  );
+
+  // Cross-entity B-private_date(17) + I-account(6) both map to ACCOUNT, but must NOT merge.
+  const logitsCross = Array(42).fill(-20);
+  logitsCross[17] = 20; // B-private_date
+  logitsCross[21 + 6] = 20; // I-account
+  assert.deepEqual(
+    aggregateBio(
+      [
+        { id: 1, start: 0, end: 4 },
+        { id: 2, start: 4, end: 8 },
+      ],
+      logitsCross,
+    ).map((s) => [s.kind, s.start, s.end]),
+    [
+      ['ACCOUNT', 0, 4],
+      ['ACCOUNT', 4, 8],
+    ],
+  );
+
+  // Sliding window overlap deduplication + threshold parameterization.
+  const tokens = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, start: i, end: i + 1 }));
+  let winCount = 0;
+  const deduped = await runSlidingWindowInference(
+    tokens,
+    async (winTokens) => {
+      winCount++;
+      const logits = Array(winTokens.length * 21).fill(-20);
+      winTokens.forEach((t, idx) => {
+        // Entity at token [4, 5) lies inside the overlap of both windows (size=6, stride=4).
+        if (t.start === 4 && t.end === 5) {
+          logits[idx * 21 + 19] = winCount === 1 ? 0.5 : 20; // window 1 ~0.6+, window 2 ~1.0
+          logits[idx * 21 + 0] = winCount === 1 ? 0 : -20;
+        }
+      });
+      return logits;
+    },
+    0.5,
+    6,
+    4,
+  );
+  assert.equal(winCount, 2);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].kind, 'NAME');
+  assert.equal(deduped[0].start, 4);
+  assert.equal(deduped[0].end, 5);
+  assert.ok(deduped[0].confidence > 0.99);
+});
+
+test('M7: GC-006 parses input.csv and verifies every expected.json contract field', async () => {
+  const root = new URL('../golden/cases/GC-006-pii-free-text/', import.meta.url);
+  const expected = JSON.parse(await readFile(new URL('expected.json', root), 'utf8')) as {
+    input: string;
+    expected: {
+      sensitiveColumns: string[];
+      freeTextKinds: string[];
+      nerSuspected: boolean;
+      negativeColumns: string[];
+      outboundPlaintext: boolean;
+    };
+  };
+  const csv = (await readFile(new URL(expected.input, root), 'utf8')).trim();
+  const [headerLine, valueLine] = csv.split(/\r?\n/);
+  const headers = headerLine.split(',');
+  const values = valueLine.split(',');
+  assert.equal(headers.length, values.length);
+  const row = Object.fromEntries(headers.map((h, i) => [h, values[i]]));
+
+  // 1. Verify sensitiveColumns and negativeColumns directly from parsed CSV columns.
+  const scanChain = new PrivacyChain();
+  const detectedSensitive: string[] = [];
+  const detectedNegative: string[] = [];
+  for (const [col, val] of Object.entries(row)) {
+    if (col === '备注') continue;
+    const hits = await scanChain.detect(val, col, false);
+    for (const h of hits) assert.ok(Value.Check(DetectionSchema, toContractDetection(h)));
+    if (hits.length > 0) detectedSensitive.push(col);
+    else detectedNegative.push(col);
+  }
+  assert.deepEqual(detectedSensitive, expected.expected.sensitiveColumns);
+  assert.deepEqual(detectedNegative, expected.expected.negativeColumns);
+
+  // 2. Verify freeTextKinds and nerSuspected on 备注 with injected deterministic local NER backend.
+  const nerBackend = {
+    async infer(t: string) {
+      const start = t.indexOf('张三丰');
+      return start < 0 ? [] : [{ kind: 'NAME' as const, start, end: start + 3, confidence: 0.9 }];
+    },
+  };
+  const freeTextChain = new PrivacyChain(nerBackend);
+  const freeHits = await freeTextChain.detect(row['备注'], '备注', true);
+  assert.deepEqual([...new Set(freeHits.map((s) => s.kind))].sort(), [...expected.expected.freeTextKinds].sort());
+  assert.equal(freeHits.some((s) => s.suspected === true), expected.expected.nerSuspected);
+  for (const h of freeHits) assert.ok(Value.Check(DetectionSchema, toContractDetection(h)));
+
+  // 3. Verify full-row outbound redaction preserves negative columns and leaks zero plaintext PII.
+  const outDir = await temp();
+  const outbound = await buildRedactedOutboundPayload(row, {
+    key,
+    outDir,
+    chain: new PrivacyChain(nerBackend),
+  });
+  const sensitivePlaintexts = ['张三丰', '13800138000', '010-12345678'];
+  const anyPlaintext = sensitivePlaintexts.some((p) => outbound.json.includes(p));
+  assert.equal(anyPlaintext, expected.expected.outboundPlaintext);
+  for (const file of await readdir(outDir)) {
+    const content = await readFile(join(outDir, file), 'utf8');
+    for (const p of sensitivePlaintexts) assert.ok(!content.includes(p), `${file} leaked ${p}`);
+  }
+  const outboundObj = JSON.parse(outbound.json) as Record<string, string>;
+  for (const negCol of expected.expected.negativeColumns) {
+    assert.equal(outboundObj[negCol], row[negCol], `negative column ${negCol} mutated`);
+  }
+});
