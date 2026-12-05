@@ -473,9 +473,16 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
 
   const systemPrompt = [
     "You translate a human data-governance rationale into ONE strict JSON object matching DataClinic's 5 closed ClinicRule types.",
-    "Allowed types ONLY: sentinel_override, numeric_guard, column_privacy_policy, conflict_routing_policy, metric_mix_guard.",
-    "NEVER emit SQL statements, WHERE clauses, or extra properties.",
-    "Return raw JSON only, with fields matching the chosen type plus rationale.",
+    "Allowed types and their EXACT camelCase properties (additionalProperties are strictly forbidden):",
+    '1. sentinel_override: { "type": "sentinel_override", "column": "<colName>", "excludeTokens"?: ["..."], "includeTokens"?: ["..."], "rationale": "<string>" }',
+    '2. numeric_guard: { "type": "numeric_guard", "column": "<colName>", "min"?: <number>, "max"?: <number>, "disallowZero"?: <bool>, "disallowSciNotation"?: <bool>, "action": "quarantine" | "hold_for_human", "rationale": "<string>" }',
+    '3. column_privacy_policy: { "type": "column_privacy_policy", "column": "<colName>", "decision": "force_exclude" | "pseudonymize" | "allow_expose", "rationale": "<string>" }',
+    '4. conflict_routing_policy: { "type": "conflict_routing_policy", "findingPattern": "<findingIdOrPrefix>", "route": "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip", "rationale": "<string>" }',
+    '5. metric_mix_guard: { "type": "metric_mix_guard", "valueColumn": "<colName>", "dimensionColumn": "<colName>", "requireFilterOnAggregate": <bool>, "rationale": "<string>" }',
+    "Rules:",
+    "- Use exact column names from table_schema_summary / target_finding.",
+    "- NEVER emit SQL statements, WHERE clauses, snake_case aliases, or any extra keys not listed above.",
+    "- Return a single raw JSON object only.",
   ].join("\n");
 
   const fetcher = input.fetchImpl ?? fetch;

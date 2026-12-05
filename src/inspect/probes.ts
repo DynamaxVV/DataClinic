@@ -883,57 +883,105 @@ export async function runDeterministicProbes(
       const vals = distinctRes.rows.map((r) => String(r.v ?? ""));
       const hasAbs = vals.some((v) => absUnitRe.test(v));
       const hasRate = vals.some((v) => rateUnitRe.test(v));
-      if (!hasAbs || !hasRate) continue;
+      const hasNonRate = vals.some((v) => !rateUnitRe.test(v));
+      if (!hasRate) continue;
 
       const dimIdx = profile.columns.findIndex((c) => c.name === dimCol.name);
-      const valCandidates = profile.columns
-        .map((c, idx) => ({ col: c, idx }))
-        .filter(
-          ({ col: c }) =>
+      if (hasAbs) {
+        const valCandidates = profile.columns
+          .map((c, idx) => ({ col: c, idx }))
+          .filter(
+            ({ col: c }) =>
+              c.name !== pk &&
+              c.name !== dimCol.name &&
+              !trulyEmptySet.has(c.name) &&
+              !detectedMetricMixValCols.has(c.name) &&
+              !/(?:序号|编号|年份|月份|日期|时间|主键|id$|_id$|code$|year|month|date)/i.test(c.name) &&
+              (c.inferredType === "int" ||
+                c.inferredType === "float" ||
+                /(?:指标值|统计值|数值|值|金额|数量|value|val|num|amount|measure)/i.test(c.name)),
+          )
+          .sort((a, b) => {
+            const score = (item: { col: (typeof profile.columns)[number]; idx: number }): number => {
+              let s = 0;
+              if (/(?:指标值|统计值|数值|^值$|value|val|measure)/i.test(item.col.name)) s += 4;
+              if (Math.abs(item.idx - dimIdx) === 1) s += 3;
+              if (item.col.inferredType === "int" || item.col.inferredType === "float") s += 1;
+              return s;
+            };
+            return score(b) - score(a);
+          });
+        const valCol = valCandidates[0]?.col;
+        if (valCol) {
+          const valId = quoteIdent(valCol.name);
+          const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+          const cnt = Number(
+            (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]
+              ?.cnt ?? 0,
+          );
+          if (cnt > 0) {
+            detectedMetricMixValCols.add(valCol.name);
+            const draft: FindingDraft = {
+              id: `nonai-metric-mix-${valCol.name}`,
+              kind: "constraint_ref",
+              tier: "deterministic",
+              severity: "high",
+              columns: [dimCol.name, valCol.name],
+              title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放不同指标，禁止无维度过滤直接聚合`,
+              selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+              rootCause: `维度列「${dimCol.name}」同时包含绝对量纲与比率/增速类指标，直接对「${valCol.name}」执行 SUM/AVG 会产生无意义跨量纲汇总。`,
+              suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
+            };
+            const verified = await ws.verifyDraft(draft);
+            verified.routingGate = "hold_for_human";
+            findings.push(verified);
+            continue;
+          }
+        }
+      }
+
+      // Secondary mixed-metric shape: dimension column has rate labels + non-rate labels (e.g. months "01..12" & "同比增幅"),
+      // and value column(s) mix plain numeric values with percentage ("%") strings.
+      if (hasNonRate) {
+        const mixedCols = profile.columns.filter(
+          (c) =>
             c.name !== pk &&
             c.name !== dimCol.name &&
             !trulyEmptySet.has(c.name) &&
             !detectedMetricMixValCols.has(c.name) &&
-            !/(?:序号|编号|年份|月份|日期|时间|主键|id$|_id$|code$|year|month|date)/i.test(c.name) &&
-            (c.inferredType === "int" ||
-              c.inferredType === "float" ||
-              /(?:指标值|统计值|数值|值|金额|数量|value|val|num|amount|measure)/i.test(c.name)),
-        )
-        .sort((a, b) => {
-          const score = (item: { col: (typeof profile.columns)[number]; idx: number }): number => {
-            let s = 0;
-            if (/(?:指标值|统计值|数值|^值$|value|val|measure)/i.test(item.col.name)) s += 4;
-            if (Math.abs(item.idx - dimIdx) === 1) s += 3;
-            if (item.col.inferredType === "int" || item.col.inferredType === "float") s += 1;
-            return s;
-          };
-          return score(b) - score(a);
-        });
-      const valCol = valCandidates[0]?.col;
-      if (!valCol) continue;
-
-      const valId = quoteIdent(valCol.name);
-      const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
-      const cnt = Number(
-        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]
-          ?.cnt ?? 0,
-      );
-      if (cnt > 0) {
-        detectedMetricMixValCols.add(valCol.name);
-        const draft: FindingDraft = {
-          id: `nonai-metric-mix-${valCol.name}`,
-          kind: "constraint_ref",
-          tier: "deterministic",
-          severity: "high",
-          columns: [dimCol.name, valCol.name],
-          title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放不同指标，禁止无维度过滤直接聚合`,
-          selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-          rootCause: `维度列「${dimCol.name}」同时包含绝对量纲与比率/增速类指标，直接对「${valCol.name}」执行 SUM/AVG 会产生无意义跨量纲汇总。`,
-          suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
-        };
-        const verified = await ws.verifyDraft(draft);
-        verified.routingGate = "hold_for_human";
-        findings.push(verified);
+            c.inferredType === "text" &&
+            !/(?:序号|编号|年份|月份|日期|时间|主键|名称|地区|区县|地址|备注|说明|类型|id$|_id$|code$|year|month|date)/i.test(c.name),
+        );
+        for (const valCol of mixedCols) {
+          const valId = quoteIdent(valCol.name);
+          const strippedPct = `SUBSTR(TRIM(${valId}), 1, LENGTH(TRIM(${valId})) - 1)`;
+          const pctWhere = `${valId} IS NOT NULL AND TRIM(${valId}) GLOB '*%' AND LENGTH(TRIM(${valId})) > 1 AND (${buildPlainDecimalWhere(strippedPct)})`;
+          const plainWhere = buildPlainDecimalWhere(valId);
+          const mixStats = await ws.query(
+            `SELECT SUM(CASE WHEN (${plainWhere}) THEN 1 ELSE 0 END) AS plain_cnt, SUM(CASE WHEN (${pctWhere}) THEN 1 ELSE 0 END) AS pct_cnt FROM dataset`,
+            1,
+          );
+          const plainCnt = Number(mixStats.rows[0]?.plain_cnt ?? 0);
+          const pctCnt = Number(mixStats.rows[0]?.pct_cnt ?? 0);
+          if (plainCnt > 0 && pctCnt > 0) {
+            detectedMetricMixValCols.add(valCol.name);
+            const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+            const draft: FindingDraft = {
+              id: `nonai-metric-mix-${valCol.name}`,
+              kind: "constraint_ref",
+              tier: "deterministic",
+              severity: "high",
+              columns: [dimCol.name, valCol.name],
+              title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放绝对值与百分比，禁止无维度过滤直接聚合`,
+              selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+              rootCause: `维度列「${dimCol.name}」同时包含绝对期别与比率/增速项，列「${valCol.name}」混存 ${plainCnt} 行纯数值与 ${pctCnt} 行百分比字符串，直接 SUM/AVG 会算错口径。`,
+              suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
+            };
+            const verified = await ws.verifyDraft(draft);
+            verified.routingGate = "hold_for_human";
+            findings.push(verified);
+          }
+        }
       }
     }
   }
