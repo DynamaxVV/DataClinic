@@ -313,7 +313,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         });
         const schemaJson = JSON.parse(
           ((schemaCall.content as { text: string }[])[0]).text,
-        ) as {
+        ).data as {
           clean_view_columns: { name: string }[];
           data_gate_meta: { excluded_sensitive_columns: string[] };
         };
@@ -331,7 +331,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         });
         const queryJson = JSON.parse(
           ((queryCall.content as { text: string }[])[0]).text,
-        ) as {
+        ).data as {
           returned_rows: number;
           truncated: boolean;
           data_gate_meta: { clean_row_count: number; quarantined_conflict_rows: number; max_rows_cap: number };
@@ -372,7 +372,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         });
         const qSummary = JSON.parse(
           ((qSummaryCall.content as { text: string }[])[0]).text,
-        ) as { total_quarantined_rows: number };
+        ).data as { total_quarantined_rows: number };
         assert.equal(qSummary.total_quarantined_rows, 1);
 
         const mSummaryCall = await client.callTool({
@@ -381,7 +381,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         });
         const mSummary = JSON.parse(
           ((mSummaryCall.content as { text: string }[])[0]).text,
-        ) as {
+        ).data as {
           metering_summary: {
             totalCalls: number;
             okCalls: number;

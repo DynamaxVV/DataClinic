@@ -1,3 +1,5 @@
+import {DataClinicEngine} from '../engine.js';
+import {CommandInputs, type CommandName} from '../contracts/index.js';
 import fs from "node:fs";
 import path from "node:path";
 import { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
@@ -495,6 +497,31 @@ export class GateReadOnlyEngine {
   }
 }
 
+export const MCP_COMMANDS = {
+ inspect_gate_schema:'get_case_evidence',
+ query_verified_sql:'query',
+ get_case_evidence:'get_case_evidence',
+ list_quarantine_summary:'list_quarantine_summary',
+ get_metering_summary:'get_metering_summary',
+} as const satisfies Record<string,CommandName>;
+export function createGateFacade(gate:GateReadOnlyEngine):DataClinicEngine {
+ return new DataClinicEngine({auditPath:path.join(path.dirname(gate.duckdbPath),'engine_audit.jsonl'),handlers:{
+  query:command=>command.type==='query'?gate.queryVerifiedSql(command.sql,command.limit):undefined,
+  get_case_evidence:command=>{
+   if(command.type==='get_case_evidence'&&command.caseId) throw new Error('Case evidence is not installed in S0');
+   return gate.inspectSchema();
+  },
+  list_quarantine_summary:command=>command.type==='list_quarantine_summary'?gate.listQuarantineSummary(command.limit):undefined,
+  get_metering_summary:command=>({metering_summary:gate.metering.getSummary(command.type==='get_metering_summary'?command.limit??10:10),data_gate_meta:gate.meta}),
+ }});
+}
+export function executeMcpCommand(engine:DataClinicEngine,name:string,args:Record<string,unknown>) {
+ const type=MCP_COMMANDS[name as keyof typeof MCP_COMMANDS];
+ // A supplied discriminant is an extra input property, never a principal override.
+ if ('type' in args) return engine.execute({type:'invalid'},'downstream-agent');
+ return engine.execute({...args,type:type??name},'downstream-agent');
+}
+
 /**
  * Build an official MCP Server bound to a `GateReadOnlyEngine` instance.
  */
@@ -516,145 +543,16 @@ export function createGateMcpServer(engine: GateReadOnlyEngine): Server {
     },
   );
 
+  const facade = createGateFacade(engine);
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: "inspect_gate_schema",
-        description:
-          "Inspect the verified columns of `clean_verified_view`, excluded PII columns, quarantined conflict count, and Data Gate health metadata before writing SQL.",
-        inputSchema: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-      },
-      {
-        name: "query_verified_sql",
-        description:
-          `Execute a read-only DuckDB SELECT/WITH query against 'clean_verified_view', 'quarantine_summary_view', or 'audit_lineage_log'. ` +
-          `Hard-capped at ${engine.maxRows} rows per call and attaches 'data_gate_meta' + 'metering_receipt'.`,
-        inputSchema: {
-          type: "object",
-          properties: {
-            sql: {
-              type: "string",
-              description:
-                "Single DuckDB SELECT or WITH query against clean_verified_view (prefer aggregate SQL such as COUNT/SUM/AVG/GROUP BY).",
-            },
-            limit: {
-              type: "number",
-              description: `Optional row limit (1 to ${engine.maxRows}, default ${engine.maxRows}).`,
-            },
-          },
-          required: ["sql"],
-          additionalProperties: false,
-        },
-      },
-      {
-        name: "list_quarantine_summary",
-        description:
-          "List conflict breakdown and sample quarantined primary keys excluded from `clean_verified_view` so you can accurately report isolated records.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            limit: {
-              type: "number",
-              description: `Max sample quarantined records to return (1 to ${engine.maxRows}, default 20).`,
-            },
-          },
-          additionalProperties: false,
-        },
-      },
-      {
-        name: "get_metering_summary",
-        description:
-          "Retrieve cumulative MCP call metering ledger statistics (calls, scanned/returned rows, estimated tokens & raw CSV tokens saved).",
-        inputSchema: {
-          type: "object",
-          properties: {
-            limit: {
-              type: "number",
-              description: "Number of recent call receipts to include (default 10).",
-            },
-          },
-          additionalProperties: false,
-        },
-      },
-    ],
+    tools: Object.entries(MCP_COMMANDS).map(([name, command]) => ({
+      name, description: `Read-only DataClinic ${command}`,
+      inputSchema: CommandInputs[command],
+    })),
   }));
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const toolName = request.params.name;
-    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
-
-    try {
-      if (toolName === "inspect_gate_schema") {
-        const res = await engine.inspectSchema();
-        return {
-          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
-        };
-      }
-
-      if (toolName === "query_verified_sql") {
-        const sql = typeof args.sql === "string" ? args.sql : "";
-        const limit = typeof args.limit === "number" ? args.limit : undefined;
-        const res = await engine.queryVerifiedSql(sql, limit);
-        return {
-          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
-        };
-      }
-
-      if (toolName === "list_quarantine_summary") {
-        const limit = typeof args.limit === "number" ? args.limit : 20;
-        const res = await engine.listQuarantineSummary(limit);
-        return {
-          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
-        };
-      }
-
-      if (toolName === "get_metering_summary") {
-        const limit = typeof args.limit === "number" ? args.limit : 10;
-        const summary = engine.metering.getSummary(limit);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  metering_summary: summary,
-                  data_gate_meta: engine.meta,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Unknown tool '${toolName}'.` }],
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                error: msg,
-                data_gate_meta: engine.meta,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    }
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    const result = await executeMcpCommand(facade, request.params.name, request.params.arguments ?? {});
+    return {isError: !result.ok, content:[{type:'text',text:JSON.stringify(result,null,2)}]};
   });
 
   return server;
