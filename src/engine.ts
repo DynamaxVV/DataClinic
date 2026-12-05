@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import {inspect} from 'node:util';
 import {createHash} from 'node:crypto';
 import {Value} from 'typebox/value';
-import {CommandSchema,CommandDataSchemas,AuditEntrySchema,ERROR_CODES,Principal,PRINCIPAL_ALLOWED_COMMANDS,ContractError,CapabilityAuthority,canonicalJson,type Command,type CommandName,type Envelope,type AuditEntry,type CapabilityBinding} from './contracts/index.js';
+import {CommandSchema,CommandInputs,CommandDataSchemas,isJsonInput,CaseVersionSchema,AuditEntrySchema,ERROR_CODES,Principal,PRINCIPAL_ALLOWED_COMMANDS,ContractError,CapabilityAuthority,canonicalJson,type Command,type CommandName,type Envelope,type AuditEntry,type CapabilityBinding} from './contracts/index.js';
 export type CommandHandler=(command:Command,principal:Principal)=>unknown|Promise<unknown>;
 export interface EngineOptions {
  handlers?:Partial<Record<CommandName,CommandHandler>>;
@@ -11,6 +12,19 @@ export interface EngineOptions {
 }
 const ZERO='0'.repeat(64);
 const hash=(v:unknown)=>createHash('sha256').update(canonicalJson(v)).digest('hex');
+/** Hash arbitrary rejected input without serializing its raw contents into the audit file. */
+export function safeRequestHash(input:unknown):string {
+ let encoded:string;
+ try {
+  if(!isJsonInput(input)) throw new TypeError('Non-JSON input');
+  encoded=canonicalJson(input);
+ }
+ catch {
+  try { encoded=inspect(input,{sorted:true,depth:20,customInspect:false,getters:false}); }
+  catch { encoded='[uninspectable non-JSON request]'; }
+ }
+ return createHash('sha256').update(encoded).digest('hex');
+}
 export class DataClinicEngine {
  private readonly handlers:Partial<Record<CommandName,CommandHandler>>;
  private readonly authority:CapabilityAuthority;
@@ -21,7 +35,9 @@ export class DataClinicEngine {
   this.handlers={scan:defaultScan,compile:defaultCompile,query:async()=>{throw new ContractError('QUERY_REJECTED','Open a verified gate before querying');},...options.handlers};
   if(options.auditPath&&fs.existsSync(options.auditPath)) {
    for(const line of fs.readFileSync(options.auditPath,'utf8').split('\n').filter(Boolean)){
-    const entry=JSON.parse(line) as AuditEntry;
+    let entry:AuditEntry;
+    try {entry=JSON.parse(line) as AuditEntry;}
+    catch {throw new ContractError('CHAIN_BROKEN','Invalid JSON in engine audit chain');}
     if(!Value.Check(AuditEntrySchema,entry)) throw new ContractError('CHAIN_BROKEN','Invalid engine audit entry');
     const {entryHash,...body}=entry;
     if(entry.seq!==this.entries.length+1||entry.previousHash!==(this.entries.at(-1)?.entryHash??ZERO)||hash(body)!==entryHash) throw new ContractError('CHAIN_BROKEN','Invalid engine audit chain');
@@ -37,13 +53,17 @@ export class DataClinicEngine {
   this.queue=result.catch(()=>{}); return result;
  }
  private async run(input:unknown,principal:Principal):Promise<Envelope<unknown>> {
-  let data:unknown, error:{code:import('./contracts/envelope.js').ErrorCode;message:string}|undefined,jti:string|undefined;
-  const name=(input&&typeof input==='object'&&typeof (input as Record<string,unknown>).type==='string')?String((input as Record<string,unknown>).type):'invalid';
+  let data:unknown, error:{code:import('./contracts/envelope.js').ErrorCode;message:string;detail?:unknown}|undefined,jti:string|undefined;
+  let name='invalid';
   try {
+   if(!isJsonInput(input)) throw new ContractError('SCHEMA_INVALID','Command must contain JSON data only');
+   const rawType=input && typeof input==='object' ? (input as Record<string,unknown>).type : undefined;
+   if(typeof rawType==='string' && Object.hasOwn(CommandInputs,rawType)) name=rawType;
    if(!Value.Check(Principal,principal)) throw new ContractError('CAPABILITY_REQUIRED','Unknown surface principal');
    if(!Value.Check(CommandSchema,input)) throw new ContractError('SCHEMA_INVALID','Command does not match its contract');
    const command=input as Command;
    if(!PRINCIPAL_ALLOWED_COMMANDS[principal].includes(command.type)) throw new ContractError('CAPABILITY_REQUIRED','Command is not allowed for this principal');
+   if(command.type==='commit_rule' && command.force && command.stage==='enforced') throw new ContractError('ILLEGAL_TRANSITION','Force commit to canary first, then enforce with a separate enforce_rule capability');
    const binding=this.capabilityBinding(command);
    if(binding){
     if(principal!=='human-operator'||!('capabilityToken' in command)||!command.capabilityToken) throw new ContractError('CAPABILITY_REQUIRED','One-time human capability required');
@@ -56,14 +76,15 @@ export class DataClinicEngine {
   }catch(e){
    const message=e instanceof Error?e.message:String(e);
    const known=ERROR_CODES.find(code=>message.startsWith(code+':'));
-   error=e instanceof ContractError?{code:e.code,message}:{code:known??(name==='query'?'QUERY_REJECTED':'SCHEMA_INVALID'),message};
+   error=e instanceof ContractError?{code:e.code,message,...(e.detail!==undefined?{detail:e.detail}:{})}:{code:known??(name==='query'?'QUERY_REJECTED':'SCHEMA_INVALID'),message};
   }
-  const body={seq:this.entries.length+1,previousHash:this.entries.at(-1)?.entryHash??ZERO,timestamp:new Date().toISOString(),principal:Value.Check(Principal,principal)?principal:'downstream-agent' as Principal,command:name,requestHash:hash(input??null),ok:!error,...(error?{errorCode:error.code}:{}),...(jti?{jti}:{})};
+  const body={seq:this.entries.length+1,previousHash:this.entries.at(-1)?.entryHash??ZERO,timestamp:new Date().toISOString(),principal:Value.Check(Principal,principal)?principal:'downstream-agent' as Principal,command:name,requestHash:safeRequestHash(input),ok:!error,...(error?{errorCode:error.code}:{}),...(jti?{jti}:{})};
   const entry:AuditEntry={...body,entryHash:hash(body)};
   if(this.options.auditPath) fs.appendFileSync(this.options.auditPath,JSON.stringify(entry)+'\n',{mode:0o600});
   this.entries.push(entry);
   const audit={seq:entry.seq,entryHash:entry.entryHash};
-  return error?{ok:false,error,audit}:{ok:true,data,audit};
+  const version=data && typeof data==='object' ? (data as Record<string,unknown>).caseVersion : undefined;
+  return error?{ok:false,error,audit}:{ok:true,data,audit,...(Value.Check(CaseVersionSchema,version)?{caseVersion:version as string}:{})};
  }
  private capabilityBinding(c:Command):CapabilityBinding|undefined {
   if(c.type==='decide'&&c.privacyDecision==='allow_expose') return {purpose:'allow_expose',caseId:c.caseId,sourceSha256:c.sourceSha256,caseVersion:c.caseVersion};

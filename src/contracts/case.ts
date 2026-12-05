@@ -17,16 +17,43 @@ export const CaseSchema = Type.Object({
  updatedAt:Type.String(), uiHints:Type.Optional(Type.Record(Type.String(),Type.Unknown())),
 }, {additionalProperties:false});
 export type Case = Static<typeof CaseSchema>;
-/** Canonical JSON: recursively sort object keys; preserve array order. */
+/** Reject non-JSON data before schema validation, including cycles and executable getters. */
+export function isJsonInput(value: unknown, ancestors = new Set<object>()): boolean {
+ try {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object' || ancestors.has(value)) return false;
+  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return false;
+  if (Object.getOwnPropertySymbols(value).length) return false;
+  ancestors.add(value);
+  try {
+   const keys = Array.isArray(value) ? Array.from({length:value.length}, (_,i)=>String(i)) : Object.keys(value);
+   return keys.every(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value,key);
+    return descriptor !== undefined && 'value' in descriptor && isJsonInput(descriptor.value,ancestors);
+   });
+  } finally { ancestors.delete(value); }
+ } catch { return false; }
+}
+/** Sort object keys; omit undefined object members as JSON does. Non-JSON arrays/cycles fail explicitly. */
 export function canonicalJson(value: unknown): string {
- if (value === null || typeof value !== 'object') {
-  const json = JSON.stringify(value);
-  if (json === undefined) throw new TypeError('Not a JSON value');
-  return json;
+ const ancestors = new Set<object>();
+ function encode(item: unknown): string {
+  if (item === null || typeof item !== 'object') {
+   if (typeof item === 'number' && !Number.isFinite(item)) throw new TypeError('Not a JSON number');
+   const json = JSON.stringify(item);
+   if (json === undefined) throw new TypeError('Not a JSON value');
+   return json;
+  }
+  if (ancestors.has(item)) throw new TypeError('Circular JSON value');
+  ancestors.add(item);
+  try {
+   if (Array.isArray(item)) return '['+Array.from(item,encode).join(',')+']';
+   const record=item as Record<string,unknown>;
+   return '{'+Object.keys(record).sort().filter(k=>record[k]!==undefined).map(k=>JSON.stringify(k)+':'+encode(record[k])).join(',')+'}';
+  } finally { ancestors.delete(item); }
  }
- if (Array.isArray(value)) return '['+value.map(canonicalJson).join(',')+']';
- const record = value as Record<string,unknown>;
- return '{'+Object.keys(record).sort().filter(k=>record[k]!==undefined).map(k=>JSON.stringify(k)+':'+canonicalJson(record[k])).join(',')+'}';
+ return encode(value);
 }
 export function caseVersion(c: Record<string,unknown> | Case): string {
  const {updatedAt,uiHints,...content}=c;

@@ -2,6 +2,115 @@
 
 由 `npm run contracts:gen` 生成，请勿手工编辑。S0 仅安装 scan、compile 及已打开闸门的只读查询 handler；其他命令声明契约，等待后续阶段实现。完整乐观锁持久化、残差证明、规则执行、独立验真及回放导出不在 S0 实现。
 
+## 统一信封
+
+```json
+{
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "ok",
+        "data",
+        "audit"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "data": {},
+        "caseVersion": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "audit": {
+          "type": "object",
+          "required": [
+            "seq",
+            "entryHash"
+          ],
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "entryHash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "ok",
+        "error",
+        "audit"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": false
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "enum": [
+                "SCHEMA_INVALID",
+                "SOURCE_HASH_DRIFT",
+                "STALE_CASE_VERSION",
+                "ILLEGAL_TRANSITION",
+                "CONSERVATION_VIOLATED",
+                "AMBIGUOUS_TIE",
+                "RESTRICTED_BY_PLAYBOOK",
+                "OUTBOUND_BLOCKED",
+                "QUERY_REJECTED",
+                "CAPABILITY_REQUIRED",
+                "CHAIN_BROKEN"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "detail": {}
+          },
+          "additionalProperties": false
+        },
+        "audit": {
+          "type": "object",
+          "required": [
+            "seq",
+            "entryHash"
+          ],
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "entryHash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  ]
+}
+```
+
 ## 权限
 
 ```json
@@ -15,6 +124,7 @@
     "compile",
     "verify",
     "query",
+    "inspect_gate_schema",
     "get_case_evidence",
     "list_quarantine_summary",
     "get_metering_summary",
@@ -26,6 +136,7 @@
   ],
   "downstream-agent": [
     "query",
+    "inspect_gate_schema",
     "get_case_evidence",
     "list_quarantine_summary",
     "get_metering_summary"
@@ -482,7 +593,7 @@
         "stage",
         "type",
         "column",
-        "pattern"
+        "action"
       ],
       "properties": {
         "id": {
@@ -535,81 +646,7 @@
         },
         "type": {
           "type": "string",
-          "const": "regex_format_lock"
-        },
-        "column": {
-          "type": "string"
-        },
-        "pattern": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "id",
-        "enabled",
-        "createdAt",
-        "rationale",
-        "sourceCaseId",
-        "stage",
-        "type",
-        "column"
-      ],
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string"
-        },
-        "rationale": {
-          "type": "string"
-        },
-        "sourceCaseId": {
-          "type": "string"
-        },
-        "stage": {
-          "enum": [
-            "draft",
-            "backtested",
-            "canary",
-            "enforced",
-            "archived"
-          ]
-        },
-        "backtestSummary": {
-          "type": "object",
-          "required": [
-            "passed",
-            "failed",
-            "contradictions"
-          ],
-          "properties": {
-            "passed": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "failed": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "contradictions": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false
-        },
-        "type": {
-          "type": "string",
-          "const": "range_bound"
+          "const": "numeric_guard"
         },
         "column": {
           "type": "string"
@@ -619,6 +656,18 @@
         },
         "max": {
           "type": "number"
+        },
+        "disallowZero": {
+          "type": "boolean"
+        },
+        "disallowSciNotation": {
+          "type": "boolean"
+        },
+        "action": {
+          "enum": [
+            "quarantine",
+            "hold_for_human"
+          ]
         }
       },
       "additionalProperties": false
@@ -633,9 +682,8 @@
         "sourceCaseId",
         "stage",
         "type",
-        "leftColumn",
-        "operator",
-        "rightColumn"
+        "column",
+        "decision"
       ],
       "properties": {
         "id": {
@@ -688,23 +736,97 @@
         },
         "type": {
           "type": "string",
-          "const": "cross_col_invariant"
+          "const": "column_privacy_policy"
         },
-        "leftColumn": {
+        "column": {
           "type": "string"
         },
-        "operator": {
+        "decision": {
           "enum": [
-            "eq",
-            "ne",
-            "lt",
-            "lte",
-            "gt",
-            "gte"
+            "force_exclude",
+            "pseudonymize",
+            "allow_expose"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "id",
+        "enabled",
+        "createdAt",
+        "rationale",
+        "sourceCaseId",
+        "stage",
+        "type",
+        "findingPattern",
+        "route"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "sourceCaseId": {
+          "type": "string"
+        },
+        "stage": {
+          "enum": [
+            "draft",
+            "backtested",
+            "canary",
+            "enforced",
+            "archived"
           ]
         },
-        "rightColumn": {
+        "backtestSummary": {
+          "type": "object",
+          "required": [
+            "passed",
+            "failed",
+            "contradictions"
+          ],
+          "properties": {
+            "passed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "contradictions": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "type": {
+          "type": "string",
+          "const": "conflict_routing_policy"
+        },
+        "findingPattern": {
           "type": "string"
+        },
+        "route": {
+          "enum": [
+            "quarantine",
+            "hold_for_human",
+            "deduplicate_exact",
+            "skip"
+          ]
         }
       },
       "additionalProperties": false
@@ -792,357 +914,6 @@
 }
 ```
 
-## CommandSchema
-
-```json
-{
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "sourcePath"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "scan"
-        },
-        "sourcePath": {
-          "type": "string",
-          "minLength": 1
-        },
-        "args": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "caseId",
-        "sourceSha256",
-        "caseVersion",
-        "to"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "decide"
-        },
-        "caseId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "sourceSha256": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "to": {
-          "enum": [
-            "DETECTED",
-            "TRIALED",
-            "AUTO_APPROVED",
-            "AWAITING_HUMAN",
-            "APPROVED",
-            "QUARANTINED",
-            "REJECTED",
-            "RULE_DRAFTED",
-            "ARCHIVED",
-            "COMPILED",
-            "STALE"
-          ]
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1
-        },
-        "privacyDecision": {
-          "enum": [
-            "force_exclude",
-            "pseudonymize",
-            "allow_expose"
-          ]
-        },
-        "capabilityToken": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "caseId",
-        "reason"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "distill"
-        },
-        "caseId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "ruleId"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "backtest"
-        },
-        "ruleId": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "caseId",
-        "sourceSha256",
-        "caseVersion",
-        "ruleId",
-        "stage"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "commit_rule"
-        },
-        "caseId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "sourceSha256": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "ruleId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "stage": {
-          "enum": [
-            "draft",
-            "backtested",
-            "canary",
-            "enforced",
-            "archived"
-          ]
-        },
-        "force": {
-          "type": "boolean"
-        },
-        "capabilityToken": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "sourcePath",
-        "caseId",
-        "sourceSha256",
-        "caseVersion"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "compile"
-        },
-        "sourcePath": {
-          "type": "string",
-          "minLength": 1
-        },
-        "args": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "caseId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "sourceSha256": {
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "allowPending": {
-          "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "duckdbPath"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "verify"
-        },
-        "duckdbPath": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "sql"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "query"
-        },
-        "sql": {
-          "type": "string",
-          "minLength": 1
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 50
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "get_case_evidence"
-        },
-        "caseId": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "list_quarantine_summary"
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 50
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "get_metering_summary"
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 50
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "type",
-        "selector",
-        "rootCause"
-      ],
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "submit_finding"
-        },
-        "selector": {
-          "type": "object",
-          "required": [
-            "sql"
-          ],
-          "properties": {
-            "sql": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        },
-        "rootCause": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    }
-  ]
-}
-```
-
 ## DetectionSchema
 
 ```json
@@ -1194,7 +965,7 @@
     },
     "placeholder": {
       "type": "string",
-      "pattern": "^\\{\\{(?:PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[A-Z2-7]{8}\\}\\}$"
+      "pattern": "^\\{\\{(?:PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[a-z2-7]{8}\\}\\}$"
     }
   },
   "additionalProperties": false
@@ -1242,7 +1013,7 @@
 ```json
 {
   "type": "string",
-  "pattern": "^\\{\\{(?:PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[A-Z2-7]{8}\\}\\}$"
+  "pattern": "^\\{\\{(?:PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[a-z2-7]{8}\\}\\}$"
 }
 ```
 
@@ -1741,137 +1512,34 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "sourceHash",
-            "findings",
-            "profile"
-          ],
-          "properties": {
-            "sourceHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            },
-            "findings": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "patternProperties": {
-                  "^.*$": {}
-                }
-              }
-            },
-            "profile": {
-              "type": "object",
-              "patternProperties": {
-                "^.*$": {}
-              }
-            }
-          },
-          "additionalProperties": true
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "sourceHash",
+    "findings",
+    "profile"
+  ],
+  "properties": {
+    "sourceHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
         }
-      },
-      "additionalProperties": false
+      }
+    },
+    "profile": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {}
+      }
     }
-  ]
+  },
+  "additionalProperties": true
 }
 ```
 
@@ -1940,136 +1608,33 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "caseVersion",
-            "status"
-          ],
-          "properties": {
-            "caseVersion": {
-              "type": "string",
-              "pattern": "^sha256:[a-f0-9]{64}$"
-            },
-            "status": {
-              "enum": [
-                "DETECTED",
-                "TRIALED",
-                "AUTO_APPROVED",
-                "AWAITING_HUMAN",
-                "APPROVED",
-                "QUARANTINED",
-                "REJECTED",
-                "RULE_DRAFTED",
-                "ARCHIVED",
-                "COMPILED",
-                "STALE"
-              ]
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "caseVersion",
+    "status"
+  ],
+  "properties": {
+    "caseVersion": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+    "status": {
+      "enum": [
+        "DETECTED",
+        "TRIALED",
+        "AUTO_APPROVED",
+        "AWAITING_HUMAN",
+        "APPROVED",
+        "QUARANTINED",
+        "REJECTED",
+        "RULE_DRAFTED",
+        "ARCHIVED",
+        "COMPILED",
+        "STALE"
+      ]
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -2102,119 +1667,16 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "ruleId"
-          ],
-          "properties": {
-            "ruleId": {
-              "type": "string"
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "ruleId"
+  ],
+  "properties": {
+    "ruleId": {
+      "type": "string"
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -2242,130 +1704,27 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "passed",
-            "failed",
-            "contradictions"
-          ],
-          "properties": {
-            "passed": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "failed": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "contradictions": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "passed",
+    "failed",
+    "contradictions"
+  ],
+  "properties": {
+    "passed": {
+      "type": "integer",
+      "minimum": 0
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+    "failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "contradictions": {
+      "type": "integer",
+      "minimum": 0
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -2425,129 +1784,26 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "ruleId",
-            "stage"
-          ],
-          "properties": {
-            "ruleId": {
-              "type": "string"
-            },
-            "stage": {
-              "enum": [
-                "draft",
-                "backtested",
-                "canary",
-                "enforced",
-                "archived"
-              ]
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "ruleId",
+    "stage"
+  ],
+  "properties": {
+    "ruleId": {
+      "type": "string"
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+    "stage": {
+      "enum": [
+        "draft",
+        "backtested",
+        "canary",
+        "enforced",
+        "archived"
+      ]
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -2599,157 +1855,54 @@
 
 ```json
 {
-  "anyOf": [
-    {
+  "type": "object",
+  "required": [
+    "meta",
+    "cleanViewDdl",
+    "dryRun"
+  ],
+  "properties": {
+    "meta": {
       "type": "object",
       "required": [
-        "ok",
-        "data",
-        "audit"
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
       ],
       "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "meta",
-            "cleanViewDdl",
-            "dryRun"
-          ],
-          "properties": {
-            "meta": {
-              "type": "object",
-              "required": [
-                "source_sha256",
-                "clean_row_count",
-                "quarantined_conflict_rows",
-                "excluded_sensitive_columns"
-              ],
-              "properties": {
-                "source_sha256": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                },
-                "clean_row_count": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "quarantined_conflict_rows": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "excluded_sensitive_columns": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              },
-              "additionalProperties": true
-            },
-            "cleanViewDdl": {
-              "type": "string"
-            },
-            "dryRun": {
-              "type": "object",
-              "patternProperties": {
-                "^.*$": {}
-              }
-            }
-          },
-          "additionalProperties": true
-        },
-        "caseVersion": {
+        "source_sha256": {
           "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
+          "pattern": "^[a-f0-9]{64}$"
         },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
     },
-    {
+    "cleanViewDdl": {
+      "type": "string"
+    },
+    "dryRun": {
       "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+      "patternProperties": {
+        "^.*$": {}
+      }
     }
-  ]
+  },
+  "additionalProperties": true
 }
 ```
 
@@ -2767,6 +1920,10 @@
     "duckdbPath": {
       "type": "string",
       "minLength": 1
+    },
+    "receiptPath": {
+      "type": "string",
+      "minLength": 1
     }
   },
   "additionalProperties": false
@@ -2777,119 +1934,16 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "valid"
-          ],
-          "properties": {
-            "valid": {
-              "type": "boolean"
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "valid"
+  ],
+  "properties": {
+    "valid": {
+      "type": "boolean"
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -2922,197 +1976,196 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "columns",
-            "rows",
-            "returned_rows",
-            "truncated",
-            "data_gate_meta",
-            "metering_receipt"
-          ],
-          "properties": {
-            "columns": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "patternProperties": {
-                  "^.*$": {}
-                }
-              }
-            },
-            "returned_rows": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "truncated": {
-              "type": "boolean"
-            },
-            "data_gate_meta": {
-              "type": "object",
-              "required": [
-                "source_sha256",
-                "clean_row_count",
-                "quarantined_conflict_rows",
-                "excluded_sensitive_columns"
-              ],
-              "properties": {
-                "source_sha256": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                },
-                "clean_row_count": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "quarantined_conflict_rows": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "excluded_sensitive_columns": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              },
-              "additionalProperties": true
-            },
-            "metering_receipt": {
-              "type": "object",
-              "required": [
-                "call_id",
-                "tool_name",
-                "rows_scanned",
-                "rows_returned"
-              ],
-              "properties": {
-                "call_id": {
-                  "type": "string"
-                },
-                "tool_name": {
-                  "type": "string"
-                },
-                "rows_scanned": {
-                  "type": "number"
-                },
-                "rows_returned": {
-                  "type": "number"
-                }
-              },
-              "additionalProperties": true
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "columns",
+    "rows",
+    "returned_rows",
+    "truncated",
+    "data_gate_meta",
+    "metering_receipt"
+  ],
+  "properties": {
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     },
-    {
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "returned_rows": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "data_gate_meta": {
       "type": "object",
       "required": [
-        "ok",
-        "error",
-        "audit"
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
       ],
       "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
         },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
         },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
+    },
+    "metering_receipt": {
+      "type": "object",
+      "required": [
+        "call_id",
+        "tool_name",
+        "rows_scanned",
+        "rows_returned"
+      ],
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "rows_scanned": {
+          "type": "number"
+        },
+        "rows_returned": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
     }
-  ]
+  },
+  "additionalProperties": false
+}
+```
+
+## Command: inspect_gate_schema
+
+### 输入
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
+}
+```
+
+### 输出
+
+```json
+{
+  "type": "object",
+  "required": [
+    "allowed_views",
+    "clean_view_columns",
+    "clean_view_ddl",
+    "data_gate_meta",
+    "metering_receipt"
+  ],
+  "properties": {
+    "allowed_views": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "clean_view_columns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "clean_view_ddl": {
+      "type": "string"
+    },
+    "data_gate_meta": {
+      "type": "object",
+      "required": [
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
+      ],
+      "properties": {
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "metering_receipt": {
+      "type": "object",
+      "required": [
+        "call_id",
+        "tool_name",
+        "rows_scanned",
+        "rows_returned"
+      ],
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "rows_scanned": {
+          "type": "number"
+        },
+        "rows_returned": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -3123,6 +2176,9 @@
 ```json
 {
   "type": "object",
+  "required": [
+    "caseId"
+  ],
   "properties": {
     "caseId": {
       "type": "string",
@@ -3137,192 +2193,79 @@
 
 ```json
 {
-  "anyOf": [
-    {
+  "type": "object",
+  "required": [
+    "case",
+    "caseVersion",
+    "evidence"
+  ],
+  "properties": {
+    "case": {
       "type": "object",
       "required": [
-        "ok",
-        "data",
-        "audit"
+        "caseId",
+        "sourceSha256",
+        "status",
+        "updatedAt"
       ],
       "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "allowed_views",
-            "clean_view_columns",
-            "clean_view_ddl",
-            "data_gate_meta",
-            "metering_receipt"
-          ],
-          "properties": {
-            "allowed_views": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "clean_view_columns": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "patternProperties": {
-                  "^.*$": {}
-                }
-              }
-            },
-            "clean_view_ddl": {
-              "type": "string"
-            },
-            "data_gate_meta": {
-              "type": "object",
-              "required": [
-                "source_sha256",
-                "clean_row_count",
-                "quarantined_conflict_rows",
-                "excluded_sensitive_columns"
-              ],
-              "properties": {
-                "source_sha256": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                },
-                "clean_row_count": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "quarantined_conflict_rows": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "excluded_sensitive_columns": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              },
-              "additionalProperties": true
-            },
-            "metering_receipt": {
-              "type": "object",
-              "required": [
-                "call_id",
-                "tool_name",
-                "rows_scanned",
-                "rows_returned"
-              ],
-              "properties": {
-                "call_id": {
-                  "type": "string"
-                },
-                "tool_name": {
-                  "type": "string"
-                },
-                "rows_scanned": {
-                  "type": "number"
-                },
-                "rows_returned": {
-                  "type": "number"
-                }
-              },
-              "additionalProperties": true
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
+        "caseId": {
           "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
+          "minLength": 1
         },
-        "audit": {
+        "sourceSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "status": {
+          "enum": [
+            "DETECTED",
+            "TRIALED",
+            "AUTO_APPROVED",
+            "AWAITING_HUMAN",
+            "APPROVED",
+            "QUARANTINED",
+            "REJECTED",
+            "RULE_DRAFTED",
+            "ARCHIVED",
+            "COMPILED",
+            "STALE"
+          ]
+        },
+        "findingId": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {}
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "uiHints": {
           "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+          "patternProperties": {
+            "^.*$": {}
+          }
         }
       },
       "additionalProperties": false
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+    "caseVersion": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
         }
-      },
-      "additionalProperties": false
+      }
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -3348,196 +2291,93 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "total_quarantined_rows",
-            "by_finding",
-            "sample_quarantined_records",
-            "data_gate_meta",
-            "metering_receipt"
-          ],
-          "properties": {
-            "total_quarantined_rows": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "by_finding": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "patternProperties": {
-                  "^.*$": {}
-                }
-              }
-            },
-            "sample_quarantined_records": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "patternProperties": {
-                  "^.*$": {}
-                }
-              }
-            },
-            "data_gate_meta": {
-              "type": "object",
-              "required": [
-                "source_sha256",
-                "clean_row_count",
-                "quarantined_conflict_rows",
-                "excluded_sensitive_columns"
-              ],
-              "properties": {
-                "source_sha256": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                },
-                "clean_row_count": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "quarantined_conflict_rows": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "excluded_sensitive_columns": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              },
-              "additionalProperties": true
-            },
-            "metering_receipt": {
-              "type": "object",
-              "required": [
-                "call_id",
-                "tool_name",
-                "rows_scanned",
-                "rows_returned"
-              ],
-              "properties": {
-                "call_id": {
-                  "type": "string"
-                },
-                "tool_name": {
-                  "type": "string"
-                },
-                "rows_scanned": {
-                  "type": "number"
-                },
-                "rows_returned": {
-                  "type": "number"
-                }
-              },
-              "additionalProperties": true
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "total_quarantined_rows",
+    "by_finding",
+    "sample_quarantined_records",
+    "data_gate_meta",
+    "metering_receipt"
+  ],
+  "properties": {
+    "total_quarantined_rows": {
+      "type": "integer",
+      "minimum": 0
     },
-    {
+    "by_finding": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "sample_quarantined_records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "data_gate_meta": {
       "type": "object",
       "required": [
-        "ok",
-        "error",
-        "audit"
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
       ],
       "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
         },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
         },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
+    },
+    "metering_receipt": {
+      "type": "object",
+      "required": [
+        "call_id",
+        "tool_name",
+        "rows_scanned",
+        "rows_returned"
+      ],
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "rows_scanned": {
+          "type": "number"
+        },
+        "rows_returned": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -3563,153 +2403,50 @@
 
 ```json
 {
-  "anyOf": [
-    {
+  "type": "object",
+  "required": [
+    "metering_summary",
+    "data_gate_meta"
+  ],
+  "properties": {
+    "metering_summary": {
       "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "metering_summary",
-            "data_gate_meta"
-          ],
-          "properties": {
-            "metering_summary": {
-              "type": "object",
-              "patternProperties": {
-                "^.*$": {}
-              }
-            },
-            "data_gate_meta": {
-              "type": "object",
-              "required": [
-                "source_sha256",
-                "clean_row_count",
-                "quarantined_conflict_rows",
-                "excluded_sensitive_columns"
-              ],
-              "properties": {
-                "source_sha256": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
-                },
-                "clean_row_count": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "quarantined_conflict_rows": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "excluded_sensitive_columns": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              },
-              "additionalProperties": true
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+      "patternProperties": {
+        "^.*$": {}
+      }
     },
-    {
+    "data_gate_meta": {
       "type": "object",
       "required": [
-        "ok",
-        "error",
-        "audit"
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
       ],
       "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
         },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
         },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 
@@ -3751,124 +2488,21 @@
 
 ```json
 {
-  "anyOf": [
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "data",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": true
-        },
-        "data": {
-          "type": "object",
-          "required": [
-            "findingId",
-            "affectedCount"
-          ],
-          "properties": {
-            "findingId": {
-              "type": "string"
-            },
-            "affectedCount": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false
-        },
-        "caseVersion": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+  "type": "object",
+  "required": [
+    "findingId",
+    "affectedCount"
+  ],
+  "properties": {
+    "findingId": {
+      "type": "string"
     },
-    {
-      "type": "object",
-      "required": [
-        "ok",
-        "error",
-        "audit"
-      ],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "const": false
-        },
-        "error": {
-          "type": "object",
-          "required": [
-            "code",
-            "message"
-          ],
-          "properties": {
-            "code": {
-              "enum": [
-                "SCHEMA_INVALID",
-                "SOURCE_HASH_DRIFT",
-                "STALE_CASE_VERSION",
-                "ILLEGAL_TRANSITION",
-                "CONSERVATION_VIOLATED",
-                "AMBIGUOUS_TIE",
-                "RESTRICTED_BY_PLAYBOOK",
-                "OUTBOUND_BLOCKED",
-                "QUERY_REJECTED",
-                "CAPABILITY_REQUIRED",
-                "CHAIN_BROKEN"
-              ]
-            },
-            "message": {
-              "type": "string"
-            },
-            "detail": {}
-          },
-          "additionalProperties": false
-        },
-        "audit": {
-          "type": "object",
-          "required": [
-            "seq",
-            "entryHash"
-          ],
-          "properties": {
-            "seq": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "entryHash": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+    "affectedCount": {
+      "type": "integer",
+      "minimum": 0
     }
-  ]
+  },
+  "additionalProperties": false
 }
 ```
 

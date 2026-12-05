@@ -15,7 +15,7 @@ export const EnvelopeSchema = <T extends TSchema>(data:T) => Type.Union([
 export type Envelope<T> = {ok:true;data:T;caseVersion?:string;audit:Static<typeof AuditReceiptSchema>} | {ok:false;error:{code:ErrorCode;message:string;detail?:unknown};audit:Static<typeof AuditReceiptSchema>};
 export const AuditEntrySchema = Type.Object({seq:Type.Integer({minimum:1}),previousHash:Sha256Schema,entryHash:Sha256Schema,timestamp:Type.String(),principal:Principal,command:Type.String(),requestHash:Sha256Schema,ok:Type.Boolean(),errorCode:Type.Optional(ErrorCode),jti:Type.Optional(Type.String())},{additionalProperties:false});
 export type AuditEntry = Static<typeof AuditEntrySchema>;
-export class ContractError extends Error { constructor(readonly code:ErrorCode,message:string){super(message);} }
+export class ContractError extends Error { constructor(readonly code:ErrorCode,message:string,readonly detail?:unknown){super(message);} }
 export const CapabilityPayloadSchema = Type.Object({purpose:Type.Enum(['allow_expose','enforce_rule','force_commit']),caseId:Type.String({minLength:1}),sourceSha256:Sha256Schema,caseVersion:CaseVersionSchema,exp:Type.Integer(),jti:Type.String({minLength:1})},{additionalProperties:false});
 export type CapabilityPayload = Static<typeof CapabilityPayloadSchema>;
 export type CapabilityBinding = Pick<CapabilityPayload,'purpose'|'caseId'|'sourceSha256'|'caseVersion'>;

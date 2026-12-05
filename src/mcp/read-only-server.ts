@@ -1,5 +1,5 @@
 import {DataClinicEngine} from '../engine.js';
-import {CommandInputs, type CommandName} from '../contracts/index.js';
+import {CommandInputs, ContractError, type CommandName} from '../contracts/index.js';
 import fs from "node:fs";
 import path from "node:path";
 import { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
@@ -498,19 +498,26 @@ export class GateReadOnlyEngine {
 }
 
 export const MCP_COMMANDS = {
- inspect_gate_schema:'get_case_evidence',
+ inspect_gate_schema:'inspect_gate_schema',
  query_verified_sql:'query',
  get_case_evidence:'get_case_evidence',
  list_quarantine_summary:'list_quarantine_summary',
  get_metering_summary:'get_metering_summary',
 } as const satisfies Record<string,CommandName>;
-export function createGateFacade(gate:GateReadOnlyEngine):DataClinicEngine {
- return new DataClinicEngine({auditPath:path.join(path.dirname(gate.duckdbPath),'engine_audit.jsonl'),handlers:{
+function mcpToolDescriptions(maxRows:number):Record<keyof typeof MCP_COMMANDS,string> {
+ return {
+  inspect_gate_schema:'Inspect the verified columns of clean_verified_view, excluded PII columns, quarantined conflict count, and Data Gate health metadata before writing SQL. Takes no arguments.',
+  query_verified_sql:`Execute a single read-only DuckDB SELECT/WITH query against clean_verified_view, quarantine_summary_view, or audit_lineage_log. Prefer aggregate SQL such as COUNT/SUM/AVG/GROUP BY. MAX_ROWS=${maxRows}; every result includes data_gate_meta and metering_receipt.`,
+  get_case_evidence:'Read evidence and the optimistic version for a specific caseId. Not installed in S0; returns ILLEGAL_TRANSITION until the case store is connected.',
+  list_quarantine_summary:`List conflict breakdown and sample quarantined primary keys excluded from clean_verified_view. Use quarantine_summary_view rather than raw conflict records. MAX_ROWS=${maxRows}; disclose isolated records when reporting aggregates.`,
+  get_metering_summary:'Retrieve cumulative MCP metering statistics: calls, scanned/returned rows, estimated tokens and raw CSV tokens saved. Optional limit selects recent receipts (default 10).',
+ };
+}
+export function createGateFacade(gate:GateReadOnlyEngine, options:{auditPath?:string}={}):DataClinicEngine {
+ return new DataClinicEngine({auditPath:options.auditPath??path.join(path.dirname(gate.metering.sqlitePath),'engine_audit.jsonl'),handlers:{
   query:command=>command.type==='query'?gate.queryVerifiedSql(command.sql,command.limit):undefined,
-  get_case_evidence:command=>{
-   if(command.type==='get_case_evidence'&&command.caseId) throw new Error('Case evidence is not installed in S0');
-   return gate.inspectSchema();
-  },
+  inspect_gate_schema:()=>gate.inspectSchema(),
+  get_case_evidence:()=>{throw new ContractError('ILLEGAL_TRANSITION','Case evidence handler is not installed in S0');},
   list_quarantine_summary:command=>command.type==='list_quarantine_summary'?gate.listQuarantineSummary(command.limit):undefined,
   get_metering_summary:command=>({metering_summary:gate.metering.getSummary(command.type==='get_metering_summary'?command.limit??10:10),data_gate_meta:gate.meta}),
  }});
@@ -525,7 +532,7 @@ export function executeMcpCommand(engine:DataClinicEngine,name:string,args:Recor
 /**
  * Build an official MCP Server bound to a `GateReadOnlyEngine` instance.
  */
-export function createGateMcpServer(engine: GateReadOnlyEngine): Server {
+export function createGateMcpServer(engine: GateReadOnlyEngine, options:{auditPath?:string}={}): Server {
   const server = new Server(
     {
       name: "dataclinic-trusted-data-gate",
@@ -543,10 +550,10 @@ export function createGateMcpServer(engine: GateReadOnlyEngine): Server {
     },
   );
 
-  const facade = createGateFacade(engine);
+  const facade = createGateFacade(engine,options);
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: Object.entries(MCP_COMMANDS).map(([name, command]) => ({
-      name, description: `Read-only DataClinic ${command}`,
+      name, description: mcpToolDescriptions(engine.maxRows)[name as keyof typeof MCP_COMMANDS],
       inputSchema: CommandInputs[command],
     })),
   }));

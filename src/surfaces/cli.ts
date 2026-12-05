@@ -32,6 +32,42 @@ import type {
 } from "../types.js";
 import { createWorkspace } from "../workspace.js";
 
+const SCAN_OPTIONS = {
+      plugin: { type: "string" },
+      mode: { type: "string", default: "offline" },
+      strategy: { type: "string", default: "non-ai" },
+      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      catalog: { type: "string" },
+      goal: { type: "string" },
+      pk: { type: "string" },
+      out: { type: "string" },
+      baseline: { type: "string" },
+      ignore: { type: "string" },
+      "max-turns": { type: "string", default: "10" },
+      "cache-dir": { type: "string" },
+      resume: { type: "boolean", default: false },
+    } as const;
+
+const COMPILE_OPTIONS = {
+      plugin: { type: "string" },
+      mode: { type: "string", default: "offline" },
+      strategy: { type: "string", default: "non-ai" },
+      report: { type: "string" },
+      decisions: { type: "string" },
+      catalog: { type: "string" },
+      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      goal: { type: "string" },
+      pk: { type: "string" },
+      out: { type: "string" },
+      "regression-out": { type: "string" },
+      "sensitive-cols": { type: "string" },
+      "no-auto-approve": { type: "boolean", default: false },
+      "max-turns": { type: "string", default: "10" },
+      "cache-dir": { type: "string" },
+    } as const;
+
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
   if (!name || name === "none") return undefined;
   const candidateTs = path.resolve("plugins", name, "index.ts");
@@ -198,22 +234,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: {
-      plugin: { type: "string" },
-      mode: { type: "string", default: "offline" },
-      strategy: { type: "string", default: "non-ai" },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      catalog: { type: "string" },
-      goal: { type: "string" },
-      pk: { type: "string" },
-      out: { type: "string" },
-      baseline: { type: "string" },
-      ignore: { type: "string" },
-      "max-turns": { type: "string", default: "10" },
-      "cache-dir": { type: "string" },
-      resume: { type: "boolean", default: false },
-    },
+    options: SCAN_OPTIONS,
   });
 
   const filePath = positionals[0];
@@ -314,24 +335,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: {
-      plugin: { type: "string" },
-      mode: { type: "string", default: "offline" },
-      strategy: { type: "string", default: "non-ai" },
-      report: { type: "string" },
-      decisions: { type: "string" },
-      catalog: { type: "string" },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      goal: { type: "string" },
-      pk: { type: "string" },
-      out: { type: "string" },
-      "regression-out": { type: "string" },
-      "sensitive-cols": { type: "string" },
-      "no-auto-approve": { type: "boolean", default: false },
-      "max-turns": { type: "string", default: "10" },
-      "cache-dir": { type: "string" },
-    },
+    options: COMPILE_OPTIONS,
   });
 
   const filePath = positionals[0];
@@ -622,22 +626,37 @@ async function cmdBench(argv: string[]): Promise<void> {
 export function executeCliCommand(engine: DataClinicEngine, command: unknown) {
   return engine.execute(command, 'human-operator');
 }
+/** Extract the first positional using the same valued/boolean flags as the legacy command. */
+export function parseLegacyIngestArgs(cmd:'diagnose'|'gate',args:string[]) {
+ const parsed=parseArgs({args,allowPositionals:true,tokens:true,options:cmd==='diagnose'?SCAN_OPTIONS:COMPILE_OPTIONS});
+ const source=parsed.tokens.find(token=>token.kind==='positional');
+ return {sourcePath:source?.value,args:args.filter((_,index)=>index!==source?.index)};
+}
 export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
- fs.mkdirSync('runs',{recursive:true});
- const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
- if(cmd==='execute') {
-  const result=await executeCliCommand(engine,JSON.parse(rest.join(' ')));
-  console.log(JSON.stringify(result)); if(!result.ok) process.exitCode=1; return;
- }
- if(cmd==='diagnose'||cmd==='gate') {
-  const sourcePath=rest[0];
-  const sourceSha256=sourcePath&&fs.existsSync(sourcePath)?createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex'):'0'.repeat(64);
-  const command=cmd==='diagnose'?{type:'scan',sourcePath,args:rest.slice(1)}:{type:'compile',sourcePath,args:rest.slice(1),caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
-  const result=await executeCliCommand(engine,command);
-  if(!result.ok){console.error(JSON.stringify(result));process.exitCode=1;} else console.log(JSON.stringify(result)); return;
- }
+ // Read-only MCP and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
  if(cmd==='bench'){await cmdBench(rest);return;}
- console.error('Usage: tsx src/cli.ts <diagnose|gate|mcp|bench|execute> ...');process.exitCode=1;
+ if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
+  console.error('Usage: tsx src/cli.ts <diagnose|gate|mcp|bench|execute> ...');
+  process.exitCode=1;return;
+ }
+ fs.mkdirSync('runs',{recursive:true});
+ const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+ let command:unknown;
+ if(cmd==='execute') {
+  const raw=rest.join(' ');
+  try {command=JSON.parse(raw);} catch {command=raw;}
+ } else {
+  try {
+   const {sourcePath,args}=parseLegacyIngestArgs(cmd,rest);
+   if(!sourcePath || !fs.statSync(sourcePath).isFile()) throw new Error('Expected an input file');
+   const sourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
+   command=cmd==='diagnose'?{type:'scan',sourcePath,args}:{type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
+  } catch {command=null;}
+ }
+ const result=await executeCliCommand(engine,command);
+ if(cmd==='execute'||result.ok) console.log(JSON.stringify(result));
+ else console.error(JSON.stringify(result));
+ if(!result.ok) process.exitCode=1;
 }

@@ -1,5 +1,5 @@
 import {Type,type Static} from 'typebox';
-import {CaseVersionSchema,Sha256Schema,CaseStatus} from './case.js';
+import {CaseVersionSchema,Sha256Schema,CaseStatus,CaseSchema} from './case.js';
 import {PrivacyDecision} from './privacy.js';
 import {RuleStage} from './rule.js';
 import {EnvelopeSchema,type Principal} from './envelope.js';
@@ -15,9 +15,10 @@ export const CommandInputs={
  backtest:Type.Object({ruleId:text},{additionalProperties:false}),
  commit_rule:Type.Object({...lock,ruleId:text,stage:RuleStage,force:Type.Optional(Type.Boolean()),...capability},{additionalProperties:false}),
  compile:Type.Object({...ingest,...lock,allowPending:Type.Optional(Type.Boolean())},{additionalProperties:false}),
- verify:Type.Object({duckdbPath:text},{additionalProperties:false}),
+ verify:Type.Object({duckdbPath:text,receiptPath:Type.Optional(text)},{additionalProperties:false}),
  query:Type.Object({sql:text,limit},{additionalProperties:false}),
- get_case_evidence:Type.Object({caseId:Type.Optional(text)},{additionalProperties:false}),
+ inspect_gate_schema:Type.Object({},{additionalProperties:false}),
+ get_case_evidence:Type.Object({caseId:text},{additionalProperties:false}),
  list_quarantine_summary:Type.Object({limit},{additionalProperties:false}),
  get_metering_summary:Type.Object({limit},{additionalProperties:false}),
  submit_finding:Type.Object({selector:Type.Object({sql:text},{additionalProperties:false}),rootCause:text},{additionalProperties:false}),
@@ -29,7 +30,7 @@ export type Command = {[K in CommandName]: {type:K}&Static<(typeof CommandInputs
 export const PRINCIPAL_ALLOWED_COMMANDS:Readonly<Record<Principal,readonly CommandName[]>>={
  'human-operator':Object.keys(CommandInputs) as CommandName[],
  'agent-scanner':['query','submit_finding'],
- 'downstream-agent':['query','get_case_evidence','list_quarantine_summary','get_metering_summary'],
+ 'downstream-agent':['query','inspect_gate_schema','get_case_evidence','list_quarantine_summary','get_metering_summary'],
 };
 const row=Type.Record(Type.String(),Type.Unknown());
 const rows=Type.Array(row);
@@ -44,7 +45,8 @@ export const CommandDataSchemas={
  backtest:Type.Object({passed:Type.Integer({minimum:0}),failed:Type.Integer({minimum:0}),contradictions:Type.Integer({minimum:0})},{additionalProperties:false}),
  commit_rule:Type.Object({ruleId:Type.String(),stage:RuleStage},{additionalProperties:false}),
  verify:Type.Object({valid:Type.Boolean()},{additionalProperties:false}),
- get_case_evidence:Type.Object({allowed_views:Type.Array(Type.String()),clean_view_columns:rows,clean_view_ddl:Type.String(),data_gate_meta:gateMeta,metering_receipt:receipt},{additionalProperties:false}),
+ inspect_gate_schema:Type.Object({allowed_views:Type.Array(Type.String()),clean_view_columns:rows,clean_view_ddl:Type.String(),data_gate_meta:gateMeta,metering_receipt:receipt},{additionalProperties:false}),
+ get_case_evidence:Type.Object({case:CaseSchema,caseVersion:CaseVersionSchema,evidence:rows},{additionalProperties:false}),
  list_quarantine_summary:Type.Object({total_quarantined_rows:Type.Integer({minimum:0}),by_finding:rows,sample_quarantined_records:rows,data_gate_meta:gateMeta,metering_receipt:receipt},{additionalProperties:false}),
  get_metering_summary:Type.Object({metering_summary:row,data_gate_meta:gateMeta},{additionalProperties:false}),
  submit_finding:Type.Object({findingId:Type.String(),affectedCount:Type.Integer({minimum:0})},{additionalProperties:false}),
