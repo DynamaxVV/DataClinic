@@ -1,0 +1,15 @@
+{
+  "input": "input.csv",
+  "expected": {
+    "detectedEncoding": "gb18030",
+    "rowCount": 3,
+    "columns": ["序号", "公厕名称", "所在区域", "开放状态"],
+    "firstRow": {
+      "序号": "1",
+      "公厕名称": "江山体育馆公厕",
+      "所在区域": "城中区",
+      "开放状态": "开放"
+    },
+    "findingIds": []
+  }
+}

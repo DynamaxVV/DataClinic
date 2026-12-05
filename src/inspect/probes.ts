@@ -1,0 +1,1056 @@
+import { quoteIdent } from "../csv-loader.js";
+import { DEFAULT_SENTINEL_TOKENS } from "../dsl.js";
+import type { PrivacyDecision } from "../contracts/privacy.js";
+import type { ClinicRule, RuleStage } from "../contracts/rule.js";
+import { isRuleActive } from "../rules/schema.js";
+import type {
+  DiagnosticPlugin,
+  DiagnosticStrategy,
+  FindingDraft,
+  StrategyContext,
+  StrategyResult,
+  VerifiedFinding,
+  Workspace,
+} from "../types.js";
+
+/**
+ * Default pseudo-null / sentinel tokens recognized by deterministic probes.
+ * Includes `"无"` alongside DEFAULT_SENTINEL_TOKENS so domain `sentinel_override` rules
+ * can selectively exempt legitimate `"无"` meanings (e.g. "不适用") per column.
+ */
+export const PROBE_SENTINEL_TOKENS: readonly string[] = [
+  ...DEFAULT_SENTINEL_TOKENS,
+  "无",
+];
+
+export type ConflictRoute = "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
+
+export interface ProbePolicyOverlays {
+  columnPrivacy: Record<
+    string,
+    {
+      ruleId: string;
+      decision: PrivacyDecision;
+      stage: RuleStage;
+      rationale: string;
+    }
+  >;
+  conflictRouting: Record<
+    string,
+    {
+      ruleId: string;
+      route: ConflictRoute;
+      stage: RuleStage;
+      rationale: string;
+    }
+  >;
+  metricMixGuards: {
+    ruleId: string;
+    valueColumn: string;
+    dimensionColumn: string;
+    requireFilterOnAggregate: boolean;
+    stage: RuleStage;
+    rationale: string;
+  }[];
+  appliedRuleIds: string[];
+}
+
+export interface RunProbesOptions {
+  plugin?: DiagnosticPlugin;
+  rules?: readonly ClinicRule[];
+  includeCanary?: boolean;
+}
+
+export interface ProbeRunResult {
+  findings: VerifiedFinding[];
+  policyOverlays: ProbePolicyOverlays;
+}
+
+function sqlLiteral(text: string): string {
+  return `'${text.replaceAll("'", "''")}'`;
+}
+
+function buildSciNotationWhere(colId: string): string {
+  const t = `LOWER(TRIM(${colId}))`;
+  return (
+    `${colId} IS NOT NULL AND TRIM(${colId}) <> '' ` +
+    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
+    `AND (${t} GLOB '*[0-9]e[0-9]*' OR ${t} GLOB '*[0-9]e+[0-9]*' OR ${t} GLOB '*[0-9]e-[0-9]*') ` +
+    `AND ${t} GLOB '*[0-9]' ` +
+    `AND ${t} NOT GLOB '*[^0-9.+e-]*' ` +
+    `AND ${t} NOT GLOB '*e*e*' ` +
+    `AND substr(${t}, instr(${t}, 'e') + 1) NOT GLOB '*.*' ` +
+    `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*'`
+  );
+}
+
+function buildPlainDecimalWhere(colId: string): string {
+  const t = `TRIM(${colId})`;
+  return (
+    `${colId} IS NOT NULL AND ${t} <> '' ` +
+    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
+    `AND ${t} GLOB '*[0-9]*' ` +
+    `AND ${t} NOT GLOB '*[^0-9.+-]*' ` +
+    `AND ${t} NOT GLOB '*.*.*' ` +
+    `AND substr(${t}, 2) NOT GLOB '*[+-]*'`
+  );
+}
+
+function trimWsExpr(colId: string): string {
+  return `TRIM(${colId}, ' ' || char(9) || char(10) || char(13))`;
+}
+
+function buildNormalizedDateExpr(colId: string): string {
+  const t = trimWsExpr(colId);
+  return (
+    `CASE ` +
+    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(${t}, 1, 10) ` +
+    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
+    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
+    `WHEN length(${t}) = 8 AND ${t} GLOB '[12][0-9][0-9][0-9][01][0-9][0-3][0-9]' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 5, 2) || '-' || substr(${t}, 7, 2) ` +
+    `ELSE NULL END`
+  );
+}
+
+interface EffectiveSentinelSpec {
+  whereSql: string;
+  hasCustomInclude: boolean;
+  appliedRuleIds: string[];
+  hasAnySentinel: boolean;
+}
+
+function buildEffectiveSentinelSpec(
+  colName: string,
+  colId: string,
+  activeRules: readonly ClinicRule[],
+): EffectiveSentinelSpec {
+  const effectiveTokens = new Set(PROBE_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()));
+  const excluded = new Set<string>();
+  let hasCustomInclude = false;
+  const appliedRuleIds: string[] = [];
+
+  for (const rule of activeRules) {
+    if (rule.type !== "sentinel_override" || rule.column !== colName) continue;
+    appliedRuleIds.push(rule.id);
+    for (const raw of rule.excludeTokens ?? []) {
+      const tok = raw.trim().toLowerCase();
+      if (!tok) continue;
+      effectiveTokens.delete(tok);
+      excluded.add(tok);
+    }
+    for (const raw of rule.includeTokens ?? []) {
+      const tok = raw.trim().toLowerCase();
+      if (!tok) continue;
+      effectiveTokens.add(tok);
+      excluded.delete(tok);
+      hasCustomInclude = true;
+    }
+  }
+
+  const allowZanwuPrefix = !excluded.has("暂无");
+  const conds: string[] = [];
+  if (allowZanwuPrefix) {
+    conds.push(`TRIM(${colId}) LIKE '暂无%'`);
+  }
+  if (effectiveTokens.size > 0) {
+    const tokenListSql = [...effectiveTokens].map(sqlLiteral).join(", ");
+    conds.push(`LOWER(TRIM(${colId})) IN (${tokenListSql})`);
+  }
+
+  if (conds.length === 0) {
+    return {
+      whereSql: "0 = 1",
+      hasCustomInclude,
+      appliedRuleIds,
+      hasAnySentinel: false,
+    };
+  }
+
+  const exclClause =
+    excluded.size > 0
+      ? ` AND LOWER(TRIM(${colId})) NOT IN (${[...excluded].map(sqlLiteral).join(", ")})`
+      : "";
+
+  return {
+    whereSql: `${colId} IS NOT NULL AND TRIM(${colId}) <> '' AND (${conds.join(" OR ")})${exclClause}`,
+    hasCustomInclude,
+    appliedRuleIds,
+    hasAnySentinel: true,
+  };
+}
+
+async function findSliceConcentration(
+  ws: Workspace,
+  whereSql: string,
+  excludeCols: string[],
+): Promise<string | null> {
+  const pk = ws.profile.primaryKey;
+  const candidateCols = ws.profile.columns
+    .filter(
+      (c) =>
+        c.name !== pk &&
+        !excludeCols.includes(c.name) &&
+        c.distinctCount >= 2 &&
+        c.distinctCount <= Math.max(200, Math.floor(ws.profile.rowCount * 0.1)),
+    )
+    .slice(0, 6);
+
+  for (const col of candidateCols) {
+    const colId = quoteIdent(col.name);
+    const res = await ws.query(
+      `SELECT ${colId} AS val, COUNT(*) AS cnt FROM dataset WHERE (${whereSql}) GROUP BY ${colId} ORDER BY cnt DESC LIMIT 1`,
+      1,
+    );
+    const totalRes = await ws.query(
+      `SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`,
+      1,
+    );
+    const topCnt = Number(res.rows[0]?.cnt ?? 0);
+    const totalCnt = Number(totalRes.rows[0]?.cnt ?? 0);
+    const minTotal = ws.profile.rowCount < 30 ? 3 : 10;
+    if (totalCnt >= minTotal && topCnt > 0 && topCnt / totalCnt >= 0.85) {
+      return `异常高度集中于 ${col.name}=${JSON.stringify(res.rows[0]?.val)} (${topCnt}/${totalCnt} 行, ${((topCnt / totalCnt) * 100).toFixed(1)}%)`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve conflict routing override for a given finding id from active conflict_routing_policy rules.
+ * Exact pattern matches take precedence over prefix matches (longest prefix wins).
+ */
+export function resolveConflictRouting(
+  findingId: string,
+  activeRules: readonly ClinicRule[],
+): { ruleId: string; route: ConflictRoute; stage: RuleStage; rationale: string } | null {
+  let best: { rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>; exact: boolean; len: number } | null =
+    null;
+  for (const rule of activeRules) {
+    if (rule.type !== "conflict_routing_policy") continue;
+    const pat = rule.findingPattern.trim();
+    const exact = findingId === pat;
+    const prefix = !exact && findingId.startsWith(pat);
+    if (!exact && !prefix) continue;
+    if (
+      !best ||
+      (exact && !best.exact) ||
+      (exact === best.exact && pat.length > best.len)
+    ) {
+      best = { rule, exact, len: pat.length };
+    }
+  }
+  if (!best) return null;
+  return {
+    ruleId: best.rule.id,
+    route: best.rule.route,
+    stage: best.rule.stage,
+    rationale: best.rule.rationale,
+  };
+}
+
+/**
+ * Run upgraded deterministic inspection probes and apply active `clinic.rules.json` rules.
+ */
+export async function runDeterministicProbes(
+  ws: Workspace,
+  options?: RunProbesOptions,
+): Promise<ProbeRunResult> {
+  const findings: VerifiedFinding[] = [];
+  const { profile } = ws;
+  const pk = profile.primaryKey;
+  const pkId = quoteIdent(pk);
+  const activeRules = (options?.rules ?? []).filter((r) =>
+    isRuleActive(r, { includeCanary: options?.includeCanary }),
+  );
+  const appliedRuleIds = new Set<string>();
+  const policyOverlays: ProbePolicyOverlays = {
+    columnPrivacy: {},
+    conflictRouting: {},
+    metricMixGuards: [],
+    appliedRuleIds: [],
+  };
+
+  // Surface column_privacy_policy & metric_mix_guard policies up front
+  const columnNames = new Set(profile.columns.map((c) => c.name));
+  for (const rule of activeRules) {
+    if (rule.type === "column_privacy_policy" && columnNames.has(rule.column)) {
+      policyOverlays.columnPrivacy[rule.column] = {
+        ruleId: rule.id,
+        decision: rule.decision,
+        stage: rule.stage,
+        rationale: rule.rationale,
+      };
+      appliedRuleIds.add(rule.id);
+    } else if (
+      rule.type === "metric_mix_guard" &&
+      columnNames.has(rule.valueColumn) &&
+      columnNames.has(rule.dimensionColumn)
+    ) {
+      policyOverlays.metricMixGuards.push({
+        ruleId: rule.id,
+        valueColumn: rule.valueColumn,
+        dimensionColumn: rule.dimensionColumn,
+        requireFilterOnAggregate: rule.requireFilterOnAggregate,
+        stage: rule.stage,
+        rationale: rule.rationale,
+      });
+      appliedRuleIds.add(rule.id);
+    }
+  }
+
+  // 1. Malformed CSV/JSONL rows isolated into _malformed_rows
+  if (profile.malformedRowCount > 0) {
+    const badRes = await ws.query(
+      "SELECT line_no, raw_line, parse_error FROM _malformed_rows ORDER BY line_no",
+      500,
+    );
+    const lineIds = badRes.rows.map((r) => `line:${String(r.line_no)}`);
+    const denom = profile.rowCount + profile.malformedRowCount;
+    findings.push({
+      id: "nonai-malformed-rows",
+      kind: "schema_slice",
+      tier: "deterministic",
+      severity: "high",
+      columns: [],
+      title: `存在 ${profile.malformedRowCount} 行 CSV/JSONL 结构损坏行（已旁路隔离）`,
+      selector: { type: "ids", rowIds: lineIds },
+      rootCause:
+        "原始文本存在未闭合引号或列数与表头不一致的损坏记录，导入时已隔离至 _malformed_rows 以防止解析中断。",
+      suggestion: "按 _malformed_rows 中的 line_no 定位源文本修复引号转义或错位分隔符。",
+      affectedCount: profile.malformedRowCount,
+      affectedRatio: denom > 0 ? Number((profile.malformedRowCount / denom).toFixed(6)) : 0,
+      matchedIds: lineIds,
+      sampleRows: badRes.rows.slice(0, 5),
+      sourceRoles: ["non-ai"],
+    });
+  }
+
+  // 2. Truly empty columns, non-empty Unnamed columns, all-sentinel empty columns, and partial sentinels
+  const trulyEmptyCols: string[] = [];
+  const unnamedWithDataCols: string[] = [];
+  const allSentinelCols: string[] = [];
+  const sentinelSpecByCol = new Map<string, EffectiveSentinelSpec>();
+  const nonEmptyCountByCol = new Map<string, number>();
+
+  if (profile.rowCount > 0) {
+    for (const col of profile.columns) {
+      if (col.name === "_row_id") continue;
+      const colId = quoteIdent(col.name);
+      // Verify directly against SQLite (stripping spaces, tabs, CR, LF) so stale inferredType or whitespace-only values cannot cause false negatives or false positives
+      const nonEmptyRes = await ws.query(
+        `SELECT COUNT(*) AS cnt FROM dataset WHERE ${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> ''`,
+        1,
+      );
+      const nonEmptyCnt = Number(nonEmptyRes.rows[0]?.cnt ?? 0);
+      nonEmptyCountByCol.set(col.name, nonEmptyCnt);
+
+      const isEmptyByStatsOrSql =
+        nonEmptyCnt === 0 &&
+        (col.inferredType === "empty" ||
+          col.nullCount + col.emptyCount >= profile.rowCount ||
+          nonEmptyCnt === 0);
+
+      if (col.name !== pk && isEmptyByStatsOrSql) {
+        trulyEmptyCols.push(col.name);
+        continue;
+      }
+
+      if (col.name !== pk && /^Unnamed_\d+$/i.test(col.name)) {
+        unnamedWithDataCols.push(col.name);
+      }
+
+      const sentinelSpec = buildEffectiveSentinelSpec(col.name, colId, activeRules);
+      sentinelSpecByCol.set(col.name, sentinelSpec);
+      for (const rid of sentinelSpec.appliedRuleIds) appliedRuleIds.add(rid);
+
+      if (col.name !== pk && sentinelSpec.hasAnySentinel && nonEmptyCnt > 0) {
+        const sentRes = await ws.query(
+          `SELECT COUNT(*) AS cnt FROM dataset WHERE (${sentinelSpec.whereSql})`,
+          1,
+        );
+        const sentCnt = Number(sentRes.rows[0]?.cnt ?? 0);
+        if (sentCnt === nonEmptyCnt) {
+          allSentinelCols.push(col.name);
+        }
+      }
+    }
+  }
+
+  if (trulyEmptyCols.length > 0 && profile.rowCount > 0) {
+    const draft: FindingDraft = {
+      id: "nonai-empty-or-unnamed-cols",
+      kind: "schema_slice",
+      tier: "deterministic",
+      severity: "medium",
+      columns: trulyEmptyCols,
+      title: `存在全空冗余列 (${trulyEmptyCols.join(", ")})`,
+      selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
+      rootCause:
+        "列内全部单元格为 NULL、空串或空白字符（含末尾多逗号生成的空 Unnamed 列），无任何有效业务信息。",
+      suggestion: "通过 DropRedundantColumns 在可信视图中剥离全空冗余列。",
+    };
+    const verified = await ws.verifyDraft(draft);
+    verified.routingGate = "auto_recommend";
+    findings.push(verified);
+  }
+
+  if (unnamedWithDataCols.length > 0 && profile.rowCount > 0) {
+    const draft: FindingDraft = {
+      id: "nonai-unnamed-cols",
+      kind: "schema_slice",
+      tier: "deterministic",
+      severity: "medium",
+      columns: unnamedWithDataCols,
+      title: `存在缺失表头但含业务数据的未命名列 (${unnamedWithDataCols.join(", ")})`,
+      selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
+      rootCause: "源文件表头缺失导致自动命名为 Unnamed_*，但该列包含非空数据，禁止按全空列静默删除。",
+      suggestion: "由人工核对数据字典后补齐列名，或在确认无用后显式裁决移除。",
+    };
+    const verified = await ws.verifyDraft(draft);
+    verified.routingGate = "hold_for_human";
+    findings.push(verified);
+  }
+
+  if (allSentinelCols.length > 0 && profile.rowCount > 0) {
+    const draft: FindingDraft = {
+      id: "nonai-all-sentinel-empty-col",
+      kind: "schema_slice",
+      tier: "deterministic",
+      severity: "medium",
+      columns: allSentinelCols,
+      title: `存在全伪空值冗余列 (${allSentinelCols.join(", ")})，去除占位词后有效值为 0`,
+      selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
+      rootCause:
+        "列内所有非空单元格均命中伪空值占位词（如「暂无*」「未知」「N/A」），转 NULL 后会退化为全空列残留于洁净视图。",
+      suggestion: "直接通过 DropRedundantColumns 剥离全伪空值列，避免空列残留。",
+    };
+    const verified = await ws.verifyDraft(draft);
+    verified.routingGate = "auto_recommend";
+    findings.push(verified);
+  }
+
+  // 3. Exposed CDC / internal database sync technical columns
+  const cdcCols = profile.columns.filter((c) =>
+    /(?:^cdc_|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
+      c.name,
+    ),
+  );
+  if (cdcCols.length > 0 && profile.rowCount > 0) {
+    const draft: FindingDraft = {
+      id: "nonai-exposed-cdc-cols",
+      kind: "schema_slice",
+      tier: "deterministic",
+      severity: "medium",
+      columns: cdcCols.map((c) => c.name),
+      title: `表结构裸露 ${cdcCols.length} 列底层数据同步/CDC 技术字段 (${cdcCols.map((c) => c.name).slice(0, 4).join(", ")})`,
+      selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
+      rootCause: "上游数据库增量同步（CDC/CDS）日志字段未在出库视图层剥离，直接混入对外业务表头。",
+      suggestion: "在输出干净视图前剔除 CDC/同步状态技术列，避免下游模型误读。",
+    };
+    const verified = await ws.verifyDraft(draft);
+    verified.routingGate = "auto_recommend";
+    findings.push(verified);
+  }
+
+  // 4. Exact full-row duplicates (separated from conflicting primary-key duplicates)
+  const bizCols = profile.columns.map((c) => c.name).filter((c) => c !== "_row_id");
+  if (bizCols.length > 0 && profile.rowCount >= 2) {
+    const bizColsSql = bizCols.map(quoteIdent).join(", ");
+    const exactDupSql =
+      `WITH grp AS (` +
+      `SELECT ${pkId}, COUNT(*) OVER (PARTITION BY ${bizColsSql}) AS _dup_cnt FROM dataset` +
+      `) SELECT ${pkId} FROM grp WHERE _dup_cnt > 1`;
+    const dupCntRes = await ws.query(
+      `WITH grp AS (SELECT COUNT(*) AS _c FROM dataset GROUP BY ${bizColsSql} HAVING COUNT(*) > 1) ` +
+        `SELECT COUNT(*) AS groups, COALESCE(SUM(_c), 0) AS total_rows FROM grp`,
+      1,
+    );
+    const totalExactDupRows = Number(dupCntRes.rows[0]?.total_rows ?? 0);
+    const exactDupGroups = Number(dupCntRes.rows[0]?.groups ?? 0);
+    if (totalExactDupRows > 0) {
+      const excessRows = totalExactDupRows - exactDupGroups;
+      const draft: FindingDraft = {
+        id: "nonai-exact-dup-rows",
+        kind: "schema_slice",
+        tier: "deterministic",
+        severity: "medium",
+        columns: bizCols,
+        title: `存在 ${exactDupGroups} 组全业务列完全重复记录（共 ${totalExactDupRows} 行，多余 ${excessRows} 行）`,
+        selector: { type: "sql", query: exactDupSql },
+        rootCause:
+          "多批次分页导出漂移或重复拼接导致整行所有业务字段完全一致，区别于同键属性冲突，可通过确定性精确去重收口。",
+        suggestion: "使用 DeduplicateExactRows 保留每组最小 _row_id 记录，多余重复行记账剔除。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "auto_recommend";
+      findings.push(verified);
+    }
+  }
+
+  // 5. Primary-key / identifier columns with blank keys or conflicting cross-row attributes
+  for (const col of profile.columns) {
+    if (col.name === pk || profile.rowCount === 0) continue;
+    const looksLikeUniqueId =
+      /(?:主键|primary_?key|^id$|^tid$)/i.test(col.name) ||
+      (/(?:编号|_id)$/i.test(col.name) && col.distinctCount >= 2 && col.uniqueRatio >= 0.5);
+    if (!looksLikeUniqueId) continue;
+
+    const colId = quoteIdent(col.name);
+    const otherCols = bizCols.filter((c) => c !== col.name);
+    let conflictSql: string;
+    if (otherCols.length > 0) {
+      const otherJsonExpr = `json_array(${otherCols.map(quoteIdent).join(", ")})`;
+      conflictSql =
+        `WITH marked AS (` +
+        `SELECT ${pkId}, ${colId} AS _k, ` +
+        `CASE WHEN ${colId} IS NULL OR TRIM(${colId}) = '' THEN 1 ELSE 0 END AS _is_blank, ` +
+        `${otherJsonExpr} AS _sig FROM dataset` +
+        `), bad_keys AS (` +
+        `SELECT _k FROM marked WHERE _is_blank = 0 GROUP BY _k HAVING COUNT(DISTINCT _sig) > 1` +
+        `) SELECT ${pkId} FROM marked WHERE _is_blank = 1 OR _k IN (SELECT _k FROM bad_keys)`;
+    } else {
+      conflictSql = `SELECT ${pkId} FROM dataset WHERE ${colId} IS NULL OR TRIM(${colId}) = ''`;
+    }
+
+    const dupCheck = await ws.query(
+      `SELECT COUNT(*) AS dup_rows FROM (${conflictSql})`,
+      1,
+    );
+    const dupRows = Number(dupCheck.rows[0]?.dup_rows ?? 0);
+    if (dupRows > 0) {
+      const draft: FindingDraft = {
+        id: `nonai-dup-pk-${col.name}`,
+        kind: "entity_topology",
+        tier: "deterministic",
+        severity: "high",
+        columns: [col.name],
+        title: `标识列「${col.name}」存在同键属性冲突或主键值空缺`,
+        selector: { type: "sql", query: conflictSql },
+        rootCause: `列「${col.name}」存在相同业务键对应不同属性值的冲突记录或空键值，无法自动猜测真值。`,
+        suggestion: "禁止覆盖猜测真值，必须通过 QuarantineRows 物理隔离或交由人工裁决。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "hold_for_human";
+      findings.push(verified);
+    }
+  }
+
+  // 6. Partial sentinel / pseudo-null value clustering (excluding already-flagged all-sentinel columns)
+  const allSentinelSet = new Set(allSentinelCols);
+  const trulyEmptySet = new Set(trulyEmptyCols);
+  const minSentinelCnt = profile.rowCount < 50 ? 2 : 10;
+  const minSentinelRatio = profile.rowCount < 50 ? 0.1 : 0.05;
+  for (const col of profile.columns) {
+    if (profile.rowCount === 0 || col.name === pk) continue;
+    if (trulyEmptySet.has(col.name) || allSentinelSet.has(col.name)) continue;
+    const spec = sentinelSpecByCol.get(col.name);
+    if (!spec || !spec.hasAnySentinel) continue;
+    // Allow text columns, or any column explicitly targeted by sentinel_override includeTokens
+    if (col.inferredType !== "text" && !spec.hasCustomInclude) continue;
+
+    const cntRes = await ws.query(
+      `SELECT COUNT(*) AS cnt FROM dataset WHERE (${spec.whereSql})`,
+      1,
+    );
+    const cnt = Number(cntRes.rows[0]?.cnt ?? 0);
+    const triggered = spec.hasCustomInclude
+      ? cnt > 0
+      : cnt >= minSentinelCnt && cnt / profile.rowCount >= minSentinelRatio;
+
+    if (triggered) {
+      const draft: FindingDraft = {
+        id: `nonai-sentinel-${col.name}`,
+        kind: "field_pollution",
+        tier: "deterministic",
+        severity: cnt / profile.rowCount >= 0.5 ? "medium" : "low",
+        columns: [col.name],
+        title: `列「${col.name}」存在伪空值占位文本（如「暂无*」「未知」）`,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${spec.whereSql})` },
+        rootCause: "缺失字段被填充为文本占位符，掩盖真实缺失率并干扰下游枚举与空值统计。",
+        suggestion: "在清洗阶段将此类占位词统一还原为规范 NULL 后再统计完整度。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "auto_recommend";
+      findings.push(verified);
+    }
+  }
+
+  // 7. Numeric format drift: integer `.0` drift, scientific notation overflow, zero sentinel, and unit mixing
+  const minZeroCnt = profile.rowCount < 50 ? 2 : 10;
+  for (const col of profile.columns) {
+    if (profile.rowCount < 2 || trulyEmptySet.has(col.name) || allSentinelSet.has(col.name)) {
+      continue;
+    }
+    const colId = quoteIdent(col.name);
+
+    // 7a. Scientific notation overflow (e.g. Excel truncated IDs or large amounts like 1.5e+08)
+    const sciWhere = buildSciNotationWhere(colId);
+    const sciCnt = Number(
+      (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${sciWhere})`, 1)).rows[0]?.cnt ??
+        0,
+    );
+    if (sciCnt > 0) {
+      const draft: FindingDraft = {
+        id: `nonai-sci-notation-${col.name}`,
+        kind: "format_type",
+        tier: "deterministic",
+        severity: "high",
+        columns: [col.name],
+        title: `列「${col.name}」存在科学计数法格式值（疑似 Excel 溢出或精度截断）`,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${sciWhere})` },
+        rootCause: `列「${col.name}」有 ${sciCnt} 条记录呈科学计数法字符串形式，可能导致长编号丢精度或金额汇总异常。`,
+        suggestion: "回溯源系统导出格式并确认真实数值精度，必要时配置 numeric_guard 隔离异常行。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "hold_for_human";
+      findings.push(verified);
+    }
+
+    if (profile.rowCount < 3) continue;
+    const intBucket = col.patternSketch.find((b) => b.pattern === "<int>");
+    const floatBucket = col.patternSketch.find((b) => b.pattern === "<float>");
+
+    // 7b. Integer `.0` floatification drift vs zero sentinel
+    if (col.inferredType === "float" && intBucket && floatBucket) {
+      const dotZeroWhere = `${colId} IS NOT NULL AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00')`;
+      const dotZeroCnt = Number(
+        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)).rows[0]
+          ?.cnt ?? 0,
+      );
+      if (dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
+        const sliceNote = await findSliceConcentration(ws, dotZeroWhere, [col.name]);
+        const draft: FindingDraft = {
+          id: `nonai-float-drift-${col.name}`,
+          kind: "format_type",
+          tier: "deterministic",
+          severity: "medium",
+          columns: [col.name],
+          title: `整型主导列「${col.name}」混入带 .0 的浮点格式字符串`,
+          selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${dotZeroWhere}` },
+          rootCause: `同一列混用整数与 .0 浮点串（如 Excel/Pandas 隐式浮点化）。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+          suggestion: "核验小数部分是否全为 .0 并统一还原为整型。",
+        };
+        const verified = await ws.verifyDraft(draft);
+        verified.routingGate = "auto_recommend";
+        findings.push(verified);
+      } else {
+        const zeroEntry = col.topValues.find((v) => v.value === "0");
+        if (
+          zeroEntry &&
+          zeroEntry.count >= minZeroCnt &&
+          zeroEntry.count / profile.rowCount >= 0.1 &&
+          floatBucket.ratio >= 0.1
+        ) {
+          const zeroWhere = `TRIM(${colId}) = '0'`;
+          const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
+          const draft: FindingDraft = {
+            id: `nonai-zero-sentinel-${col.name}`,
+            kind: "field_pollution",
+            tier: "deterministic",
+            severity: "medium",
+            columns: [col.name],
+            title: `连续数值/坐标列「${col.name}」大量填充字面量 '0' 作为缺失占位`,
+            selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${zeroWhere}` },
+            rootCause: `真实小数列中出现 ${zeroEntry.count} 行字面量 '0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+            suggestion: "确认 '0' 是否代表缺失，在数值聚合或地图展示前转为 NULL。",
+          };
+          const verified = await ws.verifyDraft(draft);
+          verified.routingGate = "hold_for_human";
+          findings.push(verified);
+        }
+      }
+    } else if (col.inferredType === "text" && (intBucket || floatBucket)) {
+      // 7c. Unit mixing within the same numeric/text column
+      const numericRatio = (intBucket?.ratio ?? 0) + (floatBucket?.ratio ?? 0);
+      const unitBucket = col.patternSketch.find(
+        (b) =>
+          b.pattern !== "<int>" &&
+          b.pattern !== "<float>" &&
+          /\\d\+(?:\.\\d\+)?(?:<cjk>|%)/.test(b.pattern) &&
+          (b.count >= 2 || b.ratio >= 0.03),
+      );
+      if (numericRatio >= 0.15 && unitBucket) {
+        const plainExample = intBucket?.examples[0] ?? floatBucket?.examples[0] ?? "";
+        const whereSql = `${colId} IS NOT NULL AND TRIM(${colId}) <> '' AND TRIM(${colId}) GLOB '*[0-9]*' AND TRIM(${colId}) GLOB '*[^0-9.+-]*'`;
+        const check = await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1);
+        if (Number(check.rows[0]?.cnt ?? 0) > 0) {
+          const draft: FindingDraft = {
+            id: `nonai-unit-mix-${col.name}`,
+            kind: "format_type",
+            tier: "deterministic",
+            severity: "medium",
+            columns: [col.name],
+            title: `列「${col.name}」同时混用纯数字与带单位/百分号格式（如「${plainExample}」vs「${unitBucket.examples[0]}」）`,
+            selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${whereSql}` },
+            rootCause: "不同采集批次对数值后缀与单位写法不统一，导致无法直接做数值解析或等值聚合。",
+            suggestion: "统一剥离单位或拆分为「数值列 + 单位说明」。",
+          };
+          const verified = await ws.verifyDraft(draft);
+          verified.routingGate = "hold_for_human";
+          findings.push(verified);
+        }
+      }
+    }
+  }
+
+  // 8. Multi-format same-row start/end time inversion (YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, YYYYMMDD)
+  const dateCols = profile.columns.filter(
+    (c) =>
+      c.patternSketch.some(
+        (b) =>
+          /^\\d\+[-/.]\\d\+[-/.]\\d\+/.test(b.pattern) ||
+          (b.pattern === "<int>" &&
+            b.examples.some((ex) => /^[12]\d{3}[01]\d[0-3]\d$/.test(ex.trim()))),
+      ) ||
+      (/(?:日期|时间|有效期|截止|开始|结束|发证|签发|起$|止$|date|time)/i.test(c.name) &&
+        c.inferredType !== "empty"),
+  );
+  const timePairRules: [RegExp, RegExp][] = [
+    [/(?:公示开始)/i, /(?:公示截止|公示结束)/i],
+    [/(?:开始|起始|start|begin)/i, /(?:结束|终止|截止|完成|end|finish|close)/i],
+    [/(?:创建|立案|受理|签发|发证|发出|开标)/i, /(?:送达|办结|结案|到期|有效期)/i],
+    [/起$/, /止$/],
+  ];
+  const checkedPairs = new Set<string>();
+  for (const [startRe, endRe] of timePairRules) {
+    const startCol = dateCols.find((c) => startRe.test(c.name));
+    const endCol = dateCols.find((c) => c.name !== startCol?.name && endRe.test(c.name));
+    if (!startCol || !endCol) continue;
+    const pairKey = `${startCol.name}::${endCol.name}`;
+    if (checkedPairs.has(pairKey)) continue;
+    checkedPairs.add(pairKey);
+
+    const sExpr = buildNormalizedDateExpr(quoteIdent(startCol.name));
+    const eExpr = buildNormalizedDateExpr(quoteIdent(endCol.name));
+    const whereSql = `(${sExpr}) IS NOT NULL AND (${eExpr}) IS NOT NULL AND (${sExpr}) > (${eExpr})`;
+    const cnt = Number(
+      (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
+        0,
+    );
+    if (cnt > 0) {
+      const draft: FindingDraft = {
+        id: `nonai-time-inversion-${startCol.name}`,
+        kind: "entity_topology",
+        tier: "deterministic",
+        severity: "high",
+        columns: [startCol.name, endCol.name],
+        title: `同记录时间逻辑倒挂：「${startCol.name}」晚于「${endCol.name}」`,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+        rootCause: `存在 ${cnt} 条记录起始/发证时间晚于结束/到期时间，违背业务时序约束。`,
+        suggestion: "核查源系统时间戳字段映射或批量导入时起止列是否错位，隔离异常记录。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "hold_for_human";
+      findings.push(verified);
+    }
+  }
+
+  // 9. Share / percentage column sum deviation from 100% (small/medium statistical tables)
+  if (profile.rowCount >= 2 && profile.rowCount <= 500) {
+    const shareCols = profile.columns.filter(
+      (c) =>
+        /(?:占比|比重|比例|百分比|构成|share|pct)/i.test(c.name) &&
+        !/(?:环比|同比|增长|增速|变化)/i.test(c.name) &&
+        !trulyEmptySet.has(c.name) &&
+        !allSentinelSet.has(c.name),
+    );
+    const groupCol = profile.columns.find(
+      (c) =>
+        c.name !== pk &&
+        c.distinctCount >= 2 &&
+        c.distinctCount <= 20 &&
+        /(?:年|月|期|区|市|县|省|year|month|period|region)/i.test(c.name),
+    );
+    for (const col of shareCols) {
+      const colId = quoteIdent(col.name);
+      const numExpr = `CAST(RTRIM(TRIM(${colId}), '%') AS REAL)`;
+      const validWhere =
+        `${colId} IS NOT NULL AND TRIM(${colId}) <> '' AND ` +
+        `RTRIM(TRIM(${colId}), '%') GLOB '*[0-9]*' AND ${numExpr} >= 0`;
+
+      if (groupCol && groupCol.name !== col.name) {
+        const gId = quoteIdent(groupCol.name);
+        const grpRes = await ws.query(
+          `SELECT ${gId} AS grp, SUM(${numExpr}) AS total, MAX(${numExpr}) AS mx, COUNT(*) AS cnt ` +
+            `FROM dataset WHERE (${validWhere}) GROUP BY ${gId} HAVING cnt >= 2`,
+          25,
+        );
+        const badGroups = grpRes.rows.filter((r) => {
+          const total = Number(r.total ?? 0);
+          const mx = Number(r.mx ?? 0);
+          const isUnitScale = mx <= 1.0 && total <= 1.5;
+          return isUnitScale ? Math.abs(total - 1) > 0.05 : Math.abs(total - 100) > 5;
+        });
+        if (badGroups.length > 0) {
+          const nonNullGrps = badGroups
+            .map((g) => g.grp)
+            .filter((v) => v !== null && v !== undefined)
+            .map((v) => sqlLiteral(String(v)));
+          const hasNullGrp = badGroups.some((g) => g.grp === null || g.grp === undefined);
+          const groupConds: string[] = [];
+          if (nonNullGrps.length > 0) groupConds.push(`${gId} IN (${nonNullGrps.join(", ")})`);
+          if (hasNullGrp) groupConds.push(`${gId} IS NULL`);
+          const firstBad = badGroups[0];
+          const draft: FindingDraft = {
+            id: `nonai-share-sum-${col.name}`,
+            kind: "constraint_ref",
+            tier: "deterministic",
+            severity: "medium",
+            columns: [groupCol.name, col.name],
+            title: `占比列「${col.name}」按「${groupCol.name}」分组求和偏离 100%（如 ${String(firstBad.grp ?? "(NULL)")} 组合计 ${Number(firstBad.total).toFixed(2)}）`,
+            selector: {
+              type: "sql",
+              query: `SELECT ${pkId} FROM dataset WHERE (${groupConds.join(" OR ")}) AND (${validWhere})`,
+            },
+            rootCause: `共 ${badGroups.length} 个分组的构成比例之和明显偏离 100%（或 1.0），可能存在漏行、重复统计或口径混用。`,
+            suggestion: "按分组回算分子分母来源，确认是否存在未收录分项或汇总行混入明细。",
+          };
+          const verified = await ws.verifyDraft(draft);
+          verified.routingGate = "hold_for_human";
+          findings.push(verified);
+        }
+      } else if (!groupCol && profile.rowCount <= 30) {
+        const sumRes = await ws.query(
+          `SELECT SUM(${numExpr}) AS total, MAX(${numExpr}) AS mx, COUNT(*) AS cnt FROM dataset WHERE (${validWhere})`,
+          1,
+        );
+        const cnt = Number(sumRes.rows[0]?.cnt ?? 0);
+        const total = Number(sumRes.rows[0]?.total ?? 0);
+        const mx = Number(sumRes.rows[0]?.mx ?? 0);
+        const isUnitScale = mx <= 1.0 && total <= 1.5;
+        const deviated =
+          cnt >= 2 && (isUnitScale ? Math.abs(total - 1) > 0.05 : Math.abs(total - 100) > 5);
+        if (deviated) {
+          const draft: FindingDraft = {
+            id: `nonai-share-sum-${col.name}`,
+            kind: "constraint_ref",
+            tier: "deterministic",
+            severity: "medium",
+            columns: [col.name],
+            title: `占比列「${col.name}」全表求和偏离 100%（实测合计 ${total.toFixed(2)}）`,
+            selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${validWhere})` },
+            rootCause: `小表构成列累计和为 ${total.toFixed(2)}，与 100%（或 1.0）存在显著偏差，可能存在漏项、汇总行混入或分母口径不一致。`,
+            suggestion: "核验明细分项是否完整或剔除混入的小计行。",
+          };
+          const verified = await ws.verifyDraft(draft);
+          verified.routingGate = "hold_for_human";
+          findings.push(verified);
+        }
+      }
+    }
+  }
+
+  // 10. Single-column mixed-metric detection (cross-unit values sharing one numeric column)
+  const detectedMetricMixValCols = new Set<string>();
+  if (profile.rowCount >= 2) {
+    const dimCandidates = profile.columns.filter(
+      (c) =>
+        c.name !== pk &&
+        c.distinctCount >= 2 &&
+        c.distinctCount <= 50 &&
+        /(?:指标|项目|统计项|类型|口径|metric|indicator)/i.test(c.name),
+    );
+    const absUnitRe = /(?:户数|人数|数量|金额|元|万元|亿元|产量|面积|次数|households|amount|count|revenue|total)/i;
+    const rateUnitRe = /(?:同比|环比|占比|比重|百分比|增长率|增速|率|%|percent|ratio|rate|growth|yoy|mom)/i;
+
+    for (const dimCol of dimCandidates) {
+      const dimId = quoteIdent(dimCol.name);
+      const distinctRes = await ws.query(
+        `SELECT DISTINCT ${dimId} AS v FROM dataset WHERE ${dimId} IS NOT NULL AND TRIM(${dimId}) <> '' LIMIT 50`,
+        50,
+      );
+      const vals = distinctRes.rows.map((r) => String(r.v ?? ""));
+      const hasAbs = vals.some((v) => absUnitRe.test(v));
+      const hasRate = vals.some((v) => rateUnitRe.test(v));
+      if (!hasAbs || !hasRate) continue;
+
+      const dimIdx = profile.columns.findIndex((c) => c.name === dimCol.name);
+      const valCandidates = profile.columns
+        .map((c, idx) => ({ col: c, idx }))
+        .filter(
+          ({ col: c }) =>
+            c.name !== pk &&
+            c.name !== dimCol.name &&
+            !trulyEmptySet.has(c.name) &&
+            !detectedMetricMixValCols.has(c.name) &&
+            !/(?:序号|编号|年份|月份|日期|时间|主键|id$|_id$|code$|year|month|date)/i.test(c.name) &&
+            (c.inferredType === "int" ||
+              c.inferredType === "float" ||
+              /(?:指标值|统计值|数值|值|金额|数量|value|val|num|amount|measure)/i.test(c.name)),
+        )
+        .sort((a, b) => {
+          const score = (item: { col: (typeof profile.columns)[number]; idx: number }): number => {
+            let s = 0;
+            if (/(?:指标值|统计值|数值|^值$|value|val|measure)/i.test(item.col.name)) s += 4;
+            if (Math.abs(item.idx - dimIdx) === 1) s += 3;
+            if (item.col.inferredType === "int" || item.col.inferredType === "float") s += 1;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+      const valCol = valCandidates[0]?.col;
+      if (!valCol) continue;
+
+      const valId = quoteIdent(valCol.name);
+      const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+      const cnt = Number(
+        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]
+          ?.cnt ?? 0,
+      );
+      if (cnt > 0) {
+        detectedMetricMixValCols.add(valCol.name);
+        const draft: FindingDraft = {
+          id: `nonai-metric-mix-${valCol.name}`,
+          kind: "constraint_ref",
+          tier: "deterministic",
+          severity: "high",
+          columns: [dimCol.name, valCol.name],
+          title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放不同指标，禁止无维度过滤直接聚合`,
+          selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+          rootCause: `维度列「${dimCol.name}」同时包含绝对量纲与比率/增速类指标，直接对「${valCol.name}」执行 SUM/AVG 会产生无意义跨量纲汇总。`,
+          suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
+        };
+        const verified = await ws.verifyDraft(draft);
+        verified.routingGate = "hold_for_human";
+        findings.push(verified);
+      }
+    }
+  }
+
+  // 11. Active `numeric_guard` rules execution
+  for (const rule of activeRules) {
+    if (rule.type !== "numeric_guard") continue;
+    if (!columnNames.has(rule.column) || profile.rowCount === 0) continue;
+
+    const colId = quoteIdent(rule.column);
+    const sciExpr = buildSciNotationWhere(colId);
+    const decExpr = buildPlainDecimalWhere(colId);
+    const validNumExpr = `((${decExpr}) OR (${sciExpr}))`;
+    const violationConds: string[] = [];
+    const descParts: string[] = [];
+
+    if (rule.disallowSciNotation) {
+      violationConds.push(`(${sciExpr})`);
+      descParts.push("禁止科学计数法");
+    }
+    if (rule.disallowZero) {
+      violationConds.push(`((${validNumExpr}) AND CAST(TRIM(${colId}) AS REAL) = 0)`);
+      descParts.push("不能为 0");
+    }
+    if (rule.min !== undefined) {
+      violationConds.push(`((${validNumExpr}) AND CAST(TRIM(${colId}) AS REAL) < ${rule.min})`);
+      descParts.push(`>= ${rule.min}`);
+    }
+    if (rule.max !== undefined) {
+      violationConds.push(`((${validNumExpr}) AND CAST(TRIM(${colId}) AS REAL) > ${rule.max})`);
+      descParts.push(`<= ${rule.max}`);
+    }
+    if (violationConds.length === 0) continue;
+
+    appliedRuleIds.add(rule.id);
+    const whereSql = violationConds.join(" OR ");
+    const cnt = Number(
+      (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
+        0,
+    );
+    if (cnt > 0) {
+      const draft: FindingDraft = {
+        id: `rule-numeric-guard-${rule.id}`,
+        kind: "constraint_ref",
+        tier: "deterministic",
+        severity: "high",
+        columns: [rule.column],
+        title: `规则 [${rule.id}] 拦截列「${rule.column}」数值约束违例（${descParts.join("、")}）`,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+        rootCause: `已生效数值护栏规则要求列「${rule.column}」满足：${descParts.join("；")}。理由：${rule.rationale}`,
+        suggestion:
+          rule.action === "quarantine"
+            ? "按规则策略将违例记录隔离至 quarantine_conflicts。"
+            : "按规则策略将违例记录挂起交由人工复核。",
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = rule.action === "quarantine" ? "auto_recommend" : "hold_for_human";
+      verified.sourceRoles = ["non-ai", `rule:${rule.id}`];
+      findings.push(verified);
+    }
+  }
+
+  // 12. Active `metric_mix_guard` rules not already covered by heuristic detection
+  for (const guard of policyOverlays.metricMixGuards) {
+    if (detectedMetricMixValCols.has(guard.valueColumn) || profile.rowCount === 0) continue;
+    const valId = quoteIdent(guard.valueColumn);
+    const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+    const cnt = Number(
+      (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
+        0,
+    );
+    if (cnt > 0) {
+      const draft: FindingDraft = {
+        id: `rule-metric-mix-${guard.ruleId}`,
+        kind: "constraint_ref",
+        tier: "deterministic",
+        severity: "high",
+        columns: [guard.dimensionColumn, guard.valueColumn],
+        title: `规则 [${guard.ruleId}] 声明列「${guard.valueColumn}」按「${guard.dimensionColumn}」混放指标`,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+        rootCause: `已生效指标混放护栏要求查询「${guard.valueColumn}」聚合时强制按「${guard.dimensionColumn}」过滤或分组。理由：${guard.rationale}`,
+        suggestion: `下游查询必须携带「${guard.dimensionColumn}」的 WHERE 或 GROUP BY 条件。`,
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "hold_for_human";
+      verified.sourceRoles = ["non-ai", `rule:${guard.ruleId}`];
+      findings.push(verified);
+    }
+  }
+
+  // 13. Plugin deterministic checks
+  if (options?.plugin?.runChecks) {
+    const drafts = await options.plugin.runChecks(ws);
+    for (const draft of drafts) {
+      const verified = await ws.verifyDraft(draft);
+      verified.sourceRoles = [`plugin:${options.plugin.name}`];
+      findings.push(verified);
+    }
+  }
+
+  // 14. Apply active `conflict_routing_policy` overrides onto matched findings
+  for (const f of findings) {
+    if (!f.sourceRoles) f.sourceRoles = ["non-ai"];
+    const override = resolveConflictRouting(f.id, activeRules);
+    if (override) {
+      policyOverlays.conflictRouting[f.id] = override;
+      appliedRuleIds.add(override.ruleId);
+      f.routingGate = override.route === "hold_for_human" ? "hold_for_human" : "auto_recommend";
+      if (!f.sourceRoles.includes(`rule:${override.ruleId}`)) {
+        f.sourceRoles.push(`rule:${override.ruleId}`);
+      }
+    }
+  }
+
+  policyOverlays.appliedRuleIds = [...appliedRuleIds];
+  return { findings, policyOverlays };
+}
+
+/**
+ * Create a DiagnosticStrategy backed by the upgraded deterministic probes & active rules.
+ */
+export function createProbesStrategy(options?: RunProbesOptions): DiagnosticStrategy {
+  return {
+    id: "non-ai-probes",
+    async run(ctx: StrategyContext): Promise<StrategyResult> {
+      const started = Date.now();
+      const { findings } = await runDeterministicProbes(ctx.ws, options);
+      return {
+        findings,
+        metrics: {
+          llmCalls: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          wallTimeMs: Date.now() - started,
+          toolCalls: 0,
+        },
+      };
+    },
+  };
+}

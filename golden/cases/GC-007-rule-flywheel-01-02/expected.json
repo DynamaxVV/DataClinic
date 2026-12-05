@@ -1,0 +1,39 @@
+{
+  "inputs": {
+    "shard_01": "shard_01.csv",
+    "shard_02": "shard_02.csv"
+  },
+  "humanRationales": {
+    "sentinelOverride": "合作类型里的'无'表示无合作方，不是缺失值，别转成空",
+    "numericGuard": "合同金额不能为0，也不能出现科学计数法，异常行直接隔离"
+  },
+  "expected": {
+    "shard01Before": {
+      "mustIncludeFindingIds": ["nonai-sentinel-合作类型", "nonai-sci-notation-合同金额"],
+      "sentinelAffectedCount": 3
+    },
+    "distilledRules": {
+      "sentinelOverride": {
+        "type": "sentinel_override",
+        "column": "合作类型",
+        "excludeTokens": ["无"]
+      },
+      "numericGuard": {
+        "type": "numeric_guard",
+        "column": "合同金额",
+        "disallowZero": true,
+        "disallowSciNotation": true,
+        "action": "quarantine"
+      }
+    },
+    "shard01Backtest": {
+      "sentinelEliminatedFalsePositiveRows": 3,
+      "numericGuardAddedHitRows": 2,
+      "contradictions": 0
+    },
+    "shard02AfterEnforced": {
+      "mustExcludeFindingIds": ["nonai-sentinel-合作类型"],
+      "numericGuardMatchedIds": ["HT-102", "HT-104", "HT-105"]
+    }
+  }
+}
