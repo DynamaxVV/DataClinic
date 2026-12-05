@@ -4,16 +4,20 @@ export {
   resolveConflictRouting,
   runDeterministicProbes,
   type ConflictRoute,
+  type ConflictRoutingOverlay,
   type ProbePolicyOverlays,
   type ProbeRunResult,
   type RunProbesOptions,
 } from "./probes.js";
 
 export {
+  assertSafeAgentQuerySql,
+  assertSafeWherePredicate,
   createAgentScanStrategy,
   createSelectorOnlyAgentTools,
   defaultOutboundGate,
   runAgentScan,
+  type AgentRunnerOptions,
   type AgentScanOptions,
   type AgentScanResult,
   type OutboundGateHook,

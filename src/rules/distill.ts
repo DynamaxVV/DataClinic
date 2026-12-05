@@ -25,6 +25,7 @@ export interface DistillRuleInput {
   outboundGate?: OutboundGateHook;
   outboundPayloadPath?: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export interface DistillRuleResult {
@@ -413,10 +414,15 @@ function stripJsonCodeFences(raw: string): string {
  *   `assertCompliantLlmConfig` + `outboundGate` (zero raw rows sent) + strict `validateClinicRule`.
  */
 export async function distillRule(input: DistillRuleInput): Promise<DistillRuleResult> {
+  const rationale = typeof input.rationale === "string" ? input.rationale.trim() : "";
+  if (!rationale) {
+    throw new ContractError("SCHEMA_INVALID", "Rationale must be non-empty for rule distillation");
+  }
+
   const mode = input.mode ?? "offline";
   if (mode === "offline") {
     return {
-      rule: distillRuleOffline(input),
+      rule: distillRuleOffline({ ...input, rationale }),
       source: "offline-template",
     };
   }
@@ -441,7 +447,7 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
           affectedCount: input.finding.affectedCount,
         }
       : null,
-    human_rationale: input.rationale,
+    human_rationale: rationale,
     allowed_rule_types: [...RULE_TYPES],
   };
 
@@ -474,22 +480,31 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
 
   const fetcher = input.fetchImpl ?? fetch;
   const url = `${endpoint.replace(/\/+$/, "")}/chat/completions`;
-  const resp = await fetcher(url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: modelId,
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: JSON.stringify(outboundAudit.sanitizedPayload ?? requestPayload) },
-      ],
-    }),
-  });
+  const timeoutMs = input.timeoutMs ?? 30_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await fetcher(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelId,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: JSON.stringify(outboundAudit.sanitizedPayload ?? requestPayload) },
+        ],
+      }),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");

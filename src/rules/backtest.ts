@@ -26,11 +26,21 @@ export interface RegressionContradiction {
   reason: string;
 }
 
+export type RegressionScope = "source" | "dataset" | "all";
+
 export interface BacktestOptions {
   ws: Workspace;
   draftRule: ClinicRule;
   existingRules?: readonly ClinicRule[];
   regressionEntries?: readonly GoldenRegressionEntry[];
+  /**
+   * Scope for historical contradiction checks:
+   * - `"source"` (default when no `datasetKey`): only entries matching current snapshot `sourceSha256`;
+   * - `"dataset"` (default when `datasetKey` is passed): entries matching current `sourceSha256` or `datasetKey`;
+   * - `"all"`: explicit cross-table/cross-shard check over all provided entries.
+   */
+  regressionScope?: RegressionScope;
+  datasetKey?: string;
   plugin?: DiagnosticPlugin;
   includeCanary?: boolean;
   maxSampleDiffs?: number;
@@ -52,7 +62,9 @@ export interface BacktestReport {
     sampleDiffs: BacktestSampleDiff[];
   };
   goldenRegression: {
+    scope: RegressionScope;
     checkedCount: number;
+    skippedUnrelatedCount: number;
     passed: number;
     failed: number;
     contradictions: number;
@@ -92,6 +104,30 @@ function decisionToRoute(
   }
 }
 
+function filterRegressionEntriesByScope(
+  entries: readonly GoldenRegressionEntry[],
+  sourceSha256: string,
+  scope: RegressionScope,
+  datasetKey?: string,
+): { scoped: GoldenRegressionEntry[]; skippedUnrelatedCount: number } {
+  if (scope === "all") {
+    return { scoped: [...entries], skippedUnrelatedCount: 0 };
+  }
+  const scoped: GoldenRegressionEntry[] = [];
+  let skippedUnrelatedCount = 0;
+  for (const entry of entries) {
+    const matchesSource = entry.sourceSha256 === sourceSha256;
+    const matchesDataset =
+      scope === "dataset" && datasetKey !== undefined && entry.datasetKey === datasetKey;
+    if (matchesSource || matchesDataset) {
+      scoped.push(entry);
+    } else {
+      skippedUnrelatedCount += 1;
+    }
+  }
+  return { scoped, skippedUnrelatedCount };
+}
+
 function checkContradiction(
   rule: ClinicRule,
   entry: GoldenRegressionEntry,
@@ -107,7 +143,6 @@ function checkContradiction(
       const excludedLower = new Set((rule.excludeTokens ?? []).map((t) => t.trim().toLowerCase()));
       const includedLower = new Set((rule.includeTokens ?? []).map((t) => t.trim().toLowerCase()));
 
-      // Contradiction 1: rule excludes a token that human previously approved converting to NULL
       if (excludedLower.size > 0 && entry.decision === "approved") {
         const treated = (entry.treatedAsSentinel ?? []).map((t) => t.trim().toLowerCase());
         const overlap = treated.find((t) => excludedLower.has(t));
@@ -123,7 +158,6 @@ function checkContradiction(
         }
       }
 
-      // Contradiction 2: rule includes a token that human previously rejected/preserved as valid
       if (
         includedLower.size > 0 &&
         (entry.decision === "rejected" || entry.decision === "skipped")
@@ -230,6 +264,7 @@ async function buildSampleDiffs(
 }> {
   const beforeMap = new Map(before.findings.map((f) => [f.id, f]));
   const afterMap = new Map(after.findings.map((f) => [f.id, f]));
+  const afterSkippedSet = new Set(after.skippedFindings.map((f) => f.id));
   const allIds = [...new Set([...beforeMap.keys(), ...afterMap.keys()])];
 
   const addedFindingIds: string[] = [];
@@ -275,6 +310,14 @@ async function buildSampleDiffs(
     if (prev && !next) {
       removedFindingIds.push(id);
       eliminatedFalsePositiveRows += prev.matchedIds.length;
+      if (afterSkippedSet.has(id) && sampleDiffs.length < maxSamples) {
+        flippedFindingIds.push(id);
+        sampleDiffs.push({
+          findingId: id,
+          change: "route_changed",
+          detail: `路由策略变更: ${before.policyOverlays.conflictRouting[id]?.route ?? "default"} -> skip (移入 skippedFindings)`,
+        });
+      }
       const sampleIds = prev.matchedIds.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
       if (sampleIds.length > 0) {
         const rows = await ws.fetchRowsByIds(sampleIds, sampleIds.length);
@@ -287,7 +330,9 @@ async function buildSampleDiffs(
             change: "eliminated_false_positive",
             rowId: row[pk] as string | number,
             ...(col ? { column: col, beforeValue: row[col] } : {}),
-            detail: `新规则消除原病灶误报 (${prev.title})`,
+            detail: afterSkippedSet.has(id)
+              ? `新规则按 skip 路由移出待处理病灶 (${prev.title})`
+              : `新规则消除原病灶误报 (${prev.title})`,
           });
         }
       }
@@ -355,7 +400,6 @@ async function buildSampleDiffs(
     }
   }
 
-  // Surface policy-level changes for column_privacy_policy or metric_mix_guard
   if (draftRule.type === "column_privacy_policy" && sampleDiffs.length < maxSamples) {
     const prevDec = before.policyOverlays.columnPrivacy[draftRule.column]?.decision;
     const nextDec = after.policyOverlays.columnPrivacy[draftRule.column]?.decision;
@@ -395,11 +439,14 @@ async function buildSampleDiffs(
 /**
  * Deterministically backtest a candidate ClinicRule draft against:
  * 1. The current read-only SQLite snapshot (before vs after probe impact & sample diffs);
- * 2. The historical human decision ledger `golden_regression.jsonl` (contradiction detection).
+ * 2. Scoped historical human decisions in `golden_regression.jsonl` (default scoped to current `sourceSha256`,
+ *    or `datasetKey` / explicit `regressionScope: "all"` for cross-shard checks).
  */
 export async function backtestRule(options: BacktestOptions): Promise<BacktestReport> {
   const draft = validateClinicRule(options.draftRule);
   const maxSamples = options.maxSampleDiffs ?? 5;
+  const scope: RegressionScope =
+    options.regressionScope ?? (options.datasetKey ? "dataset" : "source");
 
   const activeExisting = (options.existingRules ?? []).filter((r) =>
     isRuleActive(r, { includeCanary: options.includeCanary }),
@@ -410,7 +457,6 @@ export async function backtestRule(options: BacktestOptions): Promise<BacktestRe
     includeCanary: options.includeCanary,
   });
 
-  // Simulate the draft rule as enforced in-memory without mutating snapshot or store
   const simulatedRule: ClinicRule = { ...draft, enabled: true, stage: "enforced" };
   const simulatedRules: ClinicRule[] = [
     ...activeExisting.filter((r) => r.id !== draft.id),
@@ -426,10 +472,15 @@ export async function backtestRule(options: BacktestOptions): Promise<BacktestRe
   const afterAffectedRows = uniqueAffectedRowCount(after.findings);
   const impact = await buildSampleDiffs(options.ws, draft, before, after, maxSamples);
 
-  // Historical golden regression ledger check
-  const entries = options.regressionEntries ?? [];
+  const { scoped, skippedUnrelatedCount } = filterRegressionEntriesByScope(
+    options.regressionEntries ?? [],
+    options.ws.profile.sourceHash,
+    scope,
+    options.datasetKey,
+  );
+
   const contradictionDetails: RegressionContradiction[] = [];
-  for (const entry of entries) {
+  for (const entry of scoped) {
     const reason = checkContradiction(draft, entry);
     if (reason) {
       contradictionDetails.push({
@@ -443,7 +494,7 @@ export async function backtestRule(options: BacktestOptions): Promise<BacktestRe
     }
   }
 
-  const checkedCount = entries.length;
+  const checkedCount = scoped.length;
   const contradictions = contradictionDetails.length;
   const failed = contradictions;
   const passed = checkedCount - failed;
@@ -464,7 +515,9 @@ export async function backtestRule(options: BacktestOptions): Promise<BacktestRe
       sampleDiffs: impact.sampleDiffs,
     },
     goldenRegression: {
+      scope,
       checkedCount,
+      skippedUnrelatedCount,
       passed,
       failed,
       contradictions,

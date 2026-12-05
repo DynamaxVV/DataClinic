@@ -25,6 +25,14 @@ export const PROBE_SENTINEL_TOKENS: readonly string[] = [
 
 export type ConflictRoute = "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
 
+export interface ConflictRoutingOverlay {
+  ruleId: string;
+  route: ConflictRoute;
+  recommendedOp: "QuarantineRows" | "DeduplicateExactRows" | "human_review" | "none";
+  stage: RuleStage;
+  rationale: string;
+}
+
 export interface ProbePolicyOverlays {
   columnPrivacy: Record<
     string,
@@ -35,15 +43,7 @@ export interface ProbePolicyOverlays {
       rationale: string;
     }
   >;
-  conflictRouting: Record<
-    string,
-    {
-      ruleId: string;
-      route: ConflictRoute;
-      stage: RuleStage;
-      rationale: string;
-    }
-  >;
+  conflictRouting: Record<string, ConflictRoutingOverlay>;
   metricMixGuards: {
     ruleId: string;
     valueColumn: string;
@@ -63,6 +63,7 @@ export interface RunProbesOptions {
 
 export interface ProbeRunResult {
   findings: VerifiedFinding[];
+  skippedFindings: VerifiedFinding[];
   policyOverlays: ProbePolicyOverlays;
 }
 
@@ -215,6 +216,21 @@ async function findSliceConcentration(
   return null;
 }
 
+function routeToRecommendedOp(
+  route: ConflictRoute,
+): ConflictRoutingOverlay["recommendedOp"] {
+  switch (route) {
+    case "quarantine":
+      return "QuarantineRows";
+    case "deduplicate_exact":
+      return "DeduplicateExactRows";
+    case "hold_for_human":
+      return "human_review";
+    case "skip":
+      return "none";
+  }
+}
+
 /**
  * Resolve conflict routing override for a given finding id from active conflict_routing_policy rules.
  * Exact pattern matches take precedence over prefix matches (longest prefix wins).
@@ -222,7 +238,7 @@ async function findSliceConcentration(
 export function resolveConflictRouting(
   findingId: string,
   activeRules: readonly ClinicRule[],
-): { ruleId: string; route: ConflictRoute; stage: RuleStage; rationale: string } | null {
+): ConflictRoutingOverlay | null {
   let best: { rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>; exact: boolean; len: number } | null =
     null;
   for (const rule of activeRules) {
@@ -243,6 +259,7 @@ export function resolveConflictRouting(
   return {
     ruleId: best.rule.id,
     route: best.rule.route,
+    recommendedOp: routeToRecommendedOp(best.rule.route),
     stage: best.rule.stage,
     rationale: best.rule.rationale,
   };
@@ -429,11 +446,14 @@ export async function runDeterministicProbes(
     findings.push(verified);
   }
 
-  // 3. Exposed CDC / internal database sync technical columns
-  const cdcCols = profile.columns.filter((c) =>
-    /(?:^cdc_|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
-      c.name,
-    ),
+  // 3. Exposed CDC / internal database sync technical columns (never include primary key or _row_id)
+  const cdcCols = profile.columns.filter(
+    (c) =>
+      c.name !== pk &&
+      c.name !== "_row_id" &&
+      /(?:^cdc_|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
+        c.name,
+      ),
   );
   if (cdcCols.length > 0 && profile.rowCount > 0) {
     const draft: FindingDraft = {
@@ -1013,22 +1033,47 @@ export async function runDeterministicProbes(
     }
   }
 
-  // 14. Apply active `conflict_routing_policy` overrides onto matched findings
+  // 14. Apply active `conflict_routing_policy` overrides with distinct 4-route semantics:
+  // - skip: move out of active `findings` into `skippedFindings` (never collapse to auto_recommend)
+  // - deduplicate_exact: mark `recommendedOp: DeduplicateExactRows` & `route:deduplicate_exact`
+  // - quarantine: mark `recommendedOp: QuarantineRows` & `route:quarantine`
+  // - hold_for_human: pin `routingGate = "hold_for_human"` & `recommendedOp: human_review`
+  const activeFindings: VerifiedFinding[] = [];
+  const skippedFindings: VerifiedFinding[] = [];
   for (const f of findings) {
     if (!f.sourceRoles) f.sourceRoles = ["non-ai"];
     const override = resolveConflictRouting(f.id, activeRules);
-    if (override) {
-      policyOverlays.conflictRouting[f.id] = override;
-      appliedRuleIds.add(override.ruleId);
-      f.routingGate = override.route === "hold_for_human" ? "hold_for_human" : "auto_recommend";
-      if (!f.sourceRoles.includes(`rule:${override.ruleId}`)) {
-        f.sourceRoles.push(`rule:${override.ruleId}`);
-      }
+    if (!override) {
+      activeFindings.push(f);
+      continue;
+    }
+
+    policyOverlays.conflictRouting[f.id] = override;
+    appliedRuleIds.add(override.ruleId);
+    if (!f.sourceRoles.includes(`rule:${override.ruleId}`)) {
+      f.sourceRoles.push(`rule:${override.ruleId}`);
+    }
+    const routeTag = `route:${override.route}`;
+    if (!f.sourceRoles.includes(routeTag)) {
+      f.sourceRoles.push(routeTag);
+    }
+
+    if (override.route === "skip") {
+      // Explicitly omit from active findings and do not mark as auto_recommend
+      delete f.routingGate;
+      skippedFindings.push(f);
+    } else if (override.route === "hold_for_human") {
+      f.routingGate = "hold_for_human";
+      activeFindings.push(f);
+    } else {
+      // quarantine or deduplicate_exact — distinguished via policyOverlays.conflictRouting[id].recommendedOp and route:* tag
+      f.routingGate = "auto_recommend";
+      activeFindings.push(f);
     }
   }
 
   policyOverlays.appliedRuleIds = [...appliedRuleIds];
-  return { findings, policyOverlays };
+  return { findings: activeFindings, skippedFindings, policyOverlays };
 }
 
 /**

@@ -1,4 +1,5 @@
 {
+  "synthetic": true,
   "inputs": {
     "shard_01": "shard_01.csv",
     "shard_02": "shard_02.csv"
@@ -34,6 +35,14 @@
     "shard02AfterEnforced": {
       "mustExcludeFindingIds": ["nonai-sentinel-合作类型"],
       "numericGuardMatchedIds": ["HT-102", "HT-104", "HT-105"]
+    },
+    "shard02DuckDbGate": {
+      "rawRowCount": 6,
+      "cleanRowCount": 3,
+      "quarantinedRowCount": 3,
+      "quarantinedIds": ["HT-102", "HT-104", "HT-105"],
+      "cleanIds": ["HT-101", "HT-103", "HT-106"],
+      "excludedSensitiveColumns": ["联系人电话"]
     }
   }
 }

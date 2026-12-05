@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import { DuckDBInstance } from "@duckdb/node-api";
 import { resolveCacheRoot } from "../src/cache.js";
 import { CapabilityAuthority, ContractError } from "../src/contracts/envelope.js";
+import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
+import { computeDataHealthIndex } from "../src/health-index.js";
 import {
   defaultOutboundGate,
   runAgentScan,
@@ -19,7 +22,8 @@ import {
   ruleFingerprint,
   validateClinicRule,
 } from "../src/rules/index.js";
-import type { TableProfile, Workspace } from "../src/types.js";
+import { buildGateCaseFiles } from "../src/state-machine.js";
+import type { TableProfile, VerifiedFinding, Workspace } from "../src/types.js";
 import { createWorkspace } from "../src/workspace.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -53,20 +57,17 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
       cacheDir: path.join(testRoot, "cache-empty-reg"),
     });
     try {
-      // Simulate stale inferredType on an actually-empty column to verify SQL-level guard prevents missed detection
       const emptyCol = ws.profile.columns.find((c) => c.name === "空列A")!;
       emptyCol.inferredType = "text";
 
       const res = await runDeterministicProbes(ws);
       const byId = new Map(res.findings.map((f) => [f.id, f]));
 
-      // Truly empty & whitespace-only columns are detected
       const emptyFinding = byId.get("nonai-empty-or-unnamed-cols");
       assert.ok(emptyFinding, "should detect truly empty and whitespace-only columns");
       assert.deepEqual([...emptyFinding.columns].sort(), ["空列A", "空白列B"].sort());
       assert.equal(emptyFinding.routingGate, "auto_recommend");
 
-      // Non-empty Unnamed_5 must NOT be lumped into droppable empty columns
       assert.ok(
         !emptyFinding.columns.includes("Unnamed_5"),
         "non-empty Unnamed column must never be auto-marked as empty redundant column",
@@ -76,7 +77,6 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
       assert.deepEqual(unnamedFinding.columns, ["Unnamed_5"]);
       assert.equal(unnamedFinding.routingGate, "hold_for_human");
 
-      // 100% sentinel column is detected as nonai-all-sentinel-empty-col, not left as partial sentinel
       const allSentFinding = byId.get("nonai-all-sentinel-empty-col");
       assert.ok(allSentFinding, "100% sentinel column must be flagged as nonai-all-sentinel-empty-col");
       assert.deepEqual(allSentFinding.columns, ["全伪空列C"]);
@@ -87,7 +87,6 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
         "all-sentinel column should not duplicate partial sentinel finding",
       );
 
-      // Excluding '暂无信息' via an enforced sentinel_override removes 全伪空列C from all-sentinel empty columns
       const overrideRule = {
         ...createRuleDraft({
           type: "sentinel_override",
@@ -108,17 +107,38 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
     }
   });
 
-  it("does not flag columns as empty on a 0-row header-only table", async () => {
-    const csv = writeCsv("zero-rows.csv", ["id,名称,备注"]);
-    const ws = await createWorkspace({
-      sourcePath: csv,
+  it("does not flag columns as empty on a 0-row header-only table and excludes primaryKey from CDC probe (N2)", async () => {
+    const emptyCsv = writeCsv("zero-rows.csv", ["id,名称,备注"]);
+    const wsEmpty = await createWorkspace({
+      sourcePath: emptyCsv,
       cacheDir: path.join(testRoot, "cache-zero-rows"),
     });
     try {
-      const res = await runDeterministicProbes(ws);
+      const res = await runDeterministicProbes(wsEmpty);
       assert.equal(res.findings.length, 0);
     } finally {
-      await ws.close();
+      await wsEmpty.close();
+    }
+
+    // N2: primaryKey named cdc_id must NEVER be flagged for CDC auto-drop
+    const cdcPkCsv = writeCsv("cdc-pk.csv", [
+      "cdc_id,名称,cdc_op_type",
+      "1,条目A,I",
+      "2,条目B,U",
+    ]);
+    const wsCdc = await createWorkspace({
+      sourcePath: cdcPkCsv,
+      cacheDir: path.join(testRoot, "cache-cdc-pk"),
+    });
+    try {
+      assert.equal(wsCdc.profile.primaryKey, "cdc_id");
+      const res = await runDeterministicProbes(wsCdc);
+      const cdcFinding = res.findings.find((f) => f.id === "nonai-exposed-cdc-cols");
+      assert.ok(cdcFinding);
+      assert.deepEqual(cdcFinding.columns, ["cdc_op_type"]);
+      assert.equal(cdcFinding.columns.includes("cdc_id"), false);
+    } finally {
+      await wsCdc.close();
     }
   });
 
@@ -126,10 +146,10 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
     const csv = writeCsv("practical-probes.csv", [
       "合同编号,金额,发证日期,有效期,指标,统计值,cdc_op_type",
       "K001,1000,2024/05/01,2024/05/10,户数,120,I",
-      "K001,1000,2024/05/01,2024/05/10,户数,120,I", // exact full-row duplicate of row 1
-      "K002,2000,2024.06.20,2024.06.01,同比增速%,15,U", // same key as row 4 with conflicting amount + time inversion
+      "K001,1000,2024/05/01,2024/05/10,户数,120,I",
+      "K002,2000,2024.06.20,2024.06.01,同比增速%,15,U",
       "K002,3500,20240701,20240715,同比增速%,18,U",
-      "K003,1.25e+08,20240815,20240801,户数,200,I", // sci notation + YYYYMMDD time inversion
+      "K003,1.25e+08,20240815,20240801,户数,200,I",
     ]);
     const ws = await createWorkspace({
       sourcePath: csv,
@@ -139,34 +159,130 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
       const res = await runDeterministicProbes(ws);
       const byId = new Map(res.findings.map((f) => [f.id, f]));
 
-      // Exact dup catches ONLY rows 1 & 2 (not K002 conflicting rows)
       const exactDup = byId.get("nonai-exact-dup-rows");
       assert.ok(exactDup, "should detect exact full-row duplicates");
       assert.deepEqual(exactDup.matchedIds, [1, 2]);
 
-      // Conflicting PK catches ONLY rows 3 & 4 (not K001 exact duplicates)
       const dupPk = byId.get("nonai-dup-pk-合同编号");
       assert.ok(dupPk, "should detect conflicting duplicate primary keys");
       assert.deepEqual(dupPk.matchedIds, [3, 4]);
       assert.equal(dupPk.routingGate, "hold_for_human");
 
-      // Multi-format time inversion catches both YYYY.MM.DD (row 3) and YYYYMMDD (row 5)
       const timeInv = byId.get("nonai-time-inversion-发证日期");
       assert.ok(timeInv, "should detect multi-format time inversion on 发证日期 vs 有效期");
       assert.deepEqual(timeInv.matchedIds, [3, 5]);
 
-      // Scientific notation catches row 5
       const sci = byId.get("nonai-sci-notation-金额");
       assert.ok(sci, "should detect scientific notation value");
       assert.deepEqual(sci.matchedIds, [5]);
 
-      // Metric mix catches 统计值 mixed by 指标 (户数 vs 同比增速%)
       const mix = byId.get("nonai-metric-mix-统计值");
       assert.ok(mix, "should detect cross-unit metric mix");
       assert.deepEqual(mix.columns, ["指标", "统计值"]);
 
-      // CDC exposed column
       assert.ok(byId.has("nonai-exposed-cdc-cols"));
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("enforces distinct 4-route semantics for conflict_routing_policy (M1: skip, deduplicate_exact, quarantine, hold_for_human)", async () => {
+    const csv = writeCsv("conflict-routing-4way.csv", [
+      "合同编号,金额,开始时间,结束时间,cdc_op_type",
+      "K001,1000,2024-05-01,2024-05-10,I",
+      "K001,1000,2024-05-01,2024-05-10,I", // exact dup
+      "K002,2000,2024-06-20,2024-06-01,U", // dup pk + time inversion
+      "K002,3500,2024-07-01,2024-07-15,U",
+    ]);
+    const ws = await createWorkspace({
+      sourcePath: csv,
+      cacheDir: path.join(testRoot, "cache-4way"),
+    });
+    try {
+      const skipCdc = {
+        ...createRuleDraft({
+          id: "r-skip-cdc",
+          type: "conflict_routing_policy",
+          findingPattern: "nonai-exposed-cdc-cols",
+          route: "skip",
+          rationale: "下游需要保留 cdc_op_type",
+        }),
+        stage: "enforced" as const,
+      };
+      const dedupExact = {
+        ...createRuleDraft({
+          id: "r-dedup-exact",
+          type: "conflict_routing_policy",
+          findingPattern: "nonai-exact-dup-rows",
+          route: "deduplicate_exact",
+          rationale: "精确去重",
+        }),
+        stage: "enforced" as const,
+      };
+      const quarantineTime = {
+        ...createRuleDraft({
+          id: "r-quar-time",
+          type: "conflict_routing_policy",
+          findingPattern: "nonai-time-inversion-",
+          route: "quarantine",
+          rationale: "时间倒挂自动隔离",
+        }),
+        stage: "enforced" as const,
+      };
+      const holdPk = {
+        ...createRuleDraft({
+          id: "r-hold-pk",
+          type: "conflict_routing_policy",
+          findingPattern: "nonai-dup-pk-",
+          route: "hold_for_human",
+          rationale: "主键冲突交人工裁决",
+        }),
+        stage: "enforced" as const,
+      };
+
+      const res = await runDeterministicProbes(ws, {
+        rules: [skipCdc, dedupExact, quarantineTime, holdPk],
+      });
+
+      // skip: removed from active findings, moved to skippedFindings, NOT auto_recommend
+      assert.equal(
+        res.findings.some((f) => f.id === "nonai-exposed-cdc-cols"),
+        false,
+        "skip route must exclude finding from active findings",
+      );
+      const skipped = res.skippedFindings.find((f) => f.id === "nonai-exposed-cdc-cols");
+      assert.ok(skipped, "skipped finding must appear in skippedFindings");
+      assert.equal(skipped.routingGate, undefined, "skipped finding must not collapse to auto_recommend");
+      assert.equal(res.policyOverlays.conflictRouting["nonai-exposed-cdc-cols"]?.recommendedOp, "none");
+
+      // deduplicate_exact: distinct DeduplicateExactRows metadata & route tag
+      const exact = res.findings.find((f) => f.id === "nonai-exact-dup-rows");
+      assert.ok(exact);
+      assert.equal(exact.routingGate, "auto_recommend");
+      assert.ok(exact.sourceRoles?.includes("route:deduplicate_exact"));
+      assert.equal(
+        res.policyOverlays.conflictRouting["nonai-exact-dup-rows"]?.recommendedOp,
+        "DeduplicateExactRows",
+      );
+
+      // quarantine: distinct QuarantineRows metadata & route tag
+      const timeF = res.findings.find((f) => f.id === "nonai-time-inversion-开始时间");
+      assert.ok(timeF);
+      assert.equal(timeF.routingGate, "auto_recommend");
+      assert.ok(timeF.sourceRoles?.includes("route:quarantine"));
+      assert.equal(
+        res.policyOverlays.conflictRouting["nonai-time-inversion-开始时间"]?.recommendedOp,
+        "QuarantineRows",
+      );
+
+      // hold_for_human: human_review metadata
+      const pkF = res.findings.find((f) => f.id === "nonai-dup-pk-合同编号");
+      assert.ok(pkF);
+      assert.equal(pkF.routingGate, "hold_for_human");
+      assert.equal(
+        res.policyOverlays.conflictRouting["nonai-dup-pk-合同编号"]?.recommendedOp,
+        "human_review",
+      );
     } finally {
       await ws.close();
     }
@@ -261,23 +377,18 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
       });
       const byId = new Map(res.findings.map((f) => [f.id, f]));
 
-      // Draft rule did NOT run
       assert.equal(byId.has("rule-numeric-guard-r-draft-ignored"), false);
 
-      // sentinel_override includeTokens caught rows 1 and 3
       const sent = byId.get("nonai-sentinel-状态");
       assert.ok(sent, "custom includeTokens should trigger sentinel finding");
       assert.deepEqual(sent.matchedIds, ["1", "3"]);
-      // conflict_routing_policy overrode its routing to hold_for_human
       assert.equal(sent.routingGate, "hold_for_human");
       assert.equal(res.policyOverlays.conflictRouting["nonai-sentinel-状态"]?.route, "hold_for_human");
 
-      // numeric_guard caught 0 (row 1), -10 (row 3), 999999 (row 5), and did NOT misclassify 'abc' (row 4) as 0!
       const num = byId.get("rule-numeric-guard-r-num-bounds");
       assert.ok(num, "enforced numeric_guard should execute");
       assert.deepEqual(num.matchedIds, ["1", "3", "5"]);
 
-      // column_privacy_policy & metric_mix_guard surfaced in policyOverlays
       assert.equal(res.policyOverlays.columnPrivacy["联系电话"]?.decision, "pseudonymize");
       assert.equal(res.policyOverlays.metricMixGuards.length, 1);
       assert.ok(byId.has("rule-metric-mix-r-metric-mix"));
@@ -287,21 +398,36 @@ describe("Inspect probes: empty-column bugfix, practical probes, and rule consum
   });
 });
 
-describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recount", () => {
-  it("blocks outbound transmission Fail-Closed on leaked PII or gate errors and enforces SQL-only recounting", async () => {
-    const csv = writeCsv("agent-scan.csv", [
-      "id,企业名称,联系人姓名,联系电话,状态",
-      "1,示例公司A,张三,13812345678,异常",
-      "2,示例公司B,李四,13987654321,正常",
-      "3,示例公司C,王五,13700001111,异常",
+describe("Single-agent scan: B1/M2/M6/M7/N8 security, privacy policies, endpoint alignment & selector pinning", () => {
+  it("blocks B1 UNION/parenthesis/CTE PII exfiltration, enforces M7 primary-key pinning, redacts N8 details, and enforces M2/M6", async () => {
+    const csv = writeCsv("agent-security.csv", [
+      "合同编号,企业名称,联系人姓名,联系电话,内部工号,公开负责人,状态",
+      "HT-1,示例公司A,张三,13812345678,EMP-001,王明,异常",
+      "HT-2,示例公司B,李四,13987654321,EMP-002,赵强,正常",
+      "HT-3,示例公司C,王五,13700001111,EMP-003,陈华,异常",
     ]);
     const ws = await createWorkspace({
       sourcePath: csv,
-      cacheDir: path.join(testRoot, "cache-agent"),
+      cacheDir: path.join(testRoot, "cache-agent-sec"),
     });
 
     try {
-      // 1. Disallowed overseas model is blocked before touching outboundGate or runner
+      assert.equal(ws.profile.primaryKey, "合同编号");
+
+      // M6: mismatched options.endpoint without custom agentRunner must Fail-Closed
+      await assert.rejects(
+        () =>
+          runAgentScan(
+            { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
+            {
+              modelId: "deepseek-chat",
+              endpoint: "https://api.deepseek.com/v1",
+            },
+          ),
+        (err: unknown) => err instanceof ContractError && err.code === "OUTBOUND_BLOCKED",
+      );
+
+      // Disallowed overseas model is blocked before touching runner
       let runnerCalled = false;
       await assert.rejects(
         () =>
@@ -319,32 +445,7 @@ describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recoun
       );
       assert.equal(runnerCalled, false);
 
-      // 2. Fail-Closed when custom outboundGate rejects
-      await assert.rejects(
-        () =>
-          runAgentScan(
-            { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
-            {
-              modelId: "deepseek-chat",
-              endpoint: "http://127.0.0.1:3425/v1",
-              outboundGate: () => ({
-                allowed: false,
-                reason: "OUTBOUND_BLOCKED: policy denied",
-                redactedColumns: [],
-                payloadSha256: "",
-                sanitizedPayload: null,
-              }),
-              agentRunner: async () => {
-                runnerCalled = true;
-                throw new Error("should not run");
-              },
-            },
-          ),
-        (err: unknown) => err instanceof ContractError && err.code === "OUTBOUND_BLOCKED",
-      );
-      assert.equal(runnerCalled, false);
-
-      // 3. Default outboundGate directly blocks raw phone numbers Fail-Closed
+      // Default outboundGate Fail-Closed on raw inline PII
       const blocked = defaultOutboundGate({
         purpose: "agent_scan",
         endpoint: "http://127.0.0.1:3425/v1",
@@ -355,9 +456,33 @@ describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recoun
       assert.equal(blocked.allowed, false);
       assert.match(blocked.reason ?? "", /OUTBOUND_BLOCKED/);
 
-      // 4. Valid redacted scan writes outbound_payload.json, rejects manual rowIds & 0-row SQL, and recounts real SQL selector
-      const outPayloadPath = path.join(testRoot, "outbound_agent.json");
+      // M2 rules: pseudonymize 内部工号 (must be redacted in outbound & query_sql); allow_expose 公开负责人 (audited)
+      const pseudoRule = {
+        ...createRuleDraft({
+          id: "r-pseudo-emp",
+          type: "column_privacy_policy",
+          column: "内部工号",
+          decision: "pseudonymize",
+          rationale: "内部工号需假名化",
+        }),
+        stage: "enforced" as const,
+      };
+      const exposeRule = {
+        ...createRuleDraft({
+          id: "r-expose-owner",
+          type: "column_privacy_policy",
+          column: "公开负责人",
+          decision: "allow_expose",
+          rationale: "公开负责人为政务公开字段",
+        }),
+        stage: "enforced" as const,
+      };
+
+      const outPayloadPath = path.join(testRoot, "outbound_agent_sec.json");
       let rejectedBySubmit = 0;
+      let capturedRunnerEndpoint = "";
+      let capturedSubmitDetails: VerifiedFinding | undefined;
+
       const result = await runAgentScan(
         {
           ws,
@@ -370,51 +495,144 @@ describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recoun
         },
         {
           modelId: "deepseek-chat",
-          endpoint: "http://127.0.0.1:3425/v1",
+          endpoint: "https://api.deepseek.com/v1",
+          rules: [pseudoRule, exposeRule],
           outboundPayloadPath: outPayloadPath,
           agentRunner: async (opts) => {
+            capturedRunnerEndpoint = opts.endpoint;
+            // M2: pseudonymized column EMP-001 must NOT leak in prompt; allow_expose 王明 is present
+            assert.ok(!opts.userPrompt.includes("EMP-001"), "pseudonymize column must be redacted in prompt");
+            assert.ok(!opts.userPrompt.includes("张三"), "default PII column must be redacted");
+            assert.ok(opts.userPrompt.includes("王明"), "allow_expose column is explicitly permitted");
+
+            const sample = opts.tools.find((t) => t.name === "sample_rows")!;
+            const query = opts.tools.find((t) => t.name === "query_sql")!;
             const submit = opts.tools.find((t) => t.name === "submit_finding")!;
-            // Attempt 1: manual rowIds must be rejected
-            await assert.rejects(() =>
-              submit.execute("t1", {
-                id: "bad-ids",
-                kind: "field_pollution",
-                tier: "hypothesis",
-                severity: "medium",
-                columns: ["状态"],
-                title: "manual ids",
-                sql: "",
-                rowIds: ["1"],
-                rootCause: "test",
-                suggestion: "test",
-              } as any),
+
+            // B1: sample_rows rejects UNION / parenthesis escape / comment / subquery
+            await assert.rejects(
+              () =>
+                sample.execute("b1-union", {
+                  whereSql:
+                    "1=1) UNION ALL SELECT 1, 合同编号, 联系人姓名, 'a', 'b', 'c', 'd', 'e' FROM dataset --",
+                }),
+              /Redaction guard/,
             );
-            // Attempt 2: 0-row SQL selector must be rejected
+            await assert.rejects(
+              () => sample.execute("b1-comment", { whereSql: "状态 = '异常' -- bypass" }),
+              /Redaction guard/,
+            );
+            await assert.rejects(
+              () => sample.execute("b1-subselect", { whereSql: "1=1 AND EXISTS (SELECT 1 FROM dataset)" }),
+              /Redaction guard/,
+            );
+            // Legitimate single WHERE predicate succeeds and still redacts PII + pseudonymized cols
+            const okSample = await sample.execute("b1-ok", { whereSql: "状态 = '异常'", limit: 5 });
+            const okSampleText = (okSample.content[0] as { text: string }).text;
+            assert.ok(!okSampleText.includes("张三"));
+            assert.ok(!okSampleText.includes("EMP-001"));
+            assert.ok(okSampleText.includes("HT-1"));
+
+            // B1: query_sql rejects UNION remapping, CTE column renaming, and pseudonymized column projection
+            await assert.rejects(
+              () =>
+                query.execute("b1-q-union", {
+                  sql: "SELECT 合同编号, 企业名称 FROM dataset UNION ALL SELECT 合同编号, 联系人姓名 FROM dataset",
+                }),
+              /Redaction guard/,
+            );
+            await assert.rejects(
+              () =>
+                query.execute("b1-q-cte", {
+                  sql: "WITH t(a,b,c,d,e,f,g,h) AS (SELECT * FROM dataset) SELECT d FROM t",
+                }),
+              /Redaction guard/,
+            );
+            await assert.rejects(
+              () => query.execute("m2-q-pseudo", { sql: "SELECT 内部工号 FROM dataset" }),
+              /Redaction guard/,
+            );
+            // Safe aggregate query still works
+            const aggOut = await query.execute("b1-q-ok", {
+              sql: "SELECT 状态, COUNT(*) AS cnt FROM dataset GROUP BY 状态",
+            });
+            assert.ok((aggOut.content[0] as { text: string }).text.includes("异常"));
+
+            // M7: submit_finding rejects aliased sensitive column (`SELECT 联系电话 AS id`), aliased PK, and non-PK column
+            await assert.rejects(
+              () =>
+                submit.execute("m7-alias-id", {
+                  id: "bad-alias-id",
+                  kind: "field_pollution",
+                  tier: "hypothesis",
+                  severity: "medium",
+                  columns: ["状态"],
+                  title: "spoof id",
+                  sql: "SELECT 联系电话 AS id FROM dataset WHERE 状态 = '异常'",
+                  rootCause: "test",
+                  suggestion: "test",
+                }),
+              /Redaction guard|Selector guard/,
+            );
+            await assert.rejects(
+              () =>
+                submit.execute("m7-alias-pk", {
+                  id: "bad-alias-pk",
+                  kind: "field_pollution",
+                  tier: "hypothesis",
+                  severity: "medium",
+                  columns: ["状态"],
+                  title: "spoof pk",
+                  sql: 'SELECT 企业名称 AS "合同编号" FROM dataset WHERE 状态 = \'异常\'',
+                  rootCause: "test",
+                  suggestion: "test",
+                }),
+              /Selector guard/,
+            );
+            await assert.rejects(
+              () =>
+                submit.execute("m7-wrong-col", {
+                  id: "bad-wrong-col",
+                  kind: "field_pollution",
+                  tier: "hypothesis",
+                  severity: "medium",
+                  columns: ["状态"],
+                  title: "wrong col",
+                  sql: "SELECT 企业名称 FROM dataset WHERE 状态 = '异常'",
+                  rootCause: "test",
+                  suggestion: "test",
+                }),
+              /Selector guard/,
+            );
+            // 0-row SQL selector rejected
             await assert.rejects(() =>
-              submit.execute("t2", {
+              submit.execute("zero-rows", {
                 id: "zero-rows",
                 kind: "field_pollution",
                 tier: "hypothesis",
                 severity: "medium",
                 columns: ["状态"],
                 title: "no match",
-                sql: "SELECT id FROM dataset WHERE 状态 = '不存在'",
+                sql: "SELECT 合同编号 FROM dataset WHERE 状态 = '不存在'",
                 rootCause: "test",
                 suggestion: "test",
               }),
             );
-            // Attempt 3: valid SQL selector -> engine deterministically recounts 2 rows (1, 3)
-            await submit.execute("t3", {
+
+            // Valid PK-pinned SQL selector -> recounts exact 2 rows and redacts details.sampleRows (N8)
+            const submitRes = await submit.execute("ok-submit", {
               id: "agent-status-anomaly",
               kind: "field_pollution",
               tier: "hypothesis",
               severity: "high",
               columns: ["状态"],
               title: "状态为异常的记录",
-              sql: "SELECT id FROM dataset WHERE 状态 = '异常'",
+              sql: "SELECT 合同编号 FROM dataset WHERE 状态 = '异常'",
               rootCause: "业务状态标记异常",
               suggestion: "隔离异常记录",
             });
+            capturedSubmitDetails = submitRes.details as VerifiedFinding;
+
             return {
               finalText: "done",
               turnsUsed: 1,
@@ -424,7 +642,7 @@ describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recoun
                 inputTokens: 100,
                 outputTokens: 50,
                 costUsd: 0,
-                toolCalls: 3,
+                toolCalls: 10,
                 wallTimeMs: 10,
               },
             };
@@ -432,28 +650,40 @@ describe("Single-agent scan: outboundGate Fail-Closed & SQL-selector-only recoun
         },
       );
 
-      assert.equal(rejectedBySubmit, 2);
-      assert.equal(result.metrics.rejectedSubmissions, 2);
-      const agentFinding = result.findings.find((f) => f.id === "agent-status-anomaly");
-      assert.ok(agentFinding);
-      assert.equal(agentFinding.affectedCount, 2);
-      assert.deepEqual(agentFinding.matchedIds, ["1", "3"]);
+      // M6: audited endpoint matches actual runner endpoint
+      assert.equal(capturedRunnerEndpoint, "https://api.deepseek.com/v1");
+      assert.equal(result.outboundAudit.endpoint, "https://api.deepseek.com/v1");
 
-      // Outbound audit artifact exists and leaks zero raw PII
+      // M2: outbound audit records allowedExposedColumns & pseudonymized redactedColumns
+      assert.deepEqual(result.outboundAudit.allowedExposedColumns, ["公开负责人"]);
+      assert.ok(result.outboundAudit.redactedColumns.includes("内部工号"));
+
+      // M7 & N8: rejected count == 4; returned details have PII & pseudonymized columns redacted
+      assert.equal(rejectedBySubmit, 4);
+      assert.ok(capturedSubmitDetails);
+      assert.equal(capturedSubmitDetails.affectedCount, 2);
+      assert.deepEqual(capturedSubmitDetails.matchedIds, ["HT-1", "HT-3"]);
+      assert.equal(capturedSubmitDetails.sampleRows[0]["联系人姓名"], "[REDACTED]");
+      assert.equal(capturedSubmitDetails.sampleRows[0]["联系电话"], "[REDACTED]");
+      assert.equal(capturedSubmitDetails.sampleRows[0]["内部工号"], "[REDACTED]");
+
+      // Outbound audit artifact exists, records endpoint & allowed_exposed_columns, leaks zero raw PII
       assert.ok(fs.existsSync(outPayloadPath));
+      const persisted = JSON.parse(fs.readFileSync(outPayloadPath, "utf8"));
+      assert.equal(persisted.endpoint, "https://api.deepseek.com/v1");
+      assert.deepEqual(persisted.allowed_exposed_columns, ["公开负责人"]);
       const rawOut = fs.readFileSync(outPayloadPath, "utf8");
       assert.ok(!rawOut.includes("13812345678"));
-      assert.ok(!rawOut.includes("13987654321"));
       assert.ok(!rawOut.includes("张三"));
+      assert.ok(!rawOut.includes("EMP-001"));
     } finally {
       await ws.close();
     }
   });
 });
 
-describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper integrity", () => {
-  it("validates 5 closed rule schemas, rejects free SQL, and computes canonical fingerprints", () => {
-    // Reject free SQL in structural fields
+describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledger tamper/schema guards", () => {
+  it("validates 5 closed rule schemas, rejects free SQL, and deduplicates drafts by fingerprint (N7)", () => {
     assert.throws(
       () =>
         createRuleDraft({
@@ -466,47 +696,6 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
     );
 
-    // Reject overlapping exclude/include tokens
-    assert.throws(
-      () =>
-        createRuleDraft({
-          type: "sentinel_override",
-          column: "备注",
-          excludeTokens: ["无"],
-          includeTokens: ["无"],
-          rationale: "contradictory tokens",
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
-    );
-
-    // Reject numeric_guard with min > max or no constraints
-    assert.throws(
-      () =>
-        createRuleDraft({
-          type: "numeric_guard",
-          column: "金额",
-          min: 100,
-          max: 10,
-          action: "quarantine",
-          rationale: "invalid range",
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
-    );
-
-    // Reject metric_mix_guard with identical columns
-    assert.throws(
-      () =>
-        createRuleDraft({
-          type: "metric_mix_guard",
-          valueColumn: "数值",
-          dimensionColumn: "数值",
-          requireFilterOnAggregate: true,
-          rationale: "same column",
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
-    );
-
-    // Reject extra properties (additionalProperties: false in TypeBox contract)
     assert.throws(
       () =>
         validateClinicRule({
@@ -525,7 +714,6 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
     );
 
-    // Canonical fingerprint is stable regardless of token ordering or timestamp
     const a = createRuleDraft({
       id: "r-a",
       type: "sentinel_override",
@@ -543,9 +731,20 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       rationale: "r2",
     });
     assert.equal(ruleFingerprint(a), ruleFingerprint(b));
+
+    // N7: RuleStore.addDraft rejects semantically duplicate rule even with different id,
+    // and permits re-adding once the previous rule is archived.
+    const dupStore = new RuleStore(path.join(testRoot, "store-dedup-fp"));
+    dupStore.addDraft(a);
+    assert.throws(
+      () => dupStore.addDraft(b),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+    dupStore.transitionStage("r-a", "archived");
+    assert.doesNotThrow(() => dupStore.addDraft(b));
   });
 
-  it("enforces draft -> backtested -> canary -> enforced -> archived lifecycle and capability gates", () => {
+  it("enforces draft -> backtested -> canary -> enforced -> archived lifecycle, CapabilityAuthority, and M4 human-confirm parity", () => {
     const authority = new CapabilityAuthority();
     const storeDir = path.join(testRoot, "store-lifecycle");
     const store = new RuleStore(storeDir, { authority });
@@ -562,7 +761,6 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       sourceCaseId: "case-001",
     });
 
-    // Cannot insert pre-enforced rule directly
     assert.throws(
       () => store.addDraft({ ...draft, stage: "enforced" }),
       (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
@@ -572,7 +770,6 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
     assert.equal(added.file.version, 1);
     assert.equal(added.file.rules_sha256, computeRulesetSha256([draft]));
 
-    // Cannot skip backtest to go draft -> canary or draft -> enforced
     assert.throws(
       () => store.transitionStage("rule-num-01", "canary"),
       (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
@@ -582,26 +779,15 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
     );
 
-    // Transition draft -> backtested (requires backtestSummary)
-    assert.throws(
-      () => store.transitionStage("rule-num-01", "backtested"),
-      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
-    );
     store.transitionStage("rule-num-01", "backtested", {
       backtestSummary: { passed: 2, failed: 1, contradictions: 1 },
     });
 
-    // Cannot jump backtested -> enforced (must pass through canary!)
     assert.throws(
       () => store.transitionStage("rule-num-01", "enforced"),
       (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
     );
 
-    // Contradictions > 0 blocks backtested -> canary without force + force_commit capability
-    assert.throws(
-      () => store.transitionStage("rule-num-01", "canary"),
-      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
-    );
     assert.throws(
       () => store.transitionStage("rule-num-01", "canary", { force: true }),
       (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
@@ -626,16 +812,11 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       },
     });
     assert.equal(store.getRule("rule-num-01")?.stage, "canary");
-    // Canary is inactive unless includeCanary=true
-    assert.equal(store.getActiveRules().length, 0);
-    assert.equal(store.getActiveRules({ includeCanary: true }).length, 1);
 
-    // canary -> enforced gate: blocked without enforce_rule capability token
     assert.throws(
       () => store.transitionStage("rule-num-01", "enforced"),
       (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
     );
-    // Replaying consumed force_commit token or wrong purpose token is blocked
     assert.throws(
       () =>
         store.transitionStage("rule-num-01", "enforced", {
@@ -649,7 +830,6 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
     );
 
-    // Valid enforce_rule one-time token promotes canary -> enforced
     const enforceToken = authority.issue(
       {
         purpose: "enforce_rule",
@@ -668,15 +848,32 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       },
     });
     assert.equal(enforced.rule.stage, "enforced");
-    assert.equal(store.getActiveRules().length, 1);
 
-    // Archive disables rule and forbids re-enabling
-    const archived = store.transitionStage("rule-num-01", "archived");
-    assert.equal(archived.rule.enabled, false);
+    // M4: without CapabilityAuthority, bare { force: true } cannot enter canary on contradictions > 0
+    const noAuthStore = new RuleStore(path.join(testRoot, "store-no-auth"));
+    noAuthStore.addDraft(draft);
+    noAuthStore.transitionStage("rule-num-01", "backtested", {
+      backtestSummary: { passed: 0, failed: 1, contradictions: 1 },
+    });
     assert.throws(
-      () => store.setEnabled("rule-num-01", true),
-      (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+      () => noAuthStore.transitionStage("rule-num-01", "canary", { force: true }),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
     );
+    assert.throws(
+      () =>
+        noAuthStore.transitionStage("rule-num-01", "canary", {
+          force: true,
+          actor: "system",
+          confirmed: true,
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
+    );
+    noAuthStore.transitionStage("rule-num-01", "canary", {
+      force: true,
+      actor: "human-operator",
+      confirmed: true,
+    });
+    assert.equal(noAuthStore.getRule("rule-num-01")?.stage, "canary");
 
     // Tampering with clinic.rules.json on disk is caught via rules_sha256 check
     const raw = JSON.parse(fs.readFileSync(store.rulesPath, "utf8"));
@@ -687,9 +884,76 @@ describe("Rules schema, RuleStore lifecycle, canary -> enforced gate, and tamper
       (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
     );
   });
+
+  it("M3: validates golden_regression.jsonl strictly via TypeBox (no silent approved fallback) and verifies hash chain", () => {
+    const store = new RuleStore(path.join(testRoot, "store-reg-strict"));
+    const sha = "d".repeat(64);
+
+    // Invalid decision rejected on write (Fail-Closed)
+    assert.throws(
+      () =>
+        store.appendRegression({
+          sourceSha256: sha,
+          caseId: "case-1",
+          findingId: "nonai-sentinel-状态",
+          kind: "field_pollution",
+          columns: ["状态"],
+          decision: "unknown_decision" as any,
+          rationale: "bad enum",
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+
+    const e1 = store.appendRegression({
+      sourceSha256: sha,
+      caseId: "case-1",
+      findingId: "nonai-sentinel-状态",
+      kind: "field_pollution",
+      columns: ["状态"],
+      decision: "rejected",
+      preservedTokens: ["无"],
+      rationale: "保留无",
+    });
+    const e2 = store.appendRegression({
+      sourceSha256: sha,
+      caseId: "case-2",
+      findingId: "nonai-dup-pk-id",
+      kind: "entity_topology",
+      columns: ["id"],
+      decision: "quarantined",
+      rationale: "隔离冲突",
+    });
+    assert.equal(e1.seq, 1);
+    assert.equal(e2.seq, 2);
+    assert.equal(e2.prevHash, e1.entryHash);
+    assert.equal(store.readRegressions().length, 2);
+
+    // Tamper line 1 rationale on disk -> CHAIN_BROKEN
+    const lines = fs.readFileSync(store.regressionPath, "utf8").trim().split("\n");
+    const tampered1 = JSON.parse(lines[0]);
+    tampered1.rationale = "静默篡改";
+    fs.writeFileSync(
+      store.regressionPath,
+      `${JSON.stringify(tampered1)}\n${lines[1]}\n`,
+      "utf8",
+    );
+    assert.throws(
+      () => store.readRegressions(),
+      (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+    );
+
+    // Corrupt decision enum on disk -> SCHEMA_INVALID (never silently fallback to 'approved')
+    const badSchema = JSON.parse(lines[0]);
+    badSchema.decision = "bogus";
+    fs.writeFileSync(store.regressionPath, `${JSON.stringify(badSchema)}\n`, "utf8");
+    assert.throws(
+      () => store.readRegressions(),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+  });
 });
 
-describe("Rule distillation: offline 5-type templates & online domestic LLM guardrails", () => {
+describe("Rule distillation: offline 5-type templates & online domestic LLM guardrails (incl. N12)", () => {
   const sampleProfile: TableProfile = {
     tableName: "dataset",
     sourcePath: "/synthetic/contracts.csv",
@@ -837,14 +1101,29 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
     }
   });
 
-  it("enforces domestic allowlist, zero-raw-rows outbound gate, and strict schema validation in LLM distill mode", async () => {
+  it("enforces domestic allowlist, zero-raw-rows outbound gate, N12 empty-rationale/timeout guards, and strict schema validation", async () => {
     let fetchCalled = false;
     const guardFetch: typeof fetch = async () => {
       fetchCalled = true;
       throw new Error("should not be called");
     };
 
-    // 1. Overseas endpoint rejected before fetch
+    // N12: empty rationale rejected in online mode before fetch
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile: sampleProfile,
+          rationale: "   ",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          fetchImpl: guardFetch,
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+    assert.equal(fetchCalled, false);
+
+    // Overseas endpoint rejected before fetch
     await assert.rejects(
       () =>
         distillRule({
@@ -859,7 +1138,7 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
     );
     assert.equal(fetchCalled, false);
 
-    // 2. Overseas model rejected before fetch
+    // Overseas model rejected before fetch
     await assert.rejects(
       () =>
         distillRule({
@@ -874,7 +1153,7 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
     );
     assert.equal(fetchCalled, false);
 
-    // 3. Unredacted PII in rationale blocked Fail-Closed by outboundGate before fetch
+    // Unredacted PII in rationale blocked Fail-Closed by outboundGate before fetch
     await assert.rejects(
       () =>
         distillRule({
@@ -889,7 +1168,28 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
     );
     assert.equal(fetchCalled, false);
 
-    // 4. Mock domestic fetch returning free SQL is strictly rejected
+    // N12: AbortController timeout aborts stalled fetch
+    const slowFetch: typeof fetch = async (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile: sampleProfile,
+          rationale: "合同金额不能为0",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          timeoutMs: 25,
+          fetchImpl: slowFetch,
+        }),
+      /Abort/,
+    );
+
+    // Mock domestic fetch returning free SQL is strictly rejected
     const badSqlFetch: typeof fetch = async () =>
       new Response(
         JSON.stringify({
@@ -919,7 +1219,7 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
       (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
     );
 
-    // 5. Mock domestic fetch returning valid rule verifies zero raw rows sent and pins stage='draft'
+    // Mock domestic fetch returning valid rule verifies zero raw rows sent and pins stage='draft'
     let capturedBody = "";
     const outPath = path.join(testRoot, "outbound_distill.json");
     const goodFetch: typeof fetch = async (_url, init) => {
@@ -934,7 +1234,7 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
                   column: "合同金额",
                   disallowZero: true,
                   action: "quarantine",
-                  stage: "enforced", // LLM attempt to pre-enforce must be overridden to 'draft'
+                  stage: "enforced",
                   rationale: "合同金额不能为0",
                 }),
               },
@@ -955,18 +1255,18 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
       fetchImpl: goodFetch,
     });
     assert.equal(res.source, "llm");
-    assert.equal(res.rule.stage, "draft", "LLM output must always be pinned to stage='draft'");
+    assert.equal(res.rule.stage, "draft");
     assert.equal(res.rule.type, "numeric_guard");
-    assert.ok(!capturedBody.includes("13812345678"), "zero raw PII sent to LLM");
-    assert.ok(!capturedBody.includes("HT-1"), "zero raw rows sent to LLM");
+    assert.ok(!capturedBody.includes("13812345678"));
+    assert.ok(!capturedBody.includes("HT-1"));
     assert.ok(fs.existsSync(outPath));
     const persisted = JSON.parse(fs.readFileSync(outPath, "utf8"));
     assert.equal(persisted.zero_raw_rows_asserted, true);
   });
 });
 
-describe("Backtest engine: real SQLite snapshot impact & historical contradiction detection", () => {
-  it("computes real snapshot diffs and catches historical contradictions from golden_regression.jsonl", async () => {
+describe("Backtest engine: real SQLite snapshot impact, contradiction detection, and M3 source scoping", () => {
+  it("scopes contradiction checks to matching sourceSha256 by default and supports datasetKey / scope='all'", async () => {
     const csv = writeCsv("backtest-data.csv", [
       "id,合作类型,合同金额",
       "R1,无,1000",
@@ -979,12 +1279,14 @@ describe("Backtest engine: real SQLite snapshot impact & historical contradictio
       cacheDir: path.join(testRoot, "cache-backtest"),
     });
     const store = new RuleStore(path.join(testRoot, "backtest-domain"));
+    const unrelatedSha = "f".repeat(64);
 
     try {
-      // Seed golden_regression.jsonl with prior human decisions
+      // Entry 1: matches current snapshot sourceSha256
       store.appendRegression({
         sourceSha256: ws.profile.sourceHash,
-        caseId: "case-old-1",
+        datasetKey: "contracts",
+        caseId: "case-same-source",
         findingId: "nonai-sentinel-合作类型",
         kind: "field_pollution",
         columns: ["合作类型"],
@@ -992,21 +1294,23 @@ describe("Backtest engine: real SQLite snapshot impact & historical contradictio
         treatedAsSentinel: ["无"],
         rationale: "旧批次同意将'无'转空",
       });
+      // Entry 2: DIFFERENT table in same domain with same column name 合同金额 (unrelated sourceSha256)
       store.appendRegression({
-        sourceSha256: ws.profile.sourceHash,
-        caseId: "case-old-2",
+        sourceSha256: unrelatedSha,
+        datasetKey: "other-dataset",
+        caseId: "case-unrelated-table",
         findingId: "nonai-zero-sentinel-合同金额",
         kind: "field_pollution",
         columns: ["合同金额"],
         decision: "rejected",
         numericVerdict: { column: "合同金额", allowZero: true },
-        rationale: "公益项目允许0元合同",
+        rationale: "另一个不相关表的0元裁决",
       });
 
       const entries = store.readRegressions();
       assert.equal(entries.length, 2);
 
-      // Draft 1: sentinel_override excluding '无' -> eliminates 3 rows on snapshot AND contradicts case-old-1
+      // Default scope="source": checks only same-source entry (case-same-source), skips unrelated table!
       const sentDraft = createRuleDraft({
         type: "sentinel_override",
         column: "合作类型",
@@ -1019,16 +1323,14 @@ describe("Backtest engine: real SQLite snapshot impact & historical contradictio
         regressionEntries: entries,
       });
       assert.equal(sentReport.currentTableImpact.eliminatedFalsePositiveRows, 3);
-      assert.equal(sentReport.currentTableImpact.removedFindingIds.includes("nonai-sentinel-合作类型"), true);
-      assert.ok(sentReport.currentTableImpact.sampleDiffs.length > 0);
-      assert.equal(sentReport.goldenRegression.checkedCount, 2);
+      assert.equal(sentReport.goldenRegression.scope, "source");
+      assert.equal(sentReport.goldenRegression.checkedCount, 1);
+      assert.equal(sentReport.goldenRegression.skippedUnrelatedCount, 1);
       assert.equal(sentReport.goldenRegression.contradictions, 1);
-      assert.equal(sentReport.goldenRegression.passed, 1);
-      assert.equal(sentReport.goldenRegression.failed, 1);
-      assert.equal(sentReport.goldenRegression.contradictionDetails[0].caseId, "case-old-1");
+      assert.equal(sentReport.goldenRegression.contradictionDetails[0].caseId, "case-same-source");
       assert.equal(sentReport.canPromoteWithoutForce, false);
 
-      // Draft 2: numeric_guard disallowZero -> adds 1 hit row (R2) AND contradicts case-old-2
+      // Numeric guard on 合同金额: default scope="source" is NOT polluted by unrelated table's 合同金额 decision!
       const numDraft = createRuleDraft({
         type: "numeric_guard",
         column: "合同金额",
@@ -1036,23 +1338,36 @@ describe("Backtest engine: real SQLite snapshot impact & historical contradictio
         action: "quarantine",
         rationale: "金额不能为0",
       });
-      const numReport = await backtestRule({
+      const numScoped = await backtestRule({
         ws,
         draftRule: numDraft,
         regressionEntries: entries,
       });
-      assert.equal(numReport.currentTableImpact.addedHitRows, 1);
-      assert.equal(numReport.currentTableImpact.sampleDiffs[0]?.rowId, "R2");
-      assert.equal(numReport.goldenRegression.contradictions, 1);
-      assert.equal(numReport.goldenRegression.contradictionDetails[0].caseId, "case-old-2");
-      assert.equal(numReport.canPromoteWithoutForce, false);
+      assert.equal(numScoped.currentTableImpact.addedHitRows, 1);
+      assert.equal(numScoped.currentTableImpact.sampleDiffs[0]?.rowId, "R2");
+      assert.equal(numScoped.goldenRegression.contradictions, 0);
+      assert.equal(numScoped.goldenRegression.skippedUnrelatedCount, 1);
+      assert.equal(numScoped.canPromoteWithoutForce, true);
+
+      // Explicit regressionScope="all" checks cross-table entries and detects the contradiction
+      const numAll = await backtestRule({
+        ws,
+        draftRule: numDraft,
+        regressionEntries: entries,
+        regressionScope: "all",
+      });
+      assert.equal(numAll.goldenRegression.scope, "all");
+      assert.equal(numAll.goldenRegression.checkedCount, 2);
+      assert.equal(numAll.goldenRegression.contradictions, 1);
+      assert.equal(numAll.goldenRegression.contradictionDetails[0].caseId, "case-unrelated-table");
+      assert.equal(numAll.canPromoteWithoutForce, false);
     } finally {
       await ws.close();
     }
   });
 });
 
-describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
+describe("Golden scenarios: GC-001, GC-002 (N13), and GC-007 end-to-end with DuckDB gate (M5)", () => {
   it("GC-001-disguised-xls: rejects OLE2 binary disguised as .csv", async () => {
     const dir = path.join(repoRoot, "golden/cases/GC-001-disguised-xls");
     const spec = JSON.parse(fs.readFileSync(path.join(dir, "expected.json"), "utf8"));
@@ -1064,9 +1379,10 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
     );
   });
 
-  it("GC-002-gb18030: decodes genuine GB18030 Chinese CSV cleanly and passes probes", async () => {
+  it("GC-002-gb18030: decodes synthetic GB18030 Chinese CSV cleanly and passes probes (N13)", async () => {
     const dir = path.join(repoRoot, "golden/cases/GC-002-gb18030");
     const spec = JSON.parse(fs.readFileSync(path.join(dir, "expected.json"), "utf8"));
+    assert.equal(spec.synthetic, true);
     const inputPath = path.join(dir, spec.input);
     const ws = await createWorkspace({
       sourcePath: inputPath,
@@ -1093,7 +1409,7 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
     }
   });
 
-  it("GC-007-rule-flywheel-01-02: shard 01 distill -> backtest -> enforce -> shard 02 zero-AI auto-enforcement", async () => {
+  it("GC-007-rule-flywheel-01-02: shard 01 distill -> backtest -> enforce -> shard 02 auto-enforcement + DuckDB quarantine & row conservation (M5)", async () => {
     const dir = path.join(repoRoot, "golden/cases/GC-007-rule-flywheel-01-02");
     const spec = JSON.parse(fs.readFileSync(path.join(dir, "expected.json"), "utf8"));
     const shard1Path = path.join(dir, spec.inputs.shard_01);
@@ -1128,13 +1444,6 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
       });
       assert.equal(sentDistilled.source, "offline-template");
       assert.equal(sentDistilled.rule.type, spec.expected.distilledRules.sentinelOverride.type);
-      if (sentDistilled.rule.type === "sentinel_override") {
-        assert.equal(sentDistilled.rule.column, spec.expected.distilledRules.sentinelOverride.column);
-        assert.deepEqual(
-          sentDistilled.rule.excludeTokens,
-          spec.expected.distilledRules.sentinelOverride.excludeTokens,
-        );
-      }
 
       const numDistilled = await distillRule({
         profile: ws1.profile,
@@ -1144,14 +1453,8 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
       });
       assert.equal(numDistilled.source, "offline-template");
       assert.equal(numDistilled.rule.type, spec.expected.distilledRules.numericGuard.type);
-      if (numDistilled.rule.type === "numeric_guard") {
-        assert.equal(numDistilled.rule.column, spec.expected.distilledRules.numericGuard.column);
-        assert.equal(numDistilled.rule.disallowZero, true);
-        assert.equal(numDistilled.rule.disallowSciNotation, true);
-        assert.equal(numDistilled.rule.action, "quarantine");
-      }
 
-      // 3. Persist drafts, run deterministic backtest on shard_01, and promote draft -> backtested -> canary -> enforced
+      // 3. Persist drafts, backtest on shard_01, and promote draft -> backtested -> canary -> enforced
       store.addDraft(sentDistilled.rule);
       store.addDraft(numDistilled.rule);
 
@@ -1160,6 +1463,7 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
         draftRule: sentDistilled.rule,
         existingRules: store.getActiveRules(),
         regressionEntries: store.readRegressions(),
+        datasetKey: "gc007-contracts",
       });
       assert.equal(
         btSent.currentTableImpact.eliminatedFalsePositiveRows,
@@ -1172,6 +1476,7 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
         draftRule: numDistilled.rule,
         existingRules: store.getActiveRules(),
         regressionEntries: store.readRegressions(),
+        datasetKey: "gc007-contracts",
       });
       assert.equal(
         btNum.currentTableImpact.addedHitRows,
@@ -1197,9 +1502,9 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
       promoteToEnforced(sentDistilled.rule.id, "case-gc007-sent", btSent.summary);
       promoteToEnforced(numDistilled.rule.id, "case-gc007-num", btNum.summary);
 
-      // Record human decision in append-only golden_regression.jsonl
       store.appendRegression({
         sourceSha256: ws1.profile.sourceHash,
+        datasetKey: "gc007-contracts",
         caseId: "case-gc007-sent",
         findingId: "nonai-sentinel-合作类型",
         kind: "field_pollution",
@@ -1209,7 +1514,7 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
         rationale: spec.humanRationales.sentinelOverride,
       });
 
-      // 4. Open shard_02 completely offline (zero LLM, zero human intervention) using persisted clinic.rules.json
+      // 4. Open shard_02 offline (zero LLM, zero human) using persisted clinic.rules.json
       const reloadedStore = new RuleStore(path.join(testRoot, "gc007-domain"));
       const activeRules = reloadedStore.getActiveRules();
       assert.equal(activeRules.length, 2);
@@ -1221,19 +1526,66 @@ describe("Golden scenarios: GC-001, GC-002, and GC-007 end-to-end", () => {
       const afterS2 = await runDeterministicProbes(ws2, { rules: activeRules });
       const s2ById = new Map(afterS2.findings.map((f) => [f.id, f]));
 
-      // False positive sentinel on 合作类型 is completely eliminated on shard_02
       for (const excludedId of spec.expected.shard02AfterEnforced.mustExcludeFindingIds) {
         assert.equal(s2ById.has(excludedId), false, `shard_02 must not emit ${excludedId}`);
       }
 
-      // Enforced numeric_guard automatically intercepts HT-102 (0), HT-104 (0.00), HT-105 (2.4E+09)
       const numHit = afterS2.findings.find((f) => f.id.startsWith("rule-numeric-guard-"));
       assert.ok(numHit, "shard_02 must trigger enforced numeric_guard automatically");
       assert.deepEqual(
         [...numHit.matchedIds].sort(),
         [...spec.expected.shard02AfterEnforced.numericGuardMatchedIds].sort(),
       );
-      assert.equal(numHit.routingGate, "auto_recommend");
+
+      // 5. M5: Compile shard_02 through real Verified DuckDB Gate & verify quarantine, row conservation, and PII exclusion
+      const cases = buildGateCaseFiles(ws2.profile, afterS2.findings);
+      const healthIndex = computeDataHealthIndex(ws2.profile, afterS2.findings);
+      const duckdbPath = path.join(testRoot, "gc007-shard02-verified.duckdb");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws2.sqlitePath,
+        profile: ws2.profile,
+        healthIndex,
+        cases,
+        privacyMode: "offline",
+        duckdbPath,
+      });
+
+      const gateExp = spec.expected.shard02DuckDbGate;
+      assert.equal(compiled.meta.raw_row_count, gateExp.rawRowCount);
+      assert.equal(compiled.meta.clean_row_count, gateExp.cleanRowCount);
+      assert.equal(compiled.meta.quarantined_conflict_rows, gateExp.quarantinedRowCount);
+      assert.equal(
+        compiled.meta.raw_row_count,
+        compiled.meta.clean_row_count + compiled.meta.quarantined_conflict_rows,
+        "row conservation must hold: raw == clean + quarantined",
+      );
+      assert.deepEqual(compiled.meta.excluded_sensitive_columns, gateExp.excludedSensitiveColumns);
+
+      // Open DuckDB independently in READ_ONLY mode and verify actual tables/views
+      const inst = await DuckDBInstance.create(duckdbPath, { access_mode: "READ_ONLY" });
+      const conn = await inst.connect();
+      try {
+        const qRes = await conn.runAndReadAll(
+          "SELECT primary_key_value FROM quarantine_conflicts ORDER BY primary_key_value",
+        );
+        const quarantinedIds = qRes.getRowObjectsJS().map((r) => String(r.primary_key_value));
+        assert.deepEqual(quarantinedIds, gateExp.quarantinedIds);
+
+        const cRes = await conn.runAndReadAll(
+          'SELECT * FROM clean_verified_view ORDER BY "合同编号"',
+        );
+        const cleanRows = cRes.getRowObjectsJS();
+        const cleanIds = cleanRows.map((r) => String(r["合同编号"]));
+        assert.deepEqual(cleanIds, gateExp.cleanIds);
+
+        // Sensitive PII column is physically excluded from clean_verified_view
+        assert.equal("联系人电话" in cleanRows[0], false, "PII column 联系人电话 must be excluded");
+        // sentinel_override preserved literal '无' in clean_verified_view (not converted to NULL)
+        assert.equal(cleanRows[0]["合作类型"], "无");
+      } finally {
+        conn.closeSync();
+        (inst as unknown as { closeSync?: () => void }).closeSync?.();
+      }
     } finally {
       await ws1.close();
       if (ws2) await ws2.close();

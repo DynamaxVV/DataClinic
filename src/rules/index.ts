@@ -11,9 +11,14 @@ export {
 } from "./schema.js";
 
 export {
+  GoldenRegressionEntrySchema,
+  RegressionDecisionSchema,
+  RegressionIssueKindSchema,
   RuleStore,
   type ClinicRuleFile,
   type GoldenRegressionEntry,
+  type GoldenRegressionInput,
+  type RegressionDecision,
   type RuleStageTransitionOptions,
   type RuleStoreOptions,
 } from "./store.js";
@@ -31,4 +36,5 @@ export {
   type BacktestReport,
   type BacktestSampleDiff,
   type RegressionContradiction,
+  type RegressionScope,
 } from "./backtest.js";

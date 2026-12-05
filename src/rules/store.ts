@@ -1,21 +1,101 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
+import { Sha256Schema, canonicalJson, isJsonInput } from "../contracts/case.js";
 import {
   ContractError,
   type CapabilityAuthority,
   type CapabilityBinding,
 } from "../contracts/envelope.js";
-import { isJsonInput } from "../contracts/case.js";
-import type { PrivacyDecision } from "../contracts/privacy.js";
+import { PrivacyDecision } from "../contracts/privacy.js";
 import type { ClinicRule, RuleStage } from "../contracts/rule.js";
-import type { IssueKind } from "../types.js";
 import {
   ALLOWED_RULE_STAGE_TRANSITIONS,
   computeRulesetSha256,
   isRuleActive,
+  ruleFingerprint,
   validateClinicRule,
 } from "./schema.js";
+
+const ZERO_HASH = "0".repeat(64);
+const nonEmpty = Type.String({ minLength: 1 });
+
+export const RegressionDecisionSchema = Type.Enum([
+  "approved",
+  "quarantined",
+  "rejected",
+  "skipped",
+  "deduplicated",
+]);
+export type RegressionDecision = Static<typeof RegressionDecisionSchema>;
+
+export const RegressionIssueKindSchema = Type.Enum([
+  "schema_slice",
+  "format_type",
+  "field_pollution",
+  "entity_topology",
+  "constraint_ref",
+]);
+
+export const GoldenRegressionEntrySchema = Type.Object(
+  {
+    seq: Type.Integer({ minimum: 1 }),
+    prevHash: Sha256Schema,
+    entryHash: Sha256Schema,
+    entryId: nonEmpty,
+    recordedAt: nonEmpty,
+    sourceSha256: Sha256Schema,
+    datasetKey: Type.Optional(nonEmpty),
+    caseId: nonEmpty,
+    findingId: nonEmpty,
+    kind: RegressionIssueKindSchema,
+    columns: Type.Array(nonEmpty),
+    decision: RegressionDecisionSchema,
+    choiceKey: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    rationale: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    preservedTokens: Type.Optional(Type.Array(nonEmpty)),
+    treatedAsSentinel: Type.Optional(Type.Array(nonEmpty)),
+    numericVerdict: Type.Optional(
+      Type.Object(
+        {
+          column: nonEmpty,
+          allowZero: Type.Optional(Type.Boolean()),
+          allowSciNotation: Type.Optional(Type.Boolean()),
+          min: Type.Optional(Type.Number()),
+          max: Type.Optional(Type.Number()),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+    privacyDecision: Type.Optional(PrivacyDecision),
+    conflictRoute: Type.Optional(
+      Type.Enum(["quarantine", "hold_for_human", "deduplicate_exact", "skip"]),
+    ),
+    metricMixProtected: Type.Optional(
+      Type.Object(
+        {
+          valueColumn: nonEmpty,
+          dimensionColumn: nonEmpty,
+          requireFilterOnAggregate: Type.Boolean(),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+export type GoldenRegressionEntry = Static<typeof GoldenRegressionEntrySchema>;
+
+export type GoldenRegressionInput = Omit<
+  GoldenRegressionEntry,
+  "seq" | "prevHash" | "entryHash" | "entryId" | "recordedAt"
+> & {
+  entryId?: string;
+  recordedAt?: string;
+};
 
 export interface ClinicRuleFile {
   schemaVersion: "1.0";
@@ -23,35 +103,6 @@ export interface ClinicRuleFile {
   updatedAt: string;
   rules_sha256: string;
   rules: ClinicRule[];
-}
-
-export interface GoldenRegressionEntry {
-  entryId: string;
-  recordedAt: string;
-  sourceSha256: string;
-  caseId: string;
-  findingId: string;
-  kind: IssueKind;
-  columns: string[];
-  decision: "approved" | "quarantined" | "rejected" | "skipped" | "deduplicated";
-  choiceKey?: string | null;
-  rationale?: string | null;
-  preservedTokens?: string[];
-  treatedAsSentinel?: string[];
-  numericVerdict?: {
-    column: string;
-    allowZero?: boolean;
-    allowSciNotation?: boolean;
-    min?: number;
-    max?: number;
-  };
-  privacyDecision?: PrivacyDecision;
-  conflictRoute?: "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
-  metricMixProtected?: {
-    valueColumn: string;
-    dimensionColumn: string;
-    requireFilterOnAggregate: boolean;
-  };
 }
 
 export interface RuleStageTransitionOptions {
@@ -67,6 +118,12 @@ export interface RuleStageTransitionOptions {
 export interface RuleStoreOptions {
   regressionPath?: string;
   authority?: CapabilityAuthority;
+}
+
+function computeRegressionEntryHash(
+  body: Omit<GoldenRegressionEntry, "entryHash">,
+): string {
+  return createHash("sha256").update(canonicalJson(body)).digest("hex");
 }
 
 function unlinkQuiet(file: string): void {
@@ -140,78 +197,9 @@ function isValidBacktestSummary(
   );
 }
 
-function normalizeLegacyRegressionRecord(raw: Record<string, unknown>, idx: number): GoldenRegressionEntry {
-  const choiceKey = typeof raw.choiceKey === "string" ? raw.choiceKey : null;
-  const approvedOps = Array.isArray(raw.approvedOps) ? raw.approvedOps : [];
-  let decision: GoldenRegressionEntry["decision"] = "approved";
-  if (
-    raw.decision === "approved" ||
-    raw.decision === "quarantined" ||
-    raw.decision === "rejected" ||
-    raw.decision === "skipped" ||
-    raw.decision === "deduplicated"
-  ) {
-    decision = raw.decision;
-  } else if (choiceKey?.toUpperCase() === "SKIP") {
-    decision = "skipped";
-  } else if (approvedOps.some((o) => o && typeof o === "object" && (o as { op?: string }).op === "QuarantineRows")) {
-    decision = "quarantined";
-  }
-
-  const columns: string[] = Array.isArray(raw.columns)
-    ? raw.columns.filter((c): c is string => typeof c === "string")
-    : [];
-  if (columns.length === 0) {
-    for (const op of approvedOps) {
-      if (op && typeof op === "object") {
-        const col = (op as { column?: unknown }).column;
-        const cols = (op as { columns?: unknown }).columns;
-        if (typeof col === "string") columns.push(col);
-        if (Array.isArray(cols)) {
-          for (const c of cols) if (typeof c === "string") columns.push(c);
-        }
-      }
-    }
-  }
-
-  return {
-    entryId: typeof raw.entryId === "string" && raw.entryId ? raw.entryId : `legacy-${idx + 1}`,
-    recordedAt: typeof raw.recordedAt === "string" ? raw.recordedAt : "",
-    sourceSha256: typeof raw.sourceSha256 === "string" ? raw.sourceSha256 : "",
-    caseId: typeof raw.caseId === "string" ? raw.caseId : "",
-    findingId: typeof raw.findingId === "string" ? raw.findingId : "",
-    kind: (typeof raw.kind === "string" ? raw.kind : "constraint_ref") as IssueKind,
-    columns: [...new Set(columns)],
-    decision,
-    choiceKey,
-    rationale:
-      typeof raw.rationale === "string"
-        ? raw.rationale
-        : typeof raw.note === "string"
-          ? raw.note
-          : null,
-    ...(Array.isArray(raw.preservedTokens) ? { preservedTokens: raw.preservedTokens as string[] } : {}),
-    ...(Array.isArray(raw.treatedAsSentinel)
-      ? { treatedAsSentinel: raw.treatedAsSentinel as string[] }
-      : {}),
-    ...(raw.numericVerdict && typeof raw.numericVerdict === "object"
-      ? { numericVerdict: raw.numericVerdict as GoldenRegressionEntry["numericVerdict"] }
-      : {}),
-    ...(typeof raw.privacyDecision === "string"
-      ? { privacyDecision: raw.privacyDecision as PrivacyDecision }
-      : {}),
-    ...(typeof raw.conflictRoute === "string"
-      ? { conflictRoute: raw.conflictRoute as GoldenRegressionEntry["conflictRoute"] }
-      : {}),
-    ...(raw.metricMixProtected && typeof raw.metricMixProtected === "object"
-      ? { metricMixProtected: raw.metricMixProtected as GoldenRegressionEntry["metricMixProtected"] }
-      : {}),
-  };
-}
-
 /**
  * Domain-level persistence store for `clinic.rules.json` (atomic, versioned, hash-verified)
- * and append-only `golden_regression.jsonl` human decision ledger.
+ * and append-only hash-chained `golden_regression.jsonl` human decision ledger.
  */
 export class RuleStore {
   readonly rulesPath: string;
@@ -300,6 +288,7 @@ export class RuleStore {
 
   /**
    * Persist a new draft rule. Only stage='draft' is accepted here so callers cannot bypass backtesting.
+   * Rejects both duplicate `id` and semantically equivalent non-archived rules via `ruleFingerprint`.
    */
   addDraft(candidate: ClinicRule): { rule: ClinicRule; file: ClinicRuleFile } {
     const rule = validateClinicRule(candidate);
@@ -309,10 +298,20 @@ export class RuleStore {
         `New rules must enter store at stage 'draft' (received '${rule.stage}'); run backtest before promotion`,
       );
     }
+    const fp = ruleFingerprint(rule);
     return withFileLock(this.rulesPath, () => {
       const current = this.readUnlocked();
       if (current.rules.some((r) => r.id === rule.id)) {
         throw new ContractError("SCHEMA_INVALID", `Rule id '${rule.id}' already exists`);
+      }
+      const dupSemantic = current.rules.find(
+        (r) => r.stage !== "archived" && ruleFingerprint(r) === fp,
+      );
+      if (dupSemantic) {
+        throw new ContractError(
+          "SCHEMA_INVALID",
+          `Semantically duplicate rule already exists ('${dupSemantic.id}', fingerprint ${fp})`,
+        );
       }
       const nextRules = [...current.rules, rule];
       const nextFile: ClinicRuleFile = {
@@ -329,7 +328,8 @@ export class RuleStore {
 
   /**
    * Transition a stored rule along `draft -> backtested -> canary -> enforced -> archived`.
-   * Enforces backtest prerequisites, contradiction force-gates, and canary -> enforced human/capability gates.
+   * Enforces backtest prerequisites, contradiction force-gates (requiring CapabilityAuthority or
+   * explicit human-operator confirmation), and canary -> enforced promotion gates.
    */
   transitionStage(
     ruleId: string,
@@ -394,6 +394,11 @@ export class RuleStore {
               ...options.capabilityBinding,
               purpose: "force_commit",
             });
+          } else if (options.actor !== "human-operator" || options.confirmed !== true) {
+            throw new ContractError(
+              "CAPABILITY_REQUIRED",
+              "Force-committing a rule with contradictions to 'canary' requires actor='human-operator' and confirmed=true when no CapabilityAuthority is configured",
+            );
           }
         }
       }
@@ -480,61 +485,104 @@ export class RuleStore {
     });
   }
 
-  /**
-   * Append one human decision record to append-only `golden_regression.jsonl`.
-   */
-  appendRegression(
-    input: Omit<GoldenRegressionEntry, "entryId" | "recordedAt"> & {
-      entryId?: string;
-      recordedAt?: string;
-    },
-  ): GoldenRegressionEntry {
-    const entry: GoldenRegressionEntry = {
-      ...input,
-      entryId: input.entryId?.trim() || `reg-${randomUUID()}`,
-      recordedAt: input.recordedAt ?? new Date().toISOString(),
-    };
-    if (!isJsonInput(entry)) {
-      throw new ContractError("SCHEMA_INVALID", "Golden regression entry must be plain JSON");
-    }
-    fs.mkdirSync(path.dirname(this.regressionPath), { recursive: true });
-    const fd = fs.openSync(this.regressionPath, "a", 0o600);
-    try {
-      fs.writeSync(fd, `${JSON.stringify(entry)}\n`, undefined, "utf8");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    return entry;
-  }
-
-  /**
-   * Read all historical human decision entries from `golden_regression.jsonl`.
-   */
-  readRegressions(): GoldenRegressionEntry[] {
+  private readRegressionsUnlocked(): GoldenRegressionEntry[] {
     if (!fs.existsSync(this.regressionPath)) return [];
     const lines = fs
       .readFileSync(this.regressionPath, "utf8")
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    return lines.map((line, idx) => {
+
+    const entries: GoldenRegressionEntry[] = [];
+    let expectedPrevHash = ZERO_HASH;
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(line);
+        parsed = JSON.parse(lines[idx]);
       } catch {
         throw new ContractError(
           "SCHEMA_INVALID",
           `Malformed JSON at golden_regression.jsonl line ${idx + 1}`,
         );
       }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (!isJsonInput(parsed) || !Value.Check(GoldenRegressionEntrySchema, parsed)) {
         throw new ContractError(
           "SCHEMA_INVALID",
-          `Invalid golden regression entry at line ${idx + 1}`,
+          `Invalid golden regression entry schema at line ${idx + 1}`,
         );
       }
-      return normalizeLegacyRegressionRecord(parsed as Record<string, unknown>, idx);
+      const entry = parsed as GoldenRegressionEntry;
+      if (entry.seq !== idx + 1 || entry.prevHash !== expectedPrevHash) {
+        throw new ContractError(
+          "CHAIN_BROKEN",
+          `Hash chain continuity broken at golden_regression.jsonl line ${idx + 1}`,
+        );
+      }
+      const { entryHash, ...body } = entry;
+      const recomputed = computeRegressionEntryHash(body);
+      if (recomputed !== entryHash) {
+        throw new ContractError(
+          "CHAIN_BROKEN",
+          `Hash mismatch at golden_regression.jsonl line ${idx + 1}: ledger entry was tampered`,
+        );
+      }
+      expectedPrevHash = entryHash;
+      entries.push(entry);
+    }
+
+    return entries;
+  }
+
+  /**
+   * Append one schema-validated, hash-chained human decision record to `golden_regression.jsonl`.
+   */
+  appendRegression(input: GoldenRegressionInput): GoldenRegressionEntry {
+    if (!isJsonInput(input)) {
+      throw new ContractError("SCHEMA_INVALID", "Golden regression entry must be plain JSON");
+    }
+    return withFileLock(this.regressionPath, () => {
+      const existing = this.readRegressionsUnlocked();
+      const seq = existing.length + 1;
+      const prevHash = existing.at(-1)?.entryHash ?? ZERO_HASH;
+      const body: Omit<GoldenRegressionEntry, "entryHash"> = {
+        ...input,
+        seq,
+        prevHash,
+        entryId: input.entryId?.trim() || `reg-${randomUUID()}`,
+        recordedAt: input.recordedAt ?? new Date().toISOString(),
+      };
+      // Validate candidate structure before hashing and writing (Fail-Closed on unknown enum/fields)
+      const provisionalHash = ZERO_HASH;
+      if (!Value.Check(GoldenRegressionEntrySchema, { ...body, entryHash: provisionalHash })) {
+        throw new ContractError(
+          "SCHEMA_INVALID",
+          "Golden regression entry does not match GoldenRegressionEntrySchema",
+        );
+      }
+      const entryHash = computeRegressionEntryHash(body);
+      const entry: GoldenRegressionEntry = { ...body, entryHash };
+      if (!Value.Check(GoldenRegressionEntrySchema, entry)) {
+        throw new ContractError("SCHEMA_INVALID", "Invalid final golden regression entry");
+      }
+
+      fs.mkdirSync(path.dirname(this.regressionPath), { recursive: true });
+      const fd = fs.openSync(this.regressionPath, "a", 0o600);
+      try {
+        fs.writeSync(fd, `${JSON.stringify(entry)}\n`, undefined, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return entry;
     });
+  }
+
+  /**
+   * Read and strictly verify all historical human decision entries from `golden_regression.jsonl`.
+   * Fails closed on invalid schema, unknown decisions, or broken hash chain.
+   */
+  readRegressions(): GoldenRegressionEntry[] {
+    return this.readRegressionsUnlocked();
   }
 }
