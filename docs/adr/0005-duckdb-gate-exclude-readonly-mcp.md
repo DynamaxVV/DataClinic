@@ -1,7 +1,7 @@
 # ADR-0005：DuckDB 闸门物理剥离与只读计量 MCP
 
-- 状态：已采纳（含已知缺口）
-- 日期：2026-12-04
+- 状态：已采纳（查询闸门部分已由 [ADR-0008](0008-duckdb-ast-query-gate-and-semantic-layer.md) 取代）
+- 日期：2026-12-04（2026-12-05 补注：原词法检查缺口已由 ADR-0008 关闭）
 
 ## 背景
 
@@ -19,6 +19,6 @@
 - [src/mcp/read-only-server.ts](../../src/mcp/read-only-server.ts)、[src/mcp/metering.ts](../../src/mcp/metering.ts)。
 - [tests/duckdb-mcp-gate.test.ts](../../tests/duckdb-mcp-gate.test.ts)："compiles Verified DuckDB 4-table contract with native EXCLUDE and enforces Read-Only + MAX_ROWS=50 + Metering over MCP"。
 
-## 已知缺口
+## 已知缺口（已由 ADR-0008 关闭）
 
-SQL 检查是手写的词法扫描加黑名单，会跳过字符串字面量。连接也没有关闭外部文件访问。因此 `SELECT * FROM '/etc/passwd'` 这类 DuckDB replacement scan 写法可以绕过。修复方案见黄金骨架第 7.1 节（`extractStatements` + `json_serialize_sql` AST 白名单 + 引擎硬锁），落地后另写 ADR 取代本条的查询部分。
+原实现中的手写词法扫描与黑名单存在字符串字面量与 DuckDB replacement scan 绕过风险；该部分已在 [ADR-0008](0008-duckdb-ast-query-gate-and-semantic-layer.md) 中替换为 `extractStatements` + `json_serialize_sql` AST 五道关白名单与 `enable_external_access=false` / `lock_configuration=true` 引擎硬锁。

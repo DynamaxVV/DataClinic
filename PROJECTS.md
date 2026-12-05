@@ -1,6 +1,6 @@
 # 三个项目总览
 
-整理日期：2026-12-01。以下依据当前本地代码、文档和运行产物；历史线上验收数字沿用当时记录，本次未重新访问生产环境，也未重跑模型或构建。
+整理日期：2026-12-05（DataClinic 主干按 v0.3 黄金骨架状态更新；Yamibo 与第五元素创新赛章节保留 2026-12-01 盘点记录，未重新访问生产环境）。
 
 ## 项目分工
 
@@ -12,26 +12,24 @@
 
 三者分别承担工具、实际业务案例和参赛材料。Yamibo 清理器会只读使用 DataClinic 的 Bangumi 索引；两者的插件接口和执行流程各自维护，不能直接互换。竞赛数据供 DataClinic 做诊断和演示，诊断产物留在 DataClinic 的 `runs/`。
 
-## DataClinic：已有闸门样例，仍在开发
+## DataClinic：v0.3 黄金骨架已闭环并推送主分支
 
-- `package.json` 当前版本为 `0.2.0`，包含 `diagnose`、`gate`、`mcp`、`bench` 和 Observable 工作台入口。
-- 本地已有诊断、四算子修复 DSL、提案状态机、DuckDB 编译和只读 MCP 的代码及对应测试文件；本次整理未重跑测试，代码存在不等于本次验收通过。
-- [停车场闸门摘要](runs/parking-lot-gate/gate_summary.md)记录：原始 **2,479** 行，供数视图 **2,421** 行，冲突隔离 **58** 行，应用 **14** 条算子，健康度 **64.3 / C**。
-- 同一摘要仍有 **1 项 `pending_review`**：开放时间格式问题命中 51 行，目前仅审计留痕。不能把供数视图解释为所有问题均已裁决。
-- `runs/yamibo-bench/` 保存多策略评测产物；`plugins/yamibo/gold.jsonl` 是评测用黄金集，不是 Yamibo 全量生产清洗结果。
-- Git 当前只有初始基线提交，工作区已有大量源码、依赖和界面改动；发布前需要单独核对并形成可追溯提交。
+- `package.json` 当前版本仍为 `0.2.0`（待正式发版时再统一升号），包含 `diagnose`、`gate`、`verify`、`verify:export`、`studio`、`mcp`、`bench`、`eval` 与 `contracts:check` 入口；旧 Observable 工作台（`ui/`）及 `ma-lenses`/`with-critic` 已归档至本地 `archive/v0.2-legacy` 分支并从主干移除。
+- 已落地并过跨家族代码审查与全量验证（`contracts:check` 通过、`typecheck` 0 错误、`npm test` **105/105**、`npm run eval` **9/9** + 54 条对抗 SQL、Local Studio 与离线 `replay.html` 视觉验收 **PASS**）：TypeBox 统一契约与引擎门面、DuckDB AST 五道关与语义层、案卷状态机乐观锁与 5 算子守恒残差证明、四层隐私检测 + HMAC 假名 + Fail-Closed 出域闸门、5 类封闭规则飞轮、流式表内容哈希链与物理隔离独立验真、零依赖 Local Studio HTTP+SSE 审查台与单文件离线 `replay.html`。
+- 赛方 `hzdata` 真实原表（只读）已完成魔数拦截（镇海区）、GB18030 解码与独立验真（江山市）、自动脱敏/去空列与独立验真（浙江省中外合作办学）以及 2,000 行专利阴性防误杀（零误报）验证，详情见 [HANDOFF.md](HANDOFF.md)。
+- 历史 v0.2 停车场闸门留存摘要（`runs/parking-lot-gate/gate_summary.md`）：原始 **2,479** 行，供数视图 **2,421** 行，冲突隔离 **58** 行，健康度 **64.3 / C**（仍有 1 项开放时间待裁决）。`plugins/yamibo/gold.jsonl` 是评测用黄金集，不是 Yamibo 全量生产清洗结果。
+- `master` 分支已推送至 GitHub 远端 `DynamaxVV/DataClinic`；本地归档分支 `archive/v0.2-legacy` 不推送。
 
 常用入口：
 
 ```bash
 cd /Users/vv/Code/DataClinic
-npm run typecheck
-npm test
 source /Volumes/E/cache-env.sh
-npm run ui
+npm run contracts:check && npm run typecheck && npm test && npm run eval
+npm run studio -- --run runs/demo-gate --source /path/to/data.csv
 ```
 
-`src/`、`plugins/`、`tests/`、`ui/` 放实现与验证代码；`runs/` 放诊断、评测和闸门产物；可重建缓存按项目约定放 E 盘。
+`src/`、`golden/`、`plugins/`、`tests/` 放实现与验证代码；`runs/` 放诊断、评测和闸门产物；可重建缓存按项目约定放 E 盘。
 
 ## Yamibo：三轮专项清洗已有执行记录
 
@@ -62,9 +60,9 @@ npm run ui
 
 ## 后续优先级
 
-1. 核对 DataClinic 未提交实现，运行类型检查、测试和实际演示，处理或明确展示那一项人工待裁。
-2. 按当前 Data Gate 实现校准概念稿与路演材料；已有实现、实际验收和后续设想分开写。
-3. 确认旧样本是否还需补齐；补齐前使用已存在的数据，不混用不同样本的行数与评测结论。
+1. 填充 `demos/` 与 `examples/` 目录下的路演一键对比脚本（AI 翻车 vs MCP、规则飞轮跨分片、哈希链篡改验真）及最小脱敏样例与 MCP 客户端配置模板。
+2. 按当前 v0.3 Data Gate 实现校准参赛路演 PPT 与评委问答口径；已有实现、实表验收和后续规划分开写。
+3. 按需推进 `AstrLink Guard` ONNX 权重包集成与 `plugins/export-adapters/` 合规文书导出插件。
 4. 为 Yamibo 代码建立明确的版本与备份入口，保留原始快照、SQLite 账本及三轮交付物。
 
 本次只整理文档入口和本地状态，不移动数据、账本、源码或运行产物。

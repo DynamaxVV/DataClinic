@@ -28,7 +28,7 @@
 | **Wave 3 (`W3-B`)** | **S5+Inspect**：探针修复 + 单 Agent 安全加固 + 5 类规则飞轮（`distill`/`backtest`/`store`）+ GC-001/002/007 + ADR 0011 | ✅ 已完成 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审) | `c1eabc1` |
 | **Wave 4 (`W4-A`)** | **S6 后端**：流式表内容哈希链编译 + 物理隔离 `verify`/`verify-export` + `GC-008` + `npm run eval` + ADR 0012 | ✅ 已完成 | `deepseek-v4.1-flash` | `gemini-4-neon` (2 轮过审+O(N)流式收口) | `ed257d5` / `7b52d26` |
 | **Wave 4 (`W4-B`)** | **S6 前端**：零依赖 Local Studio HTTP+SSE 审查台 + 单文件离线 `replay.html`（WebCrypto 重算 + 尾截断锚定）+ ADR 0013 | ✅ 已完成 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审+收口) | `c826407` |
-| **Visual Gate** | Studio & `replay.html` 客观视觉验收 + Minor 排版闭环 + 关键截图交用户终审 | ✅ 客观项 PASS | `codex/gpt-6.1-terra` | 2 轮 Terra 复核 PASS | 本次提交 |
+| **Visual Gate** | Studio & `replay.html` 客观视觉验收 + Minor 排版闭环 + 关键截图交用户终审 | ✅ 客观项 PASS | `codex/gpt-6.1-terra` | 2 轮 Terra 复核 PASS | `e5cb2ed` |
 
 ## 3. 赛方 `hzdata` 标靶实表端到端验证记录（只读，未改源表）
 
