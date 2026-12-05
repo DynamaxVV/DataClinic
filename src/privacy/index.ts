@@ -1,19 +1,38 @@
-import type {Detection} from '../contracts/privacy.js';
-import {columnRules} from './detectors/column-rules.js';
-import {valueRules} from './detectors/value-rules.js';
-import {KnownValues} from './detectors/known-values.js';
-import {ner} from './detectors/ner.js';
-import type {LocalNerBackend} from './ner/runtime.js';
-import {mergeSpans} from './merge.js';
-export class PrivacyChain {
- readonly known=new KnownValues();
- constructor(private readonly backend?:LocalNerBackend){}
- async detect(text:string,column='',freeText=false):Promise<Detection[]>{
-  const initial=[...columnRules(text,column),...valueRules(text,column),...await ner(text,column,freeText,this.backend)];
-  for(const s of initial)this.known.add(text.slice(s.start,s.end),s.kind);
-  return mergeSpans([...initial,...this.known.detect(text,column)]);
- }
+import type { Detection } from '../contracts/privacy.js';
+import { columnRules } from './detectors/column-rules.js';
+import { valueRules } from './detectors/value-rules.js';
+import { KnownValues } from './detectors/known-values.js';
+import { ner } from './detectors/ner.js';
+import type { LocalNerBackend } from './ner/runtime.js';
+import { mergeSpans } from './merge.js';
+
+export type RuntimeDetection = Detection & { suspected?: true };
+
+export function toContractDetection(detection: RuntimeDetection): Detection {
+  const { suspected: _suspected, ...contract } = detection;
+  return contract;
 }
+
+export class PrivacyChain {
+  readonly known = new KnownValues();
+
+  constructor(private readonly backend?: LocalNerBackend) {}
+
+  async detect(text: string, column = '', freeText = false, registerKnown = true): Promise<RuntimeDetection[]> {
+    const deterministic: RuntimeDetection[] = [
+      ...columnRules(text, column),
+      ...valueRules(text, column),
+    ];
+    if (registerKnown) {
+      for (const s of deterministic) {
+        this.known.add(text.slice(s.start, s.end), s.kind);
+      }
+    }
+    const suspected: RuntimeDetection[] = await ner(text, column, freeText, this.backend);
+    return mergeSpans([...deterministic, ...this.known.detect(text, column), ...suspected]);
+  }
+}
+
 export * from './detectors/column-rules.js';
 export * from './detectors/value-rules.js';
 export * from './detectors/known-values.js';
