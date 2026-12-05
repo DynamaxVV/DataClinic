@@ -146,22 +146,20 @@ async function computeDuckTableContent(
   conn: DuckDBConnection,
   tableName: string,
 ): Promise<{ hash: string; rowCount: number }> {
-  const reader = await conn.streamAndRead(
+  const result = await conn.stream(
     `SELECT * FROM ${quoteIdent(tableName)} ORDER BY _row_id ASC;`,
   );
   const hasher = createTableContentHasher(tableName);
   let hashedRows = 0;
   try {
-    while (true) {
-      await reader.readUntil(hashedRows + 2048);
-      const rows = reader.getRowObjectsJson() as Record<string, unknown>[];
-      for (; hashedRows < rows.length; hashedRows += 1) {
-        hasher.update(rows[hashedRows]);
+    for await (const batch of result.yieldRowObjectJson()) {
+      for (const row of batch) {
+        hasher.update(row as Record<string, unknown>);
+        hashedRows += 1;
       }
-      if (reader.done) break;
     }
   } finally {
-    reader.closeSync();
+    result.closeSync();
   }
   return { hash: hasher.digest(), rowCount: hashedRows };
 }
@@ -206,6 +204,7 @@ interface GateMetadataRow {
   chain_head_hash?: unknown;
   rules_sha256?: unknown;
   deduplicated_rows?: unknown;
+  clean_view_ddl?: unknown;
 }
 
 interface ContentHashes {
@@ -394,6 +393,7 @@ function assertMetadataMatches(
   meta: Record<string, unknown>,
   authority: CompileAuthority,
   computedHead: string,
+  auditEntryCount: number,
 ): void {
   const expect = (key: string, expected: unknown) => {
     if (canonicalJson(meta[key]) !== canonicalJson(expected)) {
@@ -414,6 +414,7 @@ function assertMetadataMatches(
   expect("applied_repair_ops", authority.appliedRepairOps);
   expect("privacy_mode", authority.privacyMode);
   expect("chain_head_hash", computedHead);
+  expect("audit_entry_count", auditEntryCount);
   expect("content_hashes", authority.contentHashes);
   expect("table_row_counts", authority.tableRowCounts);
   expect("clean_view_sql", authority.cleanViewSql);
@@ -499,7 +500,7 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       fail("CHAIN_BROKEN", `_gate_metadata must contain exactly 1 row, found ${metaCount}`);
     }
     const metaReader = await conn.runAndReadAll(
-      "SELECT meta_json, chain_head_hash, rules_sha256, deduplicated_rows " +
+      "SELECT meta_json, chain_head_hash, rules_sha256, deduplicated_rows, clean_view_ddl " +
         "FROM _gate_metadata LIMIT 1;",
     );
     const metadataRow = (metaReader.getRowObjectsJson()[0] ?? {}) as GateMetadataRow;
@@ -602,7 +603,10 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     ) {
       fail("CHAIN_BROKEN", "_gate_metadata.deduplicated_rows does not match audit chain");
     }
-    assertMetadataMatches(meta, authority, computedHead);
+    if (String(metadataRow.clean_view_ddl) !== authority.cleanViewDdl) {
+      fail("CHAIN_BROKEN", "_gate_metadata.clean_view_ddl does not match audit chain");
+    }
+    assertMetadataMatches(meta, authority, computedHead, rows.length);
     checks.push("_gate_metadata cross-check");
 
     // 3. Measure live row counts and content hashes independently.

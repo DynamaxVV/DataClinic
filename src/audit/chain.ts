@@ -74,6 +74,9 @@ export function verifyAuditEntries(
   entries: readonly AuditEntry[],
   label = "audit chain",
 ): { entryCount: number; chainHeadHash: string } {
+  if (entries.length < 1) {
+    fail(`${label} must contain at least one entry`);
+  }
   let expectedPrevious = AUDIT_GENESIS_HASH;
   let chainHeadHash = AUDIT_GENESIS_HASH;
   entries.forEach((entry, index) => {

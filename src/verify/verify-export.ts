@@ -54,6 +54,9 @@ export function verifyAuditEntries(
   entries: readonly AuditEntry[],
   label = "audit chain",
 ): { entryCount: number; chainHeadHash: string } {
+  if (entries.length < 1) {
+    fail(`${label} must contain at least one entry`);
+  }
   let expectedPrevious = EXPORT_GENESIS_HASH;
   let chainHeadHash = EXPORT_GENESIS_HASH;
   entries.forEach((entry, index) => {
@@ -96,7 +99,7 @@ function parseHtmlAttributes(source: string): HtmlAttribute[] {
 
 function findHtmlComments(html: string): { start: number; end: number }[] {
   const ranges: { start: number; end: number }[] = [];
-  const pattern = /<!--[\s\S]*?-->/g;
+  const pattern = /<!--[\s\S]*?(?:-->|$)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(html)) !== null) {
     ranges.push({ start: match.index, end: match.index + match[0].length });

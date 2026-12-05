@@ -120,22 +120,20 @@ async function computeDuckTableContent(
   conn: DuckDBConnection,
   tableName: string,
 ): Promise<{ hash: string; rowCount: number }> {
-  const reader = await conn.streamAndRead(
+  const result = await conn.stream(
     `SELECT * FROM ${quoteIdent(tableName)} ORDER BY _row_id ASC;`,
   );
   const hasher = createTableContentHasher(tableName);
   let hashedRows = 0;
   try {
-    while (true) {
-      await reader.readUntil(hashedRows + 2048);
-      const rows = reader.getRowObjectsJson() as Record<string, unknown>[];
-      for (; hashedRows < rows.length; hashedRows += 1) {
-        hasher.update(rows[hashedRows]);
+    for await (const batch of result.yieldRowObjectJson()) {
+      for (const row of batch) {
+        hasher.update(row as Record<string, unknown>);
+        hashedRows += 1;
       }
-      if (reader.done) break;
     }
   } finally {
-    reader.closeSync();
+    result.closeSync();
   }
   return { hash: hasher.digest(), rowCount: hashedRows };
 }
@@ -381,7 +379,8 @@ export async function compileVerifiedDuckDbGate(
       (countReader.getRowObjectsJson()[0] as { cnt?: unknown } | undefined)?.cnt ?? 0,
     );
     if (cleanRowCount !== dryRun.cleanRowCount) {
-      throw new Error(
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
         `DuckDB clean_verified_view count mismatch: expected ${dryRun.cleanRowCount}, got ${cleanRowCount}`,
       );
     }
