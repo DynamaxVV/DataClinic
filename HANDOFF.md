@@ -3,20 +3,21 @@
 > 用途：跨模型/跨会话断点续跑文件。任何模型接手时先读本文件与 `DECISIONS.md`，再看 `git log -n 8 --oneline`。
 > 架构唯一事实源：`docs/architecture/GOLDEN_SKELETON.md`（冲突时优先于 `DESIGN.md`）。
 
-## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路接线 + AstrLink ONNX 真机推理 + Magpie 实表 Demo 全部收官）
+## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路接线 + AstrLink ONNX 真机推理 + Magpie 实表 Demo + Studio 演播室升级全部收官）
 
-- **时间点**：2026-12-05 03:00（EST）
+- **时间点**：2026-12-05 04:28（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C 及 Visual Gate 均已跨家族过审并合入，Worktree 清零，未动 `zj-opendata-hub`）
+- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI 及多轮 Terra Max 视觉验收均已过审合入，Worktree 清零，未动 `zj-opendata-hub`）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
   - **`typecheck`**：0 错误（含 3 份 `demos/*/run.ts` 严格检查 0 错误）
-  - **`npm test`**：**118 / 118 通过**（12 套件，含 `tests/cli-e2e.test.ts` 与 `tests/ner-runtime.test.ts` 真机 CPU ONNX 推理验证）
+  - **`npm test`**：**124 / 124 通过**（12 套件，0 跳过，含 `tests/cli-e2e.test.ts`、`tests/ner-runtime.test.ts` 与 `tests/studio-replay.test.ts` 全套演播室/脱敏/直方图/纯 JS SHA-256 回归）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
+  - **路径清洁度**：`src/`、`scripts/`、`tests/`、`demos/`、`examples/` 个人绝对路径扫描清零。
   - **AstrLink Guard ONNX 真机 CPU 推理**：模型已验证落盘至 `/Volumes/E/cache/dataclinic/models/astrlink-guard`（单次 `O_NOFOLLOW` 内存字节加载零 TOCTOU）；《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
   - **Magpie 国产模型实表 Demo（`demos/`）**：3 套端到端脚本（`ai-failure-vs-mcp`、`rule-flywheel`、`tamper-verify`）与跨目录 `examples/mcp-configs/` 模板全部实跑通过且经隐私扫描 0 手机号/身份证泄漏。
-  - **视觉验收闸口（`codex / gpt-6.1-terra`, `max`）**：**PASS**（桌面 1280px 暗/亮色 + 「重新编译闸门」按钮与 390px 窄屏均无重叠、0 横向溢出、0 Console 报错）。
+  - **视觉验收闸口（`codex / gpt-6.1-terra`, `max`）**：**PASS**（第 2 轮复核覆盖桌面浅色、桌面投屏暗色、390×844 移动端上/中/下 7 张实拍图，验证直方图 HTML/CSS 刻度零变形、浅/暗禁用态 A/Q/R 按钮高对比度虚线框与 Step-3 红盾拦截无溢出）。
 
 ## 2. 波次状态矩阵
 
@@ -31,6 +32,8 @@
 | **Wave 4 (`W4-A`)** | **S6 后端**：流式表内容哈希链编译 + 物理隔离 `verify`/`verify-export` + `GC-008` + `npm run eval` + ADR 0012 | ✅ 已完成 | `deepseek-v4.1-flash` | `gemini-4-neon` (2 轮过审+O(N)流式收口) | `ed257d5` / `7b52d26` |
 | **Wave 4 (`W4-B`)** | **S6 前端**：零依赖 Local Studio HTTP+SSE 审查台 + 单文件离线 `replay.html`（WebCrypto 重算 + 尾截断锚定）+ ADR 0013 | ✅ 已完成 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审+收口) | `c826407` |
 | **Visual Gate** | Studio & `replay.html` 客观视觉验收 + Minor 排版闭环 + 关键截图交用户终审 | ✅ 客观项 PASS | `codex/gpt-6.1-terra` | 2 轮 Terra 复核 PASS | `e5cb2ed` |
+| **P0–P1 (`W-A/B/C`)** | CLI/Studio 主链路接线 + AstrLink Guard CPU ONNX 推理 + 3 套 Magpie 国产模型实表 Demo + MCP 模板 | ✅ 已完成 | `gemini-4-neon` / `gemini-4-hydrogen` | `codex/gpt-6.1-terra max` 过审 + Visual Gate PASS | `e12882a` |
+| **UI 升级 (`W-UI`)** | `replay.html` 纯 JS SHA-256 兜底 + Studio Step-3 信任交付与 MCP 试探 + P1–P99 SVG 直方图叠加 + 投屏/浅色高对比度 + 个人路径清理 | ✅ 已完成 | `gemini-4-neon` | `codex/gpt-6.1-terra max` 3 轮代码审查 + 2 轮视觉验收 PASS | `ce675c0`+ |
 
 ## 3. 赛方 `hzdata` 标靶实表端到端验证记录（只读，未改源表）
 

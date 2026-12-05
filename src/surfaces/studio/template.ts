@@ -157,13 +157,22 @@ html, body {
 }
 :root[data-presenter="on"] .btn { font-size: 15px; padding: 7px 13px; }
 .btn:hover:not(:disabled) { background: var(--surface-hover); }
-.btn:disabled { opacity: 0.56; cursor: not-allowed; }
-:root[data-theme="dark"] .btn:disabled {
-  opacity: 0.74;
-  color: #a9b7c9;
-  background: #1b2431;
-  border-color: #394658;
+.btn:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  color: #475569;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  border-style: dashed;
 }
+:root[data-theme="dark"] .btn:disabled {
+  opacity: 1;
+  color: #b8c4d4;
+  background: #18202c;
+  border-color: #3d4b5e;
+  border-style: dashed;
+}
+.btn:disabled .kbd { opacity: 1; }
 .btn.active { border-color: var(--primary); color: var(--primary); background: var(--surface); }
 .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.06); }
@@ -373,11 +382,42 @@ html, body {
   font-size: 12px;
   color: var(--muted);
 }
+.hist-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 8px;
+  align-items: stretch;
+}
+.hist-yaxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  padding: 2px 0;
+  user-select: none;
+}
+:root[data-presenter="on"] .hist-yaxis { font-size: 13px; }
 .hist-svg {
   width: 100%;
-  height: 140px;
+  height: 116px;
   display: block;
 }
+.hist-xaxis {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+:root[data-presenter="on"] .hist-xaxis { font-size: 13px; }
 .hist-legend {
   display: inline-flex;
   align-items: center;
@@ -469,6 +509,26 @@ tr:last-child td { border-bottom: none; }
 .decision-btn.tone-ok { border-color: var(--ok); color: var(--ok); }
 .decision-btn.tone-warn { border-color: var(--warn); color: var(--warn); }
 .decision-btn.tone-bad { border-color: var(--bad); color: var(--bad); }
+.decision-btn:disabled,
+.decision-btn.tone-ok:disabled,
+.decision-btn.tone-warn:disabled,
+.decision-btn.tone-bad:disabled {
+  opacity: 1;
+  color: #475569;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  border-style: dashed;
+}
+:root[data-theme="dark"] .decision-btn:disabled,
+:root[data-theme="dark"] .decision-btn.tone-ok:disabled,
+:root[data-theme="dark"] .decision-btn.tone-warn:disabled,
+:root[data-theme="dark"] .decision-btn.tone-bad:disabled {
+  opacity: 1;
+  color: #b8c4d4;
+  background: #18202c;
+  border-color: #3d4b5e;
+  border-style: dashed;
+}
 
 .reject-box {
   display: none;
@@ -1049,8 +1109,8 @@ const STUDIO_APP_SCRIPT = `(() => {
   function renderHistogramSvg(dist) {
     const bins = Array.isArray(dist.bins) ? dist.bins : [];
     const maxY = Math.max(1, ...bins.map((b) => Math.max(b.beforeCount || 0, b.afterCount || 0)));
-    const W = 560, H = 140;
-    const padL = 36, padR = 12, padT = 12, padB = 24;
+    const W = 560, H = 116;
+    const padL = 4, padR = 4, padT = 6, padB = 4;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const svg = svgEl("svg", {
@@ -1065,18 +1125,11 @@ const STUDIO_APP_SCRIPT = `(() => {
       const y = padT + plotH * (1 - ratio);
       svg.appendChild(svgEl("line", {
         x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
-        stroke: "var(--border)", "stroke-width": ratio === 0 ? "1.2" : "0.8",
+        stroke: "var(--border)", "stroke-width": ratio === 0 ? "1.2" : "1",
+        "vector-effect": "non-scaling-stroke",
         "stroke-dasharray": ratio === 0 ? "" : "3 3"
       }));
     }
-    svg.appendChild(svgEl("text", {
-      x: padL - 6, y: padT + 4, "text-anchor": "end", fill: "var(--muted)", "font-size": "10",
-      textContent: fmtAxis(maxY)
-    }));
-    svg.appendChild(svgEl("text", {
-      x: padL - 6, y: padT + plotH + 3, "text-anchor": "end", fill: "var(--muted)", "font-size": "10",
-      textContent: "0"
-    }));
 
     const n = Math.max(1, bins.length);
     const slotW = plotW / n;
@@ -1093,7 +1146,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           svg.appendChild(svgEl("rect", {
             x: x.toFixed(1), y: (padT + plotH - beforeH).toFixed(1),
             width: barW.toFixed(1), height: Math.max(1, beforeH).toFixed(1),
-            rx: "2", fill: "var(--chart-before)"
+            fill: "var(--chart-before)"
           }));
         }
         if (afterH > 0) {
@@ -1101,30 +1154,34 @@ const STUDIO_APP_SCRIPT = `(() => {
           svg.appendChild(svgEl("rect", {
             x: (x + inset).toFixed(1), y: (padT + plotH - afterH).toFixed(1),
             width: Math.max(2, barW - inset * 2).toFixed(1), height: Math.max(1, afterH).toFixed(1),
-            rx: "2", fill: "var(--chart-after)"
+            fill: "var(--chart-after)"
           }));
         }
       } else if (beforeH > 0) {
         svg.appendChild(svgEl("rect", {
           x: x.toFixed(1), y: (padT + plotH - beforeH).toFixed(1),
           width: barW.toFixed(1), height: Math.max(1, beforeH).toFixed(1),
-          rx: "2", fill: "var(--chart-single)"
+          fill: "var(--chart-single)"
         }));
       }
     }
 
     const midVal = (dist.p1 + dist.p99) / 2;
-    const ticks = [
-      [padL, "start", fmtAxis(dist.p1)],
-      [padL + plotW / 2, "middle", fmtAxis(midVal)],
-      [W - padR, "end", fmtAxis(dist.p99)]
-    ];
-    for (const [tx, anchor, txt] of ticks) {
-      svg.appendChild(svgEl("text", {
-        x: Number(tx).toFixed(1), y: H - 6, "text-anchor": anchor,
-        fill: "var(--muted)", "font-size": "10", textContent: txt
-      }));
-    }
+    const yAxis = el("div", { className: "hist-yaxis", "aria-hidden": "true" }, [
+      el("span", { textContent: fmtAxis(maxY) }),
+      el("span", { textContent: "0" })
+    ]);
+    const xAxis = el("div", { className: "hist-xaxis", "aria-hidden": "true" }, [
+      el("span", { textContent: fmtAxis(dist.p1) }),
+      el("span", { textContent: fmtAxis(midVal) }),
+      el("span", { textContent: fmtAxis(dist.p99) })
+    ]);
+    const chartGrid = el("div", { className: "hist-grid" }, [
+      yAxis,
+      svg,
+      el("span", { "aria-hidden": "true" }),
+      xAxis
+    ]);
 
     const headRight = el("div", { className: "hist-legend" });
     if (dist.hasAfterDelta) {
@@ -1150,7 +1207,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         el("span", { textContent: "P1–P99 区间 [" + fmtAxis(dist.p1) + ", " + fmtAxis(dist.p99) + "] · 数值 " + fmtNum(dist.totalNumeric) + " 行" }),
         headRight
       ]),
-      svg
+      chartGrid
     ]);
   }
 
