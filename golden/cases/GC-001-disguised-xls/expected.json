@@ -1,0 +1,8 @@
+{
+  "input": "input.csv",
+  "expected": {
+    "rejected": true,
+    "errorPattern": "OLE2 \\(\\.xls\\)",
+    "reason": "DISGUISED_BINARY_OLE2"
+  }
+}
