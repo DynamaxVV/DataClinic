@@ -19,6 +19,7 @@ export interface RecordMeteringInput {
 }
 
 export interface MeteringLedgerSummary {
+  byTool: Record<string, {calls:number; rowsReturned:number}>;
   byProvenance: Record<string, {calls:number; rowsReturned:number}>;
   totalCalls: number;
   okCalls: number;
@@ -65,7 +66,8 @@ export class GateMeteringLedger {
         rows_returned INTEGER NOT NULL,
         estimated_tokens INTEGER NOT NULL,
         estimated_raw_tokens_saved INTEGER NOT NULL,
-        latency_ms INTEGER NOT NULL
+        latency_ms INTEGER NOT NULL,
+        provenance TEXT NOT NULL DEFAULT 'free_sql'
       );
     `);
     const columns=this.db.prepare("PRAGMA table_info(mcp_call_metering)").all();
@@ -144,6 +146,7 @@ export class GateMeteringLedger {
       .all(Math.max(1, Math.min(50, Math.floor(limit)))) as Record<string, unknown>[];
 
     return {
+      byTool: Object.fromEntries(this.db.prepare("SELECT tool_name, COUNT(*) AS calls, SUM(rows_returned) AS rows FROM mcp_call_metering GROUP BY tool_name").all().map(r=>[String(r.tool_name),{calls:Number(r.calls),rowsReturned:Number(r.rows)}])),
       byProvenance: Object.fromEntries(this.db.prepare("SELECT provenance, COUNT(*) AS calls, SUM(rows_returned) AS rows FROM mcp_call_metering GROUP BY provenance").all().map(r=>[String(r.provenance),{calls:Number(r.calls),rowsReturned:Number(r.rows)}])),
       totalCalls: Number(agg.total_calls ?? 0),
       okCalls: Number(agg.ok_calls ?? 0),

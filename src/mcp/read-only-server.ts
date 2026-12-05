@@ -129,7 +129,15 @@ export class GateReadOnlyEngine {
     }
   }
 
-  async inspectSchema(): Promise<{
+  private enqueue<T>(action:()=>Promise<T>):Promise<T> {
+    const next=this.queue.then(action);
+    this.queue=next.catch(()=>undefined);
+    return next;
+  }
+
+  inspectSchema() {return this.enqueue(()=>this.executeInspectSchema());}
+
+  private async executeInspectSchema(): Promise<{
     allowed_views: string[];
     clean_view_columns: { name: string; type: string }[];
     clean_view_ddl: string;
@@ -159,12 +167,13 @@ export class GateReadOnlyEngine {
     const serialized = JSON.stringify(body);
     const receipt = this.metering.recordCall({
       toolName: "inspect_gate_schema",
+      provenance: "verified",
       datasetVersion: this.meta.source_sha256.slice(0, 12),
       status: "ok",
       rowsScanned: 0,
       rowsReturned: cols.length,
       responseChars: serialized.length,
-      estimatedRawCsvTokens: this.estimatedRawCsvTokens,
+      estimatedRawCsvTokens: 0,
       latencyMs: performance.now() - started,
     });
 
@@ -176,9 +185,7 @@ export class GateReadOnlyEngine {
 
   queryVerifiedSql(request:QueryRequest, requestedLimit?:number):Promise<GateQueryEnvelope> {
     // Interrupt is connection-wide; serialize requests so one timeout cannot cancel another.
-    const next=this.queue.then(()=>this.executeQuery(request,requestedLimit));
-    this.queue=next.catch(()=>undefined);
-    return next;
+    return this.enqueue(()=>this.executeQuery(request,requestedLimit));
   }
 
   private async executeQuery(request:QueryRequest,requestedLimit?:number):Promise<GateQueryEnvelope> {
@@ -206,7 +213,9 @@ export class GateReadOnlyEngine {
     }
   }
 
-  async listQuarantineSummary(limit = 20): Promise<{
+  listQuarantineSummary(limit=20) {return this.enqueue(()=>this.executeQuarantineSummary(limit));}
+
+  private async executeQuarantineSummary(limit:number): Promise<{
     total_quarantined_rows: number;
     by_finding: Record<string, unknown>[];
     sample_quarantined_records: Record<string, unknown>[];
@@ -245,12 +254,13 @@ export class GateReadOnlyEngine {
     const serialized = JSON.stringify(body);
     const receipt = this.metering.recordCall({
       toolName: "list_quarantine_summary",
+      provenance: "verified",
       datasetVersion: this.meta.source_sha256.slice(0, 12),
       status: "ok",
       rowsScanned: this.meta.quarantined_conflict_rows,
       rowsReturned: samples.length,
       responseChars: serialized.length,
-      estimatedRawCsvTokens: this.estimatedRawCsvTokens,
+      estimatedRawCsvTokens: 0,
       latencyMs: performance.now() - started,
     });
 

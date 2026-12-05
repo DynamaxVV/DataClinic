@@ -9,20 +9,24 @@ export * from './cost.js';
 export * from './semantic.js';
 export async function runQueryGate(conn:DuckDBConnection,request:QueryRequest,options:{semantic?:SemanticConfig;maxRows?:number;timeoutMs?:number}={}) {
   const resolved=resolveQuery(request,options.semantic);
-  return withTimeout(conn,async()=>{
+  if(resolved.sql.includes('\0')) reject('parse','SQL contains a NUL byte');
+  return withTimeout(conn,async(check)=>{
+    check();
     const settings=await conn.runAndReadAll("SELECT current_setting('enable_external_access'), current_setting('lock_configuration')");
     const [external,locked]=settings.getRowsJson()[0];
-    if(!locked) await lockQueryConnection(conn);
+    if(!locked) await lockQueryConnection(conn,check);
     else if(external) reject('engine','Locked connection permits external access');
-    const ast=await parseQuery(conn,resolved.sql);
+    const ast=await parseQuery(conn,resolved.sql,check);
     validateAst(ast);
     checkMetricMix(ast,options.semantic,resolved.values);
     const relations=new Set<string>();
     walk(ast,n=>{if(n.type==='BASE_TABLE') relations.add(String(n.table_name).toLowerCase());});
     const cap=rowCap(options.maxRows);
     // Native round-trip removes trailing semicolons/comments without a lexical parser.
+    check();
     const canonical=await conn.runAndReadAll('SELECT json_deserialize_sql(json_serialize_sql($1))',[resolved.sql]);
     const sql=String(canonical.getRowsJson()[0][0]);
+    check();
     const reader=await conn.runAndReadAll('SELECT * FROM ('+sql+') AS _gate_subq LIMIT '+(cap+1),resolved.values);
     const all=reader.getRowObjectsJson() as Record<string,unknown>[];
     return {columns:reader.columnNames(),rows:all.slice(0,cap),truncated:all.length>cap,provenance:resolved.provenance,relations:[...relations]};
