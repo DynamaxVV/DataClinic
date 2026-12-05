@@ -6,6 +6,7 @@
 - **Feature**：新增 [src/query-gate/](src/query-gate/) 以 DuckDB 原生 `extractStatements`、`json_serialize_sql` AST 白名单与引擎硬锁（`enable_external_access=false` / `lock_configuration=true`）替换旧词法扫描器，落地 `clinic.semantic.yaml` 混指标护栏、已审核模板参数绑定、`provenance` 来源分档计量与 54+ 条对抗评测集（`golden/adversarial/query-gate.yaml`、`GC-005`）。
 - **Feature**：新增 [src/cases/](src/cases/)（案卷状态机迁移白名单、`caseVersion` 乐观锁、服务端/客户端源哈希分离、原子写落盘与编译门禁）及 [src/prove/](src/prove/)（守恒量、5 算子含 `DeduplicateExactRows` 零副作用 `SAVEPOINT` 试算、独立残差校验、打平检测 `ambiguous_tie`、只收紧 `clinic.playbook.yaml` 与离线只读 BM25 参考手册检索，`GC-003` / `GC-004`）。
 - **Feature**：新增 [src/privacy/](src/privacy/) 四层隐私检测链（列级强校验位、值级 Magpie 规则与 Unicode 等长索引防绕过、`<8B` 门槛已知值追踪、自由文本本地 NER 与无原文哈希缓存）、RFC 4648 小写 Base32 确定性 HMAC 假名（`0600` 密钥权限、碰撞检测与 `COUNT(DISTINCT)` 守恒）及 Fail-Closed 出域闸门（`outbound_payload.json` 无原值留档，`GC-006`）。
+- **Feature**：新增 [src/inspect/](src/inspect/)（修复全空列/全伪空列/非空 `Unnamed_*` 探针，拆分全行重复与主键冲突，补齐科学计数法、多格式时间倒挂与单列混指标探针，并加固单 Agent 词法 SQL 防护、主键钉死与出域脱敏）及 [src/rules/](src/rules/) 五类封闭规则飞轮（离线/境内 LLM 提炼、真实快照与哈希链回归账本 `golden_regression.jsonl` 回测矛盾检测、`draft -> backtested -> canary -> enforced` 生命周期与 `GC-001`/`GC-002`/`GC-007` 端到端飞轮闭环）。
 - **Removed**：移除旧 Observable 静态查看台（`ui/`、`src/ui-data.ts`、`observablehq.config.js`）与负收益多 Agent 诊断实验（`ma-lenses`、`with-critic`），历史快照完整保留于本地 `archive/v0.2-legacy` 分支。
 
 ## v0.2.0（可信数据闸门闭环）

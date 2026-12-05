@@ -14,5 +14,6 @@ ADR 只记录已经进入代码、测试和可运行契约的决策，路线图�
 | [0008](0008-duckdb-ast-query-gate-and-semantic-layer.md) | DuckDB 原生 AST 五道关查询闸门与语义层 | 已采纳（S1+S8） |
 | [0009](0009-state-machine-and-proof-gate.md) | 案卷状态机乐观锁、守恒残差证明闸门与 Playbook | 已采纳（S2+S3） |
 | [0010](0010-layered-privacy-and-local-ner.md) | 四层隐私检测、HMAC 假名、Fail-Closed 出域闸门与本地 NER 框架 | 已采纳（S4+S7 框架） |
+| [0011](0011-rule-flywheel-and-inspect-upgrade.md) | 五类封闭规则飞轮、历史矛盾回测与探针/单 Agent 安全升级 | 已采纳（S5+Inspect） |
 
-尚未写 ADR 的设计（代码里还没有）：规则飞轮、哈希链与独立验真、回放页。
+尚未写 ADR 的设计（代码里还没有）：哈希链与独立验真、Local Studio 审查台与离线回放页。
