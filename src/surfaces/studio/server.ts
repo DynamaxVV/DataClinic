@@ -513,7 +513,7 @@ function resolveActiveSentinels(
   primaryCol: string,
   rules: readonly ClinicRule[],
   includeCanary: boolean,
-): { tokens: string[]; allowZanwuPrefix: boolean } {
+): { tokens: string[]; excludedTokens: string[]; allowZanwuPrefix: boolean } {
   const tokens = new Set(PROBE_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()).filter(Boolean));
   const excluded = new Set<string>();
   for (const r of rules) {
@@ -528,11 +528,15 @@ function resolveActiveSentinels(
     }
     for (const inc of r.includeTokens ?? []) {
       const cleaned = inc.trim().toLowerCase();
-      if (cleaned) tokens.add(cleaned);
+      if (cleaned) {
+        tokens.add(cleaned);
+        excluded.delete(cleaned);
+      }
     }
   }
   return {
     tokens: [...tokens],
+    excludedTokens: [...excluded],
     allowZanwuPrefix: !excluded.has("暂无"),
   };
 }
@@ -630,6 +634,7 @@ function resolveEffectiveOpsForCase(
   finding: VerifiedFinding | undefined,
   primaryCol: string,
   isCompiled: boolean,
+  compiledOpsJson?: string,
 ): { afterMode: "trial_preview" | "applied"; ops: RepairOp[] } {
   const nonAppliedStatuses: ReadonlySet<CaseStatus> = new Set([
     "REJECTED",
@@ -643,9 +648,11 @@ function resolveEffectiveOpsForCase(
     "QUARANTINED",
     "COMPILED",
   ]);
-  const afterMode: "trial_preview" | "applied" =
-    targetCase.status === "COMPILED" ||
-    (isCompiled && decidedApplicableStatuses.has(targetCase.status))
+  const resolveAfterMode = (ops: RepairOp[]): "trial_preview" | "applied" =>
+    isCompiled &&
+    decidedApplicableStatuses.has(targetCase.status) &&
+    compiledOpsJson !== undefined &&
+    JSON.stringify(ops) === compiledOpsJson
       ? "applied"
       : "trial_preview";
 
@@ -655,7 +662,7 @@ function resolveEffectiveOpsForCase(
 
   const hints = targetCase.uiHints;
   if (hints?.selectedOptionKey === "SKIP") {
-    return { afterMode, ops: [] };
+    return { afterMode: resolveAfterMode([]), ops: [] };
   }
   // Only accept non-empty approvedOps early; empty approvedOps falls through to option resolution
   if (
@@ -663,7 +670,8 @@ function resolveEffectiveOpsForCase(
     Array.isArray(hints?.approvedOps) &&
     hints.approvedOps.length > 0
   ) {
-    return { afterMode, ops: hints.approvedOps as RepairOp[] };
+    const ops = hints.approvedOps as RepairOp[];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
 
   const options = Array.isArray(hints?.options)
@@ -672,71 +680,64 @@ function resolveEffectiveOpsForCase(
   if (options.length > 0) {
     if (targetCase.status === "QUARANTINED") {
       const qOpt = options.find((o) => Array.isArray(o.ops) && o.ops.some((op) => op.op === "QuarantineRows"));
-      if (qOpt?.ops) return { afterMode, ops: qOpt.ops };
+      if (qOpt?.ops) return { afterMode: resolveAfterMode(qOpt.ops), ops: qOpt.ops };
     }
     if (typeof hints?.selectedOptionKey === "string") {
       const matched = options.find((o) => o.key === hints.selectedOptionKey);
-      if (matched?.ops) return { afterMode, ops: matched.ops };
+      if (matched?.ops) return { afterMode: resolveAfterMode(matched.ops), ops: matched.ops };
     }
     const firstWithOps = options.find((o) => Array.isArray(o.ops) && o.ops.length > 0);
-    return { afterMode, ops: firstWithOps?.ops ?? [] };
+    const ops = firstWithOps?.ops ?? [];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
 
-  if (!finding) return { afterMode, ops: [] };
+  if (!finding) return { afterMode: resolveAfterMode([]), ops: [] };
   if (finding.id === "nonai-exact-dup-rows") {
-    return {
-      afterMode,
-      ops: [
-        {
-          op: "DeduplicateExactRows",
-          findingId: finding.id,
-          columns: finding.columns,
-          reason: finding.title,
-        },
-      ],
-    };
+    const ops: RepairOp[] = [
+      {
+        op: "DeduplicateExactRows",
+        findingId: finding.id,
+        columns: finding.columns,
+        reason: finding.title,
+      },
+    ];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
   if (finding.id.startsWith("nonai-float-drift-")) {
-    return {
-      afterMode,
-      ops: [
-        {
-          op: "NormalizeColumnFormat",
-          findingId: finding.id,
-          column: primaryCol,
-          rule: "strip_dot_zero",
-          reason: finding.title,
-        },
-      ],
-    };
+    const ops: RepairOp[] = [
+      {
+        op: "NormalizeColumnFormat",
+        findingId: finding.id,
+        column: primaryCol,
+        rule: "strip_dot_zero",
+        reason: finding.title,
+      },
+    ];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
   if (finding.id.startsWith("nonai-whitespace-")) {
-    return {
-      afterMode,
-      ops: [
-        {
-          op: "NormalizeColumnFormat",
-          findingId: finding.id,
-          column: primaryCol,
-          rule: "trim_whitespace",
-          reason: finding.title,
-        },
-      ],
-    };
+    const ops: RepairOp[] = [
+      {
+        op: "NormalizeColumnFormat",
+        findingId: finding.id,
+        column: primaryCol,
+        rule: "trim_whitespace",
+        reason: finding.title,
+      },
+    ];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
   if (finding.id.startsWith("nonai-sentinel-")) {
-    return {
-      afterMode,
-      ops: [
-        {
-          op: "NormalizeColumnFormat",
-          findingId: finding.id,
-          column: primaryCol,
-          rule: "sentinel_to_null",
-          reason: finding.title,
-        },
-      ],
-    };
+    const ops: RepairOp[] = [
+      {
+        op: "NormalizeColumnFormat",
+        findingId: finding.id,
+        column: primaryCol,
+        rule: "sentinel_to_null",
+        reason: finding.title,
+      },
+    ];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
   if (
     targetCase.status === "QUARANTINED" ||
@@ -745,20 +746,18 @@ function resolveEffectiveOpsForCase(
     finding.id.startsWith("nonai-sci-notation-") ||
     finding.id.startsWith("nonai-zero-sentinel-")
   ) {
-    return {
-      afterMode,
-      ops: [
-        {
-          op: "QuarantineRows",
-          findingId: finding.id,
-          conflictKind: finding.kind,
-          selector: finding.selector,
-          reason: finding.title,
-        },
-      ],
-    };
+    const ops: RepairOp[] = [
+      {
+        op: "QuarantineRows",
+        findingId: finding.id,
+        conflictKind: finding.kind,
+        selector: finding.selector,
+        reason: finding.title,
+      },
+    ];
+    return { afterMode: resolveAfterMode(ops), ops };
   }
-  return { afterMode, ops: [] };
+  return { afterMode: resolveAfterMode([]), ops: [] };
 }
 
 async function computeColumnSummary(params: {
@@ -772,6 +771,7 @@ async function computeColumnSummary(params: {
   rules: readonly ClinicRule[];
   includeCanary: boolean;
   isCompiled: boolean;
+  compiledOpsJson?: string;
   pseudonymKey: Buffer;
   nerBackend?: LocalNerBackend;
 }): Promise<StudioColumnSummary | undefined> {
@@ -786,6 +786,7 @@ async function computeColumnSummary(params: {
     rules,
     includeCanary,
     isCompiled,
+    compiledOpsJson,
     pseudonymKey,
     nerBackend,
   } = params;
@@ -803,23 +804,35 @@ async function computeColumnSummary(params: {
   const isSensitive = sensitiveSet.has(primaryCol);
   const colId = quoteIdent(primaryCol);
 
-  const { tokens: activeSentinels, allowZanwuPrefix } = resolveActiveSentinels(
+  const { tokens: activeSentinels, excludedTokens, allowZanwuPrefix } = resolveActiveSentinels(
     primaryCol,
     rules,
     includeCanary,
   );
   const activeSentinelSet = new Set(activeSentinels);
+  const excludedSentinelSet = new Set(excludedTokens);
+  const sentinelMatchClauses: string[] = [];
+  if (allowZanwuPrefix) {
+    sentinelMatchClauses.push(`TRIM(CAST(${colId} AS TEXT)) LIKE '暂无%'`);
+  }
+  if (activeSentinels.length > 0) {
+    sentinelMatchClauses.push(
+      `LOWER(TRIM(CAST(${colId} AS TEXT))) IN (${activeSentinels.map(sqlStringLiteral).join(", ")})`,
+    );
+  }
   const missingClauses: string[] = [
     `${colId} IS NULL`,
     `TRIM(CAST(${colId} AS TEXT)) = ''`,
   ];
-  if (allowZanwuPrefix) {
-    missingClauses.push(`TRIM(CAST(${colId} AS TEXT)) LIKE '暂无%'`);
-  }
-  if (activeSentinels.length > 0) {
-    missingClauses.push(
-      `LOWER(TRIM(CAST(${colId} AS TEXT))) IN (${activeSentinels.map(sqlStringLiteral).join(", ")})`,
-    );
+  if (sentinelMatchClauses.length > 0) {
+    const sentinelCond = `(${sentinelMatchClauses.join(" OR ")})`;
+    if (excludedTokens.length > 0) {
+      missingClauses.push(
+        `(${sentinelCond} AND LOWER(TRIM(CAST(${colId} AS TEXT))) NOT IN (${excludedTokens.map(sqlStringLiteral).join(", ")}))`,
+      );
+    } else {
+      missingClauses.push(sentinelCond);
+    }
   }
   const missingOrSentinelPred = `(${missingClauses.join(" OR ")})`;
 
@@ -967,12 +980,13 @@ async function computeColumnSummary(params: {
       // Compute exact afterCount in the EXACT same order as dsl.ts / duckdb-compiler.ts:
       // 1) Column projections (NormalizeColumnFormat + MapDictionaryValue),
       // 2) Exclude QuarantineRows rows,
-      // 3) DeduplicateExactRows on the remaining non-quarantined post-projection rows.
+      // 3) DeduplicateExactRows on the remaining non-quarantined raw rows, then project values.
       const { afterMode, ops } = resolveEffectiveOpsForCase(
         targetCase,
         finding,
         primaryCol,
         isCompiled,
+        compiledOpsJson,
       );
       let afterMap: Map<number, number> | null = null;
 
@@ -1036,20 +1050,15 @@ async function computeColumnSummary(params: {
 
             let afterSql = "";
             if (hasDedup && bizCols.length > 0) {
-              const nonQuarSelect = [
-                `${projectedValExpr} AS _val`,
-                `_row_id`,
-                ...bizCols.map(
-                  (name, idx) => `${projectedExprByCol.get(name) ?? quoteIdent(name)} AS _c${idx}`,
-                ),
-              ].join(", ");
-              const partitionCols = bizCols.map((_, idx) => `_c${idx}`).join(", ");
+              // Match dsl.ts:506 exactly: deduplicate on RAW business-column values AFTER quarantine exclusion,
+              // then evaluate projected target column expression on surviving rows.
+              const rawPartitionCols = bizCols.map((name) => quoteIdent(name)).join(", ");
               afterSql =
                 `WITH non_quarantined AS (` +
-                `SELECT ${nonQuarSelect} FROM dataset${quarantineWhereSql}` +
+                `SELECT ${projectedValExpr} AS _val, _row_id, ${rawPartitionCols} FROM dataset${quarantineWhereSql}` +
                 `), ` +
                 `ranked AS (` +
-                `SELECT _val, ROW_NUMBER() OVER (PARTITION BY ${partitionCols} ORDER BY _row_id ASC) AS _rn ` +
+                `SELECT _val, ROW_NUMBER() OVER (PARTITION BY ${rawPartitionCols} ORDER BY _row_id ASC) AS _rn ` +
                 `FROM non_quarantined` +
                 `) ` +
                 `SELECT ${valBinExpr} AS b, COUNT(*) AS c ` +
@@ -1139,9 +1148,10 @@ async function computeColumnSummary(params: {
         true,
       );
       const trimmed = tv.value.trim();
+      const lowerTrimmed = trimmed.toLowerCase();
       const isSentinel =
-        activeSentinelSet.has(trimmed.toLowerCase()) ||
-        (allowZanwuPrefix && trimmed.startsWith("暂无"));
+        !excludedSentinelSet.has(lowerTrimmed) &&
+        (activeSentinelSet.has(lowerTrimmed) || (allowZanwuPrefix && trimmed.startsWith("暂无")));
       return { value: cleaned, count: tv.count, isSentinel };
     }),
   );
@@ -1365,22 +1375,28 @@ async function inspectOutboundFiles(
         ? (rawPurpose as "agent_scan" | "rule_distill")
         : "unknown";
 
-      const model =
-        typeof parsed.model === "string"
-          ? scrubLocalPaths(
-              await scrubTextWithPrivacyChain(
-                scrubInlinePii(parsed.model),
-                chain,
-                pseudonymKey,
-                "model",
-                true,
-              ),
-              resolvedOutDir,
-            ).slice(0, 128)
-          : null;
+      const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{1,80}$/;
+      const rawModel = typeof parsed.model === "string" ? parsed.model.trim() : "";
+      let model: string | null = null;
+      if (rawModel) {
+        if (!nerBackend) {
+          model = SAFE_MODEL_ID_RE.test(rawModel) ? rawModel : "[REDACTED_MODEL_NO_NER]";
+        } else {
+          model = scrubLocalPaths(
+            await scrubTextWithPrivacyChain(
+              scrubInlinePii(rawModel),
+              chain,
+              pseudonymKey,
+              "model",
+              true,
+            ),
+            resolvedOutDir,
+          ).slice(0, 128);
+        }
+      }
       const zeroRawRowsAsserted = parsed.zero_raw_rows_asserted === true;
 
-      // Scrub every redacted_columns entry: keep verified schema columns, scrub/redact untrusted values
+      // Scrub every redacted_columns entry: without NER, only verified known schema column names pass through.
       const rawRedactedCols = Array.isArray(parsed.redacted_columns)
         ? parsed.redacted_columns.filter((x): x is string => typeof x === "string")
         : [];
@@ -1388,6 +1404,10 @@ async function inspectOutboundFiles(
       for (const entry of rawRedactedCols) {
         if (knownColumns.size > 0 && knownColumns.has(entry)) {
           redactedColumns.push(entry);
+          continue;
+        }
+        if (!nerBackend) {
+          redactedColumns.push("[REDACTED_COLUMN]");
           continue;
         }
         const cleaned = scrubLocalPaths(
@@ -1401,26 +1421,30 @@ async function inspectOutboundFiles(
           resolvedOutDir,
         ).trim();
         if (!cleaned) continue;
-        if (!nerBackend && knownColumns.size > 0 && !SAFE_STRUCTURAL_STRING_RE.test(cleaned)) {
-          redactedColumns.push("[REDACTED_COLUMN]");
-        } else {
-          redactedColumns.push(cleaned.slice(0, 64));
-        }
+        redactedColumns.push(cleaned.slice(0, 64));
       }
 
-      // Apply scrubbed metadata + fail-closed free-text stripping when local NER is disabled
+      // Without NER, emit ONLY a closed structured summary so arbitrary keys/English names can never leak.
+      const rawSourceSha = typeof parsed.source_sha256 === "string" && /^[a-f0-9]{64}$/i.test(parsed.source_sha256)
+        ? parsed.source_sha256.toLowerCase()
+        : null;
+      const schemaColsCount = Array.isArray((parsed.payload as Record<string, unknown> | undefined)?.table_schema_summary)
+        ? ((parsed.payload as Record<string, unknown>).table_schema_summary as unknown[]).length
+        : Array.isArray(parsed.table_schema_summary)
+          ? parsed.table_schema_summary.length
+          : null;
       const previewSourceObj = nerBackend
         ? redactedObj.data
-        : sanitizeOutboundForNoNer(
-            {
-              ...(redactedObj.data as Record<string, unknown>),
-              purpose,
-              ...(model !== null ? { model } : {}),
-              redacted_columns: redactedColumns,
-            },
-            "",
-            knownColumns,
-          );
+        : {
+            purpose,
+            ...(model !== null ? { model } : {}),
+            ...(rawSourceSha ? { source_sha256: rawSourceSha } : {}),
+            zero_raw_rows_asserted: zeroRawRowsAsserted,
+            redacted_columns: redactedColumns,
+            redacted_columns_count: redactedColumns.length,
+            ...(schemaColsCount !== null ? { schema_columns_count: schemaColsCount } : {}),
+            preview_mode: "structured_summary_only_no_ner",
+          };
 
       const formatted = JSON.stringify(previewSourceObj, null, 2);
       const secondPass = await scrubTextWithPrivacyChain(
@@ -1758,6 +1782,53 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     };
   };
 
+  const maskColumnProfile = async (colProfile: ColumnStats): Promise<ColumnStats> => {
+    const colName = colProfile.name;
+    const sensitiveCols = profile
+      ? resolveChartSensitiveColumns({
+          profile,
+          excludedColumns: latestExcludedColumns,
+          extraSensitiveColumns: options.extraSensitiveColumns,
+          rules: ruleStore.read().rules,
+          includeCanary: options.includeCanary ?? false,
+        })
+      : new Set<string>([...latestExcludedColumns, ...(options.extraSensitiveColumns ?? [])]);
+
+    if (sensitiveCols.has(colName)) {
+      return {
+        ...colProfile,
+        topValues: colProfile.topValues.map((orig) => ({
+          value: "[REDACTED]",
+          count: orig.count,
+        })),
+        patternSketch: colProfile.patternSketch.map((p) => ({
+          ...p,
+          examples: p.examples.map(() => "[REDACTED]"),
+        })),
+      };
+    }
+    const redactedValues = await redactReplayData(
+      {
+        topValues: colProfile.topValues.map((tv) => ({ [colName]: tv.value })),
+        patternExamples: colProfile.patternSketch.map((p) =>
+          p.examples.map((ex) => ({ [colName]: ex })),
+        ),
+      },
+      { pseudonymKey: summaryPseudonymKey, nerBackend: options.nerBackend },
+    );
+    return {
+      ...colProfile,
+      topValues: colProfile.topValues.map((orig, idx) => ({
+        value: String(redactedValues.data.topValues[idx]?.[colName] ?? ""),
+        count: orig.count,
+      })),
+      patternSketch: colProfile.patternSketch.map((p, idx) => ({
+        ...p,
+        examples: redactedValues.data.patternExamples[idx].map((item) => String(item[colName] ?? "")),
+      })),
+    };
+  };
+
   /** Build redacted summary for `/api/state` and `/api/cases` (raw `evidence` and `conflictSamples` excluded). */
   const enrichCaseSummary = async (c: Case): Promise<StudioCaseSummary> => {
     const detail = enrichCaseDetail(c);
@@ -1768,54 +1839,9 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       ...rest
     } = detail;
 
-    let safeColumnProfile: ColumnStats | undefined;
-    if (rest.columnProfile) {
-      const colName = rest.columnProfile.name;
-      const sensitiveCols = profile
-        ? resolveChartSensitiveColumns({
-            profile,
-            excludedColumns: latestExcludedColumns,
-            extraSensitiveColumns: options.extraSensitiveColumns,
-            rules: ruleStore.read().rules,
-            includeCanary: options.includeCanary ?? false,
-          })
-        : new Set<string>([...latestExcludedColumns, ...(options.extraSensitiveColumns ?? [])]);
-
-      if (sensitiveCols.has(colName)) {
-        safeColumnProfile = {
-          ...rest.columnProfile,
-          topValues: rest.columnProfile.topValues.map((orig) => ({
-            value: "[REDACTED]",
-            count: orig.count,
-          })),
-          patternSketch: rest.columnProfile.patternSketch.map((p) => ({
-            ...p,
-            examples: p.examples.map(() => "[REDACTED]"),
-          })),
-        };
-      } else {
-        const redactedValues = await redactReplayData(
-          {
-            topValues: rest.columnProfile.topValues.map((tv) => ({ [colName]: tv.value })),
-            patternExamples: rest.columnProfile.patternSketch.map((p) =>
-              p.examples.map((ex) => ({ [colName]: ex })),
-            ),
-          },
-          { pseudonymKey: summaryPseudonymKey, nerBackend: options.nerBackend },
-        );
-        safeColumnProfile = {
-          ...rest.columnProfile,
-          topValues: rest.columnProfile.topValues.map((orig, idx) => ({
-            value: String(redactedValues.data.topValues[idx]?.[colName] ?? ""),
-            count: orig.count,
-          })),
-          patternSketch: rest.columnProfile.patternSketch.map((p, idx) => ({
-            ...p,
-            examples: redactedValues.data.patternExamples[idx].map((item) => String(item[colName] ?? "")),
-          })),
-        };
-      }
-    }
+    const safeColumnProfile = rest.columnProfile
+      ? await maskColumnProfile(rest.columnProfile)
+      : undefined;
 
     const filteredUiHints = rawUiHints
       ? Object.fromEntries(
@@ -1918,6 +1944,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           for (const finding of findings) findingsById.set(finding.id, finding);
           latestExcludedColumns = [...result.meta.excluded_sensitive_columns];
           latestHealthIndex = {score: healthIndex.data_health_index, grade: healthIndex.grade};
+          lastCompiledOpsByCaseId = new Map(cases.map((gc) => [gc.caseId, JSON.stringify(gc.approvedOps)]));
+          lastCompiledOpsByFindingId = new Map(cases.map((gc) => [gc.findingId, JSON.stringify(gc.approvedOps)]));
           return {...result, conservation: latestConservation};
         } finally {
           if (tempDir) fs.rmSync(tempDir, {recursive: true, force: true});
@@ -2155,6 +2183,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   };
 
   let lastCompiledManifestSig: string | null = null;
+  let lastCompiledOpsByCaseId = new Map<string, string>();
+  let lastCompiledOpsByFindingId = new Map<string, string>();
   const currentManifestSig = (): string =>
     `${JSON.stringify(caseStore.read())}|${ruleStore.read().rules_sha256}`;
   const isGateCompiledForCurrentManifest = (): boolean =>
@@ -2547,6 +2577,9 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         }
         const targetCase = (env.data as { case: Case }).case;
         const enriched = enrichCaseDetail(targetCase);
+        if (enriched.columnProfile) {
+          enriched.columnProfile = await maskColumnProfile(enriched.columnProfile);
+        }
         const explicitCol =
           typeof targetCase.uiHints?.column === "string" && targetCase.uiHints.column.trim()
             ? targetCase.uiHints.column.trim()
@@ -2564,6 +2597,9 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           rules: ruleStore.read().rules,
           includeCanary: options.includeCanary ?? false,
           isCompiled: isGateCompiledForCurrentManifest(),
+          compiledOpsJson:
+            (targetCase.findingId ? lastCompiledOpsByFindingId.get(targetCase.findingId) : undefined) ??
+            lastCompiledOpsByCaseId.get(targetCase.caseId),
           pseudonymKey: summaryPseudonymKey,
           nerBackend: options.nerBackend,
         });

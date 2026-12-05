@@ -2048,7 +2048,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       for (const secret of ["王小明", "西湖区", "文三路", "/Users/alice", "13812345678"]) {
         assert.equal(outText.includes(secret), false, `no-NER outbound response leaked: ${secret}`);
       }
-      assert.ok(outRes.files[0].previewJson.includes("[REDACTED_FREE_TEXT_NO_NER]"));
+      assert.ok(outRes.files[0].previewJson?.includes("structured_summary_only_no_ner"));
 
       // Fix #2: extraSensitiveColumns wins over enforced allow_expose AND /api/cases summary masks BOTH PK & extraSensitiveColumns
       const summaryCasesRes = (await (await fetch(`${studio.url}/api/cases`, { headers })).json()) as {
@@ -2138,8 +2138,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         zwEv.data.columnSummary?.distribution.topValues.some((t) => t.value === "暂无座位" && t.isSentinel),
       );
 
-      // Fix #4: After POST /api/compile succeeds with no subsequent edits, APPROVED case becomes `applied`
-      // (Note: reconcileStudioCases requires every non-archived case with a finding to match; remove synthetic cases without findings before compile)
+      // Fix #4: When uiHints.options diverges from compiled baseline ops, afterMode stays `trial_preview` even after compile!
       const compileableCases: Case[] = [
         {
           caseId: "case-compiled-check",
@@ -2178,10 +2177,246 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const compResp = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
       assert.equal(compResp.status, 200);
 
-      const afterComp = (await (
+      // Divergent display ops must remain `trial_preview` rather than falsely claiming `applied`
+      const afterCompDivergent = (await (
         await fetch(`${studio.url}/api/cases/case-compiled-check/evidence`, { headers })
       ).json()) as { data: { columnSummary?: { distribution: { afterMode: string } } } };
-      assert.equal(afterComp.data.columnSummary?.distribution.afterMode, "applied");
+      assert.equal(afterCompDivergent.data.columnSummary?.distribution.afterMode, "trial_preview");
+
+      // When displayed ops match the actually compiled ops (CUSTOM MapDictionaryValue on numeric 金额), afterMode becomes `applied`
+      const customAlignedOps = [
+        {
+          op: "MapDictionaryValue" as const,
+          findingId: sentinelFinding.id,
+          column: "金额",
+          mapping: { 一百: "100" },
+          reason: "测试",
+        },
+      ];
+      const alignedCases: Case[] = [
+        {
+          caseId: "case-compiled-aligned",
+          sourceSha256: sourceSha,
+          status: "APPROVED",
+          findingId: sentinelFinding.id,
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: "编译算子对齐校验",
+            column: "金额",
+            columns: ["金额"],
+            selectedOptionKey: "CUSTOM",
+            approvedOps: customAlignedOps,
+            options: [{ key: "CUSTOM", label: "映射 一百 -> 100", ops: customAlignedOps }],
+          },
+        },
+      ];
+      writeManifest(manifestPath, alignedCases);
+      const compResp2 = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      assert.equal(compResp2.status, 200);
+      const afterCompAligned = (await (
+        await fetch(`${studio.url}/api/cases/case-compiled-aligned/evidence`, { headers })
+      ).json()) as { data: { columnSummary?: { distribution: { afterMode: string } } } };
+      assert.equal(afterCompAligned.data.columnSummary?.distribution.afterMode, "applied");
+
+      // Round 3 Fix #1: No-NER outbound must never leak Chinese model name, unknown English redacted_columns, or arbitrary preview strings/keys
+      fs.writeFileSync(
+        path.join(dir, "outbound_payload.json"),
+        JSON.stringify({
+          purpose: "agent_scan",
+          model: "王小明",
+          redacted_columns: ["JohnSmith", "备注"],
+          customSecretKey: "JohnSmith",
+          zero_raw_rows_asserted: true,
+        }),
+        "utf8",
+      );
+      const obNoNer = (await (await fetch(`${studio.url}/api/outbound`, { headers })).json()) as {
+        files: Array<{ filename: string; model: string | null; redactedColumns: string[]; previewJson: string | null }>;
+      };
+      const obEntry = obNoNer.files.find((f) => f.filename === "outbound_payload.json")!;
+      assert.ok(obEntry && !String(obEntry.model ?? "").includes("王小明"));
+      assert.ok(!obEntry.redactedColumns.includes("JohnSmith"));
+      assert.ok(!String(obEntry.previewJson ?? "").includes("JohnSmith"));
+      assert.ok(!String(obEntry.previewJson ?? "").includes("customSecretKey"));
+
+      // Round 3 Fix #5: Exact sentinel_override exclusion of "暂无座位" exempts it even with LIKE '暂无%' active
+      const exemptRuleStore = new RuleStore(rulesDir);
+      const exDraft = exemptRuleStore.addDraft({
+        id: "rule-exempt-zanwu-seat",
+        type: "sentinel_override",
+        column: "备注",
+        excludeTokens: ["暂无座位"],
+        rationale: "暂无座位为有效状态",
+        sourceCaseId: "case-zanwu",
+        stage: "draft",
+        enabled: true,
+        createdAt: "2026-12-04T12:00:00.000Z",
+      }).rule;
+      exemptRuleStore.transitionStage(exDraft.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+      exemptRuleStore.transitionStage(exDraft.id, "canary", { actor: "human-operator", confirmed: true });
+      exemptRuleStore.transitionStage(exDraft.id, "enforced", { actor: "human-operator", confirmed: true });
+      writeManifest(manifestPath, [
+        {
+          caseId: "case-zanwu-exempt",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-sentinel-备注",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "备注豁免测试", column: "备注", columns: ["备注"] },
+        },
+      ]);
+      const zwExemptEv = (await (
+        await fetch(`${studio.url}/api/cases/case-zanwu-exempt/evidence`, { headers })
+      ).json()) as { data: { columnSummary?: { qualityBar: { missingOrSentinelPct: number } } } };
+      assert.equal(zwExemptEv.data.columnSummary?.qualityBar.missingOrSentinelPct, 0);
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 3 Fix #2: /api/cases/:id/evidence masks sensitive columnProfile even when ws is absent", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-studio-nowspii-"));
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    try {
+      const sourceSha = "a".repeat(64);
+      const manifestPath = path.join(dir, "cases_manifest.json");
+      writeManifest(manifestPath, [
+        {
+          caseId: "case-no-ws-pii",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-sentinel-姓名",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: { title: "敏感列回退遮蔽", column: "姓名", columns: ["姓名"] },
+        },
+      ]);
+      const mockProfile = {
+        tableName: "people",
+        sourcePath: "people.csv",
+        sourceHash: sourceSha,
+        rowCount: 2,
+        malformedRowCount: 0,
+        primaryKey: "姓名",
+        sampleRows: [{ 姓名: "张建国" }, { 姓名: "李明华" }],
+        columns: [
+          {
+            name: "姓名",
+            inferredType: "text" as const,
+            nullCount: 0,
+            emptyCount: 0,
+            distinctCount: 2,
+            uniqueRatio: 1,
+            topValues: [
+              { value: "张建国", count: 1 },
+              { value: "李明华", count: 1 },
+            ],
+            patternSketch: [{ pattern: "汉字3", count: 2, ratio: 1, examples: ["张建国", "李明华"] }],
+          },
+        ],
+      };
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: dir,
+        sourceSha256: sourceSha,
+        profile: mockProfile,
+      });
+      const headers = { "X-Studio-Token": studio.sessionToken };
+      const ev = (await (
+        await fetch(`${studio.url}/api/cases/case-no-ws-pii/evidence`, { headers })
+      ).json()) as { data: { view: { columnProfile?: { topValues: Array<{ value: string }>; patternSketch: Array<{ examples: string[] }> } } } };
+      assert.ok(ev.data.view.columnProfile, "columnProfile should be returned on view");
+      const serialized = JSON.stringify(ev.data.view.columnProfile);
+      assert.ok(!serialized.includes("张建国") && !serialized.includes("李明华"));
+      assert.ok(ev.data.view.columnProfile.topValues.every((tv) => tv.value === "[REDACTED]"));
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 3 Fix #3: DeduplicateExactRows partitions on raw values before column transforms", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-studio-rawdedup-"));
+    const csvPath = path.join(dir, "rawdedup.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "编号,金额",
+        "A,10",
+        "A,10.0",
+        "B,20",
+        "C,30",
+        "D,40",
+        "E,50",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({ sourcePath: csvPath, cacheDir: path.join(dir, "cache") });
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    try {
+      const sourceSha = ws.profile.sourceHash;
+      const manifestPath = path.join(dir, "cases_manifest.json");
+      writeManifest(manifestPath, [
+        {
+          caseId: "case-raw-dedup-order",
+          sourceSha256: sourceSha,
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-float-drift-金额",
+          updatedAt: "2026-12-04T12:00:00.000Z",
+          uiHints: {
+            title: "先原始去重再剥离 .0",
+            column: "金额",
+            columns: ["金额"],
+            options: [
+              {
+                key: "A",
+                label: "去重并去 .0",
+                ops: [
+                  {
+                    op: "NormalizeColumnFormat",
+                    findingId: "nonai-float-drift-金额",
+                    column: "金额",
+                    rule: "strip_dot_zero",
+                    reason: "去 .0",
+                  },
+                  {
+                    op: "DeduplicateExactRows",
+                    findingId: "nonai-exact-dup-rows",
+                    columns: ["编号", "金额"],
+                    reason: "精确去重",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ]);
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: dir,
+        sourcePath: csvPath,
+        ws,
+        outDir: dir,
+        port: 0,
+      });
+      const headers = { "X-Studio-Token": studio.sessionToken };
+      const ev = (await (
+        await fetch(`${studio.url}/api/cases/case-raw-dedup-order/evidence`, { headers })
+      ).json()) as {
+        data: {
+          columnSummary?: {
+            distribution: { kind: string; bins: Array<{ beforeCount: number; afterCount: number }> };
+          };
+        };
+      };
+      const dist = ev.data.columnSummary?.distribution;
+      assert.ok(dist && dist.kind === "numeric");
+      // Raw rows ("A","10") and ("A","10.0") are distinct before strip_dot_zero, so all 6 rows remain!
+      assert.equal(dist.bins.reduce((s, b) => s + b.beforeCount, 0), 6);
+      assert.equal(dist.bins.reduce((s, b) => s + b.afterCount, 0), 6);
     } finally {
       await studio?.close();
       await ws.close();
