@@ -114,14 +114,13 @@ async function runStudioGovernedFlywheel(params: {
   ) as DiagnosticReport;
   const initialFindingCount = initialReport.findings.length;
 
-  let targetFinding = preferredFindingIds
+  const targetFinding = preferredFindingIds
     .map((id) => initialReport.findings.find((f) => f.id === id))
     .find((f) => f !== undefined);
   if (!targetFinding) {
-    targetFinding = initialReport.findings.find((f) => f.id.startsWith("nonai-sentinel-"));
-  }
-  if (!targetFinding) {
-    throw new Error(`No target sentinel finding found in ${path.basename(sourcePath)}`);
+    throw new Error(
+      `Expected target finding [${preferredFindingIds.join(", ")}] not found in ${path.basename(sourcePath)}; refusing to silently fall back to an unrelated column`,
+    );
   }
   const targetColumn = targetFinding.columns[0] ?? "";
   const rationale = buildRationale(targetColumn);
@@ -455,15 +454,26 @@ async function runTrack2() {
   const beforeIds = shard02Before.findings.map((f) => f.id);
   const afterIds = shard02After.findings.map((f) => f.id);
   const eliminatedIds = beforeIds.filter((id) => !afterIds.includes(id));
+  const shard02BeforeTargetAffected =
+    shard02Before.findings.find((f) => f.id === shard01.targetFindingId)?.affectedCount ?? 0;
+  const shard02AfterTargetAffected =
+    shard02After.findings.find((f) => f.id === shard01.targetFindingId)?.affectedCount ?? 0;
+  if (shard02AfterTargetAffected !== 0 || !eliminatedIds.includes(shard01.targetFindingId)) {
+    throw new Error(
+      `Expected shard 02 offline rescan to eliminate ${shard01.targetFindingId}, but remaining affectedCount=${shard02AfterTargetAffected}`,
+    );
+  }
 
   console.log(
-    `Shard 02 offline re-diagnosis: findings ${beforeIds.length} -> ${afterIds.length}, eliminated=${JSON.stringify(eliminatedIds)}, wallTime=${shard02AfterMs}ms (0 LLM tokens)`,
+    `Shard 02 offline re-diagnosis: findings ${beforeIds.length} -> ${afterIds.length}, targetAffected=${shard02BeforeTargetAffected} -> ${shard02AfterTargetAffected}, eliminated=${JSON.stringify(eliminatedIds)}, wallTime=${shard02AfterMs}ms (0 LLM tokens)`,
   );
 
   return {
     shard01: shard01.dataset,
     shard02: path.basename(PATHS.bidding02),
     caseId: shard01.caseId,
+    targetColumn: shard01.targetColumn,
+    targetFindingId: shard01.targetFindingId,
     model: shard01.model,
     rationale: shard01.rationale,
     distillMs: shard01.distillMs,
@@ -475,14 +485,14 @@ async function runTrack2() {
       rowCount: shard02Before.profile.rowCount,
       findingCount: shard02Before.findings.length,
       findingIds: beforeIds,
-      targetAffected:
-        shard02Before.findings.find((f) => f.id === "nonai-sentinel-质量要求")?.affectedCount ?? 0,
+      targetAffected: shard02BeforeTargetAffected,
       wallTimeMs: shard02BeforeMs,
     },
     shard02After: {
       rowCount: shard02After.profile.rowCount,
       findingCount: shard02After.findings.length,
       findingIds: afterIds,
+      targetAffected: shard02AfterTargetAffected,
       eliminatedFindingIds: eliminatedIds,
       appliedRuleIds: [shard01.rule.id],
       llmTokensUsed: 0,
@@ -530,7 +540,11 @@ function renderResultsMarkdown(data: {
   lines.push("| :--- | ---: | ---: |");
   lines.push(`| 模式 / 网络调用 / LLM Token | \`offline\` / 0 / 0 | \`offline\` / 0 / **0** |`);
   lines.push(`| 病灶总数 | ${track2.shard02Before.findingCount} | **${track2.shard02After.findingCount}** |`);
-  lines.push(`| 「质量要求」伪空值误报行数 | ${track2.shard02Before.targetAffected.toLocaleString()} | **0**（已消除：\`${track2.shard02After.eliminatedFindingIds.join(", ")}\`） |`);
+  const afterTargetText =
+    track2.shard02After.targetAffected === 0
+      ? `**0**（已消除：\`${track2.shard02After.eliminatedFindingIds.join(", ")}\`）`
+      : `**${track2.shard02After.targetAffected.toLocaleString()}**（未消除）`;
+  lines.push(`| 「${track2.targetColumn}」伪空值误报行数 | ${track2.shard02Before.targetAffected.toLocaleString()} | ${afterTargetText} |`);
   lines.push(`| 离线扫描耗时 | ${track2.shard02Before.wallTimeMs} ms | **${track2.shard02After.wallTimeMs} ms** |`);
   lines.push("");
 

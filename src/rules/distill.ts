@@ -473,10 +473,13 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
 
   const systemPrompt = [
     "You translate a human data-governance rationale into ONE strict JSON object matching DataClinic's 5 closed ClinicRule types.",
-    "Allowed types and their EXACT camelCase properties (additionalProperties are strictly forbidden):",
+    "Allowed types and their EXACT camelCase properties & semantics (additionalProperties are strictly forbidden):",
     '1. sentinel_override: { "type": "sentinel_override", "column": "<colName>", "excludeTokens"?: ["..."], "includeTokens"?: ["..."], "rationale": "<string>" }',
+    "   - excludeTokens: tokens to EXEMPT from pseudo-null detection and KEEP as valid values (do NOT convert to NULL; use when rationale says 保留原值 / 不是缺失 / 合法业务值 / 不要转为空).",
+    "   - includeTokens: extra tokens to ADD to pseudo-null detection and TREAT AS MISSING / NULL (use ONLY when rationale says 当作缺失 / 视为伪空 / 转为空).",
     '2. numeric_guard: { "type": "numeric_guard", "column": "<colName>", "min"?: <number>, "max"?: <number>, "disallowZero"?: <bool>, "disallowSciNotation"?: <bool>, "action": "quarantine" | "hold_for_human", "rationale": "<string>" }',
     '3. column_privacy_policy: { "type": "column_privacy_policy", "column": "<colName>", "decision": "force_exclude" | "pseudonymize" | "allow_expose", "rationale": "<string>" }',
+    "   - force_exclude: always strip/mask column; pseudonymize: deterministic HMAC pseudonym; allow_expose: exempt non-PII column.",
     '4. conflict_routing_policy: { "type": "conflict_routing_policy", "findingPattern": "<findingIdOrPrefix>", "route": "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip", "rationale": "<string>" }',
     '5. metric_mix_guard: { "type": "metric_mix_guard", "valueColumn": "<colName>", "dimensionColumn": "<colName>", "requireFilterOnAggregate": <bool>, "rationale": "<string>" }',
     "Rules:",

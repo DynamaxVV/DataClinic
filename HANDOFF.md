@@ -3,18 +3,20 @@
 > 用途：跨模型/跨会话断点续跑文件。任何模型接手时先读本文件与 `DECISIONS.md`，再看 `git log -n 8 --oneline`。
 > 架构唯一事实源：`docs/architecture/GOLDEN_SKELETON.md`（冲突时优先于 `DESIGN.md`）。
 
-## 1. 当前总进度（全部 4 波编码、跨家族审查与视觉验收闸口已全部收官）
+## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路接线 + AstrLink ONNX 真机推理 + Magpie 实表 Demo 全部收官）
 
-- **时间点**：2026-12-05 01:12（EST）
+- **时间点**：2026-12-05 03:00（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（全部 4 个 Wave + Visual Gate 均已通过并合入，Worktree 清零，待用户确认版本策略后决定是否推送远端）
+- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C 及 Visual Gate 均已跨家族过审并合入，Worktree 清零，未动 `zj-opendata-hub`）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
-  - **`typecheck`**：0 错误
-  - **`npm test`**：**105 / 105 通过**（12 套件，约 3.1s）
+  - **`typecheck`**：0 错误（含 3 份 `demos/*/run.ts` 严格检查 0 错误）
+  - **`npm test`**：**118 / 118 通过**（12 套件，含 `tests/cli-e2e.test.ts` 与 `tests/ner-runtime.test.ts` 真机 CPU ONNX 推理验证）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
-  - **视觉验收闸口（`codex / gpt-6.1-terra`, `medium`）**：**PASS**（覆盖 Local Studio 1280px 亮/暗、驳回提炼规则回测 Diff 交互、390px 窄屏与离线 `replay.html` 暗色验真 / 亮色篡改 `CHAIN_BROKEN` / 390px 窄屏；0 console error、0 横向溢出、0 外部网络请求；同步修完 2 处 Minor 排版并经 Terra 复核闭环）。
+  - **AstrLink Guard ONNX 真机 CPU 推理**：模型已验证落盘至 `/Volumes/E/cache/dataclinic/models/astrlink-guard`（单次 `O_NOFOLLOW` 内存字节加载零 TOCTOU）；《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
+  - **Magpie 国产模型实表 Demo（`demos/`）**：3 套端到端脚本（`ai-failure-vs-mcp`、`rule-flywheel`、`tamper-verify`）与跨目录 `examples/mcp-configs/` 模板全部实跑通过且经隐私扫描 0 手机号/身份证泄漏。
+  - **视觉验收闸口（`codex / gpt-6.1-terra`, `max`）**：**PASS**（桌面 1280px 暗/亮色 + 「重新编译闸门」按钮与 390px 窄屏均无重叠、0 横向溢出、0 Console 报错）。
 
 ## 2. 波次状态矩阵
 

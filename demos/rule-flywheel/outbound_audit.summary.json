@@ -1,12 +1,12 @@
 {
-  "generatedAt": "2026-12-05T07:45:28.756Z",
+  "generatedAt": "2026-12-05T08:02:15.845Z",
   "track1": {
     "dataset": "数据集-民生-浙江省中外合作办学项目信息表.csv",
     "caseId": "case-004-nonai-sentinel-外方英文名称",
     "targetColumn": "外方英文名称",
     "model": "auto/deepseek-v4.1-flash",
     "distillSource": "llm",
-    "ruleId": "rule-sentinel-override-mxa3xyp8",
+    "ruleId": "rule-sentinel-override-mxa4jkxw",
     "ruleType": "sentinel_override",
     "backtestSummary": {
       "passed": 1,
@@ -19,7 +19,7 @@
       "purpose": "rule_distill",
       "modelId": "auto/deepseek-v4.1-flash",
       "bytes": 34823,
-      "sha256": "d7e01bda03772774a1cee32a43e2248433e0f36685048e88cd77b8ee530a1af7",
+      "sha256": "a756b25bc0e43acda10ba396eca5e4df746c78ad9adf4c8f0c9c334677a84480",
       "zeroRawRowsAsserted": true,
       "redactedColumnsCount": 1,
       "payloadContentsNote": "Redacted column metadata & non-PII top values with PII columns masked; zero full business rows",
@@ -34,7 +34,7 @@
     "caseId": "case-003-nonai-sentinel-质量要求",
     "model": "auto/deepseek-v4.1-flash",
     "distillSource": "llm",
-    "ruleId": "rule-sentinel-override-mxa3y68m",
+    "ruleId": "rule-sentinel-override-mxa4jr9a",
     "ruleType": "sentinel_override",
     "backtestSummary": {
       "passed": 1,
@@ -47,7 +47,7 @@
       "purpose": "rule_distill",
       "modelId": "auto/deepseek-v4.1-flash",
       "bytes": 27539,
-      "sha256": "613c9d87e263396f954a1816e985b90d3a1b79cb575402f5d621ac403f7a1973",
+      "sha256": "59e0a6701307c57192f746e9c9d8c7d0a99c58d3af6326a032cb165080ed9dcd",
       "zeroRawRowsAsserted": true,
       "redactedColumnsCount": 2,
       "payloadContentsNote": "Redacted column metadata & non-PII top values with PII columns masked; zero full business rows",

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createWorkspace } from "../../src/workspace.js";
 import { runCompile, runScan } from "../../src/surfaces/cli.js";
 import { GateReadOnlyEngine } from "../../src/mcp/read-only-server.js";
-import { createLocalAstrLinkNer, resolveAstrLinkModelDir } from "../../src/privacy/index.js";
+import { PrivacyChain, createLocalAstrLinkNer, resolveAstrLinkModelDir } from "../../src/privacy/index.js";
 import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../../src/llm.js";
 import type { DiagnosticReport, VerifiedFinding } from "../../src/types.js";
 
@@ -201,6 +201,45 @@ async function runPartA() {
     }
   }
   const rawSnippet = [header, ...sampleRows].join("\n");
+
+  // Fail-closed outbound privacy guard before sending the 16-row baseline snippet to the LLM,
+  // preventing accidental PII exfiltration if DATACLINIC_COMPETITION_DATA_DIR is overridden.
+  const headerCols = header.replace(/^\uFEFF/, "").split(",").map((c) => c.trim());
+  const baselinePrivacyChain = new PrivacyChain();
+  let baselinePiiHits = 0;
+  for (const rowLine of sampleRows) {
+    const cells = rowLine.split(",");
+    for (let cIdx = 0; cIdx < headerCols.length; cIdx++) {
+      const colName = headerCols[cIdx] ?? "";
+      const cellVal = (cells[cIdx] ?? "").trim();
+      if (!cellVal) continue;
+      const hits = await baselinePrivacyChain.detect(cellVal, colName, false);
+      baselinePiiHits += hits.length;
+    }
+  }
+  const baselineAuditPath = path.join(outDir, "raw_baseline_outbound_audit.json");
+  const baselineSnippetSha256 = createHash("sha256").update(rawSnippet).digest("hex");
+  fs.writeFileSync(
+    baselineAuditPath,
+    JSON.stringify(
+      {
+        purpose: "demo_raw_baseline_16_rows",
+        model: MODEL_FAST,
+        rows: sampleRows.length,
+        snippetSha256: baselineSnippetSha256,
+        piiDetections: baselinePiiHits,
+        allowed: baselinePiiHits === 0,
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+  if (baselinePiiHits > 0) {
+    throw new Error(
+      `OUTBOUND_BLOCKED: 16-row baseline snippet triggered ${baselinePiiHits} privacy detection(s); refusing to send to LLM`,
+    );
+  }
 
   const llmQuestion =
     "请根据下方原始 CSV 数据片段，计算「行业累计」列的总计值，直接给出总和数字并附 1-2 句简短计算说明。";
@@ -591,7 +630,7 @@ function renderResultsMarkdown(data: {
   lines.push(`- 出域审计 \`outbound_payload.json\`：存在=${partB.singleAgent.outboundPayloadExists}，SHA-256=\`${partB.singleAgent.outboundPayloadSha256 ?? "N/A"}\`，原始手机号/身份证泄露=**${partB.singleAgent.piiLeaksDetected.phoneLeaks} / ${partB.singleAgent.piiLeaksDetected.idCardLeaks}**。`);
   lines.push("");
   if (partB.singleAgent.semanticFindings.length > 0) {
-    lines.push("| 病灶 ID | 标题 | 涉及列 | SQL 选择器回算命中行数 |");
+    lines.push("| 病灶 ID | 模型推断标题（假设，以 SQL 回算为准） | 涉及列 | SQL 选择器回算命中行数 |");
     lines.push("| :--- | :--- | :--- | ---: |");
     for (const f of partB.singleAgent.semanticFindings) {
       lines.push(`| \`${f.id}\` | ${f.title} | ${f.columns.join(", ")} | ${f.affectedCountSqlVerified} |`);
