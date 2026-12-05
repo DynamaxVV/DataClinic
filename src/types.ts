@@ -352,6 +352,7 @@ export interface DataGateMeta {
 }
 
 export interface MeteringReceipt {
+  provenance: "verified" | "metric" | "free_sql";
   call_id: string;
   tool_name: string;
   dataset_version: string;

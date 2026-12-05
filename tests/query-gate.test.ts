@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import fs from 'node:fs';
+import {DuckDBInstance} from '@duckdb/node-api';
+import {ContractError} from '../src/contracts/index.js';
+import {runQueryGate,lockQueryConnection,loadSemanticConfig,QueryFeedback,parseConfigText,type QueryRequest} from '../src/query-gate/index.js';
+import {GateMeteringLedger} from '../src/mcp/metering.js';
+const fixture='golden/cases/GC-005-metric-mix/';
+const rejected=(e:unknown)=>e instanceof ContractError && e.code==='QUERY_REJECTED';
+async function database() {
+  const instance=await DuckDBInstance.create(':memory:');
+  const conn=await instance.connect();
+  const csv=fs.readFileSync(fixture+'input.csv','utf8').trim().split('\n').slice(1).map(s=>s.split(','));
+  await conn.run('CREATE TABLE clean_verified_view(id INTEGER, metric VARCHAR, value DOUBLE)');
+  for(const [id,metric,value] of csv) await conn.run('INSERT INTO clean_verified_view VALUES ($1,$2,$3)',[Number(id),metric,Number(value)]);
+  await conn.run('CREATE VIEW quarantine_summary_view AS SELECT id FROM clean_verified_view WHERE false');
+  await conn.run('CREATE TABLE audit_lineage_log(event VARCHAR)');
+  await conn.run("CREATE TABLE raw_immutable_snapshot AS SELECT 'private-raw' AS secret");
+  await conn.run("CREATE TABLE quarantine_conflicts AS SELECT 'private-conflict' AS secret");
+  await lockQueryConnection(conn);
+  return {conn,close(){conn.closeSync();instance.closeSync();}};
+}
+test('adversarial corpus runs through native statement extraction and AST validation',async()=>{
+  const db=await database();
+  try {
+    const cases=parseConfigText(fs.readFileSync('golden/adversarial/query-gate.yaml','utf8')) as {sql:string;allowed:boolean}[];
+    for(const c of cases) {
+      if(c.allowed) await runQueryGate(db.conn,c.sql);
+      else await assert.rejects(()=>runQueryGate(db.conn,c.sql),(error:unknown)=>rejected(error) && (error as ContractError).detail!==undefined && ((error as ContractError).detail as {stage:string}).stage!=='execution',c.sql);
+    }
+    const result=await runQueryGate(db.conn,'SELECT * FROM range(100)',{maxRows:999});
+    assert.equal(result.rows.length,50);assert.equal(result.truncated,true);
+    for(const cap of [NaN,Infinity,0,-1]) await assert.rejects(()=>runQueryGate(db.conn,'SELECT 1',{maxRows:cap}),rejected);
+  } finally {db.close();}
+});
+test('configuration hard locks and query interruption survive hostile engine SQL',async()=>{
+  const db=await database();
+  try {
+    await assert.rejects(()=>db.conn.run('SET enable_external_access=true'),/locked/);
+    await assert.rejects(()=>db.conn.run('SET lock_configuration=false'),/locked/);
+    await assert.rejects(()=>db.conn.run("SELECT * FROM read_csv('/etc/passwd')"),/disabled|permission/i);
+    await assert.rejects(()=>runQueryGate(db.conn,'SELECT SUM(a.range*b.range) FROM range(1000000) a CROSS JOIN range(1000000) b',{timeoutMs:10}),rejected);
+    assert.equal((await runQueryGate(db.conn,'SELECT 42 AS answer')).rows[0].answer,42);
+  } finally {db.close();}
+});
+test('GC-005 blocks mixed metrics and binds reviewed/metric parameters as literal values',async()=>{
+  const db=await database(),semantic=loadSemanticConfig(fixture+'clinic.semantic.yaml');
+  const expected=JSON.parse(fs.readFileSync(fixture+'expected.json','utf8')).expected;
+  try {
+    for(const sql of [
+      'SELECT SUM(value) FROM clean_verified_view',
+      "SELECT SUM(value) FROM clean_verified_view WHERE metric='households' OR metric='growth_percent'",
+      'SELECT SUM(COLUMNS(* EXCLUDE (id, metric))) FROM clean_verified_view',
+      "SELECT SUM(value) FROM clean_verified_view WHERE metric='households' OR true",
+      'SELECT SUM(value) FROM (SELECT value AS value FROM clean_verified_view) x',
+      "SELECT SUM(value) FROM clean_verified_view GROUP BY ROLLUP(metric)",
+    ]) await assert.rejects(()=>runQueryGate(db.conn,sql,{semantic}),rejected,sql);
+    const grouped=await runQueryGate(db.conn,'SELECT metric,SUM(value) FROM clean_verified_view GROUP BY metric',{semantic});
+    assert.equal(grouped.rows.length,expected.group_count);
+    assert.equal((await runQueryGate(db.conn,"SELECT SUM(value) AS value FROM clean_verified_view WHERE METRIC='households'",{semantic})).rows[0].value,300);
+    assert.equal((await runQueryGate(db.conn,"SELECT METRIC,SUM(value) FROM clean_verified_view GROUP BY METRIC",{semantic})).rows.length,2);
+    assert.equal((await runQueryGate(db.conn,"SELECT SUM(value) AS value FROM clean_verified_view WHERE metric='households' OR METRIC='households'",{semantic})).rows[0].value,300);
+    for(const sql of [
+      'SELECT MIN(event) FROM audit_lineage_log',
+      'SELECT (SELECT MIN(event) FROM audit_lineage_log) FROM clean_verified_view',
+      'SELECT MIN(id) FROM quarantine_summary_view',
+      'WITH x AS (SELECT * FROM audit_lineage_log) SELECT MIN(event) FROM x',
+      'SELECT MIN(id) FROM (SELECT * FROM quarantine_summary_view) x',
+      "SELECT MIN(event) FROM audit_lineage_log UNION ALL SELECT CAST(SUM(value) AS VARCHAR) FROM clean_verified_view WHERE metric='households'",
+    ]) await runQueryGate(db.conn,sql,{semantic});
+    for(const request of [
+      {template:'constructor',parameters:{}},
+      {metric:'toString',filters:{}},
+      {metric:'households',filters:{metric:'growth_percent'}},
+    ] as QueryRequest[]) await assert.rejects(()=>runQueryGate(db.conn,request,{semantic}),rejected);
+
+    const metric=await runQueryGate(db.conn,{metric:'households',filters:{}},{semantic});
+    assert.equal(metric.rows[0].value,expected.households_sum);assert.equal(metric.provenance,'metric');
+    const template=await runQueryGate(db.conn,{template:'by_metric',parameters:{kind:'growth_percent'}},{semantic});
+    assert.equal(template.rows[0].value,expected.growth_percent_sum);assert.equal(template.provenance,'verified');
+    const injected=await runQueryGate(db.conn,{template:'by_metric',parameters:{kind:"households' OR true --"}},{semantic});
+    assert.equal(injected.rows[0].value,null);
+    semantic.templates.unsafe={sql:'SELECT * FROM raw_immutable_snapshot',parameters:[]};
+    await assert.rejects(()=>runQueryGate(db.conn,{template:'unsafe',parameters:{}},{semantic}),rejected);
+    await assert.rejects(()=>runQueryGate(db.conn,{metric:'households',filters:{unregistered:'x'}},{semantic}),rejected);
+    assert.equal((await runQueryGate(db.conn,'SELECT 1')).provenance,'free_sql');
+  } finally {db.close();}
+});
+test('provenance is persisted and feedback emits drafts without mutating configuration',()=>{
+  const ledger=new GateMeteringLedger(':memory:'),feedback=new QueryFeedback();
+  try {
+    for(const provenance of ['verified','metric','free_sql'] as const) {
+      const receipt=ledger.recordCall({provenance,toolName:'query',datasetVersion:'v1',status:'ok',rowsScanned:4,rowsReturned:1,responseChars:4,estimatedRawCsvTokens:20,latencyMs:1});
+      assert.equal(receipt.provenance,provenance);
+      assert.equal(feedback.record(provenance,'down','Use households')?.status,'pending_review');
+      assert.equal(ledger.getSummary().byProvenance[provenance].calls,1);
+    }
+    const summary=feedback.summary();summary.metric.down=999;
+    assert.equal(feedback.summary().metric.down,1);
+    assert.deepEqual(new Set(ledger.getSummary().recentCalls.map(c=>c.provenance)),new Set(['verified','metric','free_sql']));
+    assert.equal(loadSemanticConfig(fixture+'clinic.semantic.yaml').metrics.households.column,'value');
+  } finally {ledger.close();}
+});
+test('real gate receipts retain all provenance buckets across ledger reopen',async()=>{
+  const {GateReadOnlyEngine}=await import('../src/mcp/read-only-server.js');
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'query-gate-'));
+  const file=path.join(dir,'verified_gate.duckdb'),ledgerPath=path.join(dir,'metering.sqlite');
+  const instance=await DuckDBInstance.create(file),conn=await instance.connect();
+  try {
+    await conn.run("CREATE TABLE clean_verified_view AS SELECT 'households' AS metric, 300::DOUBLE AS value");
+    await conn.run('CREATE TABLE quarantine_summary_view(_row_id INTEGER, finding_id VARCHAR, conflict_kind VARCHAR, quarantine_reason VARCHAR)');
+    await conn.run('CREATE TABLE _gate_metadata(meta_json VARCHAR, clean_view_ddl VARCHAR, estimated_raw_csv_tokens INTEGER)');
+    await conn.run('INSERT INTO _gate_metadata VALUES ($1,$2,100)',[JSON.stringify({source_sha256:'a'.repeat(64),clean_row_count:1,quarantined_conflict_rows:0}),'SELECT * FROM clean_verified_view']);
+  } finally {conn.closeSync();instance.closeSync();}
+  fs.copyFileSync(fixture+'clinic.semantic.yaml',path.join(dir,'clinic.semantic.yaml'));
+  let gate:Awaited<ReturnType<typeof GateReadOnlyEngine.open>>|undefined;
+  try {
+    gate=await GateReadOnlyEngine.open({duckdbPath:file,meteringPath:ledgerPath,queryTimeoutMs:100});
+    for(const [request,provenance] of [
+      ['SELECT value FROM clean_verified_view','free_sql'],
+      [{metric:'households',filters:{}},'metric'],
+      [{template:'by_metric',parameters:{kind:'households'}},'verified'],
+    ] as const) {
+      const result=await gate.queryVerifiedSql(request);
+      assert.equal(result.metering_receipt.provenance,provenance);
+      assert.equal(result.rows[0].value,300);
+    }
+    await assert.rejects(()=>gate!.queryVerifiedSql('SELECT SUM(value) FROM clean_verified_view'),rejected);
+    const slow=gate.queryVerifiedSql('SELECT SUM(a.range*b.range) FROM range(10000000) a CROSS JOIN range(10000000) b');
+    const [,schema,quarantine]=await Promise.all([
+      assert.rejects(()=>slow,rejected),gate.inspectSchema(),gate.listQuarantineSummary(),
+    ]);
+    assert.ok(schema.clean_view_columns.some(c=>c.name==='metric'));
+    assert.equal(quarantine.total_quarantined_rows,0);
+    assert.equal(schema.metering_receipt.estimated_raw_tokens_saved,0);
+    assert.equal(quarantine.metering_receipt.estimated_raw_tokens_saved,0);
+    gate.close();gate=undefined;
+    const ledger=new GateMeteringLedger(ledgerPath);
+    try {
+      assert.equal(ledger.getSummary().byProvenance.free_sql.calls,3);
+      assert.equal(ledger.getSummary().byProvenance.metric.calls,1);
+      assert.equal(ledger.getSummary().byProvenance.verified.calls,3);
+      assert.equal(ledger.getSummary().byTool.inspect_gate_schema.calls,1);
+      assert.equal(ledger.getSummary().byTool.list_quarantine_summary.calls,1);
+    } finally {ledger.close();}
+  } finally {gate?.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('semantic configuration JSON and YAML agree and duplicate keys fail closed',()=>{
+  const semantic=loadSemanticConfig(fixture+'clinic.semantic.yaml');
+  assert.deepEqual(JSON.parse(JSON.stringify(parseConfigText(JSON.stringify(semantic)))),JSON.parse(JSON.stringify(semantic)));
+  assert.throws(()=>parseConfigText('metrics:\n  a: one\n  a: two'),/duplicate/);
+});
+test('legacy ledger migration preserves existing calls and backfills provenance',async()=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'query-ledger-migration-'));
+  const file=path.join(dir,'ledger.sqlite');
+  try {
+    const old=new GateMeteringLedger(file);
+    old.recordCall({toolName:'query',datasetVersion:'v0',status:'ok',rowsScanned:4,rowsReturned:2,responseChars:20,estimatedRawCsvTokens:100,latencyMs:1});
+    old.close();
+    const legacy=new DatabaseSync(file);
+    legacy.exec('ALTER TABLE mcp_call_metering DROP COLUMN provenance');legacy.close();
+    const migrated=new GateMeteringLedger(file);
+    try {
+      const summary=migrated.getSummary();
+      assert.equal(summary.totalCalls,1);assert.equal(summary.byProvenance.free_sql.rowsReturned,2);
+      assert.equal(summary.recentCalls[0].provenance,'free_sql');
+    } finally {migrated.close();}
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('semantic JSON duplicates, inline duplicates and Unicode dimensions fail closed or compile correctly',async()=>{
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'semantic-config-'));
+  const file=path.join(dir,'clinic.semantic.yaml');
+  try {
+    for(const text of [
+      '{"metrics":{},"metrics":{}}',
+      '{"metrics":{"a":{"column":"value","column":"secret","dimensions":["metric"]}}}',
+      '{"metrics":{}, "metr\\u0069cs":{}}',
+      'metrics: {"a": 1, "a": 2}',
+      'templates: {"x": {"sql":"SELECT 1", "sql":"SELECT 2"}}',
+    ]) {
+      fs.writeFileSync(file,text);
+      assert.throws(()=>loadSemanticConfig(file),rejected,text);
+    }
+    fs.writeFileSync(file,"metrics:\n  户数:\n    column: value\n    dimensions:\n      - 指标类型\n    filters:\n      指标类型: 户数\n");
+    const semantic=loadSemanticConfig(file);
+    assert.equal(semantic.metrics.户数.filters?.指标类型,'户数');
+    {
+      // Unicode registered identifiers reach a real prepared DuckDB query.
+      // Use a fresh connection because database() already locks configuration.
+      const i=await DuckDBInstance.create(':memory:'),c=await i.connect();
+      try {
+        await c.run('CREATE TABLE clean_verified_view AS SELECT 100 AS value, \'户数\' AS 指标类型');
+        const result=await runQueryGate(c,{metric:'户数',filters:{}},{semantic});
+        assert.equal(result.rows[0].value,'100');
+      } finally {c.closeSync();i.closeSync();}
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('window queries preserve metric partitions after grouping and reject column-alias dimensions',async()=>{
+  const db=await database(),semantic=loadSemanticConfig(fixture+'clinic.semantic.yaml');
+  const semanticRejection=(e:unknown)=>rejected(e) && (e as ContractError).detail!==undefined && ((e as ContractError).detail as {stage:string}).stage==='semantic';
+  try {
+    for(const sql of [
+      'SELECT metric, SUM(SUM(value)) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT metric, SUM(SUM(value)) OVER (PARTITION BY metric), SUM(SUM(value)) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT SUM(value) OVER () FROM clean_verified_view',
+      'SELECT LAG(metric) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT SUM(value) FROM clean_verified_view AS c(metric, real_metric, value) WHERE metric = \'HZ\'',
+      'SELECT SUM(value) FROM clean_verified_view WHERE metric = NULL',
+    ]) await assert.rejects(()=>runQueryGate(db.conn,sql,{semantic}),semanticRejection,sql);
+    const grouped=await runQueryGate(db.conn,'SELECT metric, SUM(SUM(value)) OVER (PARTITION BY METRIC) AS value FROM clean_verified_view GROUP BY metric ORDER BY metric',{semantic});
+    assert.deepEqual(grouped.rows,[{metric:'growth_percent',value:15},{metric:'households',value:300}]);
+    const partitioned=await runQueryGate(db.conn,'SELECT metric, SUM(value) OVER (PARTITION BY metric) AS value FROM clean_verified_view ORDER BY id',{semantic});
+    assert.deepEqual(partitioned.rows.map(r=>r.value),[300,300,15,15]);
+    const constrained=await runQueryGate(db.conn,"SELECT SUM(SUM(value)) OVER () AS value FROM clean_verified_view WHERE metric='households' GROUP BY metric",{semantic});
+    assert.deepEqual(constrained.rows,[{value:300}]);
+    const ordinary=await runQueryGate(db.conn,'SELECT metric, SUM(value) AS value FROM clean_verified_view GROUP BY metric ORDER BY metric',{semantic});
+    assert.deepEqual(ordinary.rows,grouped.rows);
+  } finally {db.close();}
+});
+test('every window class rejects schema and catalog qualifiers before engine execution',async()=>{
+  const db=await database();
+  try {
+    for(const expression of ['foo.main.lag(value)','main.lead(value)','main.row_number()','main.rank()']) {
+      await assert.rejects(()=>runQueryGate(db.conn,'SELECT '+expression+' OVER () FROM clean_verified_view'),(e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage:string}).stage==='allowlist');
+    }
+    const result=await runQueryGate(db.conn,'SELECT LAG(value) OVER (ORDER BY id) AS previous FROM clean_verified_view ORDER BY id');
+    assert.deepEqual(result.rows.map(r=>r.previous),[null,100,200,5]);
+  } finally {db.close();}
+});
+test('metric filters reject array and scalar configuration values',async()=>{
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'metric-filters-'));
+  const file=path.join(dir,'clinic.semantic.yaml');
+  try {
+    for(const filters of [[],['households'],'households',42,true]) {
+      fs.writeFileSync(file,JSON.stringify({metrics:{households:{column:'value',dimensions:['metric'],filters}}}));
+      assert.throws(()=>loadSemanticConfig(file),rejected);
+    }
+    fs.writeFileSync(file,JSON.stringify({metrics:{households:{column:'value',dimensions:['metric'],filters:{metric:'households'}}}}));
+    const db=await database();
+    try {
+      const result=await runQueryGate(db.conn,{metric:'households',filters:{}},{semantic:loadSemanticConfig(file)});
+      assert.deepEqual(result.rows,[{value:300}]);
+    } finally {db.close();}
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});

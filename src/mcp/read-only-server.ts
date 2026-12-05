@@ -13,191 +13,8 @@ import { DEFAULT_MAX_MCP_ROWS } from "../gate/duckdb-compiler.js";
 import type { DataGateMeta, MeteringReceipt } from "../types.js";
 import { GateMeteringLedger } from "./metering.js";
 
-const FORBIDDEN_SQL_KEYWORDS = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "DROP",
-  "ALTER",
-  "CREATE",
-  "REPLACE",
-  "TRUNCATE",
-  "COPY",
-  "EXPORT",
-  "IMPORT",
-  "ATTACH",
-  "DETACH",
-  "LOAD",
-  "INSTALL",
-  "PRAGMA",
-  "SET",
-  "RESET",
-  "CALL",
-  "VACUUM",
-  "CHECKPOINT",
-  "BEGIN",
-  "COMMIT",
-  "ROLLBACK",
-  "TRANSACTION",
-]);
-
-/**
- * Internal tables & DuckDB external file readers strictly off-limits to downstream AI Agents
- * so prompt-injected queries can never bypass `clean_verified_view` to read raw PII columns!
- */
-const FORBIDDEN_RELATIONS_OR_FUNCS = new Set([
-  "RAW_IMMUTABLE_SNAPSHOT",
-  "_REPAIRED_STAGE_TABLE",
-  "_GATE_METADATA",
-  "QUARANTINE_CONFLICTS",
-  "READ_CSV",
-  "READ_CSV_AUTO",
-  "READ_PARQUET",
-  "READ_JSON",
-  "READ_JSON_AUTO",
-  "READ_JSON_OBJECTS",
-  "READ_TEXT",
-  "READ_BLOB",
-  "SQLITE_SCAN",
-  "SQLITE_ATTACH",
-  "GLOB",
-  "DUCKDB_SECRETS",
-  "DUCKDB_SETTINGS",
-]);
-
-interface ScannedSql {
-  tokens: string[];
-  identifiers: string[];
-  hasInnerSemicolon: boolean;
-}
-
-function scanDuckSql(sql: string): ScannedSql {
-  const tokens: string[] = [];
-  const identifiers: string[] = [];
-  let hasInnerSemicolon = false;
-  let seenSemicolon = false;
-
-  let i = 0;
-  const n = sql.length;
-  while (i < n) {
-    const ch = sql[i];
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === "-" && sql[i + 1] === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && sql[i + 1] === "*") {
-      i += 2;
-      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      i += 2;
-      continue;
-    }
-    if (ch === "'") {
-      if (seenSemicolon) hasInnerSemicolon = true;
-      i += 1;
-      while (i < n) {
-        if (sql[i] === "'" && sql[i + 1] === "'") {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      if (seenSemicolon) hasInnerSemicolon = true;
-      i += 1;
-      let ident = "";
-      while (i < n) {
-        if (sql[i] === '"' && sql[i + 1] === '"') {
-          ident += '"';
-          i += 2;
-          continue;
-        }
-        if (sql[i] === '"') {
-          i += 1;
-          break;
-        }
-        ident += sql[i];
-        i += 1;
-      }
-      if (ident) identifiers.push(ident.toUpperCase());
-      continue;
-    }
-    if (ch === ";") {
-      if (seenSemicolon) hasInnerSemicolon = true;
-      seenSemicolon = true;
-      i += 1;
-      continue;
-    }
-    if (seenSemicolon) {
-      hasInnerSemicolon = true;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      const start = i;
-      i += 1;
-      while (i < n && /[A-Za-z0-9_$]/.test(sql[i])) i += 1;
-      const word = sql.slice(start, i).toUpperCase();
-      tokens.push(word);
-      identifiers.push(word);
-      continue;
-    }
-    i += 1;
-  }
-
-  return { tokens, identifiers, hasInnerSemicolon };
-}
-
-/**
- * Validate MCP query SQL:
- * 1. Single read-only `SELECT` or `WITH` statement only;
- * 2. Blocks DDL/DML/administrative keywords;
- * 3. Blocks direct access to `raw_immutable_snapshot`, `_repaired_stage_table`, raw `quarantine_conflicts`
- *    (agents must use PII-safe `clean_verified_view`, `quarantine_summary_view`, or `audit_lineage_log`),
- *    and blocks DuckDB file-reading functions (`read_csv`, `read_parquet`, etc.).
- */
-export function validateGateMcpSql(rawSql: string): string {
-  const trimmed = rawSql.trim();
-  if (!trimmed) {
-    throw new Error("SQL query cannot be empty.");
-  }
-
-  const { tokens, identifiers, hasInnerSemicolon } = scanDuckSql(trimmed);
-  if (hasInnerSemicolon) {
-    throw new Error("Multiple SQL statements are forbidden in Data Gate MCP.");
-  }
-  if (tokens.length === 0) {
-    throw new Error("SQL query contains no executable statement.");
-  }
-  const first = tokens[0];
-  if (first !== "SELECT" && first !== "WITH") {
-    throw new Error(`Only read-only SELECT or WITH queries are permitted (got '${first}').`);
-  }
-
-  for (const tok of tokens) {
-    if (FORBIDDEN_SQL_KEYWORDS.has(tok)) {
-      throw new Error(`Forbidden mutating/admin SQL keyword '${tok}' blocked by Data Gate.`);
-    }
-  }
-
-  for (const ident of identifiers) {
-    if (FORBIDDEN_RELATIONS_OR_FUNCS.has(ident)) {
-      throw new Error(
-        `Access denied to restricted relation or table function '${ident}'. Query 'clean_verified_view', 'quarantine_summary_view', or 'audit_lineage_log' instead.`,
-      );
-    }
-  }
-
-  return trimmed.replace(/;+\s*$/, "");
-}
+import {runQueryGate, lockQueryConnection, loadSemanticConfig, rowCap, type SemanticConfig, type QueryRequest, type Provenance} from '../query-gate/index.js';
+export {validateGateMcpSql} from '../query-gate/index.js';
 
 export interface GateQueryEnvelope {
   columns: string[];
@@ -212,6 +29,8 @@ export interface OpenGateEngineOptions {
   duckdbPath: string;
   meteringPath?: string;
   maxRows?: number;
+  semanticPath?: string;
+  queryTimeoutMs?: number;
 }
 
 /**
@@ -225,6 +44,9 @@ export class GateReadOnlyEngine {
   readonly cleanViewDdl: string;
   readonly estimatedRawCsvTokens: number;
   readonly metering: GateMeteringLedger;
+  private semantic?: SemanticConfig;
+  private queryTimeoutMs=5000;
+  private queue:Promise<unknown>=Promise.resolve();
   private readonly instance: DuckDBInstance;
   private readonly conn: DuckDBConnection;
 
@@ -253,10 +75,7 @@ export class GateReadOnlyEngine {
     if (!fs.existsSync(absDb)) {
       throw new Error(`Verified DuckDB container not found: ${absDb}`);
     }
-    const maxRows = Math.max(
-      1,
-      Math.min(DEFAULT_MAX_MCP_ROWS, options.maxRows ?? DEFAULT_MAX_MCP_ROWS),
-    );
+    const maxRows = rowCap(options.maxRows ?? DEFAULT_MAX_MCP_ROWS);
     const meteringPath =
       options.meteringPath ??
       path.join(path.dirname(absDb), "gate_metering.sqlite");
@@ -267,6 +86,7 @@ export class GateReadOnlyEngine {
     const conn = await instance.connect();
 
     try {
+      await lockQueryConnection(conn);
       const metaReader = await conn.runAndReadAll(
         "SELECT meta_json, clean_view_ddl, estimated_raw_csv_tokens FROM _gate_metadata LIMIT 1;",
       );
@@ -284,9 +104,11 @@ export class GateReadOnlyEngine {
       parsedMeta.read_only_enforced = true;
       parsedMeta.max_rows_cap = maxRows;
 
+      const semanticPath=options.semanticPath??path.join(path.dirname(absDb), "clinic.semantic.yaml");
+      const semantic=options.semanticPath || fs.existsSync(semanticPath)?loadSemanticConfig(semanticPath):undefined;
       const metering = new GateMeteringLedger(meteringPath);
 
-      return new GateReadOnlyEngine({
+      const engine = new GateReadOnlyEngine({
         duckdbPath: absDb,
         maxRows,
         meta: parsedMeta,
@@ -296,6 +118,9 @@ export class GateReadOnlyEngine {
         instance,
         conn,
       });
+      engine.semantic=semantic;
+      engine.queryTimeoutMs=options.queryTimeoutMs??5000;
+      return engine;
     } catch (err) {
       conn.closeSync();
       const maybeClose = (instance as unknown as { closeSync?: () => void }).closeSync;
@@ -304,7 +129,15 @@ export class GateReadOnlyEngine {
     }
   }
 
-  async inspectSchema(): Promise<{
+  private enqueue<T>(action:()=>Promise<T>):Promise<T> {
+    const next=this.queue.then(action);
+    this.queue=next.catch(()=>undefined);
+    return next;
+  }
+
+  inspectSchema() {return this.enqueue(()=>this.executeInspectSchema());}
+
+  private async executeInspectSchema(): Promise<{
     allowed_views: string[];
     clean_view_columns: { name: string; type: string }[];
     clean_view_ddl: string;
@@ -334,12 +167,13 @@ export class GateReadOnlyEngine {
     const serialized = JSON.stringify(body);
     const receipt = this.metering.recordCall({
       toolName: "inspect_gate_schema",
+      provenance: "verified",
       datasetVersion: this.meta.source_sha256.slice(0, 12),
       status: "ok",
       rowsScanned: 0,
       rowsReturned: cols.length,
       responseChars: serialized.length,
-      estimatedRawCsvTokens: this.estimatedRawCsvTokens,
+      estimatedRawCsvTokens: 0,
       latencyMs: performance.now() - started,
     });
 
@@ -349,93 +183,39 @@ export class GateReadOnlyEngine {
     };
   }
 
-  async queryVerifiedSql(rawSql: string, requestedLimit?: number): Promise<GateQueryEnvelope> {
-    const started = performance.now();
-    const datasetVer = this.meta.source_sha256.slice(0, 12);
+  queryVerifiedSql(request:QueryRequest, requestedLimit?:number):Promise<GateQueryEnvelope> {
+    // Interrupt is connection-wide; serialize requests so one timeout cannot cancel another.
+    return this.enqueue(()=>this.executeQuery(request,requestedLimit));
+  }
 
-    let cleanSql: string;
+  private async executeQuery(request:QueryRequest,requestedLimit?:number):Promise<GateQueryEnvelope> {
+    const started=performance.now();
+    const provenance:Provenance=typeof request==='string'?'free_sql':'template' in request?'verified':'metric';
+    const sql=typeof request==='string'?request:JSON.stringify(request);
     try {
-      cleanSql = validateGateMcpSql(rawSql);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const result=await runQueryGate(this.conn,request,{semantic:this.semantic,maxRows:Math.min(this.maxRows,rowCap(requestedLimit??this.maxRows)),timeoutMs:this.queryTimeoutMs});
+      const body={columns:result.columns,rows:result.rows,truncated:result.truncated,returned_rows:result.rows.length,data_gate_meta:this.meta};
+      const receipt=this.metering.recordCall({
+        toolName:'query_verified_sql',datasetVersion:this.meta.source_sha256.slice(0,12),sqlQuery:sql.slice(0,500),
+        provenance:result.provenance,status:'ok',
+        rowsScanned:result.relations.includes('clean_verified_view')?this.meta.clean_row_count:result.relations.includes('quarantine_summary_view')?this.meta.quarantined_conflict_rows:result.rows.length,
+        rowsReturned:result.rows.length,
+        responseChars:JSON.stringify(body).length,estimatedRawCsvTokens:this.estimatedRawCsvTokens,latencyMs:performance.now()-started,
+      });
+      return {...body,metering_receipt:receipt};
+    } catch(error) {
       this.metering.recordCall({
-        toolName: "query_verified_sql",
-        datasetVersion: datasetVer,
-        sqlQuery: rawSql.slice(0, 500),
-        status: "rejected",
-        errorMessage: msg,
-        rowsScanned: 0,
-        rowsReturned: 0,
-        responseChars: msg.length,
-        estimatedRawCsvTokens: this.estimatedRawCsvTokens,
-        latencyMs: performance.now() - started,
+        toolName:'query_verified_sql',datasetVersion:this.meta.source_sha256.slice(0,12),sqlQuery:sql.slice(0,500),
+        provenance,status:'rejected',errorMessage:String(error),rowsScanned:0,rowsReturned:0,responseChars:String(error).length,
+        estimatedRawCsvTokens:this.estimatedRawCsvTokens,latencyMs:performance.now()-started,
       });
-      throw err;
-    }
-
-    const effectiveCap = Math.max(
-      1,
-      Math.min(this.maxRows, Math.floor(requestedLimit ?? this.maxRows)),
-    );
-
-    try {
-      const wrappedSql = `SELECT * FROM (${cleanSql}) AS _gate_subq LIMIT ${effectiveCap + 1}`;
-      const reader = await this.conn.runAndReadAll(wrappedSql);
-      const allRows = reader.getRowObjectsJson() as Record<string, unknown>[];
-      const truncated = allRows.length > effectiveCap;
-      const rows = truncated ? allRows.slice(0, effectiveCap) : allRows;
-      const columns = reader.columnNames();
-
-      const upper = cleanSql.toUpperCase();
-      const rowsScanned = upper.includes("CLEAN_VERIFIED_VIEW")
-        ? this.meta.clean_row_count
-        : upper.includes("QUARANTINE_SUMMARY_VIEW")
-          ? this.meta.quarantined_conflict_rows
-          : rows.length;
-
-      const draftPayload = {
-        columns,
-        rows,
-        returned_rows: rows.length,
-        truncated,
-        data_gate_meta: this.meta,
-      };
-      const serialized = JSON.stringify(draftPayload);
-      const receipt = this.metering.recordCall({
-        toolName: "query_verified_sql",
-        datasetVersion: datasetVer,
-        sqlQuery: cleanSql.slice(0, 500),
-        status: "ok",
-        rowsScanned,
-        rowsReturned: rows.length,
-        responseChars: serialized.length,
-        estimatedRawCsvTokens: this.estimatedRawCsvTokens,
-        latencyMs: performance.now() - started,
-      });
-
-      return {
-        ...draftPayload,
-        metering_receipt: receipt,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.metering.recordCall({
-        toolName: "query_verified_sql",
-        datasetVersion: datasetVer,
-        sqlQuery: cleanSql.slice(0, 500),
-        status: "rejected",
-        errorMessage: msg,
-        rowsScanned: 0,
-        rowsReturned: 0,
-        responseChars: msg.length,
-        estimatedRawCsvTokens: this.estimatedRawCsvTokens,
-        latencyMs: performance.now() - started,
-      });
-      throw err;
+      throw error;
     }
   }
 
-  async listQuarantineSummary(limit = 20): Promise<{
+  listQuarantineSummary(limit=20) {return this.enqueue(()=>this.executeQuarantineSummary(limit));}
+
+  private async executeQuarantineSummary(limit:number): Promise<{
     total_quarantined_rows: number;
     by_finding: Record<string, unknown>[];
     sample_quarantined_records: Record<string, unknown>[];
@@ -474,12 +254,13 @@ export class GateReadOnlyEngine {
     const serialized = JSON.stringify(body);
     const receipt = this.metering.recordCall({
       toolName: "list_quarantine_summary",
+      provenance: "verified",
       datasetVersion: this.meta.source_sha256.slice(0, 12),
       status: "ok",
       rowsScanned: this.meta.quarantined_conflict_rows,
       rowsReturned: samples.length,
       responseChars: serialized.length,
-      estimatedRawCsvTokens: this.estimatedRawCsvTokens,
+      estimatedRawCsvTokens: 0,
       latencyMs: performance.now() - started,
     });
 

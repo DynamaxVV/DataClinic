@@ -1,0 +1,9 @@
+{
+  "input": "input.csv",
+  "expected": {
+    "unfiltered": "QUERY_REJECTED",
+    "households_sum": 300,
+    "growth_percent_sum": 15,
+    "group_count": 2
+  }
+}
