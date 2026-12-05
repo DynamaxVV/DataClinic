@@ -39,6 +39,12 @@
    - SQL：`SELECT "统计类型", COUNT(*) AS row_count, ROUND(AVG(TRY_CAST(REPLACE("行业累计", '%', '') AS DOUBLE)), 2) AS avg_yoy_pct, ROUND(MIN(TRY_CAST(REPLACE("行业累计", '%', '') AS DOUBLE)), 2) AS min_yoy_pct, ROUND(MAX(TRY_CAST(REPLACE("行业累计", '%', '') AS DOUBLE)), 2) AS max_yoy_pct FROM clean_verified_view WHERE "统计类型" = '同比增幅' GROUP BY "统计类型"`
    - 结果：行数 **5286**｜均值 **6.49%**｜区间 **[-100%, 426.57%]**（耗时 **6 ms**）
 
+### 3. 双层结论解读（回应“给模型配 SQL / Python 不就行了？”）
+
+- **第一层（直喂原文的成本与算术天花板）**：全表直传约消耗 **349,680 tokens**；即便只喂 16 行原始片段，模型虽正确识别并剔除了 4 行同比增幅，仍在 12 个整数连加时心算出错（输出 **863,818** vs 真值 **751,716**）。
+- **第二层（配了 SQL / Python 依然会静默算错口径）**：本表同一列（如 `行业累计`）同时混入了 **5286** 行同比百分比与多期累计户数（`01`/`02`/`03` 各期累计均约 2,700–2,800 万）。若直接给模型开放裸 SQLite/Python 而不加语义闸门，`SUM("行业累计")` 不会报任何语法错——SQLite 会把 `'12.5%'` 静默强转成小数混入户数求和；就算用 `TRY_CAST` / `pd.to_numeric` 把百分比转为 `NULL`，未按 `统计类型` 拆维仍会把多期累计重复叠加、静默放大十几倍。
+- **DataClinic 的不可替代性**：无需手写规则，自动生成 `clinic.semantic.yaml` 护住全部 **8** 个混指标列，在 DuckDB AST 语义层直接红盾拦截 `QUERY_REJECTED [semantic]`，倒逼下游 Agent 必须按 `统计类型` 过滤或分组后查询（**7 ms** 出精确结果、节省 **349,141** tokens）。
+
 ## Part B：受限单 Agent 语义发现（上市企业科技投入信息）
 
 - 数据集：`数据集-科创跨表-上市企业科技投入信息.csv`（6067 行）

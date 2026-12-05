@@ -619,6 +619,12 @@ function renderResultsMarkdown(data: {
   const rateRow = mcp.rateStatsQuery.rows[0] ?? {};
   lines.push(`   - 结果：行数 **${String(rateRow["row_count"] ?? "")}**｜均值 **${String(rateRow["avg_yoy_pct"] ?? "")}%**｜区间 **[${String(rateRow["min_yoy_pct"] ?? "")}%, ${String(rateRow["max_yoy_pct"] ?? "")}%]**（耗时 **${mcp.rateStatsQuery.meteringReceipt.latency_ms} ms**）`);
   lines.push("");
+  lines.push("### 3. 双层结论解读（回应“给模型配 SQL / Python 不就行了？”）");
+  lines.push("");
+  lines.push(`- **第一层（直喂原文的成本与算术天花板）**：全表直传约消耗 **${mcp.estimatedRawCsvTokens.toLocaleString()} tokens**；即便只喂 16 行原始片段，模型虽正确识别并剔除了 ${gt.rateRowCountExcludedFromSum} 行同比增幅，仍在 ${gt.nonRateRowCount} 个整数连加时心算出错（对照真值 **${gt.nonRateExactSum.toLocaleString()}**）。`);
+  lines.push(`- **第二层（配了 SQL / Python 依然会静默算错口径）**：本表同一列（如 \`行业累计\`）同时混入了 **${String(rateRow["row_count"] ?? "")}** 行同比百分比与多期累计户数（\`01\`/\`02\`/\`03\` 各期累计均约 2,700–2,800 万）。若直接给模型开放裸 SQLite/Python 而不加语义闸门，\`SUM("行业累计")\` 不会报任何语法错——SQLite 会把 \`'12.5%'\` 静默强转成小数混入户数求和；就算用 \`TRY_CAST\` / \`pd.to_numeric\` 把百分比转为 \`NULL\`，未按 \`统计类型\` 拆维仍会把多期累计重复叠加、静默放大十几倍。`);
+  lines.push(`- **DataClinic 的不可替代性**：无需手写规则，自动生成 \`clinic.semantic.yaml\` 护住全部 **${partA.autoGuardedColumns.length}** 个混指标列，在 DuckDB AST 语义层直接红盾拦截 \`QUERY_REJECTED [semantic]\`，倒逼下游 Agent 必须按 \`统计类型\` 过滤或分组后查询（**${mcp.absoluteCountQuery.meteringReceipt.latency_ms} ms** 出精确结果、节省 **${mcp.absoluteCountQuery.meteringReceipt.estimated_raw_tokens_saved.toLocaleString()}** tokens）。`);
+  lines.push("");
 
   lines.push("## Part B：受限单 Agent 语义发现（上市企业科技投入信息）");
   lines.push("");
