@@ -7,10 +7,10 @@ import {DatabaseSync} from 'node:sqlite';
 import {ALLOWED_TRANSITIONS,CASE_STATUSES,caseVersion,type Case} from '../src/contracts/case.js';
 import type {RepairOp} from '../src/contracts/repair.js';
 import {transitionCase,assertCompileReadiness,CaseStore,writeManifest,type CaseAudit} from '../src/cases/index.js';
-import {trialCandidate,computeResidual,extractControlTotals,selectAndDecide,parsePlaybook,restrictCandidate,searchRunbooks,type Row} from '../src/prove/index.js';
+import {trialCandidate,computeResidual,extractControlTotals,controlTotals,selectAndDecide,parsePlaybook,restrictCandidate,searchRunbooks,type Row} from '../src/prove/index.js';
 const sourceSha256='a'.repeat(64);
 const fresh=(status:Case['status']='DETECTED'):Case=>({caseId:'c1',sourceSha256,status,updatedAt:'now',evidence:[]});
-const input=(c:Case)=>({sourceSha256,expectedCaseVersion:caseVersion(c),reason:'核对证据后驳回'});
+const input=(c:Case)=>({actualSourceSha256:sourceSha256,expectedSourceSha256:sourceSha256,expectedCaseVersion:caseVersion(c),reason:'核对证据后驳回'});
 const base={findingId:'f1',reason:'synthetic proof'};
 const normalize=(rule:'strip_dot_zero'|'trim_whitespace'|'sentinel_to_null'):RepairOp=>({...base,op:'NormalizeColumnFormat',column:'value',rule});
 function fixture(fn:(dir:string,file:string)=>void, data:Row[]=[{_row_id:1,id:'a',value:'120.0',note:'未知'},{_row_id:2,id:'a',value:'120.0',note:'未知'},{_row_id:3,id:'b',value:'  x  ',note:'暂无信息'}]) {
@@ -30,20 +30,20 @@ test('every allowed edge and forbidden edge obeys the contract, terminal states 
 });
 test('stale versions reject untouched; source drift wins and marks every nonterminal stale',()=>{
  const c=fresh(),version=caseVersion(c);c.evidence!.push({newEvidence:true});
- assert.throws(()=>transitionCase(c,'TRIALED',{sourceSha256,expectedCaseVersion:version}),{code:'STALE_CASE_VERSION'});assert.equal(c.status,'DETECTED');
- for(const status of CASE_STATUSES) {const c=fresh(status);if(ALLOWED_TRANSITIONS[status].length){assert.throws(()=>transitionCase(c,'TRIALED',{...input(c),sourceSha256:'b'.repeat(64),expectedCaseVersion:'bad'}),{code:'SOURCE_HASH_DRIFT'});assert.equal(c.status,'STALE');}}
- const terminal=fresh('COMPILED');assert.throws(()=>transitionCase(terminal,'STALE',{...input(terminal),sourceSha256:'b'.repeat(64)}),{code:'ILLEGAL_TRANSITION'});assert.equal(terminal.status,'COMPILED');
+ assert.throws(()=>transitionCase(c,'TRIALED',{actualSourceSha256:sourceSha256,expectedSourceSha256:sourceSha256,expectedCaseVersion:version}),{code:'STALE_CASE_VERSION'});assert.equal(c.status,'DETECTED');
+ for(const status of CASE_STATUSES) {const c=fresh(status);if(ALLOWED_TRANSITIONS[status].length){assert.throws(()=>transitionCase(c,'TRIALED',{...input(c),actualSourceSha256:'b'.repeat(64),expectedCaseVersion:'bad'}),{code:'SOURCE_HASH_DRIFT'});assert.equal(c.status,'STALE');}}
+ const terminal=fresh('COMPILED');assert.throws(()=>transitionCase(terminal,'STALE',{...input(terminal),actualSourceSha256:'b'.repeat(64)}),{code:'ILLEGAL_TRANSITION'});assert.equal(terminal.status,'COMPILED');
 });
 test('compile readiness requires quarantine IDs for pending and never admits rejected/stale cases',()=>{
  const cases=[fresh('AUTO_APPROVED'),{...fresh('AWAITING_HUMAN'),caseId:'human'},{...fresh('RULE_DRAFTED'),caseId:'rule'}];
- assert.throws(()=>assertCompileReadiness(cases),{code:'ILLEGAL_TRANSITION'});assert.deepEqual(assertCompileReadiness(cases,{allowPending:true}),['human','rule']);
+ assert.throws(()=>assertCompileReadiness(cases),{code:'ILLEGAL_TRANSITION'});assert.deepEqual(assertCompileReadiness(cases,{allowPending:true}),{readyCaseIds:['c1'],quarantineCaseIds:['human','rule']});
  for(const status of ['STALE','REJECTED','DETECTED','TRIALED'] as const) assert.throws(()=>assertCompileReadiness([fresh(status)],{allowPending:true}),{code:'ILLEGAL_TRANSITION'});
 });
 test('store reloads optimistic locks, atomically persists drift and audits rejected transitions',()=>fixture(dir=>{
  const file=path.join(dir,'cases_manifest.json'),events:CaseAudit[]=[];writeManifest(file,[fresh()]);
  const a=new CaseStore(file,e=>events.push(e)),b=new CaseStore(file),old=a.getCaseEvidence('c1');
  b.transition('c1','TRIALED',input(old.case));assert.throws(()=>a.transition('c1','TRIALED',input(old.case)),{code:'STALE_CASE_VERSION'});
- const current=a.getCaseEvidence('c1');assert.throws(()=>a.transition('c1','AUTO_APPROVED',{...input(current.case),sourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});
+ const current=a.getCaseEvidence('c1');assert.throws(()=>a.transition('c1','AUTO_APPROVED',{...input(current.case),actualSourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});
  assert.equal(b.read()[0].status,'STALE');assert.deepEqual(events.map(e=>e.code),['STALE_CASE_VERSION','SOURCE_HASH_DRIFT']);
  assert.equal(fs.readdirSync(dir).some(n=>/\.(tmp|lock)$/.test(n)),false);
  writeManifest(file,[fresh()]);const fail=new CaseStore(file,()=>{throw new Error('audit unavailable');});assert.throws(()=>fail.transition('c1','TRIALED',input(fresh())),/audit unavailable/);assert.equal(a.read()[0].status,'DETECTED');
@@ -77,10 +77,19 @@ test('independent residual verifier catches tampering and collateral edits for e
  const q:RepairOp={...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset'}};
  assert.equal(computeResidual(q,before,[],before).residual,0);assert.ok(computeResidual(q,before,[],[{...before[0],value:'999'}]).residual>0);assert.ok(computeResidual(q,before,before,before).residual>0);
 });
-function golden(name:string,fn:(file:string,expected:any)=>void) {
+function parseCsv(text:string):string[][] {
+ const result:string[][]=[];let row:string[]=[],cell='',quoted=false;
+ for(let i=0;i<text.length;i++) {const c=text[i];if(c==='"') {if(quoted && text[i+1]==='"') {cell+='"';i++;}else quoted=!quoted;}
+ else if(!quoted && c===',') {row.push(cell);cell='';}
+ else if(!quoted && (c==='\r'||c==='\n')) {if(c==='\r' && text[i+1]==='\n') i++;row.push(cell);result.push(row);row=[];cell='';}
+ else cell+=c;}
+ if(quoted) throw new Error('Unclosed CSV quote');if(cell || row.length) {row.push(cell);result.push(row);}return result;
+}
+function golden(name:string,fn:(file:string,expected:{residual:number;status:string;droppedColumns:string[];ambiguous_tie:boolean;reason:string})=>void) {
  const dir=path.resolve('golden/cases',name),{input,expected}=JSON.parse(fs.readFileSync(path.join(dir,'expected.json'),'utf8'));
- const [header,...lines]=fs.readFileSync(path.join(dir,input),'utf8').trim().split('\n'),columns=header.split(',');
- const rows=lines.map((line,i)=>({_row_id:i+1,...Object.fromEntries(line.split(',').map((v,j)=>[columns[j],v]))}));
+ const records=parseCsv(fs.readFileSync(path.join(dir,input),'utf8'));
+ const [columns,...lines]=records;
+ const rows=lines.map((line,i)=>({_row_id:i+1,...Object.fromEntries(line.map((v,j)=>[columns[j],v]))}));
  fixture((_dir,file)=>fn(file,expected),rows);
 }
 test('GC-003 all-sentinel columns can be removed automatically with zero residual',()=>golden('GC-003-all-sentinel-columns',(file,expected)=>{
@@ -111,4 +120,100 @@ test('local BM25 returns unchanged Chinese/English paragraphs and ignores symlin
  fs.writeFileSync(path.join(dir,'manual.md'),'# 数据核查\n\n重复主键需要人工核对，不得猜测泊位数。\n\nExact duplicates preserve content hashes.\n');fs.writeFileSync(path.join(dir,'noise.txt'),'Weather forecast\n');fs.symlinkSync(path.join(dir,'manual.md'),path.join(dir,'link.md'));fs.writeFileSync(path.join(dir,'ignored.json'),'重复主键');
  const chinese=searchRunbooks(dir,'重复主键');assert.equal(chinese.length,1);assert.equal(chinese[0].line,3);assert.equal(chinese[0].text,'重复主键需要人工核对，不得猜测泊位数。');
  assert.match(searchRunbooks(dir,'exact duplicates')[0].text,/content hashes/);assert.deepEqual(searchRunbooks(dir,'unmatched'),[]);
+}));
+
+test('B-1 quarantine cannot hide real values from drop proof, including all rows and empty snapshots',()=>fixture((dir,file)=>{
+ const drop:RepairOp={...base,op:'DropRedundantColumns',columns:['value']};
+ for(const predicate of ['1=1',"value='120.0'"]) {
+  const result=trialCandidate(file,[{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:`SELECT _row_id FROM dataset WHERE ${predicate}`}},drop],'id');
+  assert.ok(result.residual>0);assert.equal(selectAndDecide([candidate('bypass',result)]).status,'AWAITING_HUMAN');
+ }
+ const empty=path.join(dir,'empty.sqlite'),db=new DatabaseSync(empty);db.exec('CREATE TABLE dataset (_row_id INTEGER,id TEXT,value TEXT)');db.close();
+ const result=trialCandidate(empty,[drop],'id');assert.ok(result.residual>0);assert.equal(result.rollbackVerified,true);
+ assert.ok(computeResidual(drop,[],[]).residual>0);
+}));
+test('B-1 compound normalization then quarantine retains original records and accounts for dedup removals',()=>fixture((_dir,file)=>{
+ const result=trialCandidate(file,[normalize('strip_dot_zero'),{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset WHERE _row_id=1'}},{...base,op:'DeduplicateExactRows',columns:['id']}],'id');
+ assert.equal(result.residual,0);assert.equal(result.quarantined[0].value,'120.0');assert.equal(result.rows[0].value,'120');assert.equal(result.rows.length+result.quarantined.length,3);
+ const dedupFirst=trialCandidate(file,[{...base,op:'DeduplicateExactRows',columns:['id']},{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset'}}],'id');
+ assert.equal(dedupFirst.residual,0);assert.equal(dedupFirst.rows.length,0);assert.equal(dedupFirst.quarantined.length,2);
+}));
+test('M-1 rejection audits retain requested target on busy locks, missing cases and corrupt manifests',()=>fixture(dir=>{
+ const file=path.join(dir,'cases.json'),events:CaseAudit[]=[];writeManifest(file,[fresh()]);const store=new CaseStore(file,e=>events.push(e));
+ fs.writeFileSync(file+'.lock','busy');assert.throws(()=>store.transition('c1','TRIALED',input(fresh())),{code:'STALE_CASE_VERSION'});assert.throws(()=>writeManifest(file,[fresh('APPROVED')]),{code:'STALE_CASE_VERSION'});assert.equal(store.read()[0].status,'DETECTED');fs.unlinkSync(file+'.lock');
+ assert.throws(()=>store.transition('missing','APPROVED',input(fresh())),{code:'SCHEMA_INVALID'});
+ fs.writeFileSync(file,'{broken');assert.throws(()=>store.read(),{code:'SCHEMA_INVALID'});assert.throws(()=>store.transition('c1','QUARANTINED',input(fresh())),{code:'SCHEMA_INVALID'});
+ assert.deepEqual(events.map(e=>[e.to,e.code]),[['TRIALED','STALE_CASE_VERSION'],['APPROVED','SCHEMA_INVALID'],['QUARANTINED','SCHEMA_INVALID']]);
+ writeManifest(file,[fresh()]);const bytes=fs.readFileSync(file);
+ for(const value of [NaN,Infinity,()=>1,undefined]) assert.throws(()=>writeManifest(file,[{...fresh(),evidence:[value]}]),{code:'SCHEMA_INVALID'});
+ assert.deepEqual(fs.readFileSync(file),bytes);
+ let locked=false;
+ const audited=new CaseStore(file,()=>{const metadata=JSON.parse(fs.readFileSync(file+'.lock','utf8'));assert.equal(metadata.pid,process.pid);assert.ok(Number.isFinite(Date.parse(metadata.createdAt)));locked=true;assert.equal(store.read()[0].status,'DETECTED');fs.unlinkSync(file+'.lock');});
+ audited.transition('c1','TRIALED',input(fresh()));assert.equal(locked,true);assert.equal(store.read()[0].status,'TRIALED');assert.equal(fs.readdirSync(dir).some(n=>n.endsWith('.tmp')),false);
+}));
+test('M-2 client hash mismatch cannot poison cases; real drift marks every same-source nonterminal',()=>fixture(dir=>{
+ const file=path.join(dir,'cases.json'),events:CaseAudit[]=[];
+ const cases=[fresh(),{...fresh('APPROVED'),caseId:'sibling'},{...fresh('COMPILED'),caseId:'terminal'},{...fresh(),caseId:'other',sourceSha256:'c'.repeat(64)}];
+ writeManifest(file,cases);const store=new CaseStore(file,e=>events.push(e)),bytes=fs.readFileSync(file);
+ assert.throws(()=>store.transition('c1','TRIALED',{...input(cases[0]),expectedSourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});assert.deepEqual(fs.readFileSync(file),bytes);
+ assert.throws(()=>store.transition('c1','TRIALED',{...input(cases[0]),actualSourceSha256:'bad'}),{code:'SCHEMA_INVALID'});assert.deepEqual(fs.readFileSync(file),bytes);
+ assert.throws(()=>store.transition('c1','TRIALED',{...input(cases[0]),actualSourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});
+ assert.deepEqual(store.read().map(c=>c.status),['STALE','STALE','COMPILED','DETECTED']);assert.equal(events.at(-1)!.to,'TRIALED');assert.equal(events.at(-1)!.resultingStatus,'STALE');
+}));
+test('M-3 compile uses a closed whitelist before pending and checks a single current source',()=>{
+ for(const status of ['COMPILED','STALE','REJECTED','DETECTED','TRIALED','FUTURE'] as Case['status'][]) {
+  assert.throws(()=>assertCompileReadiness([fresh('AWAITING_HUMAN'),fresh(status)],{allowPending:true}),{code:'ILLEGAL_TRANSITION'});
+ }
+ assert.throws(()=>assertCompileReadiness([fresh('APPROVED'),{...fresh('ARCHIVED'),sourceSha256:'b'.repeat(64)}]),{code:'SOURCE_HASH_DRIFT'});
+ assert.throws(()=>assertCompileReadiness([fresh('APPROVED')],{actualSourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});
+ assert.deepEqual(assertCompileReadiness([fresh('APPROVED')],{actualSourceSha256:sourceSha256}),{readyCaseIds:['c1'],quarantineCaseIds:[]});
+});
+test('M-4 trims strings only, accounts for all dedup columns and rejects false residual proofs',()=>fixture((dir,file)=>{
+ const native=path.join(dir,'native.sqlite'),db=new DatabaseSync(native);db.exec("CREATE TABLE dataset (_row_id INTEGER,id TEXT,value,note);INSERT INTO dataset VALUES(1,'a',120,NULL),(2,'b',' x ',NULL)");db.close();
+ const trimmed=trialCandidate(native,[normalize('trim_whitespace')],'id');assert.equal(trimmed.rows[0].value,120);assert.equal(trimmed.rows[1].value,'x');assert.equal(trimmed.rowsChanged,1);
+ assert.ok(computeResidual(normalize('trim_whitespace'),[{_row_id:1,value:120}],[{_row_id:1,value:'120'}]).residual>0);
+ assert.ok(computeResidual(normalize('trim_whitespace'),[{_row_id:1,value:' x '}],[{_row_id:1,value:' x'}]).residual>0);
+ const dedup:RepairOp={...base,op:'DeduplicateExactRows',columns:['id']},result=trialCandidate(file,[dedup],'id');
+ assert.ok(result.columns.includes('note'));assert.equal(selectAndDecide([candidate('dedup',result)],{restrictions:[{never_autofix:{column:'note'},reason:'Do not merge notes'}]}).status,'AWAITING_HUMAN');
+ const row={_row_id:1,id:'a'};assert.equal(computeResidual(dedup,[row],[row,row,row],[row]).residual,3);
+ const drop=trialCandidate(native,[{...base,op:'DropRedundantColumns',columns:['note','note']}],'id');assert.equal(drop.residual,0);assert.deepEqual(drop.cellDiffSamples,[]);
+ const mapping:RepairOp={...base,op:'MapDictionaryValue',column:'value',mapping:{x:'y'}};
+ assert.ok(computeResidual(mapping,[{_row_id:1,value:'x'}],[{_row_id:1,value:'z'}]).residual>0);
+}));
+test('M-4 selectors validate empty projection and SQLite errors but allow semicolons within literals',()=>fixture((_dir,file)=>{
+ const q=(sql:string):RepairOp=>({...base,op:'QuarantineRows',conflictKind:'test',selector:{sql}});
+ for(const sql of ['SELECT value FROM dataset WHERE 0','SELECT absent FROM dataset','SELECT _row_id FROM dataset; DELETE FROM dataset','SELECT _row_id FROM dataset /* unclosed']) assert.throws(()=>trialCandidate(file,[q(sql)],'id'),{code:'SCHEMA_INVALID'});
+ assert.throws(()=>trialCandidate(file,[],'missing'),{code:'SCHEMA_INVALID'});
+ const result=trialCandidate(file,[q("SELECT _row_id FROM dataset WHERE 'a;b'='a;b'; -- one statement")],'id');assert.equal(result.quarantined.length,3);assert.equal(result.residual,0);
+ const mismatch=trialCandidate(file,[q("SELECT CAST(_row_id AS TEXT) AS _row_id FROM dataset")],'id');assert.equal(mismatch.quarantined.length,0);
+ const map=trialCandidate(file,[{...base,op:'MapDictionaryValue',column:'value',mapping:{'120.0':'130'},whereSql:'_row_id=1 OR _row_id=3'}],'id');assert.equal(map.rows[0].value,'130');assert.equal(map.rows[1].value,'120.0');
+}));
+test('M-5 playbook comments, empty lists and strict objects resist malformed or non-JSON restrictions',()=>{
+ assert.deepEqual(parsePlaybook('  restrictions: [] # none\n'),{restrictions:[]});
+ const book=parsePlaybook(' restrictions: # local\n - never_autofix: { column: "a#b" } # comment\n reason: "keep # literal"\n - escalate_if_ratio_over: 0.5 # threshold');assert.equal(book.restrictions[0].never_autofix!.column,'a#b');assert.equal(book.restrictions[0].reason,'keep # literal');
+ for(const text of ['{broken','restrictions:\n - escalate_if_rows_changed_over:   # blank','{"restrictions":[[]]}','{"restrictions":[{}]}','{"restrictions":[{"reason":"none"}]}','{"restrictions":[{"escalate_if_ratio_over":1.01}]}']) assert.throws(()=>parsePlaybook(text),{code:'SCHEMA_INVALID'});
+ const c={riskTier:'auto' as const,columns:['a#b'],rowsChanged:1,changeRatio:0.1};let getterCalled=false;
+ const unsafe=Object.defineProperty({},'restrictions',{enumerable:true,get(){getterCalled=true;return [];}});
+ assert.throws(()=>restrictCandidate(c,unsafe as Parameters<typeof restrictCandidate>[1]),{code:'SCHEMA_INVALID'});assert.equal(getterCalled,false);
+ assert.throws(()=>restrictCandidate(c,{restrictions:[{escalate_if_ratio_over:NaN}]}),{code:'SCHEMA_INVALID'});
+ const decision=selectAndDecide([{...c,id:'c',residual:0,fingerprint:'x'}],book);assert.equal(decision.restrictionReasons[0].reason,'keep # literal');assert.deepEqual(decision.reasons,['RESTRICTED_BY_PLAYBOOK']);
+});
+test('M-6 local retrieval bounds roots, depth, files and bytes and recalls single Han characters',()=>fixture(dir=>{
+ const root=path.join(dir,'books');fs.mkdirSync(root);fs.writeFileSync(path.join(root,'a.md'),'核查原始记录');fs.writeFileSync(path.join(root,'b.txt'),'核查次要记录');fs.writeFileSync(path.join(root,'large.md'),'核'.repeat(100));
+ for(const sub of ['deep','.git','node_modules']) {fs.mkdirSync(path.join(root,sub));fs.writeFileSync(path.join(root,sub,'hidden.md'),'核查隐藏记录');}
+ fs.symlinkSync(root,path.join(dir,'root-link'));fs.symlinkSync(path.join(root,'a.md'),path.join(root,'linked.md'));
+ assert.throws(()=>searchRunbooks(path.join(dir,'root-link'),'核'),{code:'SCHEMA_INVALID'});
+ const matches=searchRunbooks(root,'核',10,{maxDepth:0,maxFileBytes:40});assert.deepEqual(matches.map(m=>m.file).sort(),['a.md','b.txt']);assert.ok(matches.every(m=>!path.isAbsolute(m.file)));
+ assert.equal(searchRunbooks(root,'核',10,{maxFiles:1}).length,1);assert.equal(searchRunbooks(root,'核',10,{maxTotalBytes:Buffer.byteLength('核查原始记录')}).length,1);
+ assert.deepEqual(searchRunbooks(root,'核',10,{maxFileBytes:1}),[]);
+}));
+test('Minor candidate validation, escalation explanations, overflow and quoted CRLF CSV',()=>fixture((dir,file)=>{
+ const c={id:'a',residual:0,rowsChanged:0,changeRatio:0,fingerprint:'x',riskTier:'auto' as const,columns:[]};
+ for(const invalid of [{...c,id:' '},{...c,columns:null},{...c,changeRatio:1.01}]) assert.throws(()=>selectAndDecide([invalid as typeof c]),{code:'SCHEMA_INVALID'});
+ assert.deepEqual(selectAndDecide([{...c,riskTier:'escalate'}]).reasons,['RISK_REQUIRES_HUMAN']);
+ assert.equal(selectAndDecide([{...c,id:'ä'},{...c,id:'z'}]).selected.id,'z');
+ const large=path.join(dir,'overflow.sqlite'),db=new DatabaseSync(large);db.exec('CREATE TABLE dataset (_row_id INTEGER,value REAL); INSERT INTO dataset VALUES(1,1e308),(2,1e308)');db.close();assert.throws(()=>extractControlTotals(large),{code:'SCHEMA_INVALID'});
+ assert.throws(()=>extractControlTotals(file,'missing'),{code:'SCHEMA_INVALID'});
+ assert.throws(()=>controlTotals([{_row_id:1}], '_row_id', ['missing']),{code:'SCHEMA_INVALID'});
+ assert.deepEqual(parseCsv('id,note\r\n1,"a,b"\r\n2,"a""b\r\nc"\r\n'),[['id','note'],['1','a,b'],['2','a"b\r\nc']]);
 }));
