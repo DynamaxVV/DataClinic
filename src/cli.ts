@@ -14,10 +14,8 @@ import {
   buildGateCaseFiles,
   createDecisionManifest,
 } from "./state-machine.js";
-import { createMaLensesStrategy } from "./strategies/ma-lenses.js";
 import { createNonAiStrategy } from "./strategies/non-ai.js";
 import { createSingleAgentStrategy } from "./strategies/single-agent.js";
-import { withCritic } from "./strategies/with-critic.js";
 import { createJsonlTraceWriter } from "./trace.js";
 import type {
   DiagnosticPlugin,
@@ -75,7 +73,6 @@ async function resolveStrategy(
   opts: {
     plugin?: DiagnosticPlugin;
     model: string;
-    criticModel: string;
   },
 ): Promise<DiagnosticStrategy> {
   if (spec === "non-ai") {
@@ -84,23 +81,8 @@ async function resolveStrategy(
   if (spec === "single") {
     return createSingleAgentStrategy(opts.model, opts.plugin);
   }
-  if (spec === "lenses") {
-    return createMaLensesStrategy(opts.model, opts.plugin);
-  }
-  if (spec === "single+critic") {
-    return withCritic(
-      createSingleAgentStrategy(opts.model, opts.plugin),
-      opts.criticModel,
-    );
-  }
-  if (spec === "lenses+critic") {
-    return withCritic(
-      createMaLensesStrategy(opts.model, opts.plugin),
-      opts.criticModel,
-    );
-  }
   throw new Error(
-    `Unknown strategy '${spec}'. Available: non-ai, single, lenses, single+critic, lenses+critic`,
+    `Unknown strategy '${spec}'. Available: non-ai, single`,
   );
 }
 
@@ -265,7 +247,6 @@ async function cmdDiagnose(argv: string[]): Promise<void> {
     const strategy = await resolveStrategy(values.strategy, {
       plugin,
       model: values.model,
-      criticModel: values["critic-model"],
     });
 
     const findingsAcc = [] as ReturnType<typeof mergeFindings>;
@@ -397,7 +378,6 @@ async function cmdGate(argv: string[]): Promise<void> {
       const strategy = await resolveStrategy(values.strategy, {
         plugin,
         model: values.model,
-        criticModel: values["critic-model"],
       });
       const baseTools = ws.createBaseTools(() => {}, {
         redactSensitive: privacyMode !== "local-llm",
@@ -555,7 +535,7 @@ async function cmdBench(argv: string[]): Promise<void> {
       gold: { type: "string" },
       strategies: {
         type: "string",
-        default: "non-ai,single:deepseek,single+critic,lenses+critic",
+        default: "non-ai,single:deepseek",
       },
       model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
       "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
@@ -604,26 +584,10 @@ async function cmdBench(argv: string[]): Promise<void> {
       if (spec === "single:deepseek") {
         return createSingleAgentStrategy("opencode-go/deepseek-v4.1-flash", plugin, "single:deepseek");
       }
-      if (spec === "lenses") return createMaLensesStrategy(values.model, plugin);
-      if (spec === "single+critic") {
-        return withCritic(
-          createSingleAgentStrategy("opencode-go/deepseek-v4.1-flash", plugin, "single:deepseek"),
-          values["critic-model"],
-        );
-      }
-      if (spec === "lenses+critic") {
-        return withCritic(
-          createMaLensesStrategy("opencode-go/deepseek-v4.1-flash", plugin),
-          values["critic-model"],
-        );
-      }
       if (spec.startsWith("single:")) {
         return createSingleAgentStrategy(spec.slice("single:".length), plugin, spec);
       }
-      if (spec.startsWith("lenses:")) {
-        return createMaLensesStrategy(spec.slice("lenses:".length), plugin);
-      }
-      throw new Error(`Unknown bench strategy spec: ${spec}`);
+      throw new Error(`Unknown bench strategy spec: ${spec}. Available: non-ai, single, single:<model>`);
     });
 
     const { mdPath, jsonPath, rows } = await runBenchmark({
