@@ -203,3 +203,53 @@ test('semantic JSON duplicates, inline duplicates and Unicode dimensions fail cl
     }
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
+test('window queries preserve metric partitions after grouping and reject column-alias dimensions',async()=>{
+  const db=await database(),semantic=loadSemanticConfig(fixture+'clinic.semantic.yaml');
+  const semanticRejection=(e:unknown)=>rejected(e) && (e as ContractError).detail!==undefined && ((e as ContractError).detail as {stage:string}).stage==='semantic';
+  try {
+    for(const sql of [
+      'SELECT metric, SUM(SUM(value)) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT metric, SUM(SUM(value)) OVER (PARTITION BY metric), SUM(SUM(value)) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT SUM(value) OVER () FROM clean_verified_view',
+      'SELECT LAG(metric) OVER () FROM clean_verified_view GROUP BY metric',
+      'SELECT SUM(value) FROM clean_verified_view AS c(metric, real_metric, value) WHERE metric = \'HZ\'',
+      'SELECT SUM(value) FROM clean_verified_view WHERE metric = NULL',
+    ]) await assert.rejects(()=>runQueryGate(db.conn,sql,{semantic}),semanticRejection,sql);
+    const grouped=await runQueryGate(db.conn,'SELECT metric, SUM(SUM(value)) OVER (PARTITION BY METRIC) AS value FROM clean_verified_view GROUP BY metric ORDER BY metric',{semantic});
+    assert.deepEqual(grouped.rows,[{metric:'growth_percent',value:15},{metric:'households',value:300}]);
+    const partitioned=await runQueryGate(db.conn,'SELECT metric, SUM(value) OVER (PARTITION BY metric) AS value FROM clean_verified_view ORDER BY id',{semantic});
+    assert.deepEqual(partitioned.rows.map(r=>r.value),[300,300,15,15]);
+    const constrained=await runQueryGate(db.conn,"SELECT SUM(SUM(value)) OVER () AS value FROM clean_verified_view WHERE metric='households' GROUP BY metric",{semantic});
+    assert.deepEqual(constrained.rows,[{value:300}]);
+    const ordinary=await runQueryGate(db.conn,'SELECT metric, SUM(value) AS value FROM clean_verified_view GROUP BY metric ORDER BY metric',{semantic});
+    assert.deepEqual(ordinary.rows,grouped.rows);
+  } finally {db.close();}
+});
+test('every window class rejects schema and catalog qualifiers before engine execution',async()=>{
+  const db=await database();
+  try {
+    for(const expression of ['foo.main.lag(value)','main.lead(value)','main.row_number()','main.rank()']) {
+      await assert.rejects(()=>runQueryGate(db.conn,'SELECT '+expression+' OVER () FROM clean_verified_view'),(e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage:string}).stage==='allowlist');
+    }
+    const result=await runQueryGate(db.conn,'SELECT LAG(value) OVER (ORDER BY id) AS previous FROM clean_verified_view ORDER BY id');
+    assert.deepEqual(result.rows.map(r=>r.previous),[null,100,200,5]);
+  } finally {db.close();}
+});
+test('metric filters reject array and scalar configuration values',async()=>{
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'metric-filters-'));
+  const file=path.join(dir,'clinic.semantic.yaml');
+  try {
+    for(const filters of [[],['households'],'households',42,true]) {
+      fs.writeFileSync(file,JSON.stringify({metrics:{households:{column:'value',dimensions:['metric'],filters}}}));
+      assert.throws(()=>loadSemanticConfig(file),rejected);
+    }
+    fs.writeFileSync(file,JSON.stringify({metrics:{households:{column:'value',dimensions:['metric'],filters:{metric:'households'}}}}));
+    const db=await database();
+    try {
+      const result=await runQueryGate(db.conn,{metric:'households',filters:{}},{semantic:loadSemanticConfig(file)});
+      assert.deepEqual(result.rows,[{value:300}]);
+    } finally {db.close();}
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});

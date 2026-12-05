@@ -42,6 +42,8 @@ export function validateAst(ast:Ast):void {
     }
     if(n.type==='TABLE_FUNCTION' && !['range','generate_series'].includes(n.function?.function_name))
       reject('allowlist','Table function is forbidden',{function:n.function?.function_name});
+    if(n.class==='WINDOW' && (n.catalog || n.schema))
+      reject('allowlist','Window function namespace is not approved',{function:n.function_name,schema:n.schema,catalog:n.catalog});
     // Scalar functions can also read files or invoke dynamic SQL; fail closed on unknown names.
     if((n.class==='FUNCTION' || n.type==='WINDOW_AGGREGATE') &&
       (n.catalog || n.schema || !functions.has(String(n.function_name).toLowerCase())))

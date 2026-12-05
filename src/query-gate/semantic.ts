@@ -57,6 +57,8 @@ export function loadSemanticConfig(file:string):SemanticConfig {
     for(const m of Object.values(config.metrics)) {
       if(!m || Object.keys(m).some(k=>!['column','dimensions','filters'].includes(k)) || !ident(m.column) || !Array.isArray(m.dimensions) || !m.dimensions.length || !m.dimensions.every(ident))
         throw new Error('Metric requires column and nonempty dimensions');
+      if(m.filters!==undefined && m.filters!==null &&
+        (typeof m.filters!=='object' || Array.isArray(m.filters))) throw new Error('Metric filters must be a map');
       for(const [key,value] of Object.entries(m.filters??{}))
         if(!m.dimensions.includes(key) || !['string','number','boolean'].includes(typeof value)) throw new Error('Invalid metric filter');
     }
@@ -110,7 +112,7 @@ function constrainedValue(n:Ast,dimension:string,values:Record<string,DuckDBValu
       const value=Object.hasOwn(values,e.identifier)?values[e.identifier]:undefined;
       if(value!==null && value!==undefined) return typeof value+':'+JSON.stringify(value);
     }
-    if(e?.class==='CONSTANT' && e.literal && e.literal.kind!=='NULL') {
+    if(e?.class==='CONSTANT' && e.literal && e.literal.kind!=='NULL' && e.literal.kind!=='NULL_LITERAL') {
       const {kind,text}=e.literal;
       if(kind==='STRING') return 'string:'+JSON.stringify(text);
       if(kind==='BOOLEAN') return 'boolean:'+text;
@@ -141,26 +143,32 @@ export function checkMetricMix(ast:Ast,config?:SemanticConfig,values:Record<stri
   if(!config || !Object.keys(config.metrics).length || !accessesClean(ast)) return;
   // Until column lineage is available, derived relations cannot rename protected columns out of the guard.
   let derived=false;
-  walk(ast,n=>{if(((n.type==='SUBQUERY' || n.type==='JOIN') && accessesClean(n)) || accessesClean(n.cte_map)) derived=true;});
+  walk(ast,n=>{if(((n.type==='SUBQUERY' || n.type==='JOIN') && accessesClean(n)) || accessesClean(n.cte_map) ||
+    (n.type==='BASE_TABLE' && accessesClean(n) && (n.column_name_alias?.length??0)>0)) derived=true;});
   if(derived) reject('semantic','Metric-mix queries require direct safe-view access; derived or joined column lineage is not supported');
   walk(ast,n=>{
     if(n.type!=='SELECT_NODE' || !accessesClean(n)) return;
     for(const m of Object.values(config.metrics)) {
       let aggregates=false;
+      const windows:Ast[]=[];
       for(const expression of [...n.select_list,n.having,n.qualify,...n.modifiers]) walkExpression(expression,e=>{
         if(e.class==='FUNCTION' && ['sum','avg','total','min','max','median','list','array_agg','first','last','any_value','stddev','variance','stddev_pop','stddev_samp','var_pop','var_samp','string_agg'].includes(e.function_name)) {
           // Guard aggregates conservatively: STAR/COLUMNS must not hide protected columns.
           aggregates=true;
         }
-        if(String(e.type).startsWith('WINDOW_')) aggregates=true;
+        if(String(e.type).startsWith('WINDOW_')) windows.push(e);
       });
-      if(!aggregates) continue;
+      if(!aggregates && !windows.length) continue;
       for(const dimension of m.dimensions) {
         const dim=dimension.toLowerCase();
         const indexes=n.group_expressions.map((e:Ast,i:number)=>column(e)===dim?i:-1).filter((i:number)=>i>=0);
         const grouped=indexes.length && n.group_sets.length && n.group_sets.every((s:number[])=>indexes.some((i:number)=>s.includes(i)));
-        if(!grouped && constrainedValue(n.where_clause,dim,values)===undefined)
+        const constrained=constrainedValue(n.where_clause,dim,values)!==undefined;
+        if(aggregates && !grouped && !constrained)
           reject('semantic','metric_mix_guard: filter or GROUP BY the required dimension',{column:m.column,dimension:dim});
+        // GROUP BY protects the input aggregates, but windows can recombine their groups.
+        if(!constrained && windows.some(w=>!w.partitions?.some((p:Ast)=>column(p)===dim)))
+          reject('semantic','metric_mix_guard: filter or PARTITION BY the required dimension for every window',{column:m.column,dimension:dim});
       }
     }
   });
