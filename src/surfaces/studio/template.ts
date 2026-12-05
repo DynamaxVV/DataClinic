@@ -194,7 +194,8 @@ html, body {
   gap: 4px;
   font-size: 12px;
 }
-.dim-row { display: grid; grid-template-columns: 44px 1fr 34px; gap: 6px; align-items: center; }
+.dim-row { display: grid; grid-template-columns: 64px minmax(32px, 1fr) 28px; gap: 8px; align-items: center; }
+.dim-label { white-space: nowrap; }
 .dim-track { height: 5px; border-radius: 3px; background: var(--surface-alt); overflow: hidden; }
 .dim-track i { display: block; height: 100%; background: var(--info); }
 .dim-val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -606,7 +607,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           const fill = el("i");
           fill.style.width = Math.max(0, Math.min(100, d.score)) + "%";
           hDims.appendChild(el("div", { className: "dim-row" }, [
-            el("span", { textContent: d.label }),
+            el("span", { className: "dim-label", textContent: d.label }),
             el("div", { className: "dim-track" }, [fill]),
             el("span", { className: "dim-val", textContent: String(Math.round(d.score)) })
           ]));
@@ -750,8 +751,23 @@ const STUDIO_APP_SCRIPT = `(() => {
       ]));
       if (Array.isArray(imp.sampleDiffs) && imp.sampleDiffs.length) {
         const diffBox = el("div", { className: "diff-box" });
-        for (const d of imp.sampleDiffs.slice(0, 5)) {
-          diffBox.appendChild(el("div", { textContent: "[" + d.change + "] " + d.detail }));
+        const grouped = new Map();
+        for (const d of imp.sampleDiffs.slice(0, 8)) {
+          const parts = [];
+          if (d.rowId !== undefined && d.rowId !== null) parts.push("#" + String(d.rowId));
+          if (d.column) {
+            const valPart = d.beforeValue !== undefined ? "=" + String(d.beforeValue) : "";
+            parts.push(String(d.column) + valPart);
+          }
+          const prefix = parts.length ? parts.join(" · ") + " · " : "";
+          const line = prefix + "[" + d.change + "] " + d.detail;
+          grouped.set(line, (grouped.get(line) || 0) + 1);
+        }
+        let shown = 0;
+        for (const [line, count] of grouped.entries()) {
+          if (shown >= 5) break;
+          diffBox.appendChild(el("div", { textContent: count > 1 ? line + " (×" + count + ")" : line }));
+          shown += 1;
         }
         box.appendChild(diffBox);
       }

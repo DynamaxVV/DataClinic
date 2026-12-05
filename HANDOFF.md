@@ -3,23 +3,18 @@
 > 用途：跨模型/跨会话断点续跑文件。任何模型接手时先读本文件与 `DECISIONS.md`，再看 `git log -n 8 --oneline`。
 > 架构唯一事实源：`docs/architecture/GOLDEN_SKELETON.md`（冲突时优先于 `DESIGN.md`）。
 
-## 1. 当前总进度（全部编码与跨家族代码审查已收官，仅余 UI 视觉验收）
+## 1. 当前总进度（全部 4 波编码、跨家族审查与视觉验收闸口已全部收官）
 
-- **时间点**：2026-12-05 00:00（EST）
+- **时间点**：2026-12-05 01:12（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（所有 4 个 Wave 全部过跨家族 Review 并合入，Worktree 清零）
+- **当前主分支**：`master`（全部 4 个 Wave + Visual Gate 均已通过并合入，Worktree 清零，待用户确认版本策略后决定是否推送远端）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
   - **`typecheck`**：0 错误
-  - **`npm test`**：**105 / 105 通过**（12 套件，约 2.9s）
+  - **`npm test`**：**105 / 105 通过**（12 套件，约 3.1s）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
-- **唯一待办项（按用户明确指令）**：
-  - **等待 Codex Plus 额度于 `2026-12-05 01:06 AM` 恢复后，执行 `W4-B` 视觉验收闸口**：
-    1. 独立端口启动 `Local Studio`（`src/surfaces/studio/`）并打开生成的离线 `replay.html`；
-    2. 抓取桌面全宽（1280px）+ 手机窄屏（390px）+ 暗/亮主题 + 核心交互（单键裁决、驳回提炼规则回测、`replay.html` 正常验真与篡改标红）截图与 Console 日志；
-    3. 派 `codex / gpt-6.1-terra`（`reasoningEffort: "medium"`, `serviceTier: "default"`）过客观界面缺陷清单；
-    4. 客观项全过后，将 2–4 张关键截图直接嵌入对话交用户拍板主观视觉，并停掉临时服务与关闭预览 tab。
+  - **视觉验收闸口（`codex / gpt-6.1-terra`, `medium`）**：**PASS**（覆盖 Local Studio 1280px 亮/暗、驳回提炼规则回测 Diff 交互、390px 窄屏与离线 `replay.html` 暗色验真 / 亮色篡改 `CHAIN_BROKEN` / 390px 窄屏；0 console error、0 横向溢出、0 外部网络请求；同步修完 2 处 Minor 排版并经 Terra 复核闭环）。
 
 ## 2. 波次状态矩阵
 
@@ -32,8 +27,8 @@
 | **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私检测 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard ONNX 框架 + ADR 0010 | ✅ 已完成 | `codex/gpt-6-astra` + `gemini-4-neon` | `gemini-4-neon xhigh` + `deepseek-v4.1-flash` (2 轮过审) | `bbd9a3a` |
 | **Wave 3 (`W3-B`)** | **S5+Inspect**：探针修复 + 单 Agent 安全加固 + 5 类规则飞轮（`distill`/`backtest`/`store`）+ GC-001/002/007 + ADR 0011 | ✅ 已完成 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审) | `c1eabc1` |
 | **Wave 4 (`W4-A`)** | **S6 后端**：流式表内容哈希链编译 + 物理隔离 `verify`/`verify-export` + `GC-008` + `npm run eval` + ADR 0012 | ✅ 已完成 | `deepseek-v4.1-flash` | `gemini-4-neon` (2 轮过审+O(N)流式收口) | `ed257d5` / `7b52d26` |
-| **Wave 4 (`W4-B`)** | **S6 前端**：零依赖 Local Studio HTTP+SSE 审查台 + 单文件离线 `replay.html`（WebCrypto 重算 + 尾截断锚定）+ ADR 0013 | ✅ 代码已合入 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审+收口) | `c826407` |
-| **Visual Gate** | Studio & `replay.html` 客观视觉验收 + 关键截图交用户拍板 | ⏸️ 待 Codex 01:06 AM 恢复 | `codex/gpt-6.1-terra` | Lead 采图 + 用户终审 | — |
+| **Wave 4 (`W4-B`)** | **S6 前端**：零依赖 Local Studio HTTP+SSE 审查台 + 单文件离线 `replay.html`（WebCrypto 重算 + 尾截断锚定）+ ADR 0013 | ✅ 已完成 | `gemini-4-neon` | `deepseek-v4.1-flash` (2 轮过审+收口) | `c826407` |
+| **Visual Gate** | Studio & `replay.html` 客观视觉验收 + Minor 排版闭环 + 关键截图交用户终审 | ✅ 客观项 PASS | `codex/gpt-6.1-terra` | 2 轮 Terra 复核 PASS | 本次提交 |
 
 ## 3. 赛方 `hzdata` 标靶实表端到端验证记录（只读，未改源表）
 
@@ -43,12 +38,12 @@
 4. **阴性防误杀对照**：`临平区知识产权专利公共开放信息-01.csv`（50,000 行，抽样 2,000 行）→ 四层隐私检测链实测 **`phoneHits: 0, idHits: 0, bankHits: 0, otherHits: 0`**（零误报）。
 5. **跨模块离线回放互通**：`W4-B` 生成的单文件 `runs/v03-real-eval/sample_replay.html` → 经 `W4-A` 独立 CLI `npm run verify:export` 离线重算通过（`ok: true`, `schema: "dataclinic.replay/v1"`）。
 
-## 4. 下次续跑命令（01:06 AM 后视觉验收）
+## 4. 一键回归命令
 
 ```bash
 source /Volumes/E/cache-env.sh
 npm run contracts:check && npm run typecheck && npm test && npm run eval
-# 已有实表样例产物可用于启动 Studio 与验证 replay.html：
+# 实表样例产物可用于随时复现 Studio 与 replay.html：
 # - runs/v03-real-eval/sino-edu/
 # - runs/v03-real-eval/sample_replay.html
 ```
