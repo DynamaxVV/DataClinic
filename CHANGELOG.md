@@ -5,6 +5,7 @@
 - **Feature**：新增 TypeBox 唯一事实源契约层 [src/contracts/](src/contracts/) 与统一执行门面 [src/engine.ts](src/engine.ts)，统一 11 个错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链，并新增 `npm run contracts:gen` / `npm run contracts:check` 文档漂移校验；CLI 与 MCP 共享契约校验与错误码信封，`ingest` 模块迁入 [src/ingest/](src/ingest/)。
 - **Feature**：新增 [src/query-gate/](src/query-gate/) 以 DuckDB 原生 `extractStatements`、`json_serialize_sql` AST 白名单与引擎硬锁（`enable_external_access=false` / `lock_configuration=true`）替换旧词法扫描器，落地 `clinic.semantic.yaml` 混指标护栏、已审核模板参数绑定、`provenance` 来源分档计量与 54+ 条对抗评测集（`golden/adversarial/query-gate.yaml`、`GC-005`）。
 - **Feature**：新增 [src/cases/](src/cases/)（案卷状态机迁移白名单、`caseVersion` 乐观锁、服务端/客户端源哈希分离、原子写落盘与编译门禁）及 [src/prove/](src/prove/)（守恒量、5 算子含 `DeduplicateExactRows` 零副作用 `SAVEPOINT` 试算、独立残差校验、打平检测 `ambiguous_tie`、只收紧 `clinic.playbook.yaml` 与离线只读 BM25 参考手册检索，`GC-003` / `GC-004`）。
+- **Feature**：新增 [src/privacy/](src/privacy/) 四层隐私检测链（列级强校验位、值级 Magpie 规则与 Unicode 等长索引防绕过、`<8B` 门槛已知值追踪、自由文本本地 NER 与无原文哈希缓存）、RFC 4648 小写 Base32 确定性 HMAC 假名（`0600` 密钥权限、碰撞检测与 `COUNT(DISTINCT)` 守恒）及 Fail-Closed 出域闸门（`outbound_payload.json` 无原值留档，`GC-006`）。
 - **Removed**：移除旧 Observable 静态查看台（`ui/`、`src/ui-data.ts`、`observablehq.config.js`）与负收益多 Agent 诊断实验（`ma-lenses`、`with-critic`），历史快照完整保留于本地 `archive/v0.2-legacy` 分支。
 
 ## v0.2.0（可信数据闸门闭环）

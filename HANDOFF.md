@@ -12,10 +12,9 @@
   - `W4-A`（S6 后端）→ `opencode / opencode-go/deepseek-v4.1-flash`（`high`），复审 → `antigravity / gemini-4-neon`（`high`）；
   - `W4-B`（Local Studio + `replay.html`）→ `antigravity / gemini-4-neon`（`high`），复审 → `opencode / opencode-go/deepseek-v4.1-flash`（`high`），视觉验收由主线程直接嵌图给用户看。
 - **当前活跃任务**：
-  1. **`W3-A` Round 1 返修（Neon `high`, 独立 Worktree）**：`[Wave 3-A Round 1 Fix (Neon high)](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w3a-fix-neon-001)`
-  2. **`W3-B` 跨家族只读 Review（DeepSeek V4.1 Flash `high`）**：`[Wave 3-B Cross-Family Review (DeepSeek V4.1 Flash)](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w3b-review-ds41f-001)`
+  1. **`W3-B` Round 2 跨家族复审（DeepSeek V4.1 Flash `high`）**：`[Wave 3-B Re-Review Round 2 (DeepSeek V4.1 Flash)](t3-thread://v2/bf8eb61e-b2c5-42b3-b9aa-84a6776ac579/thread:delegated-task:command%3Amcp%3A831bb61e-cde1-426c-8b88-e0adc4366d35%3Adelegate-task%3Adataclinic-v03-w3b-review-ds41f-002)`
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（严禁推远端）
-- **当前主分支**：`master` @ `a2a3657` + HANDOFF 检查点（Wave 1 + Wave 2 全部过审合入，`60/60` 测试全绿）
+- **当前主分支**：`master` @ `bbd9a3a` + 本次检查点（Wave 1 + Wave 2 + Wave 3-A 全部过审合入，`74/74` 测试全绿）
 - **盘上保留的两个 Wave 3 Worktree（未丢失任何一行代码）**：
   1. **`W3-A`（S4+S7 四层隐私与本地 NER）**：
      - Worktree：`/Users/vv/.t3/worktrees/DataClinic/t3-7cda3ee2-93e631bf591279b1`
@@ -36,8 +35,8 @@
 | **Wave 1 (`W1`)** | **S0**：`src/contracts/*`、`src/engine.ts`、`src/ingest/*`、`src/surfaces/cli.ts`、`contracts:check`、ADR 0007 | ✅ 已完成 | `codex/gpt-6.1-sol` | `gemini-4-neon`（2 轮过审） | `dd67e4a` / `a794eb3` |
 | **Wave 2 (`W2-A`)** | **S1+S8**：DuckDB 原生 AST 五道关查询闸门 + 语义层（`clinic.semantic.yaml` + 已审核模板 + `provenance`）+ 54+ 对抗用例 + ADR 0008 | ✅ 已完成 | `codex/gpt-6.1-sol` | `gemini-4-neon`（3 轮过审） | `63a4681` |
 | **Wave 2 (`W2-B`)** | **S2+S3**：状态机白名单 + `caseVersion` 乐观锁 + 守恒残差证明闸门 + `ambiguous_tie` + `clinic.playbook.yaml` + BM25 手册 + ADR 0009 | ✅ 已完成 | `codex/gpt-6-astra` | `gemini-4-neon xhigh`（2 轮+收口） | `e86e8e2` |
-| **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard ONNX 框架 + ADR 0010 | ⏸️ 待 Round 1 返修 | `codex/gpt-6-astra`（`97c4cd2`） | `gemini-4-neon xhigh`（已完成 R1，4B+7M） | — |
-| **Wave 3 (`W3-B`)** | **S5+Inspect**：全空列修复 + 实战探针 + 单 Agent 接出域钩子 + 5 类规则 Schema/`distill`/`backtest`/灰度 + GC-001/002/007 + ADR 0011 | ⏸️ 待跨家族 Review | `gemini-4-neon`（`2087643`） | `codex/gpt-6.1-sol`（因限流中断） | — |
+| **Wave 3 (`W3-A`)** | **S4+S7**：四层隐私 + 已知值追踪 + HMAC 假名 + Fail-Closed 出域闸门 + AstrLink Guard ONNX 框架 + ADR 0010 | ✅ 已完成 | `codex/gpt-6-astra` + `gemini-4-neon` | `gemini-4-neon xhigh` + `deepseek-v4.1-flash` (2 轮过审) | `bbd9a3a` |
+| **Wave 3 (`W3-B`)** | **S5+Inspect**：全空列修复 + 实战探针 + 单 Agent 接出域钩子 + 5 类规则 Schema/`distill`/`backtest`/灰度 + GC-001/002/007 + ADR 0011 | 🔄 Round 2 复审中 | `gemini-4-neon`（`8a0f65c`） | `deepseek-v4.1-flash` (`high`) | — |
 | **Wave 4 (`W4-A`)** | **S6 后端**：哈希链编译 + 独立只读 `verify` / `verify-export` + `golden/run.ts`（`npm run eval`）+ ADR 0012 + `engine.ts` 全线接线 | ⏳ 未开始 | 待定（默认 `codex/gpt-6.1-sol` 或降载 `deepseek-v4-pro`/`gemini-4-neon`） | 跨家族镜像 | — |
 | **Wave 4 (`W4-B`)** | **S6 前端**：Local Studio 零依赖 HTTP+SSE 单页审查台 + 离线 `replay.html`（WebCrypto 断网重算哈希链） | ⏳ 未开始 | `gemini-4-neon` (`high`) | 跨家族 + `gpt-6.1-terra` 视觉闸口 | — |
 

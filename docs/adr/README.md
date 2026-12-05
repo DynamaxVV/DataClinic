@@ -13,5 +13,6 @@ ADR 只记录已经进入代码、测试和可运行契约的决策，路线图�
 | [0007](0007-unified-contracts-and-engine.md) | TypeBox 统一契约、引擎门面与出口权限 | 已采纳（S0） |
 | [0008](0008-duckdb-ast-query-gate-and-semantic-layer.md) | DuckDB 原生 AST 五道关查询闸门与语义层 | 已采纳（S1+S8） |
 | [0009](0009-state-machine-and-proof-gate.md) | 案卷状态机乐观锁、守恒残差证明闸门与 Playbook | 已采纳（S2+S3） |
+| [0010](0010-layered-privacy-and-local-ner.md) | 四层隐私检测、HMAC 假名、Fail-Closed 出域闸门与本地 NER 框架 | 已采纳（S4+S7 框架） |
 
-尚未写 ADR 的设计（代码里还没有）：四层隐私与 HMAC 假名、本地 NER、规则飞轮、哈希链与独立验真、回放页。
+尚未写 ADR 的设计（代码里还没有）：规则飞轮、哈希链与独立验真、回放页。
