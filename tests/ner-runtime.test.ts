@@ -639,3 +639,52 @@ test(
     }
   },
 );
+
+test('PrivacyChain preserves union tail when deterministic phone overlaps NER address/name', async () => {
+  const { buildRedactedOutboundPayload } = await import('../src/privacy/outbound.js');
+  const { loadOrCreateKey } = await import('../src/privacy/pseudonym.js');
+  const text = '电话:13800138000西湖路';
+  // Deterministic value-rules matches phone "13800138000" at [3, 14).
+  // Controlled NER backend emits NAME [3, 6) and ADDRESS [6, 17) when the raw text is present.
+  const backend = {
+    async infer(input: string) {
+      const spans: { kind: 'NAME' | 'ADDRESS'; start: number; end: number; confidence: number }[] = [];
+      const phoneIdx = input.indexOf('13800138000');
+      if (phoneIdx >= 0) {
+        spans.push({ kind: 'NAME', start: phoneIdx, end: phoneIdx + 3, confidence: 0.91 });
+      }
+      const tailIdx = input.indexOf('西湖路');
+      if (phoneIdx >= 0 && tailIdx >= 0) {
+        spans.push({ kind: 'ADDRESS', start: phoneIdx + 3, end: tailIdx + 3, confidence: 0.93 });
+      } else if (tailIdx >= 0) {
+        spans.push({ kind: 'ADDRESS', start: tailIdx, end: tailIdx + 3, confidence: 0.93 });
+      }
+      return spans;
+    },
+  };
+  const chain = new PrivacyChain(backend);
+  const detections = await chain.detect(text, '备注', true);
+
+  // Verify non-overlapping, sorted, and 100% union coverage of [3, 17) including tail "西湖路" [14, 17).
+  assert.equal(detections.length, 2);
+  assert.equal(detections[0].kind, 'PHONE');
+  assert.equal(detections[0].start, 3);
+  assert.equal(detections[0].end, 14);
+  assert.equal(detections[1].kind, 'ADDRESS');
+  assert.equal(detections[1].start, 14);
+  assert.equal(detections[1].end, 17);
+  assert.equal(text.slice(detections[1].start, detections[1].end), '西湖路');
+
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dc-ner-hybrid-'));
+  try {
+    const key = await loadOrCreateKey(join(tmpDir, 'key.hex'));
+    const outbound = await buildRedactedOutboundPayload(
+      [{ 备注: text }],
+      { key, chain: new PrivacyChain(backend), freeTextColumns: new Set(['备注']), outDir: tmpDir },
+    );
+    assert.ok(!outbound.json.includes('13800138000'), 'Phone must not leak into outbound payload');
+    assert.ok(!outbound.json.includes('西湖路'), 'NER address tail must not leak into outbound payload');
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
