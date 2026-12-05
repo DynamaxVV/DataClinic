@@ -304,7 +304,8 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
         ? o.ops.some((op) => op.op === "QuarantineRows")
         : o.ops.length > 0 && o.ops.every((op) => op.op !== "QuarantineRows"));
       if (!choice && status === 'QUARANTINED') throw new Error(`Case ${c.caseId} has no applicable quarantine option`);
-      return {...original, status: status === "QUARANTINED" ? "quarantined" : "approved_human", actor: "human-operator", selectedOptionKey: choice?.key ?? 'SKIP', approvedOps: choice?.ops ?? [], updatedAt: c.updatedAt};
+      const actor = status === "QUARANTINED" && c.uiHints?.actor === "deterministic-auto" ? "deterministic-auto" : "human-operator";
+      return {...original, status: status === "QUARANTINED" ? "quarantined" : "approved_human", actor, selectedOptionKey: choice?.key ?? 'SKIP', approvedOps: choice?.ops ?? [], updatedAt: c.updatedAt};
     }
     return {...original, status: "skipped", actor: "human-operator", selectedOptionKey: "SKIP", approvedOps: [], updatedAt: c.updatedAt};
   });

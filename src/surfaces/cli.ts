@@ -43,6 +43,7 @@ import type {
 } from "../types.js";
 import { createWorkspace } from "../workspace.js";
 import { verifyGateSafe, verifyExportFile, ExportVerifyError } from "../verify/index.js";
+import { createLocalAstrLinkNer, resolveAstrLinkModelDir, type LocalNerRuntime } from "../privacy/index.js";
 import { startStudioServer } from "./studio/index.js";
 
 const SCAN_OPTIONS = {
@@ -763,6 +764,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
       "distill-mode": { type: "string", default: "offline" },
       model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
       "include-canary": { type: "boolean", default: false },
+      "ner-model-dir": { type: "string" },
       runbooks: { type: "string" },
       port: { type: "string", default: "0" },
       host: { type: "string", default: "127.0.0.1" },
@@ -770,7 +772,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
   });
   const manifestPath = positionals[0] ?? (values.run ? path.join(values.run, 'cases_manifest.json') : undefined);
   if (!manifestPath) {
-    console.error("Usage: studio --run <dir> | <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--distill-mode offline|redacted|local-llm] [--model id] [--port 0]");
+    console.error("Usage: studio --run <dir> | <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--distill-mode offline|redacted|local-llm] [--model id] [--ner-model-dir dir] [--port 0]");
     process.exitCode = 1;
     return;
   }
@@ -787,25 +789,41 @@ async function cmdStudio(argv: string[]): Promise<void> {
   const ws = sourcePath ? await createWorkspace({ sourcePath, preferredPk: report?.profile?.primaryKey, plugin }) : undefined;
   if (ws) await plugin?.setup?.(ws);
   const distillMode = parsePrivacyMode(values['distill-mode']);
-  const handle = await startStudioServer({
-    manifestPath: absManifest,
-    rulesDirOrPath,
-    sourcePath,
-    runbooksDir: values.runbooks ? path.resolve(values.runbooks) : undefined,
-    ws,
-    plugin,
-    findings: report?.findings,
-    healthIndex: report?.healthIndex ? {score: report.healthIndex.data_health_index, grade: report.healthIndex.grade} : undefined,
-    excludedColumns: summary?.meta?.excluded_sensitive_columns,
-    extraSensitiveColumns: summary?.extraSensitiveColumns,
-    conservation: summary?.meta ? {raw: summary.meta.raw_row_count, clean: summary.meta.clean_row_count, quarantined: summary.meta.quarantined_conflict_rows, deduplicated: summary.meta.deduplicated_rows} : undefined,
-    outDir, privacyMode: report?.privacyMode ?? 'offline', outboundPayloadHash: report?.outboundPayloadHash, distillMode, modelId: values.model, includeCanary: values['include-canary'] || summary?.includeCanary,
-    host: values.host,
-    port: Number(values.port) || 0,
-  });
-  console.log(`DataClinic Local Studio listening on ${handle.url}`);
+  let nerRuntime: LocalNerRuntime | undefined;
+  const resolvedNerDir = values["ner-model-dir"]
+    ? path.resolve(values["ner-model-dir"])
+    : resolveAstrLinkModelDir();
+  if (resolvedNerDir) {
+    nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" });
+  }
+  let handle: Awaited<ReturnType<typeof startStudioServer>>;
+  try {
+    handle = await startStudioServer({
+      manifestPath: absManifest,
+      rulesDirOrPath,
+      sourcePath,
+      runbooksDir: values.runbooks ? path.resolve(values.runbooks) : undefined,
+      ws,
+      plugin,
+      findings: report?.findings,
+      healthIndex: report?.healthIndex ? {score: report.healthIndex.data_health_index, grade: report.healthIndex.grade} : undefined,
+      excludedColumns: summary?.meta?.excluded_sensitive_columns,
+      extraSensitiveColumns: summary?.extraSensitiveColumns,
+      conservation: summary?.meta ? {raw: summary.meta.raw_row_count, clean: summary.meta.clean_row_count, quarantined: summary.meta.quarantined_conflict_rows, deduplicated: summary.meta.deduplicated_rows} : undefined,
+      outDir, privacyMode: report?.privacyMode ?? 'offline', outboundPayloadHash: report?.outboundPayloadHash, distillMode, modelId: values.model, includeCanary: values['include-canary'] || summary?.includeCanary,
+      nerBackend: nerRuntime,
+      host: values.host,
+      port: Number(values.port) || 0,
+    });
+  } catch (err) {
+    await nerRuntime?.close();
+    await ws?.close();
+    throw err;
+  }
+  console.log(`DataClinic Local Studio listening on ${handle.url} (Local NER: ${nerRuntime ? "AstrLink Guard CPU" : "off"})`);
   const shutdown = async () => {
     await handle.close();
+    await nerRuntime?.close();
     await ws?.close();
     process.exit(0);
   };

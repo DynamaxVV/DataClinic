@@ -91,10 +91,9 @@ function writeSemanticGuards(duckdbPath: string, findings: readonly VerifiedFind
   ];
   const file = path.join(path.dirname(duckdbPath), "clinic.semantic.yaml");
   const previous = fs.existsSync(file) ? loadSemanticConfig(file) : {metrics: {}, templates: {}};
-  // `dc_auto_` is reserved for regenerated guards. Earlier versions used the
-  // column name as the key; unfiltered entries of that form are legacy guards.
+  // `dc_auto_` is reserved for compiler-managed guards; preserve all hand-authored metrics.
   const metrics: typeof previous.metrics = Object.fromEntries(Object.entries(previous.metrics).filter(([key, metric]) =>
-    metric.filters !== undefined || (!key.startsWith('dc_auto_') && key !== metric.column)));
+    metric.filters !== undefined || !key.startsWith('dc_auto_')));
   for (const pair of pairs) {
     const base = `dc_auto_${createHash('sha256').update(pair.value).digest('hex')}`;
     const key = metrics[base]?.filters ? `${base}_guard` : base;
