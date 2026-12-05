@@ -18,7 +18,7 @@ import { selectAndDecide, trialCandidate } from "../src/prove/index.js";
 import { RuleStore, backtestRule, computeRulesetSha256, distillRule } from "../src/rules/index.js";
 import { buildGateCaseFiles } from "../src/state-machine.js";
 import { AuditChainBuilder } from "../src/audit/index.js";
-import { verifyGate } from "../src/verify/verifier.js";
+import { verifyGate, verifyGateSafe } from "../src/verify/verifier.js";
 import { verifyExportFile } from "../src/verify/verify-export.js";
 import { createWorkspace } from "../src/workspace.js";
 import type { Workspace } from "../src/types.js";
@@ -601,7 +601,61 @@ async function GC008(): Promise<string> {
       (err: unknown) => (err as { code?: string }).code === spec.expected.expectedError,
     );
 
-    return "verified bundle + 4 tamper vectors all detected as CHAIN_BROKEN";
+    // Vector 5: delete one raw row -> conservation must fail.
+    const deletedDb = path.join(TEMP_ROOT, "gc008", "row-deleted.duckdb");
+    fs.copyFileSync(compiled.duckdbPath, deletedDb);
+    const delInstance = await DuckDBInstance.create(deletedDb);
+    const delConn = await delInstance.connect();
+    try {
+      await delConn.run("DELETE FROM raw_immutable_snapshot WHERE _row_id = 1;");
+      await delConn.run("CHECKPOINT;");
+    } finally {
+      delConn.closeSync();
+      (delInstance as unknown as { closeSync?: () => void }).closeSync?.();
+    }
+    await assert.rejects(
+      () => verifyGate({ duckdbPath: deletedDb }),
+      (err: unknown) => (err as { code?: string }).code === "CONSERVATION_VIOLATED",
+    );
+
+    // Vector 6: corrupt / missing-table DuckDB must be handled by verifyGateSafe.
+    const corruptDb = path.join(TEMP_ROOT, "gc008", "corrupt.duckdb");
+    const corruptInstance = await DuckDBInstance.create(corruptDb);
+    const corruptConn = await corruptInstance.connect();
+    try {
+      await corruptConn.run("CREATE TABLE unrelated(x INTEGER);");
+    } finally {
+      corruptConn.closeSync();
+      (corruptInstance as unknown as { closeSync?: () => void }).closeSync?.();
+    }
+    const safeResult = await verifyGateSafe({ duckdbPath: corruptDb });
+    assert.equal(safeResult.ok, false);
+    if (!safeResult.ok) {
+      assert.equal(safeResult.code, spec.expected.expectedError);
+    }
+
+    // Vector 7: HTML comment decoy and duplicate/data-id blocks must be rejected.
+    const forgedPath = path.join(TEMP_ROOT, "gc008", "forged-replay.html");
+    const validReplay = JSON.stringify(replay);
+    fs.writeFileSync(
+      forgedPath,
+      `<!-- <script id="dataclinic-replay-data" type="application/json">${validReplay}</script> -->` +
+        `<script id="dataclinic-replay-data" type="application/json">${validReplay}</script>`,
+    );
+    assert.throws(
+      () => verifyExportFile(forgedPath),
+      (err: unknown) => (err as { code?: string }).code === spec.expected.expectedError,
+    );
+    fs.writeFileSync(
+      forgedPath,
+      `<script data-id="dataclinic-replay-data" type="application/json">${validReplay}</script>`,
+    );
+    assert.throws(
+      () => verifyExportFile(forgedPath),
+      (err: unknown) => (err as { code?: string }).code === spec.expected.expectedError,
+    );
+
+    return "verified bundle + 7 tamper vectors detected (CHAIN_BROKEN / CONSERVATION_VIOLATED)";
   } finally {
     await ws.close();
   }

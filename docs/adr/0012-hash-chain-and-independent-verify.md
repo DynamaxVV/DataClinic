@@ -50,6 +50,15 @@ S6 之前的 `audit_lineage_log` 只是普通追加表，`gate_summary` 与 MCP 
   3. 修改 `dataclinic.audit-chain/v1` 导出；
   4. 修改 `replay.html` 内嵌回放数据。
 
+### 5. Round 1 跨家族审查加固
+
+- **内容锚定**：`COMPILE_VIEW` 的 `detail_json` 现在同时写入 `rulesSha256`、三表行数、守恒四元组、剥离列、`cleanViewDdl`、`duckdb_views()` 规范化视图定义，以及 `raw_immutable_snapshot` / `clean_verified_view` / `quarantine_conflicts` 按 `_row_id` 排序流式计算的内容 SHA-256。验真方从已验真的链尾提取这些权威值，强制与 `_gate_metadata`、实测行数/内容哈希、`_source_sha256`、视图类型与定义、列剥离、隔离主键唯一性、洁净行来源做交叉核对。
+- **链编码**：DuckDB 链从 `join("|")` 改为确定性 JSON 数组编码，并把 `rules_sha256` 与 `occurred_at` 一并纳入哈希；`occurred_at` 必须等于 `CAST(occurred_at_iso AS TIMESTAMP)`。
+- **空链与伪造回放**：`dataclinic.audit-chain/v1` / `replay/v1` 必须至少 1 条记录；`replay.html` 只接受唯一一个属性精确匹配的 `id="dataclinic-replay-data" type="application/json"` 块，注释内伪块、`data-id` 诱饵、重复块一律 `CHAIN_BROKEN`。
+- **外部访问锁**：独立验真打开 `.duckdb` 后立即执行 `SET enable_external_access = false` 与 `SET lock_configuration = true`，避免恶意视图在验真时读取本地文件；所有坏库/缺表/缺视图异常统一转为 `CHAIN_BROKEN`。
+- **去重统计**：`deduplicated_rows` 不再由行数差值倒推；无显式去重算子统计时固定为 0，并在编译期断言 `raw == clean + quarantined + deduplicated`。
+- **凭单全字段**：`gate_receipt.json` 的版本、时间、源文件、源哈希、规则哈希、出域哈希、链头、审计条数、守恒、剥离列、算子数、隐私档位与制单/复核信息全部对照审计链权威值核验。
+
 ## 安全边界
 
 哈希链证明的是“编译后审计记录未被单行静默修改或断链”。它不能防止攻击者重算整库并重写链头；若需防整库重算，需把 `chain_head_hash` 锚定到外部只追加账本（数据交易所、机构日志服务或时间戳服务）。本模块定位为“本地防静默篡改 + 制单/复核分离”的确定性证据链，不宣称国标测评或监管保过。

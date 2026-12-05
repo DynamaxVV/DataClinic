@@ -60,6 +60,9 @@ export function appendAuditEntry(chain: AuditChain, input: AuditEntryInput): Aud
     ...(input.jti ? { jti: input.jti } : {}),
   };
   const entry: AuditEntry = { ...draft, entryHash: computeAuditEntryHash(draft) };
+  if (!Value.Check(AuditEntrySchema, entry)) {
+    fail("Appended audit entry does not match AuditEntrySchema");
+  }
   return createAuditChain([...chain.entries, entry]);
 }
 
@@ -98,6 +101,9 @@ export function verifyAuditChain(document: unknown): AuditChain {
     fail("Audit chain document does not match dataclinic.audit-chain/v1");
   }
   const chain = document as AuditChain;
+  if (chain.entries.length < 1) {
+    fail("dataclinic.audit-chain/v1 must contain at least one entry");
+  }
   verifyAuditEntries(chain.entries, "dataclinic.audit-chain/v1");
   return chain;
 }

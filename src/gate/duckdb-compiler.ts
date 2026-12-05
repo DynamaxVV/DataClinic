@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { DuckDBInstance } from "@duckdb/node-api";
+import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { ContractError } from "../contracts/envelope.js";
 import { quoteIdent } from "../csv-loader.js";
 import {
   compileRepairedColumnProjections,
@@ -19,7 +20,12 @@ import type {
   PrivacyMode,
   TableProfile,
 } from "../types.js";
-import { GATE_CHAIN_GENESIS, computeGateEntryHash } from "./hash-chain.js";
+import {
+  GATE_CHAIN_GENESIS,
+  computeGateEntryHash,
+  createTableContentHasher,
+  normalizeViewSql,
+} from "./hash-chain.js";
 import {
   buildGateReceipt,
   defaultReceiptPath,
@@ -46,11 +52,34 @@ export interface CompileDuckDbGateParams {
   checkerName?: string;
 }
 
+export interface GateContentHashes {
+  raw_immutable_snapshot: string;
+  clean_verified_view: string;
+  quarantine_conflicts: string;
+}
+
+export interface GateTableRowCounts {
+  raw_immutable_snapshot: number;
+  clean_verified_view: number;
+  quarantine_conflicts: number;
+}
+
+export interface GateMakerCheckerMeta {
+  maker: string;
+  checker: string;
+  human_reviewed_cases: number;
+}
+
 export interface GateChainMeta {
   chain_head_hash: string;
   rules_sha256: string;
   deduplicated_rows: number;
   audit_entry_count: number;
+  content_hashes: GateContentHashes;
+  table_row_counts: GateTableRowCounts;
+  clean_view_sql: string;
+  maker_checker: GateMakerCheckerMeta;
+  outbound_payload_sha256?: string;
 }
 
 export interface CompileDuckDbGateResult {
@@ -87,6 +116,30 @@ function closeDuckInstanceSafe(inst: DuckDBInstance): void {
   }
 }
 
+async function computeDuckTableContent(
+  conn: DuckDBConnection,
+  tableName: string,
+): Promise<{ hash: string; rowCount: number }> {
+  const reader = await conn.streamAndRead(
+    `SELECT * FROM ${quoteIdent(tableName)} ORDER BY _row_id ASC;`,
+  );
+  const hasher = createTableContentHasher(tableName);
+  let hashedRows = 0;
+  try {
+    while (true) {
+      await reader.readUntil(hashedRows + 2048);
+      const rows = reader.getRowObjectsJson() as Record<string, unknown>[];
+      for (; hashedRows < rows.length; hashedRows += 1) {
+        hasher.update(rows[hashedRows]);
+      }
+      if (reader.done) break;
+    }
+  } finally {
+    reader.closeSync();
+  }
+  return { hash: hasher.digest(), rowCount: hashedRows };
+}
+
 /**
  * Compile a Verified DuckDB single-file container implementing the 4-table/view Data Gate contract:
  * 1. `raw_immutable_snapshot`: immutable raw table bound to `source_sha256`
@@ -117,11 +170,28 @@ export async function compileVerifiedDuckDbGate(
     throw new Error(`Repair DSL validation failed during SAVEPOINT dry-run: ${dryRun.error}`);
   }
 
-  // Conservation four-tuple: raw = clean + quarantined + deduplicated.
-  const deduplicatedRows = Math.max(
-    0,
-    profile.rowCount - dryRun.cleanRowCount - dryRun.quarantinedRowCount,
+  // Conservation four-tuple: deduplicated counts may only come from an explicit
+  // dedup operator's compiled statistics. The gate currently compiles no dedup
+  // operator, so it must be exactly 0 (never inferred from the residual).
+  const dedupOps = approvedOps.filter(
+    (op) => (op as { op: string }).op === "DeduplicateExactRows",
   );
+  if (dedupOps.length > 0) {
+    throw new ContractError(
+      "CONSERVATION_VIOLATED",
+      "DeduplicateExactRows has no compiled statistics; cannot derive deduplicated_rows",
+    );
+  }
+  const deduplicatedRows = 0;
+  if (
+    profile.rowCount !==
+    dryRun.cleanRowCount + dryRun.quarantinedRowCount + deduplicatedRows
+  ) {
+    throw new ContractError(
+      "CONSERVATION_VIOLATED",
+      `raw ${profile.rowCount} != clean ${dryRun.cleanRowCount} + quarantined ${dryRun.quarantinedRowCount} + deduplicated ${deduplicatedRows}`,
+    );
+  }
 
   // Step 2: Compute physical column exclusions (sensitive PII columns + dropped redundant columns)
   const detectedSensitive = detectSensitiveColumns(profile);
@@ -166,9 +236,28 @@ export async function compileVerifiedDuckDbGate(
   const verifiedAt = new Date().toISOString();
   const colNames = profile.columns.map((c) => c.name);
 
-  const roSqlite = new DatabaseSync(sqlitePath, { readOnly: true });
-  const inst = await DuckDBInstance.create(absDuckPath);
-  const conn = await inst.connect();
+  let roSqliteMaybe: DatabaseSync | undefined;
+  let instMaybe: DuckDBInstance | undefined;
+  let connMaybe: DuckDBConnection | undefined;
+  try {
+    roSqliteMaybe = new DatabaseSync(sqlitePath, { readOnly: true });
+    instMaybe = await DuckDBInstance.create(absDuckPath);
+    connMaybe = await instMaybe.connect();
+  } catch (err) {
+    try {
+      roSqliteMaybe?.close();
+    } catch {
+      // Ignore cleanup failure
+    }
+    if (instMaybe) closeDuckInstanceSafe(instMaybe);
+    throw err;
+  }
+  if (!roSqliteMaybe || !instMaybe || !connMaybe) {
+    throw new Error("Failed to open SQLite snapshot or DuckDB gate workspace");
+  }
+  const roSqlite = roSqliteMaybe;
+  const inst = instMaybe;
+  const conn = connMaybe;
 
   try {
     await conn.run("BEGIN TRANSACTION;");
@@ -297,6 +386,77 @@ export async function compileVerifiedDuckDbGate(
       );
     }
 
+    // 3b. Compute authoritative content hashes and the normalized DuckDB view definition.
+    const rawContent = await computeDuckTableContent(conn, "raw_immutable_snapshot");
+    const cleanContent = await computeDuckTableContent(conn, "clean_verified_view");
+    const quarantineContent = await computeDuckTableContent(conn, "quarantine_conflicts");
+    if (rawContent.rowCount !== profile.rowCount) {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        `raw_immutable_snapshot row count ${rawContent.rowCount} != profile ${profile.rowCount}`,
+      );
+    }
+    if (cleanContent.rowCount !== cleanRowCount) {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        `clean_verified_view row count ${cleanContent.rowCount} != measured ${cleanRowCount}`,
+      );
+    }
+    if (quarantineContent.rowCount !== dryRun.quarantinedRowCount) {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        `quarantine_conflicts row count ${quarantineContent.rowCount} != expected ${dryRun.quarantinedRowCount}`,
+      );
+    }
+    const contentHashes: GateContentHashes = {
+      raw_immutable_snapshot: rawContent.hash,
+      clean_verified_view: cleanContent.hash,
+      quarantine_conflicts: quarantineContent.hash,
+    };
+    const tableRowCounts: GateTableRowCounts = {
+      raw_immutable_snapshot: rawContent.rowCount,
+      clean_verified_view: cleanContent.rowCount,
+      quarantine_conflicts: quarantineContent.rowCount,
+    };
+
+    const viewTypeReader = await conn.runAndReadAll(
+      "SELECT table_type FROM information_schema.tables " +
+        "WHERE table_schema = 'main' AND table_name = 'clean_verified_view' LIMIT 1;",
+    );
+    const viewType = String(
+      (viewTypeReader.getRowObjectsJson()[0] as { table_type?: unknown } | undefined)
+        ?.table_type ?? "",
+    );
+    if (viewType !== "VIEW") {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        "clean_verified_view must be a DuckDB VIEW",
+      );
+    }
+    const viewSqlReader = await conn.runAndReadAll(
+      "SELECT sql FROM duckdb_views() " +
+        "WHERE schema_name = 'main' AND view_name = 'clean_verified_view' LIMIT 1;",
+    );
+    const cleanViewSqlRaw = String(
+      (viewSqlReader.getRowObjectsJson()[0] as { sql?: unknown } | undefined)?.sql ?? "",
+    );
+    if (!cleanViewSqlRaw) {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        "Unable to resolve clean_verified_view from duckdb_views()",
+      );
+    }
+    const cleanViewSql = normalizeViewSql(cleanViewSqlRaw);
+
+    const humanReviewedCases = cases.filter((c) => c.actor === "human-operator").length;
+    const makerChecker: GateMakerCheckerMeta = {
+      maker: "dataclinic-gate-compiler",
+      checker:
+        params.checkerName ??
+        (humanReviewedCases > 0 ? "human-operator" : "deterministic-auto"),
+      human_reviewed_cases: humanReviewedCases,
+    };
+
     // 4. Create & populate `audit_lineage_log` with a SHA-256 hash chain
     await conn.run(`
       CREATE TABLE audit_lineage_log (
@@ -311,7 +471,8 @@ export async function compileVerifiedDuckDbGate(
         affected_rows BIGINT NOT NULL,
         detail_json VARCHAR NOT NULL,
         prev_hash VARCHAR NOT NULL,
-        entry_hash VARCHAR NOT NULL
+        entry_hash VARCHAR NOT NULL,
+        rules_sha256 VARCHAR NOT NULL
       );
     `);
 
@@ -368,12 +529,25 @@ export async function compileVerifiedDuckDbGate(
       actionOp: "CreateCleanVerifiedView",
       affectedRows: cleanRowCount,
       detail: {
+        gateVersion: GATE_VERSION,
+        verifiedAt,
+        sourceFile: path.basename(profile.sourcePath),
+        sourceSha256: profile.sourceHash,
+        rulesSha256,
+        ...(outboundPayloadHash ? { outboundPayloadSha256: outboundPayloadHash } : {}),
+        rawRowCount: profile.rowCount,
         cleanRowCount,
-        quarantinedConflictRows: dryRun.quarantinedRowCount,
+        quarantinedRowCount: dryRun.quarantinedRowCount,
         deduplicatedRows,
         excludedSensitiveColumns: excludedSensitiveCols,
         droppedRedundantColumns: droppedRedundantCols,
+        appliedRepairOps: approvedOps.length,
+        privacyMode,
+        makerChecker,
         cleanViewDdl,
+        cleanViewSql,
+        contentHashes,
+        tableRowCounts,
       },
     });
 
@@ -392,6 +566,7 @@ export async function compileVerifiedDuckDbGate(
         affectedRows: entry.affectedRows,
         detailJson,
         prevHash: previousHash,
+        rulesSha256,
       });
       const link = { entry, seq, detailJson, prevHash: previousHash, entryHash };
       previousHash = entryHash;
@@ -404,14 +579,15 @@ export async function compileVerifiedDuckDbGate(
       await conn.run(
         `INSERT INTO audit_lineage_log (` +
           `seq_id, seq, occurred_at, occurred_at_iso, stage, actor, source_sha256, ` +
-          `action_op, affected_rows, detail_json, prev_hash, entry_hash` +
+          `action_op, affected_rows, detail_json, prev_hash, entry_hash, rules_sha256` +
           `) VALUES (` +
           `${seq}, ${seq}, CAST(${sqlStringLiteral(entry.occurredAt)} AS TIMESTAMP), ` +
           `${sqlStringLiteral(entry.occurredAt)}, ` +
           `${sqlStringLiteral(entry.stage)}, ${sqlStringLiteral(entry.actor)}, ` +
           `${sqlStringLiteral(profile.sourceHash)}, ${sqlStringLiteral(entry.actionOp)}, ` +
           `${entry.affectedRows}, ${sqlStringLiteral(detailJson)}, ` +
-          `${sqlStringLiteral(prevHash)}, ${sqlStringLiteral(entryHash)}` +
+          `${sqlStringLiteral(prevHash)}, ${sqlStringLiteral(entryHash)}, ` +
+          `${sqlStringLiteral(rulesSha256)}` +
           `);`,
       );
     }
@@ -438,6 +614,11 @@ export async function compileVerifiedDuckDbGate(
       rules_sha256: rulesSha256,
       deduplicated_rows: deduplicatedRows,
       audit_entry_count: logs.length,
+      content_hashes: contentHashes,
+      table_row_counts: tableRowCounts,
+      clean_view_sql: cleanViewSql,
+      maker_checker: makerChecker,
+      ...(outboundPayloadHash ? { outbound_payload_sha256: outboundPayloadHash } : {}),
     };
 
     // Embed self-contained metadata so `dataclinic mcp --db verified_gate.duckdb` works standalone
@@ -482,8 +663,9 @@ export async function compileVerifiedDuckDbGate(
       droppedRedundantColumns: droppedRedundantCols,
       appliedRepairOps: approvedOps.length,
       privacyMode,
-      humanReviewedCases: cases.filter((c) => c.actor === "human-operator").length,
-      checker: params.checkerName,
+      humanReviewedCases,
+      maker: makerChecker.maker,
+      checker: makerChecker.checker,
     });
     const receiptPath = writeGateReceipt(
       params.receiptPath ?? defaultReceiptPath(absDuckPath),

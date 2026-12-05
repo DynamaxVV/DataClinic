@@ -13,7 +13,10 @@
       "audit_lineage_log",
       "gate_receipt.json",
       "dataclinic.audit-chain/v1",
-      "replay.html"
+      "replay.html",
+      "conservation_rows",
+      "verify_safe_corrupt",
+      "forged_replay_html"
     ],
     "expectedError": "CHAIN_BROKEN"
   }

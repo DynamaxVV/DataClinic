@@ -5,14 +5,14 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { AuditChainBuilder, type AuditChain } from "../src/audit/index.js";
+import { AuditChainBuilder, verifyAuditChain, type AuditChain } from "../src/audit/index.js";
 import { buildGateCaseFiles } from "../src/state-machine.js";
 import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../src/health-index.js";
 import { runDeterministicProbes } from "../src/inspect/index.js";
 import { createWorkspace } from "../src/workspace.js";
-import { verifyGate, type VerifyGateReport } from "../src/verify/verifier.js";
-import { verifyExportFile } from "../src/verify/verify-export.js";
+import { verifyGate, verifyGateSafe, type VerifyGateReport } from "../src/verify/verifier.js";
+import { verifyExportFile, verifyExportJsonText } from "../src/verify/verify-export.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "dc-gate-verify-"));
@@ -122,6 +122,30 @@ async function tamperAuditLog(duckdbPath: string): Promise<void> {
     (instance as unknown as { closeSync?: () => void }).closeSync?.();
   }
 }
+
+async function mutateDuckDb(
+  duckdbPath: string,
+  mutate: (conn: Awaited<ReturnType<DuckDBInstance["connect"]>>) => Promise<void>,
+): Promise<void> {
+  const instance = await DuckDBInstance.create(duckdbPath);
+  const conn = await instance.connect();
+  try {
+    await mutate(conn);
+    await conn.run("CHECKPOINT;");
+  } finally {
+    conn.closeSync();
+    (instance as unknown as { closeSync?: () => void }).closeSync?.();
+  }
+}
+
+function copyFixtureDb(fixture: CompiledFixture, name: string): string {
+  const target = path.join(TEST_ROOT, "tamper", name);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.copyFileSync(fixture.duckdbPath, target);
+  return target;
+}
+
+const VERIFY_ERROR = (code: string) => (err: unknown) => (err as { code?: string }).code === code;
 
 function auditChainFixture(): AuditChain {
   const builder = new AuditChainBuilder();
@@ -233,6 +257,133 @@ describe("independent verification and offline export (S6)", () => {
       CHAIN_BROKEN,
       "receipt anchors must be compared against the DuckDB file",
     );
+  });
+
+  it("detects row deletion and stage-table deletion as CONSERVATION_VIOLATED", async () => {
+    const fixture = await compiledFixture();
+
+    const rawDeleted = copyFixtureDb(fixture, "raw-deleted.duckdb");
+    await mutateDuckDb(rawDeleted, async (conn) => {
+      await conn.run("DELETE FROM raw_immutable_snapshot WHERE _row_id = 1;");
+    });
+    await assert.rejects(
+      () => verifyGate({ duckdbPath: rawDeleted }),
+      VERIFY_ERROR("CONSERVATION_VIOLATED"),
+    );
+
+    const stageDeleted = copyFixtureDb(fixture, "stage-deleted.duckdb");
+    await mutateDuckDb(stageDeleted, async (conn) => {
+      await conn.run("DELETE FROM _repaired_stage_table WHERE _row_id = 2;");
+    });
+    await assert.rejects(
+      () => verifyGate({ duckdbPath: stageDeleted }),
+      VERIFY_ERROR("CONSERVATION_VIOLATED"),
+    );
+  });
+
+  it("detects view redefinition exposing PII, metadata edits, cell edits, and audit truncation/reorder", async () => {
+    const fixture = await compiledFixture();
+
+    const viewLeak = copyFixtureDb(fixture, "view-leak.duckdb");
+    await mutateDuckDb(viewLeak, async (conn) => {
+      await conn.run("DROP VIEW clean_verified_view;");
+      await conn.run("CREATE VIEW clean_verified_view AS SELECT * FROM _repaired_stage_table;");
+      await conn.run(
+        "UPDATE _gate_metadata SET meta_json = replace(meta_json, '\"raw_row_count\":3', '\"raw_row_count\":999');",
+      );
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: viewLeak }), CHAIN_BROKEN);
+
+    const cellEdit = copyFixtureDb(fixture, "cell-edit.duckdb");
+    await mutateDuckDb(cellEdit, async (conn) => {
+      await conn.run(
+        "UPDATE raw_immutable_snapshot SET \"设施名称\" = 'tampered' WHERE id = '2';",
+      );
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: cellEdit }), CHAIN_BROKEN);
+
+    const tailTruncated = copyFixtureDb(fixture, "tail-truncated.duckdb");
+    await mutateDuckDb(tailTruncated, async (conn) => {
+      await conn.run("DELETE FROM audit_lineage_log WHERE stage = 'COMPILE_VIEW';");
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: tailTruncated }), CHAIN_BROKEN);
+
+    const reordered = copyFixtureDb(fixture, "reordered.duckdb");
+    await mutateDuckDb(reordered, async (conn) => {
+      await conn.run("UPDATE audit_lineage_log SET seq = 99 WHERE seq_id = 2;");
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: reordered }), CHAIN_BROKEN);
+  });
+
+  it("rejects empty audit chains and forged replay.html blocks", () => {
+    assert.throws(
+      () =>
+        verifyAuditChain({
+          schema: "dataclinic.audit-chain/v1",
+          entries: [],
+        }),
+      CHAIN_BROKEN,
+    );
+    assert.throws(
+      () =>
+        verifyExportJsonText(
+          JSON.stringify({ schema: "dataclinic.audit-chain/v1", entries: [] }),
+        ),
+      CHAIN_BROKEN,
+    );
+
+    const chain = auditChainFixture();
+    const replay = {
+      schema: "dataclinic.replay/v1" as const,
+      cases: [],
+      auditChain: chain,
+      conservation: { raw: 1, clean: 1, quarantined: 0, deduplicated: 0 },
+      excludedColumns: [],
+      meteringSummary: {},
+    };
+    const valid = JSON.stringify(replay);
+    const filePath = path.join(TEST_ROOT, "export", "forged-replay.html");
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+
+    const commentDecoy = `<!-- <script id="dataclinic-replay-data" type="application/json">${valid}</script> -->` +
+      `<script id="dataclinic-replay-data" type="application/json">${valid}</script>`;
+    fs.writeFileSync(filePath, commentDecoy);
+    assert.throws(() => verifyExportFile(filePath), CHAIN_BROKEN);
+
+    const duplicateBlocks = `<script id="dataclinic-replay-data" type="application/json">${valid}</script>` +
+      `<script type="application/json" id="dataclinic-replay-data">${valid}</script>`;
+    fs.writeFileSync(filePath, duplicateBlocks);
+    assert.throws(() => verifyExportFile(filePath), CHAIN_BROKEN);
+
+    const dataIdDecoy = `<script data-id="dataclinic-replay-data" type="application/json">${valid}</script>`;
+    fs.writeFileSync(filePath, dataIdDecoy);
+    assert.throws(() => verifyExportFile(filePath), CHAIN_BROKEN);
+
+    const missingType = `<script id="dataclinic-replay-data">${valid}</script>`;
+    fs.writeFileSync(filePath, missingType);
+    assert.throws(() => verifyExportFile(filePath), CHAIN_BROKEN);
+  });
+
+  it("verifyGateSafe never throws on corrupt or missing-table DuckDB files", async () => {
+    const corruptPath = path.join(TEST_ROOT, "tamper", "corrupt.duckdb");
+    fs.mkdirSync(path.dirname(corruptPath), { recursive: true });
+    const instance = await DuckDBInstance.create(corruptPath);
+    const conn = await instance.connect();
+    try {
+      await conn.run("CREATE TABLE unrelated(x INTEGER);");
+    } finally {
+      conn.closeSync();
+      (instance as unknown as { closeSync?: () => void }).closeSync?.();
+    }
+    const safe = await verifyGateSafe({ duckdbPath: corruptPath });
+    assert.equal(safe.ok, false);
+    assert.equal(safe.code, "CHAIN_BROKEN");
+
+    const missing = await verifyGateSafe({
+      duckdbPath: path.join(TEST_ROOT, "tamper", "does-not-exist.duckdb"),
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "CHAIN_BROKEN");
   });
 
   it("detects tampering in an exported dataclinic.audit-chain/v1 JSON file", () => {
