@@ -1,0 +1,23 @@
+{
+  "synthetic": true,
+  "note": "完全人工合成的小表，用于验证哈希链与独立验真的篡改检测。",
+  "input": "input.csv",
+  "expected": {
+    "rawRowCount": 3,
+    "cleanRowCount": 3,
+    "quarantinedRowCount": 0,
+    "deduplicatedRowCount": 0,
+    "auditChainVerified": true,
+    "receiptPresent": true,
+    "tamperVectors": [
+      "audit_lineage_log",
+      "gate_receipt.json",
+      "dataclinic.audit-chain/v1",
+      "replay.html",
+      "conservation_rows",
+      "verify_safe_corrupt",
+      "forged_replay_html"
+    ],
+    "expectedError": "CHAIN_BROKEN"
+  }
+}
