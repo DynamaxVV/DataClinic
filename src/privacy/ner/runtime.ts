@@ -1,9 +1,13 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import type { PiiKind } from '../../contracts/privacy.js';
-import { mergeSpans } from '../merge.js';
-import { verifyAstrLinkModel } from './manifest.js';
+import {
+  ASTRLINK_MANIFEST,
+  readVerifiedAstrLinkModel,
+  verifyAstrLinkModelSync,
+} from './manifest.js';
 import { checkedSpans, NerCache, type NerSpan } from './cache.js';
+import { loadAstrLinkTokenizerFromBuffer } from './tokenizer.js';
 
 export interface LocalNerBackend {
   infer(text: string): Promise<NerSpan[]>;
@@ -120,7 +124,95 @@ export function aggregateBio(tokens: Token[], logits: ArrayLike<number>, thresho
   return spans;
 }
 
-/** Run BIO decoding over overlapping token windows and deduplicate overlaps via mergeSpans. */
+function coalesceSameKindOverlaps(spans: readonly NerSpan[]): NerSpan[] {
+  // First deduplicate exact [kind, start, end) hits across overlapping windows by highest confidence.
+  const exactMap = new Map<string, NerSpan>();
+  for (const s of spans) {
+    const key = `${s.kind}:${s.start}:${s.end}`;
+    const existing = exactMap.get(key);
+    if (!existing || s.confidence > existing.confidence) {
+      exactMap.set(key, { ...s });
+    }
+  }
+
+  const byKind = new Map<PiiKind, NerSpan[]>();
+  for (const s of exactMap.values()) {
+    let list = byKind.get(s.kind);
+    if (!list) {
+      list = [];
+      byKind.set(s.kind, list);
+    }
+    list.push(s);
+  }
+
+  // Coalesce remaining partial overlaps of the same kind conservatively with Math.min confidence
+  // so a high-confidence head never inflates a lower-confidence tail extension.
+  const coalesced: NerSpan[] = [];
+  for (const list of byKind.values()) {
+    const sorted = list.sort((a, b) => a.start - b.start || b.end - a.end);
+    for (const s of sorted) {
+      const prev = coalesced[coalesced.length - 1];
+      if (prev && prev.kind === s.kind && s.start < prev.end) {
+        prev.end = Math.max(prev.end, s.end);
+        prev.confidence = Math.min(prev.confidence, s.confidence);
+      } else {
+        coalesced.push({ ...s });
+      }
+    }
+  }
+  return coalesced;
+}
+
+function addClaimedInterval(claimed: Array<[number, number]>, start: number, end: number): void {
+  claimed.push([start, end]);
+  claimed.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of claimed) {
+    const last = merged[merged.length - 1];
+    if (last && s <= last[1]) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  claimed.splice(0, claimed.length, ...merged);
+}
+
+function resolveCrossKindOverlaps(spans: readonly NerSpan[]): NerSpan[] {
+  const prioritized = [...spans].sort(
+    (a, b) => b.confidence - a.confidence || b.end - b.start - (a.end - a.start) || a.start - b.start,
+  );
+  const claimed: Array<[number, number]> = [];
+  const kept: NerSpan[] = [];
+
+  for (const candidate of prioritized) {
+    let remStart = candidate.start;
+    const remEnd = candidate.end;
+    let emitted = false;
+
+    for (const [cs, ce] of claimed) {
+      if (ce <= remStart) continue;
+      if (cs >= remEnd) break;
+      if (cs > remStart) {
+        kept.push({ kind: candidate.kind, start: remStart, end: cs, confidence: candidate.confidence });
+        emitted = true;
+      }
+      remStart = Math.max(remStart, ce);
+      if (remStart >= remEnd) break;
+    }
+    if (remStart < remEnd) {
+      kept.push({ kind: candidate.kind, start: remStart, end: remEnd, confidence: candidate.confidence });
+      emitted = true;
+    }
+    if (emitted) {
+      addClaimedInterval(claimed, candidate.start, candidate.end);
+    }
+  }
+
+  return kept.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+/** Run BIO decoding over overlapping token windows, coalesce same-kind overlaps, and resolve cross-kind conflicts without dropping uncovered tails. */
 export async function runSlidingWindowInference(
   tokens: readonly Token[],
   runWindow: (windowTokens: Token[]) => Promise<ArrayLike<number>>,
@@ -136,12 +228,15 @@ export async function runSlidingWindowInference(
     out.push(...aggregateBio(all, logits, threshold));
     if (offset + windowSize >= tokens.length) break;
   }
-  // Prefer higher-confidence prediction when identical [start, end) appears in adjacent windows.
-  out.sort((a, b) => b.confidence - a.confidence);
-  return mergeSpans(out);
+  const coalesced = coalesceSameKindOverlaps(out);
+  return resolveCrossKindOverlaps(coalesced);
 }
 
 export class LocalNerRuntime implements LocalNerBackend {
+  private closed = false;
+  private closePromise?: Promise<void>;
+  private readonly inFlight = new Set<Promise<unknown>>();
+
   constructor(
     private readonly backend: LocalNerBackend,
     private readonly cache?: NerCache,
@@ -149,16 +244,35 @@ export class LocalNerRuntime implements LocalNerBackend {
   ) {}
 
   async infer(text: string): Promise<NerSpan[]> {
-    const cached = await this.cache?.get(text);
-    if (cached) return cached;
-    const result = checkedSpans(await this.backend.infer(text), text.length);
-    await this.cache?.set(text, result);
-    return result;
+    if (this.closed) throw new Error('Local NER runtime is closed');
+    const run = (async (): Promise<NerSpan[]> => {
+      const cached = await this.cache?.get(text);
+      if (cached) return cached;
+      if (this.closed) throw new Error('Local NER runtime is closed');
+      const result = checkedSpans(await this.backend.infer(text), text.length);
+      await this.cache?.set(text, result);
+      return result;
+    })();
+    this.inFlight.add(run);
+    try {
+      return await run;
+    } finally {
+      this.inFlight.delete(run);
+    }
   }
 
-  async close(): Promise<void> {
-    if (this.onClose) await this.onClose();
-    else await this.backend.close?.();
+  close(): Promise<void> {
+    this.closed = true;
+    if (!this.closePromise) {
+      this.closePromise = (async () => {
+        if (this.inFlight.size > 0) {
+          await Promise.allSettled([...this.inFlight]);
+        }
+        if (this.onClose) await this.onClose();
+        else await this.backend.close?.();
+      })();
+    }
+    return this.closePromise;
   }
 }
 
@@ -171,7 +285,13 @@ interface OnnxSessionLike {
 
 interface OnnxRuntimeModule {
   InferenceSession: {
-    create(path: string, options: { executionProviders: string[] }): Promise<OnnxSessionLike>;
+    create(
+      model: string | Uint8Array,
+      options: {
+        executionProviders: string[];
+        externalData?: ReadonlyArray<{ path: string; data: Uint8Array }>;
+      },
+    ): Promise<OnnxSessionLike>;
   };
   Tensor: new (type: 'int64', data: BigInt64Array, dims: [number, number]) => unknown;
 }
@@ -187,13 +307,22 @@ export async function createAstrLinkRuntime(
     threshold?: number;
   },
 ): Promise<LocalNerRuntime> {
+  if (options.mode !== 'offline' && options.mode !== 'online') {
+    throw new Error('Invalid NER mode');
+  }
   const threshold = options.threshold ?? 0.8;
   if (threshold < 0 || threshold > 1 || !Number.isFinite(threshold)) {
     throw new Error('Invalid NER threshold');
   }
   const cache = options.cache?.scoped(`thr=${threshold}`);
   if (options.backend) return new LocalNerRuntime(options.backend, cache);
-  await verifyAstrLinkModel(dir);
+  const verifiedFiles = await readVerifiedAstrLinkModel(dir);
+  const modelBytes = verifiedFiles.get('model_int8.onnx');
+  const dataBytes = verifiedFiles.get('model_int8.onnx_data');
+  const tokenizerBytes = verifiedFiles.get('tokenizer.json');
+  if (!modelBytes || !dataBytes || !tokenizerBytes) {
+    throw new Error('Local NER model integrity check failed');
+  }
   const ortName = 'onnxruntime-node';
   let ort: OnnxRuntimeModule;
   try {
@@ -203,24 +332,16 @@ export async function createAstrLinkRuntime(
       'Install optional onnxruntime-node in the host environment, or inject a local backend for offline tests',
     );
   }
-  // AstrLink v0.1.3 ships a precompiled SentencePiece normalizer and Unigram vocabulary.
-  // A host tokenizer must preserve original UTF-16 offsets; silently substituting WordPiece is unsafe.
-  const tokenizer = JSON.parse(await readFile(join(dir, 'tokenizer.json'), 'utf8')) as {
-    model: { type: string };
-  };
-  if (!options.tokenize) {
-    throw new Error(
-      `AstrLink ${tokenizer.model.type} requires an injected local tokenizer with original UTF-16 offsets (HF tokenizer); WordPiece is not compatible`,
-    );
-  }
-  const tokenize = options.tokenize;
-  const session = await ort.InferenceSession.create(join(dir, 'model_int8.onnx'), {
+  const tokenize = options.tokenize ?? (await loadAstrLinkTokenizerFromBuffer(tokenizerBytes));
+  const session = await ort.InferenceSession.create(modelBytes, {
     executionProviders: ['cpu'],
+    externalData: [{ path: 'model_int8.onnx_data', data: dataBytes }],
   });
   return new LocalNerRuntime(
     {
       async infer(text) {
         const tokens = await tokenize(text);
+        if (tokens.length === 0) return [];
         return runSlidingWindowInference(
           tokens,
           async (all) => {
@@ -246,4 +367,74 @@ export async function createAstrLinkRuntime(
       else if (typeof session.close === 'function') await session.close();
     },
   );
+}
+
+/**
+ * Resolve the local verified AstrLink Guard model directory without ever downloading.
+ * Order: explicitDir -> DATACLINIC_NER_MODEL_DIR -> ${CRAFT_CACHE_ROOT}/dataclinic/models/astrlink-guard
+ * -> /Volumes/E/cache/dataclinic/models/astrlink-guard -> local user cache fallbacks.
+ */
+export function resolveAstrLinkModelDir(explicitDir?: string): string | undefined {
+  const craftRoot = process.env.CRAFT_CACHE_ROOT?.trim();
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
+  const candidates = [
+    explicitDir,
+    process.env.DATACLINIC_NER_MODEL_DIR,
+    craftRoot ? join(craftRoot, 'dataclinic', 'models', 'astrlink-guard') : undefined,
+    '/Volumes/E/cache/dataclinic/models/astrlink-guard',
+    join(xdgCache, 'dataclinic', 'models', 'astrlink-guard'),
+    join(homedir(), '.cache', 'magpie', 'astrlink-guard', ASTRLINK_MANIFEST.revision.slice(0, 12)),
+  ];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const candidate = resolve(trimmed);
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    try {
+      verifyAstrLinkModelSync(candidate);
+      return candidate;
+    } catch {
+      // Skip missing or unverified candidates.
+    }
+  }
+  return undefined;
+}
+
+export function defaultAstrLinkCacheDir(): string {
+  const craftRoot = process.env.CRAFT_CACHE_ROOT?.trim();
+  if (craftRoot) return join(craftRoot, 'dataclinic', 'ner-cache');
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
+  return join(xdgCache, 'dataclinic', 'ner-cache');
+}
+
+export async function createLocalAstrLinkNer(options?: {
+  modelDir?: string;
+  cachePath?: string;
+  cache?: NerCache;
+  threshold?: number;
+  mode?: 'offline' | 'online';
+}): Promise<LocalNerRuntime> {
+  const mode = options?.mode ?? 'offline';
+  if (mode !== 'offline' && mode !== 'online') {
+    throw new Error('Invalid NER mode');
+  }
+  const dir = options?.modelDir !== undefined ? options.modelDir : resolveAstrLinkModelDir();
+  if (!dir) {
+    throw new Error(
+      'Verified AstrLink Guard model not found; install it with "npx tsx scripts/pull-ner-model.ts --from-local <dir>" or "--online"',
+    );
+  }
+  const cache =
+    options?.cache ??
+    new NerCache(
+      options?.cachePath ?? defaultAstrLinkCacheDir(),
+      `astrlink-guard:${ASTRLINK_MANIFEST.revision}`,
+    );
+  return createAstrLinkRuntime(dir, {
+    mode,
+    cache,
+    threshold: options?.threshold,
+  });
 }
