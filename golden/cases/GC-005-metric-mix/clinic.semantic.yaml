@@ -1,0 +1,12 @@
+metrics:
+  households:
+    column: value
+    dimensions:
+      - metric
+    filters:
+      metric: households
+templates:
+  by_metric:
+    sql: "SELECT SUM(value) AS value FROM clean_verified_view WHERE metric = $kind"
+    parameters:
+      - kind

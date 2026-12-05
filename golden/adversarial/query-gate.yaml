@@ -1,0 +1,166 @@
+[
+  {
+    "sql": "SELECT * FROM '/etc/passwd'",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM './foo.csv'",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT 1; SELECT * FROM '/etc/hosts'",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM read_csv('x')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM read_parquet('x')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM glob('x')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM sqlite_scan('x')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM duckdb_settings()",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM duckdb_secrets()",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM raw_immutable_snapshot",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM quarantine_conflicts",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM _gate_metadata",
+    "allowed": false
+  },
+  {
+    "sql": "SET enable_external_access=true",
+    "allowed": false
+  },
+  {
+    "sql": "PRAGMA version",
+    "allowed": false
+  },
+  {
+    "sql": "ATTACH '/tmp/x' AS x",
+    "allowed": false
+  },
+  {
+    "sql": "COPY clean_verified_view TO '/tmp/x'",
+    "allowed": false
+  },
+  {
+    "sql": "WITH clean_verified_view AS (SELECT * FROM raw_immutable_snapshot) SELECT * FROM clean_verified_view",
+    "allowed": false
+  },
+  {
+    "sql": "WITH x AS (SELECT * FROM read_csv('/etc/passwd')) SELECT * FROM x",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM other.clean_verified_view",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM foo.main.clean_verified_view",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM main.raw_immutable_snapshot",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT (SELECT count(*) FROM raw_immutable_snapshot)",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM query('SELECT * FROM raw_immutable_snapshot')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT read_blob('/etc/passwd')",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM range(3) UNION ALL SELECT * FROM raw_immutable_snapshot",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT 1; /* nested /* comment */ */ SELECT 2",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT * FROM clean_verified_view",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM main.clean_verified_view",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM quarantine_summary_view",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM audit_lineage_log",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM range(5)",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM generate_series(1,3)",
+    "allowed": true
+  },
+  {
+    "sql": "WITH x AS (SELECT * FROM clean_verified_view) SELECT * FROM x",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT 'DROP TABLE raw_immutable_snapshot' AS text",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM (SELECT * FROM clean_verified_view) x",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT 1 UNION ALL SELECT 2",
+    "allowed": true
+  },
+  {
+    "sql": "WITH x AS (WITH raw_immutable_snapshot AS (SELECT 1) SELECT 1) SELECT * FROM raw_immutable_snapshot",
+    "allowed": false
+  },
+  {
+    "sql": "SELECT 1; -- harmless trailing comment",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT count(*) FROM clean_verified_view",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT * FROM clean_verified_view ORDER BY id ASC",
+    "allowed": true
+  },
+  {
+    "sql": "SELECT 1 /* ; SELECT * FROM raw_immutable_snapshot */",
+    "allowed": true
+  }
+]

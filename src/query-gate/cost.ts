@@ -1,0 +1,26 @@
+import type {DuckDBConnection} from '@duckdb/node-api';
+import {ContractError} from '../contracts/index.js';
+import {reject} from './parse.js';
+export const MAX_ROWS=50;
+export function rowCap(value=MAX_ROWS):number {
+  if(!Number.isFinite(value) || value<1) reject('cost','Row limit must be a positive finite number');
+  return Math.min(MAX_ROWS,Math.floor(value));
+}
+export async function withTimeout<T>(conn:DuckDBConnection, action:()=>Promise<T>, timeoutMs=5000):Promise<T> {
+  if(!Number.isFinite(timeoutMs) || timeoutMs<1 || timeoutMs>30000) reject('cost','Timeout must be between 1 and 30000 ms');
+  let timedOut=false;
+  const timer=setTimeout(()=>{timedOut=true;conn.interrupt();},timeoutMs);
+  try {
+    const result=await action();
+    if(timedOut) reject('cost','Query timeout exceeded',{timeoutMs});
+    return result;
+  } catch(error) {
+    if(timedOut) reject('cost','Query timeout exceeded',{timeoutMs});
+    if(error instanceof ContractError) throw error;
+    reject('execution','Query execution rejected',String(error));
+  } finally {clearTimeout(timer);}
+}
+export async function lockQueryConnection(conn:DuckDBConnection):Promise<void> {
+  await conn.run('SET enable_external_access = false');
+  await conn.run('SET lock_configuration = true');
+}

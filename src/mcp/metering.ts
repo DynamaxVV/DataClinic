@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { MeteringReceipt } from "../types.js";
 
 export interface RecordMeteringInput {
+  provenance?: MeteringReceipt["provenance"];
   toolName: string;
   datasetVersion: string;
   sqlQuery?: string;
@@ -18,6 +19,7 @@ export interface RecordMeteringInput {
 }
 
 export interface MeteringLedgerSummary {
+  byProvenance: Record<string, {calls:number; rowsReturned:number}>;
   totalCalls: number;
   okCalls: number;
   rejectedCalls: number;
@@ -26,6 +28,7 @@ export interface MeteringLedgerSummary {
   totalEstimatedTokens: number;
   totalEstimatedRawTokensSaved: number;
   recentCalls: {
+    provenance: MeteringReceipt["provenance"];
     callId: string;
     occurredAt: string;
     toolName: string;
@@ -65,6 +68,8 @@ export class GateMeteringLedger {
         latency_ms INTEGER NOT NULL
       );
     `);
+    const columns=this.db.prepare("PRAGMA table_info(mcp_call_metering)").all();
+    if(!columns.some(c=>c.name==="provenance")) this.db.exec("ALTER TABLE mcp_call_metering ADD COLUMN provenance TEXT NOT NULL DEFAULT 'free_sql'");
   }
 
   recordCall(input: RecordMeteringInput): MeteringReceipt {
@@ -82,8 +87,8 @@ export class GateMeteringLedger {
         `INSERT INTO mcp_call_metering (
            call_id, occurred_at, tool_name, dataset_version, sql_query,
            status, error_message, rows_scanned, rows_returned,
-           estimated_tokens, estimated_raw_tokens_saved, latency_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           estimated_tokens, estimated_raw_tokens_saved, latency_ms, provenance
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         callId,
@@ -98,9 +103,11 @@ export class GateMeteringLedger {
         estimatedTokens,
         estimatedSaved,
         latencyMs,
+        input.provenance ?? "free_sql",
       );
 
     return {
+      provenance: input.provenance ?? "free_sql",
       call_id: callId,
       tool_name: input.toolName,
       dataset_version: input.datasetVersion,
@@ -129,7 +136,7 @@ export class GateMeteringLedger {
 
     const recent = this.db
       .prepare(
-        `SELECT call_id, occurred_at, tool_name, status, rows_returned, estimated_tokens, latency_ms
+        `SELECT provenance, call_id, occurred_at, tool_name, status, rows_returned, estimated_tokens, latency_ms
          FROM mcp_call_metering
          ORDER BY seq DESC
          LIMIT ?`,
@@ -137,6 +144,7 @@ export class GateMeteringLedger {
       .all(Math.max(1, Math.min(50, Math.floor(limit)))) as Record<string, unknown>[];
 
     return {
+      byProvenance: Object.fromEntries(this.db.prepare("SELECT provenance, COUNT(*) AS calls, SUM(rows_returned) AS rows FROM mcp_call_metering GROUP BY provenance").all().map(r=>[String(r.provenance),{calls:Number(r.calls),rowsReturned:Number(r.rows)}])),
       totalCalls: Number(agg.total_calls ?? 0),
       okCalls: Number(agg.ok_calls ?? 0),
       rejectedCalls: Number(agg.rejected_calls ?? 0),
@@ -145,6 +153,7 @@ export class GateMeteringLedger {
       totalEstimatedTokens: Number(agg.total_tokens ?? 0),
       totalEstimatedRawTokensSaved: Number(agg.total_saved ?? 0),
       recentCalls: recent.map((r) => ({
+        provenance: r.provenance as MeteringReceipt["provenance"],
         callId: String(r.call_id),
         occurredAt: String(r.occurred_at),
         toolName: String(r.tool_name),
