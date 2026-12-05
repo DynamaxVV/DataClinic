@@ -1,0 +1,1 @@
+{"input":"input.csv","expected":{"sensitiveColumns":["姓名","手机号"],"freeTextKinds":["NAME","PHONE"],"nerSuspected":true,"negativeColumns":["订单号","证书号","金额","哈希","说明"],"outboundPlaintext":false},"note":"Synthetic only. NER golden assertions use an injected deterministic local backend, not model quality acceptance."}
