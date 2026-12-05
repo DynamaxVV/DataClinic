@@ -28,5 +28,8 @@ export function assertCompileReadiness(cases: readonly Case[], {allowPending = f
   if(new Set(cases.map(c=>c.sourceSha256)).size>1 || (actualSourceSha256!==undefined && cases.some(c=>c.sourceSha256!==actualSourceSha256))) throw new ContractError('SOURCE_HASH_DRIFT','Compilation requires one current source snapshot');
   const quarantineCaseIds=cases.filter(c=>c.status==='AWAITING_HUMAN'||c.status==='RULE_DRAFTED').map(c=>c.caseId);
   if(quarantineCaseIds.length && !allowPending) throw new ContractError('ILLEGAL_TRANSITION','Pending cases block compilation',{caseIds:quarantineCaseIds});
-  return {readyCaseIds:cases.filter(c=>!quarantineCaseIds.includes(c.caseId)).map(c=>c.caseId),quarantineCaseIds};
+  const compileReady:readonly string[]=['AUTO_APPROVED','APPROVED','QUARANTINED'];
+  const readyCaseIds=cases.filter(c=>compileReady.includes(c.status)).map(c=>c.caseId);
+  const archivedCaseIds=cases.filter(c=>c.status==='ARCHIVED').map(c=>c.caseId);
+  return {readyCaseIds,quarantineCaseIds,archivedCaseIds};
 }

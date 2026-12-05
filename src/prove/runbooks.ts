@@ -4,15 +4,20 @@ import {ContractError} from '../contracts/envelope.js';
 const compare=(a:string,b:string)=>a<b?-1:a>b?1:0;
 export function tokenize(text:string):string[] {
   const terms=text.toLowerCase().match(/[a-z0-9_]+|[\p{Script=Han}]+/gu)??[];
-  return terms.flatMap(t=>/\p{Script=Han}/u.test(t)?[...t,...Array.from({length:t.length-1},(_,i)=>t.slice(i,i+2))]:[t]);
+  return terms.flatMap(t=>{
+    if(!/\p{Script=Han}/u.test(t)) return [t];
+    const chars=[...t];
+    return [...chars,...Array.from({length:Math.max(0,chars.length-1)},(_,i)=>chars[i]+chars[i+1])];
+  });
 }
 export interface RunbookLimits {maxDepth?:number;maxFiles?:number;maxFileBytes?:number;maxTotalBytes?:number}
 export function searchRunbooks(root:string,query:string,limit=5,options:RunbookLimits={}) {
   const bounds={maxDepth:8,maxFiles:1000,maxFileBytes:1024*1024,maxTotalBytes:8*1024*1024,...options};
   if(Object.values(bounds).some(n=>!Number.isSafeInteger(n)||n<0)) throw new ContractError('SCHEMA_INVALID','Invalid runbook limits');
-  const rootStat=fs.lstatSync(root);
+  const normalizedRoot=path.resolve(root);
+  const rootStat=fs.lstatSync(normalizedRoot);
   if(rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new ContractError('SCHEMA_INVALID','Runbook root must be a real directory');
-  const rootReal=fs.realpathSync(root);
+  const rootReal=fs.realpathSync(normalizedRoot);
   const inside=(file:string)=>{const relative=path.relative(rootReal,fs.realpathSync(file));return relative==='' || (!relative.startsWith('..'+path.sep) && relative!=='..' && !path.isAbsolute(relative));};
   const paragraphs:{file:string;line:number;text:string;tokens:string[]}[]=[];
   let files=0,bytes=0;
@@ -30,7 +35,7 @@ export function searchRunbooks(root:string,query:string,limit=5,options:RunbookL
         try {
           const stat=fs.fstatSync(fd),remaining=bounds.maxTotalBytes-bytes;
           if(!stat.isFile() || stat.size>bounds.maxFileBytes || stat.size>remaining || !inside(file)) continue;
-          const buffer=Buffer.alloc(Math.min(bounds.maxFileBytes,remaining)+1),n=fs.readSync(fd,buffer,0,buffer.length,0);
+          const buffer=Buffer.alloc(Math.min(stat.size+1,bounds.maxFileBytes+1,remaining+1)),n=fs.readSync(fd,buffer,0,buffer.length,0);
           if(n>bounds.maxFileBytes || n>remaining) continue;
           files++;bytes+=n;text=buffer.subarray(0,n).toString('utf8');
         } finally {fs.closeSync(fd);}

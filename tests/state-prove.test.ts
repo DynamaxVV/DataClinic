@@ -36,7 +36,7 @@ test('stale versions reject untouched; source drift wins and marks every nonterm
 });
 test('compile readiness requires quarantine IDs for pending and never admits rejected/stale cases',()=>{
  const cases=[fresh('AUTO_APPROVED'),{...fresh('AWAITING_HUMAN'),caseId:'human'},{...fresh('RULE_DRAFTED'),caseId:'rule'}];
- assert.throws(()=>assertCompileReadiness(cases),{code:'ILLEGAL_TRANSITION'});assert.deepEqual(assertCompileReadiness(cases,{allowPending:true}),{readyCaseIds:['c1'],quarantineCaseIds:['human','rule']});
+ assert.throws(()=>assertCompileReadiness(cases),{code:'ILLEGAL_TRANSITION'});assert.deepEqual(assertCompileReadiness(cases,{allowPending:true}),{readyCaseIds:['c1'],quarantineCaseIds:['human','rule'],archivedCaseIds:[]});
  for(const status of ['STALE','REJECTED','DETECTED','TRIALED'] as const) assert.throws(()=>assertCompileReadiness([fresh(status)],{allowPending:true}),{code:'ILLEGAL_TRANSITION'});
 });
 test('store reloads optimistic locks, atomically persists drift and audits rejected transitions',()=>fixture(dir=>{
@@ -166,7 +166,7 @@ test('M-3 compile uses a closed whitelist before pending and checks a single cur
  }
  assert.throws(()=>assertCompileReadiness([fresh('APPROVED'),{...fresh('ARCHIVED'),sourceSha256:'b'.repeat(64)}]),{code:'SOURCE_HASH_DRIFT'});
  assert.throws(()=>assertCompileReadiness([fresh('APPROVED')],{actualSourceSha256:'b'.repeat(64)}),{code:'SOURCE_HASH_DRIFT'});
- assert.deepEqual(assertCompileReadiness([fresh('APPROVED')],{actualSourceSha256:sourceSha256}),{readyCaseIds:['c1'],quarantineCaseIds:[]});
+ assert.deepEqual(assertCompileReadiness([fresh('APPROVED')],{actualSourceSha256:sourceSha256}),{readyCaseIds:['c1'],quarantineCaseIds:[],archivedCaseIds:[]});
 });
 test('M-4 trims strings only, accounts for all dedup columns and rejects false residual proofs',()=>fixture((dir,file)=>{
  const native=path.join(dir,'native.sqlite'),db=new DatabaseSync(native);db.exec("CREATE TABLE dataset (_row_id INTEGER,id TEXT,value,note);INSERT INTO dataset VALUES(1,'a',120,NULL),(2,'b',' x ',NULL)");db.close();
@@ -216,4 +216,23 @@ test('Minor candidate validation, escalation explanations, overflow and quoted C
  assert.throws(()=>extractControlTotals(file,'missing'),{code:'SCHEMA_INVALID'});
  assert.throws(()=>controlTotals([{_row_id:1}], '_row_id', ['missing']),{code:'SCHEMA_INVALID'});
  assert.deepEqual(parseCsv('id,note\r\n1,"a,b"\r\n2,"a""b\r\nc"\r\n'),[['id','note'],['1','a,b'],['2','a"b\r\nc']]);
+}));
+test('Round 2 polish: ARCHIVED excluded from readyCaseIds, trailing-slash symlink rejected, closed empty playbook, custom sentinel escalates',()=>fixture(dir=>{
+ const ready=assertCompileReadiness([
+  {...fresh('APPROVED'),caseId:'c1'},
+  {...fresh('ARCHIVED'),caseId:'c2'},
+  {...fresh('AWAITING_HUMAN'),caseId:'c3'},
+ ],{allowPending:true,actualSourceSha256:sourceSha256});
+ assert.deepEqual(ready,{readyCaseIds:['c1'],quarantineCaseIds:['c3'],archivedCaseIds:['c2']});
+ const root=path.join(dir,'books-r2');fs.mkdirSync(root);fs.writeFileSync(path.join(root,'a.md'),'𠀀核查');
+ fs.symlinkSync(root,path.join(dir,'root-link-r2'));
+ assert.throws(()=>searchRunbooks(path.join(dir,'root-link-r2')+path.sep,'核'),{code:'SCHEMA_INVALID'});
+ const hits=searchRunbooks(root,'𠀀核');assert.equal(hits.length,1);
+ assert.throws(()=>parsePlaybook('restrictions: []\n- escalate_if_ratio_over: 0.5\n'),{code:'SCHEMA_INVALID'});
+ assert.deepEqual(parsePlaybook('restrictions:   [] # empty\n'),{restrictions:[]});
+ const book=parsePlaybook('restrictions:\n - escalate_if_ratio_over: 0.2\n   reason: "foo\\"" # comment\n');
+ assert.equal(book.restrictions[0].reason,'foo\\"');
+ const customOp:RepairOp={...base,op:'NormalizeColumnFormat',column:'value',rule:'sentinel_to_null',sentinelValues:['真实业务值']};
+ const customRes=computeResidual(customOp,[{_row_id:1,value:'真实业务值'}],[{_row_id:1,value:null}]);
+ assert.equal(customRes.residual,0);assert.equal(customRes.riskTier,'escalate');
 }));

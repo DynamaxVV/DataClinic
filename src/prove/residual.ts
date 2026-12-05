@@ -56,5 +56,7 @@ export function computeResidual(op: RepairOp, before: Row[], after: Row[], quara
       }
     }
   }
-  return {residual:violations.length,violations,riskTier:op.op==='MapDictionaryValue'?'escalate':'auto'};
+  const defaultSentinels=new Set(DEFAULT_SENTINEL_TOKENS.map(s=>s.trim().toLowerCase()));
+  const customSentinel=op.op==='NormalizeColumnFormat' && op.rule==='sentinel_to_null' && (op.sentinelValues??[]).some(v=>!defaultSentinels.has(v.trim().toLowerCase()));
+  return {residual:violations.length,violations,riskTier:op.op==='MapDictionaryValue'||customSentinel?'escalate':'auto'};
 }

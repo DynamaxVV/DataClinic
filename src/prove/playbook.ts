@@ -9,7 +9,7 @@ function stripComment(line:string):string {
   let quote='';
   for(let i=0;i<line.length;i++) {
     const c=line[i];
-    if(quote) {if(c==='\\' && quote==='"') i++;else if(c===quote) {if(line[i+1]===quote) i++;else quote='';}}
+    if(quote) {if(c==='\\' && quote==='"') i++;else if(c===quote) {if(quote==="'" && line[i+1]==="'") i++;else quote='';}}
     else if(c==='"'||c==="'") quote=c;
     else if(c==='#') return line.slice(0,i);
   }
@@ -20,11 +20,12 @@ export function parsePlaybook(text:string):Playbook {
   text=text.trim();
   if(text.startsWith('{')) {try {data=JSON.parse(text);} catch {throw invalid();}}
   else {
-    const restrictions:Restriction[]=[]; let current:Record<string,unknown>|undefined, header=false;
+    const restrictions:Restriction[]=[]; let current:Record<string,unknown>|undefined, header=false, closed=false;
     for(const raw of text.split(/\r?\n/)) {
       const line=stripComment(raw).trim();
       if(!line.trim() || line.trim().startsWith('#')) continue;
-      if(line==='restrictions: []') {if(header) throw invalid();header=true;continue;}
+      if(closed) throw invalid();
+      if(/^restrictions:\s*\[\s*\]$/.test(line)) {if(header) throw invalid();header=true;closed=true;continue;}
       if(line==='restrictions:') {if(header) throw invalid();header=true;continue;}
       const m=line.match(/^(-\s+)?(never_autofix|escalate_if_rows_changed_over|escalate_if_ratio_over|reason):\s*(.+)$/);
       if(!header || !m || !m[3].trim()) throw invalid();
