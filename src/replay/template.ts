@@ -195,25 +195,44 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
         reason: "Missing replay object"
       };
     }
+    if (
+      replay.cases !== undefined &&
+      (!Array.isArray(replay.cases) || replay.cases.some((c) => !c || typeof c !== "object" || Array.isArray(c)))
+    ) {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        reason: "Malformed replay.cases array"
+      };
+    }
     const computed = await computeReplayPayloadSha256(replay);
     const expectedRaw = anchor && typeof anchor === "object" ? anchor.payloadSha256 : undefined;
-    if (expectedRaw !== undefined && expectedRaw !== null) {
-      const trimmed = String(expectedRaw).trim();
-      if (!SHA256_RE.test(trimmed) || trimmed !== computed) {
-        return {
-          valid: false,
-          code: "CHAIN_BROKEN",
-          payloadSha256: computed,
-          expectedPayloadSha256: trimmed,
-          reason: "Replay payload SHA-256 mismatch against data-payload-sha256 anchor"
-        };
-      }
+    if (expectedRaw === undefined || expectedRaw === null || String(expectedRaw).trim() === "") {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        payloadSha256: computed,
+        expectedPayloadSha256: null,
+        reason: "Missing required data-payload-sha256 export anchor"
+      };
+    }
+    const trimmed = String(expectedRaw).trim();
+    if (!SHA256_RE.test(trimmed) || trimmed !== computed) {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        payloadSha256: computed,
+        expectedPayloadSha256: trimmed,
+        reason: "Replay payload SHA-256 mismatch against data-payload-sha256 anchor"
+      };
     }
     return {
       valid: true,
       code: null,
       payloadSha256: computed,
-      expectedPayloadSha256: expectedRaw ? String(expectedRaw).trim() : computed,
+      expectedPayloadSha256: trimmed,
       reason: null
     };
   }
@@ -514,6 +533,12 @@ const REPLAY_APP_SCRIPT = `(() => {
       return;
     }
     for (const c of cases) {
+      if (!c || typeof c !== "object" || Array.isArray(c)) {
+        list.appendChild(el("article", { className: "case-card" }, [
+          el("span", { className: "pill bad", textContent: "异常案卷条目（非对象）" })
+        ]));
+        continue;
+      }
       const badgeCls =
         c.status === "APPROVED" || c.status === "AUTO_APPROVED" || c.status === "COMPILED"
           ? "ok"
@@ -525,20 +550,21 @@ const REPLAY_APP_SCRIPT = `(() => {
       const titleText =
         (c.uiHints && typeof c.uiHints.title === "string" && c.uiHints.title) ||
         c.findingId ||
-        c.caseId;
+        c.caseId ||
+        "未命名案卷";
       const evItems = Array.isArray(c.evidence) ? c.evidence : [];
       const card = el("article", { className: "case-card" }, [
         el("div", { className: "case-head" }, [
           el("div", { className: "case-title-wrap" }, [
-            el("span", { className: "case-title", textContent: titleText }),
-            el("code", { className: "mono-tag", textContent: c.caseId })
+            el("span", { className: "case-title", textContent: String(titleText) }),
+            el("code", { className: "mono-tag", textContent: String(c.caseId || "—") })
           ]),
-          el("span", { className: "pill " + badgeCls, textContent: STATUS_LABELS[c.status] || c.status })
+          el("span", { className: "pill " + badgeCls, textContent: STATUS_LABELS[c.status] || String(c.status || "UNKNOWN") })
         ]),
         el("div", { className: "case-meta" }, [
           el("span", { textContent: "源哈希 " + shortHash(c.sourceSha256) }),
-          c.findingId ? el("span", { textContent: "病灶 " + c.findingId }) : null,
-          el("span", { textContent: c.updatedAt })
+          c.findingId ? el("span", { textContent: "病灶 " + String(c.findingId) }) : null,
+          c.updatedAt ? el("span", { textContent: String(c.updatedAt) }) : null
         ])
       ]);
       if (evItems.length) {
@@ -560,7 +586,8 @@ const REPLAY_APP_SCRIPT = `(() => {
       return;
     }
     for (let i = 0; i < entries.length; i += 1) {
-      const e = entries[i];
+      const rawEntry = entries[i];
+      const e = rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry) ? rawEntry : {};
       const seqNum = Number.isInteger(e.seq) ? e.seq : i + 1;
       const isBroken = !verification.valid && verification.payloadValid !== false && verification.firstBrokenSeq === seqNum;
       const row = el("div", {
@@ -635,69 +662,81 @@ const REPLAY_APP_SCRIPT = `(() => {
     }
     if (headEl) headEl.textContent = verification.headHash || "—";
     if (payloadEl) payloadEl.textContent = verification.payloadSha256 || "—";
-    const c = replay && replay.conservation ? replay.conservation : { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 };
+    const c =
+      replay && typeof replay === "object" && !Array.isArray(replay) && replay.conservation && typeof replay.conservation === "object"
+        ? replay.conservation
+        : { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 };
     if (eqEl) {
       eqEl.textContent = fmtNum(c.raw) + " = " + fmtNum(c.clean) + " + " + fmtNum(c.quarantined) + " + " + fmtNum(c.deduplicated);
     }
+  }
+
+  function failBoot(reason) {
+    const broken = {
+      valid: false,
+      code: "CHAIN_BROKEN",
+      firstBrokenSeq: 1,
+      headHash: "0".repeat(64),
+      entryCount: 0,
+      payloadValid: false,
+      payloadSha256: null,
+      reason: String(reason || "Malformed replay export")
+    };
+    renderVerifyBanner(broken);
+    renderSignOffSummary(null, broken);
+    renderAuditChain([], broken);
   }
 
   async function boot() {
     initTheme();
     initPrint();
     const dataEl = document.getElementById("dataclinic-replay-data");
-    if (!dataEl) return;
-    let replay;
-    try {
-      replay = JSON.parse(dataEl.textContent || "{}");
-    } catch (err) {
-      const broken = {
-        valid: false,
-        code: "CHAIN_BROKEN",
-        firstBrokenSeq: 1,
-        headHash: "0".repeat(64),
-        entryCount: 0,
-        payloadValid: false,
-        payloadSha256: null,
-        reason: "Embedded JSON parse failed"
-      };
-      renderVerifyBanner(broken);
-      renderSignOffSummary(null, broken);
+    if (!dataEl) {
+      failBoot("Missing #dataclinic-replay-data script block");
       return;
     }
-
-    renderConservation(replay.conservation || { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 });
-    renderExcluded(Array.isArray(replay.excludedColumns) ? replay.excludedColumns : []);
-    renderMetering(replay.meteringSummary || {});
-    renderCases(Array.isArray(replay.cases) ? replay.cases : []);
-
-    const verifier = globalThis.DataClinicReplayVerifier;
-    const anchor = {
-      entryCount: dataEl.dataset ? dataEl.dataset.entryCount : dataEl.getAttribute("data-entry-count"),
-      headHash: dataEl.dataset ? dataEl.dataset.headHash : dataEl.getAttribute("data-head-hash"),
-      payloadSha256: dataEl.dataset ? dataEl.dataset.payloadSha256 : dataEl.getAttribute("data-payload-sha256")
-    };
-    let verification;
     try {
-      verification = await verifier.verifyReplay(replay, anchor);
-    } catch (err) {
-      verification = {
-        valid: false,
-        code: "CHAIN_BROKEN",
-        firstBrokenSeq: 1,
-        headHash: "0".repeat(64),
-        entryCount: 0,
-        payloadValid: false,
-        payloadSha256: null,
-        reason: err instanceof Error ? err.message : String(err)
-      };
-    }
+      let replay;
+      try {
+        replay = JSON.parse(dataEl.textContent || "");
+      } catch {
+        failBoot("Embedded JSON parse failed");
+        return;
+      }
+      if (!replay || typeof replay !== "object" || Array.isArray(replay)) {
+        failBoot("Embedded replay JSON must be a non-null object");
+        return;
+      }
 
-    renderVerifyBanner(verification);
-    renderSignOffSummary(replay, verification);
-    renderAuditChain(
-      replay.auditChain && Array.isArray(replay.auditChain.entries) ? replay.auditChain.entries : [],
-      verification
-    );
+      const safeConservation =
+        replay.conservation && typeof replay.conservation === "object" && !Array.isArray(replay.conservation)
+          ? replay.conservation
+          : { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 };
+      renderConservation(safeConservation);
+      renderExcluded(Array.isArray(replay.excludedColumns) ? replay.excludedColumns.map((x) => String(x)) : []);
+      renderMetering(
+        replay.meteringSummary && typeof replay.meteringSummary === "object" && !Array.isArray(replay.meteringSummary)
+          ? replay.meteringSummary
+          : {}
+      );
+      renderCases(Array.isArray(replay.cases) ? replay.cases : []);
+
+      const verifier = globalThis.DataClinicReplayVerifier;
+      const anchor = {
+        entryCount: dataEl.dataset ? dataEl.dataset.entryCount : dataEl.getAttribute("data-entry-count"),
+        headHash: dataEl.dataset ? dataEl.dataset.headHash : dataEl.getAttribute("data-head-hash"),
+        payloadSha256: dataEl.dataset ? dataEl.dataset.payloadSha256 : dataEl.getAttribute("data-payload-sha256")
+      };
+      const verification = await verifier.verifyReplay(replay, anchor);
+      renderVerifyBanner(verification);
+      renderSignOffSummary(replay, verification);
+      renderAuditChain(
+        replay.auditChain && Array.isArray(replay.auditChain.entries) ? replay.auditChain.entries : [],
+        verification
+      );
+    } catch (err) {
+      failBoot(err instanceof Error ? err.message : String(err));
+    }
   }
 
   if (document.readyState === "loading") {
@@ -1075,9 +1114,8 @@ export function renderReplayHtml(
   const payloadSha256 = computeReplayPayloadSha256(payload);
   const pageTitle = escapeHtml(options.title?.trim() || "DataClinic 数诊 · 治理签核回放单");
   const sourceFile = options.sourceFile?.trim() ? escapeHtml(options.sourceFile.trim()) : "";
-  const generatedAt = escapeHtml(
-    options.generatedAt?.trim() || payload.auditChain.entries[entryCount - 1].timestamp || "",
-  );
+  const exportedAt = escapeHtml(options.generatedAt?.trim() || new Date().toISOString());
+  const lastAuditAt = escapeHtml(payload.auditChain.entries[entryCount - 1].timestamp || "");
   const healthBadge =
     typeof options.healthScore === "number" && Number.isFinite(options.healthScore)
       ? `${options.healthScore.toFixed(1)}${options.healthGrade ? ` · ${escapeHtml(options.healthGrade)}` : ""}`
@@ -1100,7 +1138,7 @@ export function renderReplayHtml(
     <div class="meta-group">
       ${sourceFile ? `<code class="mono-tag">${sourceFile}</code>` : ""}
       ${healthBadge ? `<span class="pill neutral">健康度 ${healthBadge}</span>` : ""}
-      ${generatedAt ? `<span class="mono-tag">${generatedAt}</span>` : ""}
+      <span class="mono-tag">导出 ${exportedAt}</span>
     </div>
     <div class="topbar-right">
       <span class="pill neutral">离线只读</span>
@@ -1174,8 +1212,12 @@ export function renderReplayHtml(
         <span class="signoff-kv-val" id="signoff-conservation">—</span>
       </div>
       <div class="signoff-kv">
-        <span class="signoff-kv-label">数据源与导出时间</span>
-        <span class="signoff-kv-val">${sourceFile || "未命名数据源"}${generatedAt ? ` · ${generatedAt}` : ""}</span>
+        <span class="signoff-kv-label">校验范围（已锚定）</span>
+        <span class="signoff-kv-val">载荷摘要覆盖 schema / cases / conservation / excludedColumns / meteringSummary，并逐条验算审计哈希链</span>
+      </div>
+      <div class="signoff-kv">
+        <span class="signoff-kv-label">导出元信息（不计入载荷摘要）</span>
+        <span class="signoff-kv-val">${sourceFile || "未命名数据源"} · 导出时间 ${exportedAt}${lastAuditAt ? ` · 末条审计 ${lastAuditAt}` : ""}</span>
       </div>
     </div>
     <div class="signoff-lines">

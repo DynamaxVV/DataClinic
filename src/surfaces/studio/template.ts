@@ -1428,7 +1428,12 @@ const STUDIO_APP_SCRIPT = `(() => {
   let lastVerify = null;
   let switcherOpen = false;
   let compileConfirmOpen = false;
-  let demoPresetsCache = { loaded: false, loading: false, datasets: [], sqlProbes: [] };
+  let compileConfirmTrigger = null;
+  let compileInFlight = false;
+  let sessionGen = 0;
+  let stateReqSeq = 0;
+  let activeSessionKey = "";
+  let demoPresetsCache = { loadedForKey: null, inFlightGen: -1, datasets: [], sqlProbes: [] };
   let lastDeliveryArtifacts = [];
   const evidenceCache = new Map();
 
@@ -1648,6 +1653,37 @@ const STUDIO_APP_SCRIPT = `(() => {
     return Boolean(c && (c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED"));
   }
 
+  function isBlockingPendingCase(c) {
+    return Boolean(c && ["AWAITING_HUMAN", "DETECTED", "TRIALED", "RULE_DRAFTED"].includes(c.status));
+  }
+
+  function computeSessionKey(st) {
+    if (!st || st.hasSession === false) return "launcher";
+    return [st.sessionId || "", st.runId || "", st.sheetName || "", st.sourceSha256 || ""].join(":");
+  }
+
+  function resetSessionPanels() {
+    lastDeliveryArtifacts = [];
+    lastVerify = null;
+    outboundOpen = false;
+    const dlList = document.getElementById("delivery-export-list");
+    if (dlList) clearNode(dlList);
+    const batchBox = document.getElementById("batch-recheck-result");
+    if (batchBox) clearNode(batchBox);
+    const tamperBox = document.getElementById("tamper-drill-result");
+    if (tamperBox) {
+      clearNode(tamperBox);
+      tamperBox.appendChild(el("div", { className: "empty", textContent: "待运行" }));
+    }
+    const nerBox = document.getElementById("ner-sandbox-result");
+    if (nerBox) clearNode(nerBox);
+    const nerMeta = document.getElementById("ner-sandbox-meta");
+    if (nerMeta) nerMeta.textContent = "";
+    const probeBox = document.getElementById("probe-result");
+    if (probeBox) clearNode(probeBox);
+    renderOutboundDrawer(null);
+  }
+
   function isYourCallCase(c) {
     if (!c) return false;
     if (c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED" || c.status === "REJECTED" || c.status === "STALE") {
@@ -1673,7 +1709,9 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function activeCase() {
     if (!state || !Array.isArray(state.cases)) return null;
-    return state.cases.find((c) => c.caseId === selectedCaseId) || state.cases[0] || null;
+    const visible = getOrderedVisibleCases();
+    if (!visible.length) return null;
+    return visible.find((c) => c.caseId === selectedCaseId) || null;
   }
 
   function canRejectCase(c) {
@@ -1995,6 +2033,21 @@ const STUDIO_APP_SCRIPT = `(() => {
       const m = state.privacyMode || "offline";
       modePill.textContent = m === "offline" ? "纯离线 · 0 外联" : m;
       modePill.className = "pill " + (m === "offline" ? "ok" : "accent");
+    }
+
+    const nerPill = document.getElementById("ner-status-pill");
+    if (nerPill) {
+      const ns = state.nerStatus;
+      if (ns && typeof ns === "object") {
+        const isOnnx = ns.available === true || ns.engine === "onnx-local";
+        nerPill.textContent = isOnnx
+          ? "ONNX 本地模型就绪"
+          : (ns.modelDirPresent ? "正则规则回退（模型未加载）" : "正则规则回退");
+        nerPill.className = "pill " + (isOnnx ? "ok" : "warn");
+      } else {
+        nerPill.textContent = "正则规则回退";
+        nerPill.className = "pill neutral";
+      }
     }
 
     renderColumnQualityMatrix();
@@ -2519,7 +2572,8 @@ const STUDIO_APP_SCRIPT = `(() => {
     clearNode(pane);
     const summaryCase = activeCase();
     if (!summaryCase) {
-      pane.appendChild(el("div", { className: "empty", textContent: "选择左侧案卷查看证据" }));
+      const emptyMsg = caseFilter !== "all" ? "当前筛选下无可裁决案卷" : "选择左侧案卷查看证据";
+      pane.appendChild(el("div", { className: "empty", textContent: emptyMsg }));
       return;
     }
 
@@ -2961,12 +3015,22 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
+  function evaluateTamperDrillPass(d, steps) {
+    if (!d || typeof d !== "object") return false;
+    const hasFailedStep = Array.isArray(steps) && steps.some((st) => st.rawStatus === "fail");
+    if (hasFailedStep) return false;
+    if (typeof d.intactBefore === "boolean" || typeof d.tamperedDetected === "boolean") {
+      return d.intactBefore === true && d.tamperedDetected === true;
+    }
+    return Array.isArray(steps) && steps.length > 0;
+  }
+
   function renderTamperDrillResult(body) {
     const box = document.getElementById("tamper-drill-result");
     if (!box) return;
     clearNode(box);
     if (!body || !body.ok) {
-      box.appendChild(el("div", { className: "shield-banner bad" }, [
+      box.appendChild(el("div", { className: "shield-banner bad", "data-drill-result": "fail" }, [
         el("span", { textContent: (body && body.error && body.error.message) || "防篡改演练失败" })
       ]));
       return;
@@ -2974,43 +3038,88 @@ const STUDIO_APP_SCRIPT = `(() => {
     const d = body.data || body;
     let steps = [];
     if (Array.isArray(d.steps) && d.steps.length) {
-      steps = d.steps.map((s, idx) => ({
-        title: s.label || s.title || s.name || ("步骤 " + (idx + 1)),
-        detail: s.detail || s.message || "",
-        badge: s.errorCode || s.code || (s.status === "blocked" ? "BLOCKED" : s.passed === false ? "BLOCKED" : "PASS"),
-        tone: s.tone || (s.status === "blocked" || s.errorCode ? "bad" : s.status === "tampered" ? "warn" : "ok")
-      }));
+      steps = d.steps.map((s, idx) => {
+        const rawStatus = String(s.status || (s.passed === false ? "fail" : "")).toLowerCase();
+        const stepTitle = s.label || s.title || s.name || ("步骤 " + (idx + 1));
+        const stepDetail = s.detail || s.message || "";
+        if (rawStatus === "pass") {
+          return { rawStatus: "pass", title: stepTitle, detail: stepDetail, badge: "PASS", tone: "ok", pillTone: "ok" };
+        }
+        if (rawStatus === "blocked") {
+          const codePart = s.errorCode || s.code || d.errorCode || "";
+          return {
+            rawStatus: "blocked",
+            title: stepTitle,
+            detail: stepDetail,
+            badge: codePart ? ("已拦截 · " + codePart) : "已拦截",
+            tone: "ok",
+            pillTone: "accent"
+          };
+        }
+        if (rawStatus === "tampered" || rawStatus === "injected") {
+          return { rawStatus, title: stepTitle, detail: stepDetail, badge: "已注入篡改", tone: "warn", pillTone: "warn" };
+        }
+        return {
+          rawStatus: "fail",
+          title: stepTitle,
+          detail: stepDetail,
+          badge: "FAIL" + (s.errorCode ? " · " + s.errorCode : ""),
+          tone: "bad",
+          pillTone: "bad"
+        };
+      });
     } else {
+      const intactOk = d.intactBefore !== false;
+      const detectedOk = d.tamperedDetected !== false;
       const errCode = (d.tamperVerify && d.tamperVerify.code) || d.errorCode || "CHAIN_BROKEN";
       steps = [
         {
+          rawStatus: intactOk ? "pass" : "fail",
           title: "1. 隔离副本洁净验真",
-          detail: (d.cleanVerify && d.cleanVerify.message) || "6/6 加密校验全部通过",
-          badge: "PASS",
-          tone: "ok"
+          detail: (d.cleanVerify && d.cleanVerify.message) || (intactOk ? "6/6 加密校验全部通过" : "洁净副本验真失败"),
+          badge: intactOk ? "PASS" : "FAIL",
+          tone: intactOk ? "ok" : "bad",
+          pillTone: intactOk ? "ok" : "bad"
         },
         {
+          rawStatus: "injected",
           title: "2. 隔离沙箱注入篡改",
           detail: (d.tamperInjected && d.tamperInjected.detail) || d.mutationSummary || "修改副本内记录（原文件零触碰）",
-          badge: "INJECTED",
-          tone: "warn"
+          badge: "已注入篡改",
+          tone: "warn",
+          pillTone: "warn"
         },
         {
+          rawStatus: detectedOk ? "blocked" : "fail",
           title: "3. 独立验真器即时拦截",
-          detail: (d.tamperVerify && d.tamperVerify.message) || "内容哈希与审计链失配，拒绝放行",
-          badge: errCode,
-          tone: "bad"
+          detail: (d.tamperVerify && d.tamperVerify.message) || d.errorMessage || (detectedOk ? "内容哈希与审计链失配，拒绝放行" : "篡改未被拦截"),
+          badge: detectedOk ? ("已拦截 · " + errCode) : "FAIL",
+          tone: detectedOk ? "ok" : "bad",
+          pillTone: detectedOk ? "accent" : "bad"
         }
       ];
     }
+
+    const overallPass = evaluateTamperDrillPass(d, steps);
+    const summaryText = overallPass
+      ? ("防篡改演练通过 · " + (d.errorCode ? "检出 " + d.errorCode : "篡改已拦截"))
+      : ("防篡改演练失败 (FAIL) · " + (d.errorMessage || (d.intactBefore === false ? "初始副本验真失败" : d.tamperedDetected === false ? "篡改未被拦截" : "存在失败步骤")));
+    box.appendChild(el("div", {
+      className: "shield-banner " + (overallPass ? "ok" : "bad"),
+      "data-drill-result": overallPass ? "pass" : "fail"
+    }, [
+      el("span", { textContent: summaryText }),
+      d.originalHeadHash ? el("code", { className: "mono-tag", textContent: String(d.originalHeadHash).slice(0, 12) }) : null
+    ]));
+
     const list = el("div", { className: "drill-steps" });
     for (const st of steps) {
-      list.appendChild(el("div", { className: "drill-step " + st.tone }, [
+      list.appendChild(el("div", { className: "drill-step " + st.tone, "data-step-status": st.rawStatus }, [
         el("div", { className: "drill-step-left" }, [
           el("strong", { textContent: st.title }),
           st.detail ? el("span", { className: "muted", textContent: st.detail }) : null
         ]),
-        el("span", { className: "pill " + st.tone, textContent: st.badge })
+        el("span", { className: "pill " + st.pillTone, textContent: st.badge })
       ]));
     }
     box.appendChild(list);
@@ -3045,14 +3154,19 @@ const STUDIO_APP_SCRIPT = `(() => {
       const score = typeof r.score === "number" ? r.score : (typeof r.healthScore === "number" ? r.healthScore : null);
       const grade = r.grade || r.healthGrade || "—";
       const findings = typeof r.findingCount === "number" ? r.findingCount : (typeof r.findingsCount === "number" ? r.findingsCount : 0);
-      const st = r.status || (r.ok === false ? "failed" : "checked");
-      const tone = st === "ok" || st === "checked" || st === "pass" || st === "improved" ? "ok" : st === "failed" || st === "error" ? "bad" : "warn";
+      const st = String(r.status || (r.ok === false ? "fail" : "pass"));
+      const stLower = st.toLowerCase();
+      const tone = (stLower === "ok" || stLower === "checked" || stLower === "pass" || stLower === "improved")
+        ? "ok"
+        : (stLower === "fail" || stLower === "failed" || stLower === "error")
+          ? "bad"
+          : "warn";
       return el("tr", {}, [
-        el("td", { textContent: r.sheetName || r.sourceFile || r.name || r.runId || "—" }),
+        el("td", { textContent: r.label || r.sheetName || r.sourceFile || r.name || r.runId || "—" }),
         el("td", { className: "tabular", textContent: score !== null ? score.toFixed(1) : "—" }),
         el("td", { textContent: String(grade) }),
         el("td", { className: "tabular", textContent: fmtNum(findings) }),
-        el("td", {}, [el("span", { className: "pill " + tone, textContent: String(st) })])
+        el("td", {}, [el("span", { className: "pill " + tone, textContent: st })])
       ]);
     }));
     box.appendChild(el("div", { className: "table-wrap" }, [el("table", {}, [thead, tbody])]));
@@ -3065,16 +3179,17 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (!lastDeliveryArtifacts.length) return;
     const list = el("div", { className: "artifact-list" });
     for (const art of lastDeliveryArtifacts) {
+      const displayName = art.fileName || art.filename || "artifact";
       list.appendChild(el("div", { className: "artifact-row" }, [
         el("div", { className: "chip-list" }, [
-          el("code", { className: "mono-tag", textContent: art.filename || "artifact" }),
+          el("code", { className: "mono-tag", textContent: displayName }),
           typeof art.sizeBytes === "number" ? el("span", { className: "pill neutral", textContent: fmtBytes(art.sizeBytes) }) : null
         ]),
         el("button", {
           type: "button",
           className: "btn sm",
           textContent: "重新下载",
-          onClick: () => { void downloadAuthedArtifact(art.downloadUrl, art.filename); }
+          onClick: () => { void downloadAuthedArtifact(art.downloadUrl, displayName); }
         })
       ]));
     }
@@ -3091,16 +3206,24 @@ const STUDIO_APP_SCRIPT = `(() => {
     input.focus();
   }
 
-  function openCompileConfirmModal(blockBody) {
+  function openCompileConfirmModal(blockBody, triggerEl) {
     const modal = document.getElementById("compile-confirm-modal");
     const summaryEl = document.getElementById("compile-confirm-summary");
     const listEl = document.getElementById("compile-confirm-ids");
     if (!modal || !summaryEl || !listEl) return;
-    const details = (blockBody && blockBody.error && blockBody.error.details) || (blockBody && blockBody.data) || blockBody || {};
-    const ids = Array.isArray(details.pendingCaseIds)
-      ? details.pendingCaseIds
-      : (state && Array.isArray(state.cases) ? state.cases.filter(isPendingCase).map((c) => c.caseId) : []);
-    const count = typeof details.pendingCount === "number" ? details.pendingCount : ids.length;
+    compileConfirmTrigger = triggerEl || (typeof document !== "undefined" ? document.activeElement : null) || document.getElementById("compile-gate");
+    const errObj = (blockBody && blockBody.error) || {};
+    const details = errObj.details || (blockBody && blockBody.data) || blockBody || {};
+    const ids = Array.isArray(errObj.pendingCaseIds)
+      ? errObj.pendingCaseIds
+      : Array.isArray(details.pendingCaseIds)
+        ? details.pendingCaseIds
+        : (state && Array.isArray(state.cases) ? state.cases.filter(isBlockingPendingCase).map((c) => c.caseId) : []);
+    const count = typeof errObj.pendingCount === "number"
+      ? errObj.pendingCount
+      : typeof details.pendingCount === "number"
+        ? details.pendingCount
+        : ids.length;
     summaryEl.textContent = "当前仍有 " + fmtNum(count) + " 项待裁决案卷未人工拍板。继续编译将仅按已批准/隔离规则生成闸门。";
     clearNode(listEl);
     for (const id of ids.slice(0, 12)) {
@@ -3108,14 +3231,17 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
     compileConfirmOpen = true;
     modal.className = "modal-backdrop show";
-    const proceedBtn = document.getElementById("compile-confirm-proceed");
-    if (proceedBtn) proceedBtn.focus();
+    const cancelBtn = document.getElementById("compile-confirm-cancel");
+    if (cancelBtn && typeof cancelBtn.focus === "function") cancelBtn.focus();
   }
 
   function closeCompileConfirmModal() {
     const modal = document.getElementById("compile-confirm-modal");
     compileConfirmOpen = false;
     if (modal) modal.className = "modal-backdrop";
+    const trig = compileConfirmTrigger;
+    compileConfirmTrigger = null;
+    if (trig && typeof trig.focus === "function") trig.focus();
   }
 
   async function apiJson(url, options) {
@@ -3172,32 +3298,38 @@ const STUDIO_APP_SCRIPT = `(() => {
     setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
   }
 
-  async function fetchDemoPresets() {
-    if (demoPresetsCache.loading) return;
-    demoPresetsCache.loading = true;
+  async function fetchDemoPresets(force) {
+    const reqGen = sessionGen;
+    const reqKey = activeSessionKey;
+    if (!force && demoPresetsCache.loadedForKey === reqKey) return;
+    if (demoPresetsCache.inFlightGen === reqGen && !force) return;
+    demoPresetsCache.inFlightGen = reqGen;
     try {
       const { status, body } = await apiJson("/api/demo-presets");
+      if (reqGen !== sessionGen) return;
       if (status !== 200 || !body || !body.ok) {
-        demoPresetsCache.loaded = true;
+        demoPresetsCache.loadedForKey = reqKey;
         return;
       }
       const d = body.data || body;
       demoPresetsCache.datasets = Array.isArray(d.datasets) ? d.datasets : (Array.isArray(d.demos) ? d.demos : (Array.isArray(d.presets) ? d.presets : []));
       demoPresetsCache.sqlProbes = Array.isArray(d.sqlProbes) ? d.sqlProbes : (Array.isArray(d.probes) ? d.probes : (Array.isArray(d.probePresets) ? d.probePresets : []));
-      demoPresetsCache.loaded = true;
+      demoPresetsCache.loadedForKey = reqKey;
       renderActiveLauncher();
       renderProbePresets();
     } catch {
-      demoPresetsCache.loaded = true;
+      if (reqGen === sessionGen) demoPresetsCache.loadedForKey = reqKey;
     } finally {
-      demoPresetsCache.loading = false;
+      if (demoPresetsCache.inFlightGen === reqGen) demoPresetsCache.inFlightGen = -1;
     }
   }
 
   async function loadEvidenceFor(caseId) {
     if (!caseId) return;
+    const reqGen = sessionGen;
     try {
       const { body } = await apiJson("/api/cases/" + encodeURIComponent(caseId) + "/evidence");
+      if (reqGen !== sessionGen) return;
       if (body && body.ok && body.data && body.data.view) {
         evidenceCache.set(caseId, body.data.view);
         if (activeCase() && activeCase().caseId === caseId) {
@@ -3210,8 +3342,10 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   async function runVerify(showFeedback) {
+    const reqGen = sessionGen;
     try {
       const { body } = await apiJson("/api/verify");
+      if (reqGen !== sessionGen) return;
       if (body && body.ok) {
         lastVerify = body;
         renderVerifySection(body);
@@ -3230,7 +3364,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         }
       }
     } catch {
-      if (showFeedback) showToast("验真请求失败", "bad");
+      if (reqGen === sessionGen && showFeedback) showToast("验真请求失败", "bad");
     }
   }
 
@@ -3240,11 +3374,13 @@ const STUDIO_APP_SCRIPT = `(() => {
       renderOutboundDrawer(null);
       return;
     }
+    const reqGen = sessionGen;
     try {
       const { body } = await apiJson("/api/outbound");
+      if (reqGen !== sessionGen) return;
       renderOutboundDrawer(body);
     } catch {
-      showToast("读取出域审计失败", "bad");
+      if (reqGen === sessionGen) showToast("读取出域审计失败", "bad");
     }
   }
 
@@ -3258,15 +3394,17 @@ const STUDIO_APP_SCRIPT = `(() => {
       input.focus();
       return;
     }
+    const reqGen = sessionGen;
     if (btn) btn.disabled = true;
     try {
       const { body } = await apiJson("/api/privacy/ner-sandbox", {
         method: "POST",
         body: JSON.stringify({ text })
       });
+      if (reqGen !== sessionGen) return;
       renderNerSandboxResult(body);
     } catch {
-      renderNerSandboxResult({ ok: false, error: { message: "本地脱敏扫描请求失败" } });
+      if (reqGen === sessionGen) renderNerSandboxResult({ ok: false, error: { message: "本地脱敏扫描请求失败" } });
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -3274,16 +3412,25 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function runTamperDrill() {
     const btn = document.getElementById("tamper-drill-btn");
+    const reqGen = sessionGen;
     if (btn) { btn.disabled = true; btn.textContent = "演练运行中…"; }
     try {
       const { body } = await apiJson("/api/tamper-drill", {
         method: "POST",
         body: JSON.stringify({})
       });
+      if (reqGen !== sessionGen) return;
       renderTamperDrillResult(body);
-      if (body && body.ok) showToast("防篡改演练已完成", "ok");
+      if (body && body.ok) {
+        const d = body.data || body;
+        const steps = Array.isArray(d.steps)
+          ? d.steps.map((s) => ({ rawStatus: String(s.status || "").toLowerCase() }))
+          : [];
+        const okDrill = evaluateTamperDrillPass(d, steps.length ? steps : [{ rawStatus: d.intactBefore === false || d.tamperedDetected === false ? "fail" : "pass" }]);
+        showToast(okDrill ? "防篡改演练通过" : "防篡改演练未通过", okDrill ? "ok" : "bad");
+      }
     } catch {
-      renderTamperDrillResult({ ok: false, error: { message: "防篡改演练请求失败" } });
+      if (reqGen === sessionGen) renderTamperDrillResult({ ok: false, error: { message: "防篡改演练请求失败" } });
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = "运行防篡改演练"; }
     }
@@ -3291,36 +3438,47 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function runBatchRecheck() {
     const btn = document.getElementById("batch-recheck-btn");
+    const reqGen = sessionGen;
     if (btn) { btn.disabled = true; btn.textContent = "批量复检中…"; }
     try {
       const { body } = await apiJson("/api/batch-recheck", {
         method: "POST",
         body: JSON.stringify({})
       });
+      if (reqGen !== sessionGen) return;
       renderBatchRecheckResult(body);
       if (body && body.ok) showToast("批量复检完成", "ok");
     } catch {
-      renderBatchRecheckResult({ ok: false, error: { message: "批量复检请求失败" } });
+      if (reqGen === sessionGen) renderBatchRecheckResult({ ok: false, error: { message: "批量复检请求失败" } });
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = "批量复检工作表"; }
     }
   }
 
-  async function compileGate(allowPending) {
+  async function compileGate(allowPending, triggerEl) {
+    if (compileInFlight) return;
+    compileInFlight = true;
+    const reqGen = sessionGen;
     const compileBtn = document.getElementById("compile-gate");
+    const proceedBtn = document.getElementById("compile-confirm-proceed");
     if (compileBtn) {
       compileBtn.disabled = true;
       compileBtn.textContent = "编译中…";
+    }
+    if (proceedBtn) {
+      proceedBtn.disabled = true;
+      if (allowPending) proceedBtn.textContent = "编译中…";
     }
     try {
       const { status, body } = await apiJson("/api/compile", {
         method: "POST",
         body: JSON.stringify(allowPending ? { allowPending: true } : {})
       });
+      if (reqGen !== sessionGen) return;
       const errCode = (body && body.error && body.error.code) || (body && body.code) || "";
       if (!body || !body.ok) {
         if (status === 409 && errCode === "PENDING_CASES_BLOCK" && !allowPending) {
-          openCompileConfirmModal(body);
+          openCompileConfirmModal(body, triggerEl || compileBtn);
           return;
         }
         if (errCode === "SOURCE_HASH_DRIFT") {
@@ -3333,27 +3491,28 @@ const STUDIO_APP_SCRIPT = `(() => {
       showToast("闸门已重新编译", "ok");
       await loadState();
     } catch (err) {
-      showToast((err && err.message) || "编译失败", "bad");
+      if (reqGen === sessionGen) showToast((err && err.message) || "编译失败", "bad");
     } finally {
+      compileInFlight = false;
       if (compileBtn) {
         compileBtn.disabled = false;
         compileBtn.textContent = "重新编译闸门";
+      }
+      if (proceedBtn) {
+        proceedBtn.disabled = false;
+        proceedBtn.textContent = "确认含待裁决继续编译";
       }
     }
   }
 
   async function exportDelivery(format) {
+    const reqGen = sessionGen;
     try {
-      let { status, body } = await apiJson("/api/export-delivery", {
+      const { status, body } = await apiJson("/api/export-delivery", {
         method: "POST",
         body: JSON.stringify({ format })
       });
-      if (status === 400 && format === "bundle") {
-        ({ status, body } = await apiJson("/api/export-delivery", {
-          method: "POST",
-          body: JSON.stringify({ format: "both" })
-        }));
-      }
+      if (reqGen !== sessionGen) return;
       if ((status === 404 || status === 400) && format === "replay") {
         await exportReplay();
         return;
@@ -3369,13 +3528,19 @@ const STUDIO_APP_SCRIPT = `(() => {
           ? d.artifacts
           : Array.isArray(d.downloads)
             ? d.downloads
-            : (d.downloadUrl ? [{ filename: d.filename || ("delivery." + format), downloadUrl: d.downloadUrl, sizeBytes: d.sizeBytes }] : []);
+            : (d.downloadUrl ? [{ kind: format, fileName: d.fileName || d.filename || ("delivery." + format), downloadUrl: d.downloadUrl, sizeBytes: d.sizeBytes }] : []);
       const normalized = rawArtifacts
-        .map((a) => ({
-          filename: a.filename || a.name || "dataclinic-artifact",
-          downloadUrl: a.downloadUrl || a.url || "",
-          sizeBytes: typeof a.sizeBytes === "number" ? a.sizeBytes : (typeof a.bytes === "number" ? a.bytes : undefined)
-        }))
+        .map((a) => {
+          const fallbackExt = a.kind === "xlsx" ? ".xlsx" : a.kind === "csv" ? ".csv" : a.kind === "replay" ? ".html" : "";
+          const resolvedName = a.fileName || a.filename || a.name || ("dataclinic-artifact" + fallbackExt);
+          return {
+            kind: a.kind || "",
+            fileName: resolvedName,
+            filename: resolvedName,
+            downloadUrl: a.downloadUrl || a.url || "",
+            sizeBytes: typeof a.sizeBytes === "number" ? a.sizeBytes : (typeof a.bytes === "number" ? a.bytes : undefined)
+          };
+        })
         .filter((a) => Boolean(a.downloadUrl));
 
       if (!normalized.length) {
@@ -3385,11 +3550,12 @@ const STUDIO_APP_SCRIPT = `(() => {
       lastDeliveryArtifacts = normalized;
       renderDeliveryArtifacts();
       for (const art of normalized) {
-        await downloadAuthedArtifact(art.downloadUrl, art.filename);
+        if (reqGen !== sessionGen) return;
+        await downloadAuthedArtifact(art.downloadUrl, art.fileName);
       }
-      showToast("已安全下载 " + normalized.length + " 份交付物", "ok");
+      if (reqGen === sessionGen) showToast("已安全下载 " + normalized.length + " 份交付物", "ok");
     } catch (err) {
-      showToast((err && err.message) || "导出交付物失败", "bad");
+      if (reqGen === sessionGen) showToast((err && err.message) || "导出交付物失败", "bad");
     }
   }
 
@@ -3481,7 +3647,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     backdrop.className = "modal-backdrop show";
     renderActiveLauncher();
     void fetchRecentRuns();
-    if (!demoPresetsCache.loaded) void fetchDemoPresets();
+    void fetchDemoPresets(false);
   }
 
   function closeLauncherModal() {
@@ -4022,31 +4188,49 @@ const STUDIO_APP_SCRIPT = `(() => {
       showToast("请输入 SQL 查询", "bad");
       return;
     }
+    const reqGen = sessionGen;
     try {
       const { body } = await apiJson("/api/probe-query", {
         method: "POST",
         body: JSON.stringify({ sql })
       });
+      if (reqGen !== sessionGen) return;
       renderProbeResult(body);
     } catch {
-      showToast("试探查询请求失败", "bad");
+      if (reqGen === sessionGen) showToast("试探查询请求失败", "bad");
     }
   }
 
   async function loadState() {
     hideAlertBanner();
+    const seq = ++stateReqSeq;
     const { body } = await apiJson("/api/state");
+    if (seq !== stateReqSeq) return;
+    const nextKey = computeSessionKey(body);
+    const sessionChanged = nextKey !== activeSessionKey;
     state = body;
     evidenceCache.clear();
+    if (sessionChanged) {
+      sessionGen += 1;
+      activeSessionKey = nextKey;
+      activeDraft = null;
+      selectedCaseId = null;
+      demoPresetsCache.sqlProbes = [];
+      demoPresetsCache.loadedForKey = null;
+      resetSessionPanels();
+    }
     if (state.hasSession === false) {
       selectedCaseId = null;
       renderTopbar();
       void fetchRecentRuns();
-      if (!demoPresetsCache.loaded) void fetchDemoPresets();
+      void fetchDemoPresets(sessionChanged);
       return;
     }
-    if (!selectedCaseId || !state.cases.some((c) => c.caseId === selectedCaseId)) {
-      const next = state.cases.find(isYourCallCase) || state.cases[0];
+    const visible = getOrderedVisibleCases();
+    if (!visible.length) {
+      selectedCaseId = null;
+    } else if (!selectedCaseId || !visible.some((c) => c.caseId === selectedCaseId)) {
+      const next = visible.find(isYourCallCase) || visible[0];
       selectedCaseId = next ? next.caseId : null;
     }
     renderTopbar();
@@ -4055,6 +4239,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     renderDetail();
     renderRulesDrawer();
     renderProbePresets();
+    if (sessionChanged) {
+      void fetchDemoPresets(true);
+    }
     if (selectedCaseId) {
       void loadEvidenceFor(selectedCaseId);
     }
@@ -4183,6 +4370,7 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   async function exportReplay() {
+    const reqGen = sessionGen;
     try {
       const headers = {
         "X-Studio-Token": SESSION_TOKEN,
@@ -4190,12 +4378,14 @@ const STUDIO_APP_SCRIPT = `(() => {
         ...(state && state.hasSession && state.runId ? { "X-Studio-Run-Id": state.runId } : {})
       };
       const res = await fetch("/api/export-replay", { headers });
+      if (reqGen !== sessionGen) return;
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         showToast((err && err.error && err.error.message) || "导出 replay.html 失败", "bad");
         return;
       }
       const html = await res.text();
+      if (reqGen !== sessionGen) return;
       const blob = new Blob([html], { type: "text/html;charset=utf-8" });
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -4205,9 +4395,9 @@ const STUDIO_APP_SCRIPT = `(() => {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
-      showToast("已导出签名离线 replay.html", "ok");
+      showToast("已导出离线校验 replay.html", "ok");
     } catch {
-      showToast("导出 replay.html 失败", "bad");
+      if (reqGen === sessionGen) showToast("导出 replay.html 失败", "bad");
     }
   }
 
@@ -4228,9 +4418,13 @@ const STUDIO_APP_SCRIPT = `(() => {
     es.addEventListener("rule_archived", refresh);
     es.addEventListener("gate_compiled", refresh);
     es.addEventListener("session_changed", () => {
+      sessionGen += 1;
+      activeSessionKey = "";
       activeDraft = null;
       selectedCaseId = null;
-      lastDeliveryArtifacts = [];
+      demoPresetsCache.sqlProbes = [];
+      demoPresetsCache.loadedForKey = null;
+      resetSessionPanels();
       closeLauncherModal();
       closeCompileConfirmModal();
       void loadState();
@@ -4243,6 +4437,23 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function initShortcuts() {
     document.addEventListener("keydown", (ev) => {
+      if (compileConfirmOpen && ev.key === "Tab") {
+        const focusables = [
+          document.getElementById("compile-confirm-close"),
+          document.getElementById("compile-confirm-cancel"),
+          document.getElementById("compile-confirm-proceed")
+        ].filter((node) => Boolean(node && !node.disabled));
+        if (focusables.length) {
+          ev.preventDefault();
+          const cur = (typeof document !== "undefined" ? document.activeElement : null) || ev.target;
+          const idx = focusables.indexOf(cur);
+          const nextIdx = ev.shiftKey
+            ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+            : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+          if (typeof focusables[nextIdx].focus === "function") focusables[nextIdx].focus();
+        }
+        return;
+      }
       if (ev.key === "Escape") {
         if (compileConfirmOpen) {
           ev.preventDefault();
@@ -4302,7 +4513,9 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (fBtn) fBtn.addEventListener("click", () => {
         caseFilter = fKey;
         const visible = getOrderedVisibleCases();
-        if (visible.length && !visible.some((c) => c.caseId === selectedCaseId)) {
+        if (!visible.length) {
+          selectedCaseId = null;
+        } else if (!visible.some((c) => c.caseId === selectedCaseId)) {
           selectedCaseId = visible[0].caseId;
           void loadEvidenceFor(selectedCaseId);
         }
@@ -4340,7 +4553,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       void switchActiveSheet(activeSheetSel.value);
     });
     const compileBtn = document.getElementById("compile-gate");
-    if (compileBtn) compileBtn.addEventListener("click", () => { void compileGate(false); });
+    if (compileBtn) compileBtn.addEventListener("click", () => { void compileGate(false, compileBtn); });
 
     const rulesDrawerBtn = document.getElementById("toggle-rules-drawer");
     if (rulesDrawerBtn) rulesDrawerBtn.addEventListener("click", () => {
@@ -4386,7 +4599,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       ["export-delivery-xlsx", "xlsx"],
       ["export-delivery-csv", "csv"],
       ["export-delivery-replay", "replay"],
-      ["export-delivery-bundle", "bundle"]
+      ["export-delivery-bundle", "all"]
     ];
     for (const [btnId, fmt] of exportMap) {
       const b = document.getElementById(btnId);
@@ -4394,7 +4607,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
 
     switchTab("overview");
-    await Promise.all([loadState(), fetchDemoPresets()]);
+    await loadState();
     connectSse();
   }
 
@@ -4513,6 +4726,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
           <div class="card-head">
             <h2 class="card-title">本地 NER 脱敏沙箱</h2>
             <div class="card-actions">
+              <span class="pill neutral" id="ner-status-pill">正则规则回退</span>
               <button type="button" class="btn sm" id="ner-sandbox-sample">填入示例文本</button>
             </div>
           </div>
@@ -4617,7 +4831,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
           <button type="button" class="btn" id="export-delivery-csv">CSV</button>
           <button type="button" class="btn" id="export-delivery-replay">Replay HTML</button>
           <button type="button" class="btn primary" id="export-delivery-bundle">完整交付包</button>
-          <button type="button" class="btn" id="export-replay">导出签名 Replay</button>
+          <button type="button" class="btn" id="export-replay">导出离线校验 Replay</button>
         </div>
         <div id="delivery-export-list"></div>
       </article>
