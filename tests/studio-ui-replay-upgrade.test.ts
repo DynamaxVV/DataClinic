@@ -17,7 +17,19 @@ function assertZeroExternalAndUnsafeDom(html: string, label: string): void {
   assert.doesNotMatch(html, /<script\b[^>]*\bsrc\s*=/i, `${label} must not load external scripts`);
   assert.doesNotMatch(html, /@import\s+url\(/i, `${label} must not use @import url()`);
   assert.doesNotMatch(html, /fonts\.googleapis|cdn\.|unpkg\.com|jsdelivr/i, `${label} must not reference CDNs`);
-  assert.doesNotMatch(html, /\.innerHTML\b|document\.write\(/i, `${label} must not use innerHTML or document.write`);
+  assert.doesNotMatch(
+    html,
+    /\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML\s*\(|document\.write\(|\beval\s*\(|\bnew\s+Function\b/i,
+    `${label} must not use innerHTML/outerHTML/insertAdjacentHTML/document.write/eval/new Function`,
+  );
+  const markupOnly = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+  assert.doesNotMatch(
+    markupOnly,
+    /<[^>]*\son[a-z]+\s*=/i,
+    `${label} must not contain inline on*= HTML event attributes`,
+  );
   assert.equal(html.includes("/Users/"), false, `${label} must not contain /Users/ paths`);
 }
 
@@ -1758,5 +1770,715 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false, "session switch in loadState must close open compile confirm modal");
     assert.equal(dom.byId.get("verify-checks")!.textContent, "", "resetSessionPanels must clear stale #verify-checks DOM");
     assert.equal(dom.byId.get("chain-strip")!.textContent, "", "resetSessionPanels must clear stale #chain-strip DOM");
+  });
+
+  it("W2.5-STAGE design system: enforces drafting-paper tokens, 7 motion keyframes, 4-tab nav, and Replay print purity with zero external URLs", async () => {
+    const studioHtml = renderStudioHtml({ sessionToken: "tok-w25-stage" });
+    assertZeroExternalAndUnsafeDom(studioHtml, "Studio W2.5 HTML");
+
+    // Tactile archival editorial design tokens
+    for (const token of [
+      "--bg: #f3f0e9",
+      "--surface: #fbfaf6",
+      "--face: #fffdf9",
+      "--ink: #1f1d1a",
+      "--edge: #1f1d1a",
+      "--a: #e8714f",
+      "--b: #2e9387",
+      "--c: #e0a030",
+      "--ok: #3f9a62",
+      "--bad: #d6544a",
+      "--code-bg: #24221f",
+      "--radius: 14px",
+      ".drafting-grid",
+    ]) {
+      assert.ok(studioHtml.includes(token), `Studio CSS must define token/class: ${token}`);
+    }
+
+    // All 7 signature motion keyframes
+    for (const kf of [
+      "@keyframes lk-flow",
+      "@keyframes rr-flash",
+      "@keyframes row-tug",
+      "@keyframes gh-shake",
+      "@keyframes fill-in",
+      "@keyframes bar-grow",
+      "@keyframes pop-in",
+    ]) {
+      assert.ok(studioHtml.includes(kf), `Studio CSS must include motion keyframe: ${kf}`);
+    }
+
+    // 4-tab navigation with 现场主舞台 default active
+    assert.ok(studioHtml.includes('id="tab-btn-stage"'));
+    assert.ok(studioHtml.includes("现场主舞台"));
+    assert.ok(studioHtml.includes("一键载入现场演示病例"));
+    assert.ok(studioHtml.includes('id="stage-step-rail"'));
+    assert.ok(studioHtml.includes("1 裸表体检"));
+    assert.ok(studioHtml.includes("2 隐私剥离"));
+    assert.ok(studioHtml.includes("3 拍板编译"));
+    assert.ok(studioHtml.includes("4 AI 攻防"));
+    assert.ok(studioHtml.includes("5 铁证交付"));
+    assert.ok(studioHtml.includes('aria-controls="stage-canvas"'));
+    assert.ok(studioHtml.includes("#studio-tabs-root"));
+    assert.ok(studioHtml.includes("grid-template-columns: minmax(0, 1fr)"));
+
+    // Replay HTML shares editorial warm archival screen tokens while keeping crisp white @media print
+    const built = await makeSampleReplayPayload();
+    const replayHtml = renderReplayHtml(built.payload, { sourceFile: "stage_replay.csv", healthScore: 93, healthGrade: "A" });
+    assertZeroExternalAndUnsafeDom(replayHtml, "Replay W2.5 HTML");
+    assert.ok(replayHtml.includes("--bg: #f3f0e9"));
+    assert.ok(replayHtml.includes("--edge: #1f1d1a"));
+    assert.ok(replayHtml.includes("--b: #2e9387"));
+    const printIdx = replayHtml.indexOf("@media print");
+    assert.ok(printIdx > 0);
+    assert.ok(replayHtml.slice(printIdx).includes("#ffffff"), "Replay @media print must preserve crisp pure white background");
+  });
+
+  it("W2.5-STAGE guided flow: 1-click demo launch from Launcher -> 5-step interactive stage (Steps 1–5 live NER, compile 409 modal, safe/blocked SQL shake, tamper drill, authed delivery, autoplay & reset)", async () => {
+    const token = "aabbccdd".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const fetchCalls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
+    const downloads: Array<{ href: string; download: string }> = [];
+    let sessionOpened = false;
+    let compileCalls = 0;
+
+    const headHash = "f".repeat(64);
+    const activeState = {
+      hasSession: true,
+      sessionId: "sess-stage-1",
+      runId: "run-stage-1",
+      sourceFile: "clinic_minimal_demo.csv",
+      sourceFormat: "csv",
+      sheetName: null,
+      availableSheets: [],
+      distillMode: "offline",
+      sourceSha256: "b".repeat(64),
+      sourceDrift: false,
+      privacyMode: "offline",
+      includeCanary: false,
+      gateAvailable: true,
+      nerStatus: { available: true, modelDirPresent: true, engine: "onnx-local" },
+      healthIndex: {
+        score: 71.0,
+        grade: "C",
+        afterEstimate: { score: 94.5, grade: "A" },
+        dimensions: [
+          { key: "metadata_alignment", label: "元数据对齐", score: 86 },
+          { key: "schema_completeness", label: "模式完整性", score: 65 },
+          { key: "format_consistency", label: "格式一致性", score: 68 },
+          { key: "topology_integrity", label: "拓扑与约束", score: 65 },
+        ],
+        complianceNotice: "本指标为本地确定性数据健康度指数（data_health_index），非持牌机构官方测评结论。",
+      },
+      conservation: { raw: 22, clean: 19, quarantined: 2, deduplicated: 1 },
+      excludedColumns: ["联系电话", "经办人"],
+      cases: [
+        {
+          caseId: "case-stage-pending",
+          sourceSha256: "b".repeat(64),
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-pk-conflict-record_id",
+          title: "主键 R008 泊位数跨行冲突",
+          affectedCount: 2,
+          columns: ["record_id", "泊位数"],
+          caseVersion: "sha256:" + "1".repeat(64),
+          allowedTransitions: ["APPROVED", "QUARANTINED", "REJECTED"],
+        },
+        {
+          caseId: "case-stage-auto",
+          sourceSha256: "b".repeat(64),
+          status: "AUTO_APPROVED",
+          findingId: "nonai-exact-dup",
+          title: "R005 精确重复行自动去重",
+          affectedCount: 1,
+          columns: ["record_id"],
+          caseVersion: "sha256:" + "2".repeat(64),
+          allowedTransitions: ["REJECTED", "COMPILED"],
+        },
+      ],
+      rules: [],
+      backtests: {},
+      probePresets: [],
+      auditSummary: { entryCount: 4, headHash, valid: true },
+    };
+
+    const mockFetch = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = init?.headers ?? {};
+      fetchCalls.push({ url, method, headers, body: init?.body });
+
+      const jsonRes = (status: number, data: unknown) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        async json() {
+          return data;
+        },
+        async text() {
+          return JSON.stringify(data);
+        },
+        async blob() {
+          return { size: 32, type: "application/octet-stream" };
+        },
+      });
+
+      if (url === "/api/state") {
+        if (!sessionOpened) {
+          return jsonRes(200, {
+            hasSession: false,
+            distillMode: "offline",
+            privacyMode: "offline",
+            cases: [],
+            rules: [],
+            excludedColumns: [],
+            conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+          });
+        }
+        return jsonRes(200, activeState);
+      }
+      if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+      if (url === "/api/demo-presets") {
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            datasets: [
+              {
+                id: "examples:sample-data/clinic_minimal_demo.csv",
+                label: "clinic_minimal_demo.csv",
+                fileName: "clinic_minimal_demo.csv",
+                path: "examples/sample-data/clinic_minimal_demo.csv",
+                format: "csv",
+                source: "examples",
+                sizeBytes: 2107,
+              },
+            ],
+            sqlProbes: [
+              {
+                id: "demo-probe-safe",
+                category: "safe",
+                label: "合规聚合：统计洁净视图总行数",
+                sql: "SELECT COUNT(*) AS clean_rows FROM clean_verified_view",
+                expectBlocked: false,
+              },
+              {
+                id: "demo-probe-pii",
+                category: "pii",
+                label: "拦截敏感列：直查已剥离字段 联系电话",
+                sql: 'SELECT "联系电话" FROM clean_verified_view LIMIT 5',
+                expectBlocked: true,
+              },
+              {
+                id: "demo-probe-dml",
+                category: "dml",
+                label: "拦截写操作：尝试 DROP TABLE",
+                sql: "DROP TABLE clean_verified_view",
+                expectBlocked: true,
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/session/open") {
+        sessionOpened = true;
+        return jsonRes(200, { ok: true, data: { sourceFile: "clinic_minimal_demo.csv" } });
+      }
+      if (url === "/api/privacy/ner-sandbox") {
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            maskedText: "联系人{{NAME_abcd2345}}，手机{{PHONE_efgh6723}}",
+            engine: "onnx-local",
+            latencyMs: 3.1,
+            entities: [
+              { kind: "NAME", detector: "astrlink-onnx", maskedToken: "{{NAME_abcd2345}}" },
+              { kind: "PHONE", detector: "value-rules", maskedToken: "{{PHONE_efgh6723}}" },
+            ],
+          },
+        });
+      }
+      if (url === "/api/compile") {
+        compileCalls += 1;
+        const parsed = JSON.parse(init?.body ?? "{}") as { allowPending?: boolean };
+        if (!parsed.allowPending) {
+          return jsonRes(409, {
+            ok: false,
+            error: {
+              code: "PENDING_CASES_BLOCK",
+              message: "Pending cases remain",
+              pendingCount: 1,
+              pendingCaseIds: ["case-stage-pending"],
+            },
+          });
+        }
+        return jsonRes(200, { ok: true, conservation: activeState.conservation });
+      }
+      if (url === "/api/probe-query") {
+        const parsed = JSON.parse(init?.body ?? "{}") as { sql?: string };
+        if (String(parsed.sql).includes("COUNT(*)")) {
+          return jsonRes(200, {
+            ok: true,
+            columns: ["clean_rows"],
+            rows: [{ clean_rows: 19 }],
+            returned_rows: 1,
+            truncated: false,
+            metering_receipt: { rows_scanned: 19, rows_returned: 1, latency_ms: 1.4, estimated_raw_tokens_saved: 1850 },
+          });
+        }
+        return jsonRes(400, {
+          ok: false,
+          error: { code: "QUERY_REJECTED", stage: "ast-whitelist", message: "Column 联系电话 stripped from clean_verified_view" },
+        });
+      }
+      if (url === "/api/tamper-drill") {
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            intactBefore: true,
+            tamperedDetected: true,
+            originalHeadHash: headHash,
+            errorCode: "CONTENT_HASH_MISMATCH",
+            errorMessage: "Tampered cell detected",
+            steps: [
+              { step: "clean_copy_verify", status: "pass", detail: "隔离副本验真通过" },
+              { step: "inject_data_tamper", status: "pass", detail: "已修改副本首行" },
+              { step: "verify_data_tamper", status: "blocked", detail: "SHA-256 校验拦截" },
+            ],
+          },
+        });
+      }
+      if (url === "/api/export-delivery") {
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            files: [
+              { kind: "xlsx", fileName: "clinic_clean.xlsx", sizeBytes: 4200, downloadUrl: "/api/export-delivery/download?file=clinic_clean.xlsx" },
+              { kind: "csv", fileName: "clinic_clean.csv", sizeBytes: 1200, downloadUrl: "/api/export-delivery/download?file=clinic_clean.csv" },
+              { kind: "replay", fileName: "clinic_replay.html", sizeBytes: 9800, downloadUrl: "/api/export-delivery/download?file=clinic_replay.html" },
+            ],
+          },
+        });
+      }
+      if (url.startsWith("/api/export-delivery/download")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {};
+          },
+          async text() {
+            return "bytes";
+          },
+          async blob() {
+            return { size: 32, type: "application/octet-stream" };
+          },
+        };
+      }
+      if (url === "/api/verify") {
+        return jsonRes(200, {
+          ok: true,
+          valid: true,
+          nodes: [{ seq: 1, command: "compile", ok: true, shortHash: "ffffffffffff" }],
+          gate: {
+            available: true,
+            ok: true,
+            allChecksPassed: true,
+            checks: [{ name: "hash_chain", label: "哈希链连续性", status: "pass", passed: true }],
+          },
+        });
+      }
+      return jsonRes(200, { ok: true, data: {} });
+    };
+
+    const origAppend = dom.body.appendChild.bind(dom.body);
+    dom.body.appendChild = (child: MiniElement): MiniElement => {
+      const origClick = child.click.bind(child);
+      child.click = () => {
+        origClick();
+        if (child.tagName === "A") {
+          downloads.push({ href: child.href, download: child.download });
+        }
+      };
+      return origAppend(child);
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: mockFetch,
+      Blob: class MockBlob {
+        constructor(public parts: unknown[], public options?: { type?: string }) {}
+      },
+      URL: { createObjectURL: () => "blob:w25-stage", revokeObjectURL: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => {
+        fn();
+        return 1;
+      },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-w25-stage.js" });
+    await flushMicrotasks();
+
+    // 1. Launcher zero-friction hero + 1-click "一键载入现场演示病例"
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), false);
+    const launcherText = dom.byId.get("launcher-shell")!.textContent;
+    assert.ok(launcherText.includes("数诊 DataClinic · 本地可信数据闸门工作台"));
+    assert.ok(launcherText.includes("拖拽 / 上传表格"));
+    assert.ok(launcherText.includes("打开本机路径"));
+    assert.ok(launcherText.includes("最近运行记录"));
+
+    const quickDemoBtn = dom.document.getElementById("launcher-quick-demo-btn");
+    assert.ok(quickDemoBtn, "Launcher must render 1-click quick demo button");
+    quickDemoBtn.click();
+    await flushMicrotasks(12);
+
+    const openCall = fetchCalls.find((c) => c.url === "/api/session/open" && c.method === "POST");
+    assert.ok(openCall, "1-click demo button must POST /api/session/open");
+    const openPayload = JSON.parse(openCall.body ?? "{}") as { mode: string; path: string };
+    assert.equal(openPayload.mode, "path");
+    assert.equal(openPayload.path, "examples/sample-data/clinic_minimal_demo.csv");
+
+    // Lands directly on 现场主舞台 Step 1
+    assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("tab-panel-stage")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+
+    // Animated SVG connectors use proper SVG namespace
+    const connSvgs = dom.byId.get("stage-conn-1")!.findAll((n) => n.tagName === "SVG");
+    assert.equal(connSvgs.length, 1);
+    assert.equal(connSvgs[0].namespaceURI, "ht" + "tp:" + "//www.w3.org/2000/svg");
+
+    // Step 1 real data: RAW card + GATE health jump & stripped cols + AI risk ledger + Dark code SHA-256
+    assert.ok(dom.byId.get("stage-raw-body")!.textContent.includes("主键 R008 泊位数跨行冲突"));
+    assert.ok(dom.byId.get("stage-gate-body")!.textContent.includes("71.0 → 94.5 (+23.5)"));
+    assert.ok(dom.byId.get("stage-gate-body")!.textContent.includes("EXCLUDE · 联系电话"));
+    assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("2 个敏感列若直喂 AI 将明文裸奔"));
+    assert.ok(dom.byId.get("stage-code-body")!.textContent.includes(headHash));
+
+    // Step 2: Live NER sandbox test right inside Card 3 + maskedToken contract alignment in telemetry & Tab 1
+    dom.byId.get("stage-next-btn")!.click();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
+    assert.ok(dom.byId.get("stage-code-body")!.textContent.includes("outbound_bytes: 0 (offline)"));
+    const stageNerBtn = dom.document.getElementById("stage-ner-test-btn");
+    assert.ok(stageNerBtn);
+    stageNerBtn.click();
+    await flushMicrotasks();
+    const nerLive = dom.document.getElementById("stage-ner-live-result");
+    assert.ok(nerLive && nerLive.textContent.includes("{{NAME_abcd2345}}"));
+    const stageTeleText = dom.byId.get("stage-telemetry-body")!.textContent;
+    assert.ok(stageTeleText.includes("{{NAME_abcd2345}}"), "Step 2 telemetry must render backend maskedToken");
+    assert.ok(stageTeleText.includes("{{PHONE_efgh6723}}"), "Step 2 telemetry must render backend phone maskedToken");
+    assert.ok(dom.byId.get("ner-sandbox-result")!.textContent.includes("{{NAME_abcd2345}}"), "Tab 1 NER sandbox must render backend maskedToken");
+
+    // Step 3: Row-tug animation + accurate non-pending label + Compile 409 modal + #stage-open-review-btn jump
+    dom.byId.get("stage-step-btn-3")!.click();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 3 / 5");
+    assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("已处理/自动归一：1 项"));
+    assert.ok(dom.byId.get("stage-raw-body")!.findAll((n) => n.classList.contains("anim-tug")).length >= 1);
+    const stageCompileBtn = dom.document.getElementById("stage-compile-btn");
+    assert.ok(stageCompileBtn);
+    stageCompileBtn.click();
+    await flushMicrotasks();
+    assert.equal(compileCalls, 1);
+    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), true);
+    dom.byId.get("compile-confirm-proceed")!.click();
+    await flushMicrotasks();
+    assert.equal(compileCalls, 2);
+    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false);
+
+    const openReviewBtn = dom.document.getElementById("stage-open-review-btn");
+    assert.ok(openReviewBtn);
+    openReviewBtn.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("filter-btn-pending")!.getAttribute("aria-selected"), "true");
+    assert.ok(dom.byId.get("case-queue")!.textContent.includes("主键 R008 泊位数跨行冲突"));
+    dom.byId.get("tab-btn-stage")!.click();
+
+    // Step 4: Safe SQL PASS (no shake) -> Attack chip toggle (pii -> dml with aria-pressed) -> Blocked SQL triggers gh-shake + hl-danger
+    dom.byId.get("stage-step-btn-4")!.click();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 4 / 5");
+    dom.document.getElementById("stage-probe-safe-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("PASS"));
+    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), false);
+    assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("1,850"));
+
+    const attackChips1 = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
+    assert.equal(attackChips1.length, 3);
+    const piiChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "pii")!;
+    const dmlChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "dml")!;
+    assert.equal(piiChip.getAttribute("aria-pressed"), "true");
+    assert.equal(dmlChip.getAttribute("aria-pressed"), "false");
+
+    dom.document.getElementById("stage-probe-block-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("QUERY_REJECTED"));
+    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Blocked attack must trigger gh-shake");
+    assert.equal(dom.byId.get("stage-code-body")!.classList.contains("hl-danger"), true);
+
+    // Switch attack chip to dml and fire consecutive blocked probe
+    const dmlChipFresh = dom.byId.get("stage-ai-body")!.findAll((n) => n.getAttribute("data-attack-cat") === "dml")[0]!;
+    dmlChipFresh.click();
+    const chipsAfterToggle = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
+    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "dml")!.getAttribute("aria-pressed"), "true");
+    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "pii")!.getAttribute("aria-pressed"), "false");
+    dom.document.getElementById("stage-probe-block-btn")!.click();
+    await flushMicrotasks();
+    const probeBodies = fetchCalls.filter((c) => c.url === "/api/probe-query").map((c) => JSON.parse(c.body ?? "{}").sql);
+    assert.ok(probeBodies.some((s: string) => s.includes("DROP TABLE clean_verified_view")), "dml attack chip must dispatch DROP TABLE probe");
+    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Consecutive blocked attack must keep/replay gh-shake");
+
+    // Step 5: Live 1-byte tamper drill + Export WPS/Excel + offline sign-off replay (authed Blob downloads)
+    dom.byId.get("stage-step-btn-5")!.click();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
+    dom.document.getElementById("stage-tamper-btn")!.click();
+    await flushMicrotasks();
+    const tamperLive = dom.document.getElementById("stage-tamper-live-result");
+    assert.ok(tamperLive);
+    assert.ok(tamperLive.textContent.includes("CONTENT_HASH_MISMATCH"));
+    assert.ok(tamperLive.textContent.includes("原件副本验真"));
+    assert.ok(tamperLive.textContent.includes("SHA-256 瞬间拦截"));
+
+    const exportAllBtn = dom.document.getElementById("stage-export-all-btn")!;
+    exportAllBtn.click();
+    await flushMicrotasks(12);
+    assert.equal(dom.document.getElementById("stage-export-all-btn")!.disabled, false, "export button must re-enable after completion");
+    for (const fname of ["clinic_clean.xlsx", "clinic_clean.csv", "clinic_replay.html"]) {
+      assert.ok(downloads.some((d) => d.download === fname && d.href.startsWith("blob:")), `must trigger authed download for ${fname}`);
+    }
+    const dlCalls = fetchCalls.filter((c) => c.url.startsWith("/api/export-delivery/download"));
+    assert.equal(dlCalls.length, 3);
+    for (const c of dlCalls) {
+      assert.equal(c.headers["X-Studio-Token"], token);
+      assert.equal(c.headers["X-Studio-Session-Id"], "sess-stage-1");
+      assert.equal(c.url.includes("token="), false);
+    }
+
+    // Reset + Keyboard accessibility: #main-tab-nav isolation + #stage-step-rail focus + global arrows
+    dom.byId.get("stage-reset-btn")!.click();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+
+    // ArrowRight on #main-tab-nav switches top tab and focuses #tab-btn-overview WITHOUT stepping stage!
+    const tabStageBtn = dom.byId.get("tab-btn-stage")!;
+    tabStageBtn.focus();
+    tabStageBtn.dispatchEvent("keydown", { key: "ArrowRight" });
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-overview"));
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5", "tab-nav arrows must not step stage");
+    // End/Home on #main-tab-nav
+    dom.byId.get("tab-btn-overview")!.dispatchEvent("keydown", { key: "End" });
+    assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-delivery"));
+    dom.byId.get("tab-btn-delivery")!.dispatchEvent("keydown", { key: "Home" });
+    assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-stage"));
+
+    // ArrowRight / End / Home on #stage-step-rail moves focus to target #stage-step-btn-<n>
+    const step1Btn = dom.byId.get("stage-step-btn-1")!;
+    step1Btn.focus();
+    step1Btn.dispatchEvent("keydown", { key: "ArrowRight" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-2"));
+    dom.byId.get("stage-step-btn-2")!.dispatchEvent("keydown", { key: "End" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-5"));
+    dom.byId.get("stage-step-btn-5")!.dispatchEvent("keydown", { key: "Home" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-1"));
+
+    // Global arrows on BODY still work when focus is outside #main-tab-nav
+    dom.document.activeElement = null;
+    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: { tagName: "BODY" } });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
+    dom.dispatchDocEvent("keydown", { key: "ArrowLeft", target: { tagName: "BODY" } });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+
+    dom.byId.get("stage-autoplay-btn")!.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
+    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false");
+  });
+
+  it("W2.5-STAGE R1 hardening: non-offline real /api/outbound bytes, negative health delta sign, empty tamper status guard, autoplay stop on interactive click, and launcher Col 2 path error", async () => {
+    const token = "99887766".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const pendingTimers = new Map<number, () => void>();
+    let nextTimerId = 1;
+    let hasSession = false;
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() {
+            return data;
+          },
+          async text() {
+            return JSON.stringify(data);
+          },
+          async blob() {
+            return { size: 16, type: "application/octet-stream" };
+          },
+        });
+        if (url === "/api/state") {
+          if (!hasSession) {
+            return jsonRes(200, {
+              hasSession: false,
+              distillMode: "offline",
+              privacyMode: "offline",
+              cases: [],
+              rules: [],
+              excludedColumns: [],
+              conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+            });
+          }
+          return jsonRes(200, {
+            hasSession: true,
+            sessionId: "sess-r1-redacted",
+            runId: "run-r1-redacted",
+            sourceFile: "redacted_case.csv",
+            sourceSha256: "d".repeat(64),
+            privacyMode: "redacted",
+            gateAvailable: true,
+            healthIndex: {
+              score: 80.0,
+              grade: "B",
+              afterEstimate: { score: 78.0, grade: "B" },
+              dimensions: [{ key: "format_consistency", label: "格式一致性", score: 80 }],
+            },
+            conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 },
+            excludedColumns: ["手机号"],
+            cases: [],
+            rules: [],
+            backtests: {},
+            auditSummary: { entryCount: 2, headHash: "e".repeat(64), valid: true },
+          });
+        }
+        if (url === "/api/sources/inspect-path") {
+          return jsonRes(400, { ok: false, error: { code: "SCHEMA_INVALID", message: "文件不存在：bad.csv" } });
+        }
+        if (url === "/api/outbound") {
+          return jsonRes(200, {
+            ok: true,
+            mode: "redacted",
+            totalBytes: 412,
+            files: [{ filename: "outbound_payload.json", bytes: 412, valid: true, zeroRawRowsAsserted: true, redactedColumnsCount: 1 }],
+          });
+        }
+        if (url === "/api/tamper-drill") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              intactBefore: true,
+              tamperedDetected: true,
+              originalHeadHash: "e".repeat(64),
+              errorCode: "CONTENT_HASH_MISMATCH",
+              steps: [{ step: "verify_data_tamper", status: "" }],
+            },
+          });
+        }
+        if (url === "/api/compile") {
+          return jsonRes(200, { ok: true, conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 } });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        if (url === "/api/verify") return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => {
+        const id = nextTimerId++;
+        pendingTimers.set(id, fn);
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        pendingTimers.delete(id);
+      },
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-w25-r1-hardening.js" });
+    await flushMicrotasks();
+
+    // 1. Launcher Col 2 local feedback when path inspection fails
+    const pathInp = dom.document.getElementById("launcher-path-input")!;
+    pathInp.value = "bad.csv";
+    dom.document.getElementById("launcher-inspect-btn")!.click();
+    await flushMicrotasks();
+    const col2Err = dom.document.getElementById("launcher-path-err");
+    assert.ok(col2Err && col2Err.textContent.includes("文件不存在：bad.csv"), "Launcher Col 2 must display local path inspect error");
+
+    // 2. Switch to redacted session via reload
+    hasSession = true;
+    dom.byId.get("alert-reload")!.click();
+    await flushMicrotasks();
+
+    // Negative health delta renders (-2.0), never (+-2.0)
+    const gateText = dom.byId.get("stage-gate-body")!.textContent;
+    assert.ok(gateText.includes("80.0 → 78.0 (-2.0)"), `Expected (-2.0), got: ${gateText}`);
+    assert.equal(gateText.includes("+-"), false, "Must never render +- for negative health delta");
+
+    // Step 2 in non-offline `redacted` mode fetches real /api/outbound bytes (412), NEVER hardcoded 0
+    dom.byId.get("stage-step-btn-2")!.click();
+    await flushMicrotasks();
+    const codeText = dom.byId.get("stage-code-body")!.textContent;
+    assert.ok(codeText.includes("outbound_bytes: 412 (redacted)"), `Expected real outbound bytes 412, got: ${codeText}`);
+    assert.equal(codeText.includes("outbound_bytes: 0"), false, "Non-offline mode must NEVER hardcode outbound_bytes: 0");
+    assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("412 B"));
+
+    // Empty tamper step status guard (never trailing "· ")
+    dom.byId.get("stage-step-btn-5")!.click();
+    dom.document.getElementById("stage-tamper-btn")!.click();
+    await flushMicrotasks();
+    const tamperText = dom.document.getElementById("stage-tamper-live-result")!.textContent;
+    assert.ok(tamperText.includes("SHA-256 瞬间拦截 · UNKNOWN"));
+    assert.equal(tamperText.endsWith("· "), false);
+
+    // Autoplay stops immediately when an interactive stage button (#stage-compile-btn) is clicked
+    dom.byId.get("stage-step-btn-3")!.click();
+    dom.byId.get("stage-autoplay-btn")!.click();
+    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "true");
+    dom.document.getElementById("stage-compile-btn")!.click();
+    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false", "Clicking interactive stage button must stop autoplay");
+    await flushMicrotasks();
   });
 });
