@@ -2210,6 +2210,7 @@ interface ActiveSession {
   extraSensitiveColumns?: string[];
   latestHealthIndex?: StudioHealthSummary;
   privacyMode: PrivacyMode;
+  scanStrategy: "non-ai" | "single";
   outboundPayloadHash?: string;
   includeCanary: boolean;
   distillMode: "offline" | "redacted" | "local-llm";
@@ -2277,6 +2278,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   let activeSession: ActiveSession | null = null;
   let sessionEpoch = 0;
   let sessionSwitchCount = 0;
+  // Tracks the active user's own per-workbook (sourcePath + sha256 + privacyMode) sheet -> runId history
+  // so switching S1 (even single-agent) -> S2 -> S1 restores S1's exact review context without blindly
+  // reusing unrelated historical runs of a different strategy.
+  const workbookSheetRuns = new Map<string, Map<string, { runId: string; strategy: "non-ai" | "single" }>>();
 
   const requireSession = (): ActiveSession => {
     if (!activeSession) {
@@ -3186,6 +3191,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       extraSensitiveColumns: options.extraSensitiveColumns,
       latestHealthIndex: options.healthIndex,
       privacyMode: options.privacyMode ?? "offline",
+      scanStrategy: "non-ai",
       outboundPayloadHash: options.outboundPayloadHash,
       includeCanary: options.includeCanary ?? false,
       distillMode: defaultDistillMode,
@@ -3295,8 +3301,11 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     if (summary?.rulesPath) {
       const absRules = path.resolve(summary.rulesPath);
       if (isLexicallyInside(runsDir, absRules)) {
-        const rulesCheck = assertNoSymlinkPathInside(runsDir, absRules);
-        if (rulesCheck.exists) rulesTarget = absRules;
+        // Never allow a historical run inside runsDir to write into a different run's rules/regression directory.
+        if (isLexicallyInside(runDir, absRules)) {
+          const rulesCheck = assertNoSymlinkPathInside(runDir, absRules);
+          if (rulesCheck.exists) rulesTarget = absRules;
+        }
       } else if (fs.existsSync(absRules)) {
         const rStat = fs.lstatSync(absRules);
         if (rStat.isSymbolicLink()) {
@@ -3459,6 +3468,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         extraSensitiveColumns: summary?.extraSensitiveColumns,
         latestHealthIndex: healthSummary,
         privacyMode: report?.privacyMode ?? "offline",
+        scanStrategy: normalizeScanStrategy(report?.strategyId) ?? "non-ai",
         outboundPayloadHash: report?.outboundPayloadHash,
         includeCanary: params.includeCanary === true || Boolean(summary?.includeCanary),
         distillMode: params.distillMode,
@@ -3714,6 +3724,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           grade: healthIndex.grade,
         },
         privacyMode: params.privacyMode,
+        scanStrategy: params.strategy,
         outboundPayloadHash,
         includeCanary: params.includeCanary,
         distillMode: params.distillMode,
@@ -4166,10 +4177,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             const existingManifestPath = path.join(outDir, "cases_manifest.json");
             if (fs.existsSync(existingManifestPath)) {
               assertNoSymlinkInside(runsDir, existingManifestPath);
+              const liveUploadHash = createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
               const existingReportPath = path.join(outDir, "report.json");
               let existingSheet: string | null = null;
               let existingPrivacyMode: PrivacyMode = "offline";
               let existingStrategy: "non-ai" | "single" | null = null;
+              let existingSourceHash: string | null = null;
               if (fs.existsSync(existingReportPath)) {
                 assertNoSymlinkInside(runsDir, existingReportPath);
                 try {
@@ -4177,10 +4190,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     sheetName?: string | null;
                     strategyId?: string;
                     privacyMode?: PrivacyMode;
-                    profile?: { sheetName?: string };
+                    sourceHash?: string;
+                    profile?: { sheetName?: string; sourceHash?: string };
                   };
                   existingSheet = rep.sheetName ?? rep.profile?.sheetName ?? null;
                   existingStrategy = normalizeScanStrategy(rep.strategyId);
+                  existingSourceHash = rep.profile?.sourceHash ?? rep.sourceHash ?? null;
                   if (rep.privacyMode) existingPrivacyMode = rep.privacyMode;
                 } catch {
                   // Fall through to safe sibling allocation if report is unreadable
@@ -4194,7 +4209,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 existingStrategy !== null &&
                 existingStrategy === strategy &&
                 privacyMode === existingPrivacyMode;
-              if (sameSheet && sameScanConfig) {
+              const sameSourceHash = existingSourceHash !== null && existingSourceHash === liveUploadHash;
+              if (sameSheet && sameScanConfig && sameSourceHash) {
                 return openExistingRunIntoSession({
                   runId,
                   requestedSheet: resolvedSheetName ?? undefined,
@@ -4203,8 +4219,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   includeCanary,
                 });
               }
-              // Different sheet or scan config on an already-initialized upload run: reuse matching sibling or allocate an isolated sibling run dir.
-              const liveUploadHash = createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
+              // Different sheet, scan config, or modified upload bytes: reuse matching sibling or allocate an isolated sibling run dir.
               const matchedRunId = findExistingRunForSheet(
                 runsDir,
                 sourcePath,
@@ -4375,13 +4390,64 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             }
 
             if (targetSheetName !== (session.sheetName ?? "")) {
-              const existingRunId = findExistingRunForSheet(
-                runsDir,
-                session.sourcePath,
-                liveSourceSha256,
-                targetSheetName,
-                { strategy: "non-ai", privacyMode: session.privacyMode },
-              );
+              const wbKey = `${path.resolve(session.sourcePath)}::${liveSourceSha256}::${session.privacyMode}`;
+              let sheetHistory = workbookSheetRuns.get(wbKey);
+              if (!sheetHistory) {
+                sheetHistory = new Map<string, { runId: string; strategy: "non-ai" | "single" }>();
+                workbookSheetRuns.set(wbKey, sheetHistory);
+              }
+              if (session.runId && session.sheetName) {
+                sheetHistory.set(session.sheetName, {
+                  runId: session.runId,
+                  strategy: session.scanStrategy,
+                });
+              }
+
+              let rememberedRunId: string | null = null;
+              const candidateRemembered = sheetHistory.get(targetSheetName);
+              if (candidateRemembered) {
+                try {
+                  const { runDir: remDir } = resolveSafeRunDir(runsDir, candidateRemembered.runId);
+                  const remReportPath = path.join(remDir, "report.json");
+                  const remManifestPath = path.join(remDir, "cases_manifest.json");
+                  assertNoSymlinkInside(runsDir, remReportPath);
+                  assertNoSymlinkInside(runsDir, remManifestPath);
+                  const remRep = JSON.parse(fs.readFileSync(remReportPath, "utf8")) as {
+                    sourcePath?: string;
+                    sourceHash?: string;
+                    strategyId?: string;
+                    privacyMode?: PrivacyMode;
+                    sheetName?: string | null;
+                    profile?: { sheetName?: string; sourceHash?: string };
+                  };
+                  const remHash = remRep.profile?.sourceHash ?? remRep.sourceHash;
+                  const remSheet = remRep.sheetName ?? remRep.profile?.sheetName ?? null;
+                  const remPrivacy: PrivacyMode = remRep.privacyMode ?? "offline";
+                  const remStrategy = normalizeScanStrategy(remRep.strategyId);
+                  if (
+                    typeof remRep.sourcePath === "string" &&
+                    path.resolve(remRep.sourcePath) === path.resolve(session.sourcePath) &&
+                    remHash === liveSourceSha256 &&
+                    remSheet === targetSheetName &&
+                    remPrivacy === session.privacyMode &&
+                    remStrategy === candidateRemembered.strategy
+                  ) {
+                    rememberedRunId = candidateRemembered.runId;
+                  }
+                } catch {
+                  sheetHistory.delete(targetSheetName);
+                }
+              }
+
+              const existingRunId =
+                rememberedRunId ??
+                findExistingRunForSheet(
+                  runsDir,
+                  session.sourcePath,
+                  liveSourceSha256,
+                  targetSheetName,
+                  { strategy: "non-ai", privacyMode: session.privacyMode },
+                );
               if (existingRunId) {
                 await openExistingRunIntoSession({
                   runId: existingRunId,
@@ -4389,6 +4455,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   modelId: session.modelId,
                   includeCanary: session.includeCanary,
                 });
+                if (activeSession?.runId && activeSession.sheetName) {
+                  sheetHistory.set(activeSession.sheetName, {
+                    runId: activeSession.runId,
+                    strategy: activeSession.scanStrategy,
+                  });
+                }
               } else {
                 const created = createExclusiveRunDir(runsDir, path.basename(session.sourcePath));
                 try {
@@ -4407,6 +4479,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     rulesPath: undefined,
                     includeCanary: session.includeCanary,
                   });
+                  sheetHistory.set(targetSheetName, { runId: created.runId, strategy: "non-ai" });
                 } catch (err) {
                   if (created.createdByThisCall) {
                     fs.rmSync(created.runDir, { recursive: true, force: true });
@@ -4711,7 +4784,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const probeOut = await withSessionLock(
           async (): Promise<{ status: number; body: Record<string, unknown> }> => {
             if (activeSession) {
-              assertRequestedSessionMatch(activeSession, req, body);
+              assertRequestedSessionMatch(activeSession, req, body, { requireIdentityWhenSwitched: true });
             }
             const outDir = activeSession?.outDir;
             const duckdbPath = outDir ? path.join(outDir, "verified_gate.duckdb") : undefined;
@@ -5248,9 +5321,22 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const expectedEpoch = sessionEpoch;
         const expectedSessionId = activeSession?.sessionId ?? null;
         const exportFormat = parsedUrl.searchParams.get("format");
+        const exportIdentityBody: Record<string, unknown> =
+          method === "POST"
+            ? await readJsonBody(req)
+            : {
+                ...(parsedUrl.searchParams.get("sessionId")
+                  ? { sessionId: parsedUrl.searchParams.get("sessionId") }
+                  : {}),
+                ...(parsedUrl.searchParams.get("runId")
+                  ? { runId: parsedUrl.searchParams.get("runId") }
+                  : {}),
+              };
         const exported = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req);
+          assertRequestedSessionMatch(session, req, exportIdentityBody, {
+            requireIdentityWhenSwitched: true,
+          });
           const rawCases = session.caseStore.read();
           const replayResult = await buildReplayPayload(
             {

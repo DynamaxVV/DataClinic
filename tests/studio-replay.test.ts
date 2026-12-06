@@ -3039,10 +3039,13 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         body: JSON.stringify({ mode: "path", path: csvB }),
       });
       assert.equal(openB.status, 200);
-      const runB = ((await openB.json()) as { data: { runId: string } }).data.runId;
+      const openBData = ((await openB.json()) as { data: { sessionId: string; runId: string } }).data;
+      const runB = openBData.runId;
 
       const replayB = (await (
-        await fetch(`${studio.url}/api/export-replay?format=json`, { headers })
+        await fetch(`${studio.url}/api/export-replay?format=json`, {
+          headers: { ...headers, "X-Studio-Session-Id": openBData.sessionId },
+        })
       ).json()) as { auditChain: { entries: Array<{ seq: number; command: string }> } };
       assert.equal(
         replayB.auditChain.entries.length,
@@ -3548,10 +3551,11 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         body: JSON.stringify({ mode: "upload", runId: upTsv.data.runId }),
       });
       assert.equal(openTsvRes.status, 200);
+      const tsvSessionId = ((await openTsvRes.json()) as { data: { sessionId: string } }).data.sessionId;
       const tsvProbe = (await (
         await fetch(`${studio.url}/api/probe-query`, {
           method: "POST",
-          headers,
+          headers: { ...headers, "X-Studio-Session-Id": tsvSessionId },
           body: JSON.stringify({ sql: 'SELECT "id", "value" FROM clean_verified_view ORDER BY "id"' }),
         })
       ).json()) as { ok: boolean; rows: Array<Record<string, unknown>> };
@@ -4023,6 +4027,22 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const anonEvidence = await fetch(`${studio.url}/api/cases/nonexistent-case/evidence`, { headers });
       assert.equal(anonEvidence.status, 409, "anonymous evidence request after switch must be rejected with 409");
 
+      // R4 #1: Anonymous probe-query & GET/POST export-replay after session switch MUST fail closed with 409
+      const anonProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sql: "SELECT * FROM clean_verified_view LIMIT 1" }),
+      });
+      assert.equal(anonProbe.status, 409, "anonymous probe-query after switch must return 409");
+      const anonExportGet = await fetch(`${studio.url}/api/export-replay?format=json`, { headers });
+      assert.equal(anonExportGet.status, 409, "anonymous GET export-replay after switch must return 409");
+      const staleExportPost = await fetch(`${studio.url}/api/export-replay?format=json`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId: st1.sessionId }),
+      });
+      assert.equal(staleExportPost.status, 409, "POST export-replay with stale body.sessionId must return 409");
+
       const st2After = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
         auditSummary: { entryCount: number };
         cases: Array<{ caseId: string; status: string }>;
@@ -4171,6 +4191,93 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         swS2FreshRunId,
         s2State.runId,
         "sheet switch (non-ai) must not reuse a historical sheet run created by single-agent strategy",
+      );
+
+      // R4 #2: Restoring a historical run whose gate_summary.json points to ANOTHER run's rulesPath inside runsDir must stay isolated
+      const s2SummaryPath = path.join(runsDir, swS2FreshRunId, "gate_summary.json");
+      const s2Summary = JSON.parse(fs.readFileSync(s2SummaryPath, "utf8")) as Record<string, unknown>;
+      s2Summary.rulesPath = s1RulesPath;
+      fs.writeFileSync(s2SummaryPath, JSON.stringify(s2Summary, null, 2), "utf8");
+      const reopenCrossRules = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: swS2FreshRunId }),
+      });
+      assert.equal(reopenCrossRules.status, 200);
+      const crossRulesState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        rules: unknown[];
+      };
+      assert.equal(
+        crossRulesState.rules.length,
+        0,
+        "restoring a run inside runsDir must ignore a legacy cross-run rulesPath pointing to another run directory",
+      );
+
+      // R4 #3: Switching away from a single-agent sheet S1 -> S2 -> back to S1 preserves S1's original single-agent run context
+      const s1ReportPath = path.join(runsDir, s1State.runId, "report.json");
+      const s1ReportOrig = fs.readFileSync(s1ReportPath, "utf8");
+      const s1RepObj = JSON.parse(s1ReportOrig) as Record<string, unknown>;
+      s1RepObj.strategyId = "single:mock-model";
+      fs.writeFileSync(s1ReportPath, JSON.stringify(s1RepObj, null, 2), "utf8");
+      const openSingleS1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: s1State.runId }),
+      });
+      assert.equal(openSingleS1.status, 200);
+      const singleS1SessionId = ((await openSingleS1.json()) as { data: { sessionId: string } }).data.sessionId;
+      const singleToS2 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": singleS1SessionId },
+        body: JSON.stringify({ sheet: "S2" }),
+      });
+      assert.equal(singleToS2.status, 200);
+      const singleS2SessionId = ((await singleToS2.json()) as { data: { sessionId: string } }).data.sessionId;
+      const backToSingleS1 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": singleS2SessionId },
+        body: JSON.stringify({ sheet: "S1" }),
+      });
+      assert.equal(backToSingleS1.status, 200);
+      const backToSingleS1RunId = ((await backToSingleS1.json()) as { data: { runId: string } }).data.runId;
+      assert.equal(
+        backToSingleS1RunId,
+        s1State.runId,
+        "switching S1 (single) -> S2 -> S1 must restore the original S1 run and review context",
+      );
+
+      // R4 #4: Re-opening an upload run after the uploaded file bytes changed must NOT reuse the stale run
+      const upHashRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("hash_reopen.csv"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: fs.readFileSync(sharedCsv),
+      });
+      assert.equal(upHashRes.status, 200);
+      const upHashRunId = ((await upHashRes.json()) as { data: { runId: string } }).data.runId;
+      const openUpHash1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upHashRunId }),
+      });
+      assert.equal(openUpHash1.status, 200);
+      // Modify uploaded copy bytes -> same-config re-open must allocate a fresh run instead of returning stale run
+      fs.appendFileSync(path.join(runsDir, upHashRunId, "source", "hash_reopen.csv"), "100005,500,正常\n", "utf8");
+      const openUpHash2 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upHashRunId }),
+      });
+      assert.equal(openUpHash2.status, 200);
+      const upHashRunId2 = ((await openUpHash2.json()) as { data: { runId: string } }).data.runId;
+      assert.notEqual(
+        upHashRunId2,
+        upHashRunId,
+        "upload re-open must check live source hash and allocate a new run if uploaded bytes changed",
       );
 
       // R3 #7: Source drift MUST block POST /api/rules/:id/backtest with 409 and keep rule in `draft`
