@@ -854,7 +854,10 @@ async function cmdStudio(argv: string[]): Promise<void> {
       const outDir = values.run ? path.resolve(values.run) : path.dirname(absManifest);
       const reportPath = path.join(outDir, "report.json");
       const report = fs.existsSync(reportPath)
-        ? (JSON.parse(fs.readFileSync(reportPath, "utf8")) as DiagnosticReport)
+        ? (JSON.parse(fs.readFileSync(reportPath, "utf8")) as DiagnosticReport & {
+            sourceHash?: string;
+            sheetName?: string | null;
+          })
         : undefined;
       const summaryPath = path.join(outDir, "gate_summary.json");
       const summary = fs.existsSync(summaryPath)
@@ -874,13 +877,18 @@ async function cmdStudio(argv: string[]): Promise<void> {
       const rulesDirOrPath = values.rules ? path.resolve(values.rules) : (summary?.rulesPath ?? outDir);
       const source = values.source ?? report?.sourcePath;
       const sourcePath = source ? path.resolve(source) : undefined;
+      const pinnedSourceSha256 = report?.profile?.sourceHash ?? report?.sourceHash;
+      const reportSheet =
+        typeof report?.sheetName === "string" && report.sheetName.trim()
+          ? report.sheetName.trim()
+          : report?.profile?.sheetName;
       const plugin = await loadPlugin(report?.pluginName);
       ws = sourcePath
         ? await createWorkspace({
             sourcePath,
             preferredPk: report?.profile?.primaryKey,
             plugin,
-            sheet: report?.profile?.sheetName,
+            sheet: reportSheet,
           })
         : undefined;
       if (ws) await plugin?.setup?.(ws);
@@ -891,6 +899,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
           rulesDirOrPath,
           runsDir,
           sourcePath,
+          sourceSha256: pinnedSourceSha256,
           runbooksDir,
           ws,
           ownsInitialWorkspace: Boolean(ws),

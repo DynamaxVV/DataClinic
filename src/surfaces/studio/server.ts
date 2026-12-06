@@ -1908,11 +1908,43 @@ function findUploadedSourceFile(runsDir: string, runDir: string): string {
   throw new ContractError("SCHEMA_INVALID", "No supported uploaded table file found for run");
 }
 
+function normalizeScanStrategy(strategyId: unknown): "non-ai" | "single" | null {
+  if (typeof strategyId !== "string") return null;
+  const s = strategyId.trim().toLowerCase();
+  if (s === "non-ai") return "non-ai";
+  if (s === "single" || s.startsWith("single:") || s.startsWith("single-")) return "single";
+  return null;
+}
+
+function validateLocalSourcePath(runsDir: string, rawPath: unknown): { absPath: string; stat: fs.Stats } {
+  const absPath = expandLocalPath(rawPath);
+  if (isLexicallyInside(runsDir, absPath)) {
+    const check = assertNoSymlinkPathInside(runsDir, absPath);
+    if (!check.exists) {
+      throw new ContractError("SCHEMA_INVALID", "File not found");
+    }
+    if (!check.isFile) {
+      throw new ContractError("SCHEMA_INVALID", "Path must be a regular non-symlink file");
+    }
+  }
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(absPath);
+  } catch {
+    throw new ContractError("SCHEMA_INVALID", "File not found");
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new ContractError("SCHEMA_INVALID", "Path must be a regular non-symlink file");
+  }
+  return { absPath, stat: lstat };
+}
+
 function findExistingRunForSheet(
   runsDir: string,
   sourcePath: string,
   liveSourceSha256: string,
-  targetSheetName: string,
+  targetSheetName: string | null,
+  expectedConfig: { strategy: "non-ai" | "single"; privacyMode: PrivacyMode },
 ): string | null {
   const resolvedRunsDir = path.resolve(runsDir);
   if (!fs.existsSync(resolvedRunsDir)) return null;
@@ -1940,14 +1972,21 @@ function findExistingRunForSheet(
       const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
         sourcePath?: string;
         sourceHash?: string;
+        strategyId?: string;
+        privacyMode?: PrivacyMode;
         sheetName?: string | null;
-        profile?: { sheetName?: string };
+        profile?: { sheetName?: string; sourceHash?: string };
       };
       if (typeof report.sourcePath !== "string" || !report.sourcePath.trim()) continue;
       if (path.resolve(report.sourcePath) !== absTargetSource) continue;
-      if (report.sourceHash !== liveSourceSha256) continue;
+      const savedHash = report.profile?.sourceHash ?? report.sourceHash;
+      if (savedHash !== liveSourceSha256) continue;
       const savedSheet = report.sheetName ?? report.profile?.sheetName ?? null;
       if (savedSheet !== targetSheetName) continue;
+      const savedStrategy = normalizeScanStrategy(report.strategyId);
+      if (savedStrategy !== expectedConfig.strategy) continue;
+      const savedPrivacy: PrivacyMode = report.privacyMode ?? "offline";
+      if (savedPrivacy !== expectedConfig.privacyMode) continue;
       const mtimeMs = Math.max(mStat.mtimeMs, rStat.mtimeMs);
       if (!best || mtimeMs > best.mtimeMs) {
         best = { runId: entry.name, mtimeMs };
@@ -2237,6 +2276,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
   let activeSession: ActiveSession | null = null;
   let sessionEpoch = 0;
+  let sessionSwitchCount = 0;
 
   const requireSession = (): ActiveSession => {
     if (!activeSession) {
@@ -2259,31 +2299,63 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     session: ActiveSession,
     req: IncomingMessage,
     body?: Record<string, unknown>,
+    opts?: { requireIdentityWhenSwitched?: boolean },
   ): void => {
+    const rawHeaderSession = req.headers["x-studio-session-id"];
     const headerSessionId =
-      typeof req.headers["x-studio-session-id"] === "string"
-        ? req.headers["x-studio-session-id"].trim()
-        : "";
+      typeof rawHeaderSession === "string"
+        ? rawHeaderSession.trim()
+        : Array.isArray(rawHeaderSession) && typeof rawHeaderSession[0] === "string"
+          ? rawHeaderSession[0].trim()
+          : "";
     const bodySessionId =
       body && typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-    const reqSessionId = bodySessionId || headerSessionId;
-    if (reqSessionId && reqSessionId !== session.sessionId) {
+
+    if (headerSessionId && headerSessionId !== session.sessionId) {
       throw new ContractError(
         "STALE_CASE_VERSION",
-        "Request targets a previous Studio session; reload and retry",
+        "Request header targets a previous Studio session; reload and retry",
       );
     }
-    const headerRunId =
-      typeof req.headers["x-studio-run-id"] === "string"
-        ? req.headers["x-studio-run-id"].trim()
-        : "";
-    const bodyRunId =
-      body && typeof body.runId === "string" ? body.runId.trim() : "";
-    const reqRunId = bodyRunId || headerRunId;
-    if (reqRunId && session.runId && reqRunId !== session.runId) {
+    if (bodySessionId && bodySessionId !== session.sessionId) {
       throw new ContractError(
         "STALE_CASE_VERSION",
-        "Request targets a different Studio run; reload and retry",
+        "Request body targets a previous Studio session; reload and retry",
+      );
+    }
+
+    const rawHeaderRun = req.headers["x-studio-run-id"];
+    const headerRunId =
+      typeof rawHeaderRun === "string"
+        ? rawHeaderRun.trim()
+        : Array.isArray(rawHeaderRun) && typeof rawHeaderRun[0] === "string"
+          ? rawHeaderRun[0].trim()
+          : "";
+    const bodyRunId =
+      body && typeof body.runId === "string" ? body.runId.trim() : "";
+
+    if (headerRunId && headerRunId !== (session.runId ?? "")) {
+      throw new ContractError(
+        "STALE_CASE_VERSION",
+        "Request header targets a different Studio run; reload and retry",
+      );
+    }
+    if (bodyRunId && bodyRunId !== (session.runId ?? "")) {
+      throw new ContractError(
+        "STALE_CASE_VERSION",
+        "Request body targets a different Studio run; reload and retry",
+      );
+    }
+
+    if (
+      opts?.requireIdentityWhenSwitched &&
+      sessionSwitchCount > 0 &&
+      !headerSessionId &&
+      !bodySessionId
+    ) {
+      throw new ContractError(
+        "STALE_CASE_VERSION",
+        "Studio session has switched; request must include X-Studio-Session-Id or sessionId",
       );
     }
   };
@@ -2950,6 +3022,24 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           const draftRule = session.ruleStore.getRule(cmd.ruleId);
           if (!draftRule) throw new ContractError("SCHEMA_INVALID", `Unknown rule '${cmd.ruleId}'`);
 
+          // Live source hash check before backtesting or transitioning rule stage
+          const currentCases = session.caseStore.read();
+          const pinnedHash =
+            currentCases[0]?.sourceSha256 ?? session.sourceSha256 ?? session.profile?.sourceHash;
+          if (pinnedHash || session.sourcePath || session.getSourceSha256) {
+            const actualHash = computeActualSourceSha256(session, pinnedHash);
+            if (
+              (pinnedHash && actualHash !== pinnedHash) ||
+              (session.profile?.sourceHash && actualHash !== session.profile.sourceHash) ||
+              currentCases.some((c) => c.sourceSha256 !== actualHash)
+            ) {
+              throw new ContractError(
+                "SOURCE_HASH_DRIFT",
+                "Source changed; rescan required before backtesting rules",
+              );
+            }
+          }
+
           // Fail-Closed when no read-only Workspace is attached: never fabricate a 0/0/0 backtest pass
           if (!session.ws) {
             throw new ContractError(
@@ -3037,6 +3127,32 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     const initialAuditPath =
       options.auditPath ?? (initialOutDir ? path.join(initialOutDir, "engine_audit.jsonl") : undefined);
 
+    const initialCaseStore = new CaseStore(absManifest);
+    let initialReportHash: string | undefined;
+    if (!options.sourceSha256 && initialOutDir) {
+      const initialReportPath = path.join(initialOutDir, "report.json");
+      try {
+        if (fs.existsSync(initialReportPath)) {
+          const st = fs.lstatSync(initialReportPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const rep = JSON.parse(fs.readFileSync(initialReportPath, "utf8")) as {
+              sourceHash?: string;
+              profile?: { sourceHash?: string };
+            };
+            const h = rep.profile?.sourceHash ?? rep.sourceHash;
+            if (typeof h === "string" && h.trim()) initialReportHash = h.trim();
+          }
+        }
+      } catch {
+        // Ignore unreadable initial report
+      }
+    }
+    const pinnedInitialSourceSha256 =
+      options.sourceSha256 ??
+      initialCaseStore.read()[0]?.sourceSha256 ??
+      initialReportHash ??
+      initialProfile?.sourceHash;
+
     let initialSession!: ActiveSession;
     const initialEngine = createRunEngine({
       getSession: () => initialSession,
@@ -3049,13 +3165,13 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       manifestPath: absManifest,
       outDir: initialOutDir,
       sourcePath: options.sourcePath,
-      sourceSha256: options.sourceSha256,
+      sourceSha256: pinnedInitialSourceSha256,
       getSourceSha256: options.getSourceSha256,
       sourceDisplayName,
       sourceFormat: initialProfile?.sourceFormat ?? null,
       sheetName: initialProfile?.sheetName ?? null,
       availableSheets: initialProfile?.availableSheets ? [...initialProfile.availableSheets] : [],
-      caseStore: new CaseStore(absManifest),
+      caseStore: initialCaseStore,
       ruleStore: new RuleStore(initialRulesPath, { regressionPath: options.regressionPath }),
       engine: initialEngine,
       ws: options.ws,
@@ -3356,6 +3472,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       const prevSession = activeSession;
       activeSession = nextSession;
       sessionEpoch += 1;
+      if (prevSession) sessionSwitchCount += 1;
       defaultDistillMode = nextSession.distillMode;
       defaultModelId = nextSession.modelId;
 
@@ -3372,6 +3489,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       ).length;
 
       broadcast("session_changed", {
+        sessionId: nextSession.sessionId,
         runId: nextSession.runId,
         sourceFile: nextSession.sourceDisplayName,
         sourceFormat: nextSession.sourceFormat,
@@ -3379,6 +3497,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       });
 
       return {
+        sessionId: nextSession.sessionId,
         runId: nextSession.runId,
         sourceFile: nextSession.sourceDisplayName,
         sourceFormat: nextSession.sourceFormat,
@@ -3609,6 +3728,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       const prevSession = activeSession;
       activeSession = nextSession;
       sessionEpoch += 1;
+      if (prevSession) sessionSwitchCount += 1;
       defaultDistillMode = nextSession.distillMode;
       defaultModelId = nextSession.modelId;
 
@@ -3625,6 +3745,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       ).length;
 
       broadcast("session_changed", {
+        sessionId: nextSession.sessionId,
         runId: nextSession.runId,
         sourceFile: nextSession.sourceDisplayName,
         sourceFormat: nextSession.sourceFormat,
@@ -3632,6 +3753,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       });
 
       return {
+        sessionId: nextSession.sessionId,
         runId: nextSession.runId,
         sourceFile: nextSession.sourceDisplayName,
         sourceFormat: nextSession.sourceFormat,
@@ -3918,17 +4040,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
       if (method === "POST" && pathname === "/api/sources/inspect-path") {
         const body = await readJsonBody(req);
-        const absPath = expandLocalPath(body.path);
-        let lstat: fs.Stats;
-        try {
-          lstat = fs.lstatSync(absPath);
-        } catch {
-          throw new ContractError("SCHEMA_INVALID", "File not found");
-        }
-        if (lstat.isSymbolicLink() || !lstat.isFile()) {
-          throw new ContractError("SCHEMA_INVALID", "Path must be a regular non-symlink file");
-        }
-        const stat = lstat;
+        const { absPath, stat } = validateLocalSourcePath(runsDir, body.path);
         if (!isSupportedTableExtension(absPath)) {
           throw new ContractError(
             "SCHEMA_INVALID",
@@ -4057,15 +4169,18 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               const existingReportPath = path.join(outDir, "report.json");
               let existingSheet: string | null = null;
               let existingPrivacyMode: PrivacyMode = "offline";
+              let existingStrategy: "non-ai" | "single" | null = null;
               if (fs.existsSync(existingReportPath)) {
                 assertNoSymlinkInside(runsDir, existingReportPath);
                 try {
                   const rep = JSON.parse(fs.readFileSync(existingReportPath, "utf8")) as {
                     sheetName?: string | null;
+                    strategyId?: string;
                     privacyMode?: PrivacyMode;
                     profile?: { sheetName?: string };
                   };
                   existingSheet = rep.sheetName ?? rep.profile?.sheetName ?? null;
+                  existingStrategy = normalizeScanStrategy(rep.strategyId);
                   if (rep.privacyMode) existingPrivacyMode = rep.privacyMode;
                 } catch {
                   // Fall through to safe sibling allocation if report is unreadable
@@ -4075,7 +4190,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 resolvedSheetName === null ||
                 existingSheet === null ||
                 resolvedSheetName === existingSheet;
-              const sameScanConfig = strategy === "non-ai" && privacyMode === existingPrivacyMode;
+              const sameScanConfig =
+                existingStrategy !== null &&
+                existingStrategy === strategy &&
+                privacyMode === existingPrivacyMode;
               if (sameSheet && sameScanConfig) {
                 return openExistingRunIntoSession({
                   runId,
@@ -4085,19 +4203,23 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   includeCanary,
                 });
               }
-              // Different sheet or scan config on an already-approved upload run: allocate an isolated sibling run dir.
+              // Different sheet or scan config on an already-initialized upload run: reuse matching sibling or allocate an isolated sibling run dir.
               const liveUploadHash = createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
-              if (resolvedSheetName && sameScanConfig) {
-                const matchedRunId = findExistingRunForSheet(runsDir, sourcePath, liveUploadHash, resolvedSheetName);
-                if (matchedRunId) {
-                  return openExistingRunIntoSession({
-                    runId: matchedRunId,
-                    requestedSheet: resolvedSheetName,
-                    distillMode,
-                    modelId,
-                    includeCanary,
-                  });
-                }
+              const matchedRunId = findExistingRunForSheet(
+                runsDir,
+                sourcePath,
+                liveUploadHash,
+                resolvedSheetName,
+                { strategy, privacyMode },
+              );
+              if (matchedRunId) {
+                return openExistingRunIntoSession({
+                  runId: matchedRunId,
+                  requestedSheet: resolvedSheetName ?? undefined,
+                  distillMode,
+                  modelId,
+                  includeCanary,
+                });
               }
               const created = createExclusiveRunDir(runsDir, path.basename(sourcePath));
               runId = created.runId;
@@ -4105,16 +4227,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               createdByThisCall = created.createdByThisCall;
             }
           } else {
-            const absPath = expandLocalPath(body.path);
-            let lstat: fs.Stats;
-            try {
-              lstat = fs.lstatSync(absPath);
-            } catch {
-              throw new ContractError("SCHEMA_INVALID", "File not found");
-            }
-            if (lstat.isSymbolicLink() || !lstat.isFile()) {
-              throw new ContractError("SCHEMA_INVALID", "Path must be a regular non-symlink file");
-            }
+            const { absPath } = validateLocalSourcePath(runsDir, body.path);
             if (!isSupportedTableExtension(absPath)) {
               throw new ContractError(
                 "SCHEMA_INVALID",
@@ -4143,10 +4256,20 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             sourcePath = absPath;
           }
 
-          const rulesPath =
-            typeof body.rulesPath === "string" && body.rulesPath.trim()
-              ? expandLocalPath(body.rulesPath)
-              : undefined;
+          let rulesPath: string | undefined;
+          if (typeof body.rulesPath === "string" && body.rulesPath.trim()) {
+            const candidateRules = expandLocalPath(body.rulesPath);
+            if (isLexicallyInside(runsDir, candidateRules)) {
+              const check = assertNoSymlinkPathInside(runsDir, candidateRules);
+              if (check.exists) rulesPath = candidateRules;
+            } else if (fs.existsSync(candidateRules)) {
+              const rStat = fs.lstatSync(candidateRules);
+              if (rStat.isSymbolicLink()) {
+                throw new ContractError("SCHEMA_INVALID", "Symlink rules path is not allowed");
+              }
+              rulesPath = candidateRules;
+            }
+          }
 
           try {
             return await diagnoseAndCompileIntoSession({
@@ -4207,7 +4330,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const settingsData = await withSessionLock(async () => {
           if (requestedSheet !== undefined) {
             const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-            assertRequestedSessionMatch(session, req, body);
+            assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
             if (!session.sourcePath) {
               throw new ContractError("SCHEMA_INVALID", "Active session has no sourcePath to switch worksheet");
             }
@@ -4257,6 +4380,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 session.sourcePath,
                 liveSourceSha256,
                 targetSheetName,
+                { strategy: "non-ai", privacyMode: session.privacyMode },
               );
               if (existingRunId) {
                 await openExistingRunIntoSession({
@@ -4280,9 +4404,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     strategy: "non-ai",
                     modelId: session.modelId,
                     distillMode: session.distillMode,
-                    rulesPath: fs.existsSync(session.ruleStore.rulesPath)
-                      ? session.ruleStore.rulesPath
-                      : undefined,
+                    rulesPath: undefined,
                     includeCanary: session.includeCanary,
                   });
                 } catch (err) {
@@ -4295,7 +4417,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             }
           } else {
             if (activeSession) {
-              assertRequestedSessionMatch(activeSession, req, body);
+              assertRequestedSessionMatch(activeSession, req, body, { requireIdentityWhenSwitched: true });
             }
             if (nextDistillMode !== undefined) {
               defaultDistillMode = nextDistillMode;
@@ -4308,6 +4430,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           }
 
           return {
+            sessionId: activeSession?.sessionId ?? null,
             distillMode: activeSession?.distillMode ?? defaultDistillMode,
             modelId: activeSession?.modelId ?? defaultModelId,
             sheetName: activeSession?.sheetName ?? null,
@@ -4326,6 +4449,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           throw new ContractError("SCHEMA_INVALID", "format must be 'ready' or 'sanitized'");
         }
         const mcpResp = await withSessionLock(async () => {
+          if (activeSession) {
+            assertRequestedSessionMatch(activeSession, req);
+          }
           const displayName = activeSession?.sourceDisplayName ?? "dataset";
           if (format === "sanitized") {
             return {
@@ -4386,7 +4512,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const body = await readJsonBody(req);
         const env = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req, body);
+          assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
           const sourceHash = session.sourceSha256 ?? session.profile?.sourceHash ?? "0".repeat(64);
           const compileEnv = await session.engine.execute(
             {
@@ -4424,13 +4550,21 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             };
           }
           const session = activeSession;
+          assertRequestedSessionMatch(session, req);
           const rawCases = session.caseStore.read();
           const cases = await Promise.all(rawCases.map((c) => enrichCaseSummary(session, c)));
-          let liveSha = rawCases[0]?.sourceSha256 ?? "0".repeat(64);
+          const pinnedSourceSha256 =
+            rawCases[0]?.sourceSha256 ?? session.sourceSha256 ?? session.profile?.sourceHash;
+          let liveSha = pinnedSourceSha256 ?? "0".repeat(64);
           let sourceDrift = false;
           try {
-            liveSha = computeActualSourceSha256(session, rawCases[0]?.sourceSha256);
-            if (rawCases.some((c) => c.sourceSha256 !== liveSha)) sourceDrift = true;
+            liveSha = computeActualSourceSha256(session, pinnedSourceSha256);
+            if (
+              (pinnedSourceSha256 && pinnedSourceSha256 !== liveSha) ||
+              rawCases.some((c) => c.sourceSha256 !== liveSha)
+            ) {
+              sourceDrift = true;
+            }
           } catch (err) {
             if (err instanceof ContractError && err.code === "SOURCE_HASH_DRIFT") sourceDrift = true;
             else throw err;
@@ -4457,6 +4591,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             };
           }
           const session = activeSession;
+          assertRequestedSessionMatch(session, req);
           const knownCols = new Set((session.profile?.columns ?? []).map((c) => c.name));
           const inspected = await inspectOutboundFiles(
             session.outDir,
@@ -4477,6 +4612,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
       if (method === "GET" && pathname === "/api/verify") {
         const verifyPayload = await withSessionLock(async () => {
+          if (activeSession) {
+            assertRequestedSessionMatch(activeSession, req);
+          }
           const activeEngine = activeSession?.engine ?? launcherEngine;
           const chainCheck = verifyAuditChain({
             schema: "dataclinic.audit-chain/v1",
@@ -4572,6 +4710,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const probeOut = await withSessionLock(
           async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+            if (activeSession) {
+              assertRequestedSessionMatch(activeSession, req, body);
+            }
             const outDir = activeSession?.outDir;
             const duckdbPath = outDir ? path.join(outDir, "verified_gate.duckdb") : undefined;
             if (!duckdbPath || !fs.existsSync(duckdbPath)) {
@@ -4645,6 +4786,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const expectedSessionId = activeSession?.sessionId ?? null;
         const evResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          assertRequestedSessionMatch(session, req, undefined, { requireIdentityWhenSwitched: true });
           const env = await session.engine.execute({ type: "get_case_evidence", caseId }, "human-operator");
           if (!env.ok) {
             return { status: httpStatusForErrorCode(env.error.code), body: env };
@@ -4735,7 +4877,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const env = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req, body);
+          assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
           if (typeof sourceSha256 === "string" && sourceSha256.length > 0) {
             const existsInSession = session.caseStore.read().some((item) => item.caseId === caseId);
             if (!existsInSession && computeActualSourceSha256(session, sourceSha256) !== sourceSha256) {
@@ -4776,6 +4918,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             };
           }
           const session = activeSession;
+          assertRequestedSessionMatch(session, req);
           const rulesFile = session.ruleStore.read();
           const backtests: Record<string, BacktestReport> = {};
           for (const [id, report] of session.backtestCache.entries()) {
@@ -4807,7 +4950,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const distillResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req, body);
+          assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
           if (suppliedSourceSha.length > 0) {
             const existsInSession = session.caseStore.read().some((item) => item.caseId === caseId);
             if (!existsInSession && computeActualSourceSha256(session, suppliedSourceSha) !== suppliedSourceSha) {
@@ -4941,9 +5084,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const expectedSessionId = activeSession?.sessionId ?? null;
         requireSession();
         const ruleId = safeDecodePathParam(backtestMatch[1]);
+        const body = await readJsonBody(req);
         const btResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req);
+          assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
           const env = (await session.engine.execute({ type: "backtest", ruleId }, "human-operator")) as Envelope<{
             passed: number;
             failed: number;
@@ -5010,7 +5154,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const commitResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
-          assertRequestedSessionMatch(session, req, body);
+          assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
           const env = (await session.engine.execute(command, "human-operator")) as Envelope<{
             ruleId: string;
             stage: RuleStage;
@@ -5106,6 +5250,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const exportFormat = parsedUrl.searchParams.get("format");
         const exported = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          assertRequestedSessionMatch(session, req);
           const rawCases = session.caseStore.read();
           const replayResult = await buildReplayPayload(
             {

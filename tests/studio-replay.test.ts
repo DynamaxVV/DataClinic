@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -2833,9 +2834,10 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(openPathRes.status, 200);
       const openPathBody = (await openPathRes.json()) as {
         ok: true;
-        data: { runId: string; sourceFile: string };
+        data: { sessionId: string; runId: string; sourceFile: string };
       };
       const pathRunId = openPathBody.data.runId;
+      assert.ok(openPathBody.data.sessionId);
       assert.equal(openPathBody.data.sourceFile, "local_table.csv");
       assert.equal(fs.readFileSync(localCsvPath, "utf8"), localCsvBefore, "Original local file must stay read-only");
       assert.equal(
@@ -2847,7 +2849,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       // POST /api/compile rewrites ready-to-paste mcp_config.snippet.json on disk using node_modules/.bin/tsx
       const compileRes = await fetch(`${studio.url}/api/compile`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": openPathBody.data.sessionId },
         body: "{}",
       });
       assert.equal(compileRes.status, 200);
@@ -2973,6 +2975,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
 
       // Record availableSheets on Sheet1 report.json so we can verify invalid sheet rejection too
       const s1State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
         sourceSha256: string;
         cases: Array<{ caseId: string; status: string; caseVersion: string }>;
         auditSummary: { entryCount: number };
@@ -2982,7 +2985,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
 
       const approveS1 = await fetch(`${studio.url}/api/cases/${encodeURIComponent(pendingS1.caseId)}/decide`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": s1State.sessionId },
         body: JSON.stringify({
           to: "APPROVED",
           sourceSha256: s1State.sourceSha256,
@@ -2997,11 +3000,11 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       // Switch to Sheet2 -> must allocate a brand-new runDir and leave Sheet1's manifest untouched
       const switchS2 = await fetch(`${studio.url}/api/session/settings`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": s1State.sessionId },
         body: JSON.stringify({ sheet: "Sheet2" }),
       });
       assert.equal(switchS2.status, 200);
-      const switchS2Data = ((await switchS2.json()) as { data: { runId: string; sheetName: string } }).data;
+      const switchS2Data = ((await switchS2.json()) as { data: { sessionId: string; runId: string; sheetName: string } }).data;
       const runS2 = switchS2Data.runId;
       assert.notEqual(runS2, runS1, "#2: switching sheet must allocate a separate run directory");
       assert.equal(switchS2Data.sheetName, "Sheet2");
@@ -3014,7 +3017,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       // Switch back to Sheet1 -> restores original runS1 with APPROVED decision preserved!
       const switchBackS1 = await fetch(`${studio.url}/api/session/settings`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": switchS2Data.sessionId },
         body: JSON.stringify({ sheet: "Sheet1" }),
       });
       assert.equal(switchBackS1.status, 200);
@@ -3050,6 +3053,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
 
       // #4: Concurrent session switch + stale decision serialized with zero cross-session corruption
       const stateB = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
         sourceSha256: string;
         cases: Array<{ caseId: string; status: string; caseVersion: string }>;
       };
@@ -3063,7 +3067,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         }),
         fetch(`${studio.url}/api/cases/${encodeURIComponent(pendingB.caseId)}/decide`, {
           method: "POST",
-          headers,
+          headers: { ...headers, "X-Studio-Session-Id": stateB.sessionId },
           body: JSON.stringify({
             to: "APPROVED",
             sourceSha256: stateB.sourceSha256,
@@ -3157,11 +3161,13 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const missingBState = (await (
         await fetch(`${studio2.url}/api/state`, { headers: headers2 })
       ).json()) as {
+        sessionId: string;
         sourceDrift: boolean;
         sourceSha256: string;
         cases: Array<{ caseId: string; status: string; caseVersion: string }>;
       };
       assert.equal(missingBState.sourceDrift, true, "#3: restored run with deleted source must report sourceDrift=true");
+      const headers2B = { ...headers2, "X-Studio-Session-Id": missingBState.sessionId };
 
       const targetCaseB = missingBState.cases[0];
       assert.ok(targetCaseB);
@@ -3170,7 +3176,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         `${studio2.url}/api/cases/${encodeURIComponent(targetCaseB.caseId)}/decide`,
         {
           method: "POST",
-          headers: headers2,
+          headers: headers2B,
           body: JSON.stringify({
             to: "APPROVED",
             sourceSha256: missingBState.sourceSha256,
@@ -3186,7 +3192,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
 
       const distillMissing = await fetch(`${studio2.url}/api/rules/distill`, {
         method: "POST",
-        headers: headers2,
+        headers: headers2B,
         body: JSON.stringify({
           caseId: targetCaseB.caseId,
           reason: "测试缺源文件熔断",
@@ -3203,7 +3209,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
 
       const compileMissing = await fetch(`${studio2.url}/api/compile`, {
         method: "POST",
-        headers: headers2,
+        headers: headers2B,
         body: "{}",
       });
       assert.equal(compileMissing.status, 409, "#3: compile on missing-source restored run must fail with 409");
@@ -3216,10 +3222,14 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const bManifestBeforeFailedSwitch = fs.readFileSync(path.join(runsDir, runB, "cases_manifest.json"), "utf8");
       const failedSheetSwitch = await fetch(`${studio2.url}/api/session/settings`, {
         method: "POST",
-        headers: headers2,
+        headers: headers2B,
         body: JSON.stringify({ sheet: "NonExistentSheet" }),
       });
       assert.equal(failedSheetSwitch.status, 409);
+      assert.equal(
+        ((await failedSheetSwitch.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
       assert.equal(
         fs.readFileSync(path.join(runsDir, runB, "cases_manifest.json"), "utf8"),
         bManifestBeforeFailedSwitch,
@@ -3480,6 +3490,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       });
       assert.equal(swS2Res.status, 200);
       const s2State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
         runId: string;
         sheetName: string;
         conservation: { raw: number; clean: number };
@@ -3503,7 +3514,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       // Switch back to Sheet 1 -> restores original runId AND preserved human decision
       const swBackRes = await fetch(`${studio.url}/api/session/settings`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": s2State.sessionId },
         body: JSON.stringify({ sheet: "Orders" }),
       });
       assert.equal(swBackRes.status, 200);
@@ -3761,6 +3772,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       });
       assert.equal(openClean.status, 200);
       const stClean = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
         runId: string;
         cases: unknown[];
         sourceDrift: boolean;
@@ -3773,12 +3785,22 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         sourceDrift: boolean;
       };
       assert.equal(stCleanDrifted.sourceDrift, true, "0-case table must detect source modification drift");
+      const casesCleanDrifted = (await (await fetch(`${studio.url}/api/cases`, { headers })).json()) as {
+        sourceDrift: boolean;
+        cases: unknown[];
+      };
+      assert.equal(casesCleanDrifted.cases.length, 0);
+      assert.equal(casesCleanDrifted.sourceDrift, true, "GET /api/cases must also report sourceDrift=true on 0-case table");
       const compileCleanDrifted = await fetch(`${studio.url}/api/compile`, {
         method: "POST",
-        headers,
+        headers: { ...headers, "X-Studio-Session-Id": stClean.sessionId },
         body: "{}",
       });
       assert.equal(compileCleanDrifted.status, 409, "compile on drifted 0-case table must fail closed with 409");
+      assert.equal(
+        ((await compileCleanDrifted.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
 
       // Restoring the 0-case run after source modification must ALSO preserve pinned hash and report drift
       const reopenClean = await fetch(`${studio.url}/api/session/open`, {
@@ -3791,6 +3813,537 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         sourceDrift: boolean;
       };
       assert.equal(stCleanRestored.sourceDrift, true, "restored 0-case run must still report sourceDrift=true");
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R3 hardening: CLI 0-case drift, strict session/evidence identity, isolated sheet RuleStore, scan-config match, runsDir dir-symlink block, backtest drift 409, and UI sheet rollback", async () => {
+    const dir = makeTempDir("dc-r3-hardening-");
+    const runsDir = path.join(dir, "runs");
+    const outsideDir = path.join(dir, "outside");
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const sharedCsv = path.join(dir, "shared_r3.csv");
+    fs.writeFileSync(
+      sharedCsv,
+      ["批次号,金额,备注", "1.23E+10,100,无", "1.24E+10,200,无", "100003,300,正常", "100004,400,暂无"].join("\n") + "\n",
+      "utf8",
+    );
+    const cleanCsv = path.join(dir, "clean_r3.csv");
+    fs.writeFileSync(
+      cleanCsv,
+      ["编号,名称,数值", "C1,甲,10", "C2,乙,20"].join("\n") + "\n",
+      "utf8",
+    );
+    const outsideCsv = path.join(outsideDir, "secret.csv");
+    fs.writeFileSync(outsideCsv, "id,val\n1,secret\n", "utf8");
+
+    // Minimal 2-sheet XLSX where BOTH sheets generate cases
+    const crc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (const b of buf) {
+        crc ^= b;
+        for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+    const buildZip = (entries: Array<{ name: string; data: string }>): Buffer => {
+      const locals: Buffer[] = [];
+      const centrals: Buffer[] = [];
+      let offset = 0;
+      for (const e of entries) {
+        const nameBuf = Buffer.from(e.name, "utf8");
+        const rawBuf = Buffer.from(e.data, "utf8");
+        const comp = deflateRawSync(rawBuf);
+        const crc = crc32(rawBuf);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0x0800, 6);
+        local.writeUInt16LE(8, 8);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(comp.length, 18);
+        local.writeUInt32LE(rawBuf.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(0x0800, 8);
+        cd.writeUInt16LE(8, 10);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(comp.length, 20);
+        cd.writeUInt32LE(rawBuf.length, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt32LE(offset, 42);
+        locals.push(local, nameBuf, comp);
+        centrals.push(cd, nameBuf);
+        offset += local.length + nameBuf.length + comp.length;
+      }
+      const cdBuf = Buffer.concat(centrals);
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(entries.length, 8);
+      end.writeUInt16LE(entries.length, 10);
+      end.writeUInt32LE(cdBuf.length, 12);
+      end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, cdBuf, end]);
+    };
+    const twoSheetXlsxPath = path.join(dir, "two_sheets.xlsx");
+    fs.writeFileSync(
+      twoSheetXlsxPath,
+      buildZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>编号</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c><c r="C1" t="inlineStr"><is><t>备注</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>A1</t></is></c><c r="B2" t="inlineStr"><is><t>10.0</t></is></c><c r="C2" t="inlineStr"><is><t>无</t></is></c></row>
+            <row r="3"><c r="A3" t="inlineStr"><is><t>A2</t></is></c><c r="B3" t="inlineStr"><is><t>20</t></is></c><c r="C3" t="inlineStr"><is><t>正常</t></is></c></row>
+            <row r="4"><c r="A4" t="inlineStr"><is><t>A3</t></is></c><c r="B4" t="inlineStr"><is><t>1.66e12</t></is></c><c r="C4" t="inlineStr"><is><t>无</t></is></c></row>
+          </sheetData></worksheet>`,
+        },
+        {
+          name: "xl/worksheets/sheet2.xml",
+          data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>编号</t></is></c><c r="B1" t="inlineStr"><is><t>数量</t></is></c><c r="C1" t="inlineStr"><is><t>说明</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>B1</t></is></c><c r="B2" t="inlineStr"><is><t>5.0</t></is></c><c r="C2" t="inlineStr"><is><t>暂无</t></is></c></row>
+            <row r="3"><c r="A3" t="inlineStr"><is><t>B2</t></is></c><c r="B3" t="inlineStr"><is><t>1.23e10</t></is></c><c r="C3" t="inlineStr"><is><t>正常</t></is></c></row>
+            <row r="4"><c r="A4" t="inlineStr"><is><t>B3</t></is></c><c r="B4" t="inlineStr"><is><t>15</t></is></c><c r="C4" t="inlineStr"><is><t>正常</t></is></c></row>
+          </sheetData></worksheet>`,
+        },
+      ]),
+    );
+
+    const studio = await startStudioServer({ runsDir, host: "127.0.0.1", port: 0 });
+    const headers = {
+      "X-Studio-Token": studio.sessionToken,
+      "Content-Type": "application/json",
+      Origin: studio.url,
+    };
+
+    try {
+      // R3 #6: Directory symlink inside runsDir MUST be rejected by BOTH inspect-path AND mode:"path"
+      const nestedDir = path.join(runsDir, "nested");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.symlinkSync(outsideDir, path.join(nestedDir, "escape-dir"));
+      const symlinkedPathInsideRuns = path.join(nestedDir, "escape-dir", "secret.csv");
+      const inspectSymlinkDir = await fetch(`${studio.url}/api/sources/inspect-path`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: symlinkedPathInsideRuns }),
+      });
+      assert.equal(inspectSymlinkDir.status, 400, "inspect-path must reject directory symlink inside runsDir");
+      const openSymlinkDir = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: symlinkedPathInsideRuns }),
+      });
+      assert.equal(openSymlinkDir.status, 400, "mode:'path' must reject directory symlink inside runsDir");
+
+      // R3 #2 & #3: Cross-session strict identity (anonymous request after switch, conflicting header vs body, stale evidence)
+      const open1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: sharedCsv }),
+      });
+      assert.equal(open1.status, 200);
+      const st1 = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const c1 = st1.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(c1);
+
+      const open2 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: sharedCsv }),
+      });
+      assert.equal(open2.status, 200);
+      const st2 = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        sourceSha256: string;
+        auditSummary: { entryCount: number };
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const auditCountBefore = st2.auditSummary.entryCount;
+
+      // 2a: Anonymous decide (no sessionId/runId) after a session switch MUST be rejected 409
+      const anonDecide = await fetch(`${studio.url}/api/cases/${encodeURIComponent(c1.caseId)}/decide`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          to: "APPROVED",
+          sourceSha256: st1.sourceSha256,
+          caseVersion: c1.caseVersion,
+        }),
+      });
+      assert.equal(anonDecide.status, 409, "anonymous decide after session switch must fail closed with 409");
+
+      // 2b: Conflicting header (old sessionId) vs body (new sessionId) MUST be rejected 409 (body must NOT override header)
+      const conflictDecide = await fetch(`${studio.url}/api/cases/${encodeURIComponent(c1.caseId)}/decide`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": st1.sessionId },
+        body: JSON.stringify({
+          sessionId: st2.sessionId,
+          to: "APPROVED",
+          sourceSha256: st1.sourceSha256,
+          caseVersion: c1.caseVersion,
+        }),
+      });
+      assert.equal(conflictDecide.status, 409, "mismatched header sessionId must not be overridden by body.sessionId");
+
+      // 3: Stale GET /api/cases/:id/evidence (old sessionId OR missing sessionId) MUST fail 409 without appending to Run 2's audit chain
+      const staleEvidence = await fetch(`${studio.url}/api/cases/nonexistent-case/evidence`, {
+        headers: { ...headers, "X-Studio-Session-Id": st1.sessionId },
+      });
+      assert.equal(staleEvidence.status, 409, "stale evidence request must be rejected with 409");
+      const anonEvidence = await fetch(`${studio.url}/api/cases/nonexistent-case/evidence`, { headers });
+      assert.equal(anonEvidence.status, 409, "anonymous evidence request after switch must be rejected with 409");
+
+      const st2After = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        auditSummary: { entryCount: number };
+        cases: Array<{ caseId: string; status: string }>;
+      };
+      assert.equal(
+        st2After.auditSummary.entryCount,
+        auditCountBefore,
+        "rejected stale/anonymous requests must not write to Run 2's engine_audit.jsonl",
+      );
+      assert.equal(st2After.cases.find((c) => c.caseId === c1.caseId)?.status, "AWAITING_HUMAN");
+
+      // R3 #4: Sheet switch MUST NOT share Sheet 1's clinic.rules.json / golden_regression.jsonl
+      const openXlsxS1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: twoSheetXlsxPath, sheet: "S1" }),
+      });
+      assert.equal(openXlsxS1.status, 200);
+      const s1State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const s1Case = s1State.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(s1Case, "S1 must produce an AWAITING_HUMAN case");
+      const distillS1 = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": s1State.sessionId },
+        body: JSON.stringify({
+          caseId: s1Case.caseId,
+          reason: "该列不能为0且不能为负",
+          rejectFirst: true,
+          sourceSha256: s1State.sourceSha256,
+          caseVersion: s1Case.caseVersion,
+        }),
+      });
+      assert.equal(distillS1.status, 200);
+      const s1RulesPath = path.join(runsDir, s1State.runId, "clinic.rules.json");
+      const s1RegPath = path.join(runsDir, s1State.runId, "golden_regression.jsonl");
+      assert.ok(fs.existsSync(s1RulesPath));
+      const s1RulesBefore = fs.readFileSync(s1RulesPath, "utf8");
+      const s1RegBefore = fs.existsSync(s1RegPath) ? fs.readFileSync(s1RegPath, "utf8") : "";
+
+      const swS2 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": s1State.sessionId },
+        body: JSON.stringify({ sheet: "S2" }),
+      });
+      assert.equal(swS2.status, 200);
+      const s2State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      assert.notEqual(s2State.runId, s1State.runId);
+      const s2Case = s2State.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(s2Case, "S2 must produce an AWAITING_HUMAN case");
+      const distillS2 = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": s2State.sessionId },
+        body: JSON.stringify({
+          caseId: s2Case.caseId,
+          reason: "该列不能为0且不能为负",
+          rejectFirst: true,
+          sourceSha256: s2State.sourceSha256,
+          caseVersion: s2Case.caseVersion,
+        }),
+      });
+      assert.equal(distillS2.status, 200);
+      assert.equal(
+        fs.readFileSync(s1RulesPath, "utf8"),
+        s1RulesBefore,
+        "distilling rule on Sheet 2 must never mutate Sheet 1's clinic.rules.json",
+      );
+      assert.equal(
+        fs.existsSync(s1RegPath) ? fs.readFileSync(s1RegPath, "utf8") : "",
+        s1RegBefore,
+        "deciding/distilling on Sheet 2 must never append to Sheet 1's golden_regression.jsonl",
+      );
+      assert.ok(
+        fs.existsSync(path.join(runsDir, s2State.runId, "clinic.rules.json")),
+        "Sheet 2 must write its own isolated clinic.rules.json",
+      );
+
+      // R3 #5: Re-opening upload run & sheet lookup must match BOTH strategyId AND privacyMode
+      const upCfgRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("cfg_check.csv"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: fs.readFileSync(sharedCsv),
+      });
+      assert.equal(upCfgRes.status, 200);
+      const upCfgRunId = ((await upCfgRes.json()) as { data: { runId: string } }).data.runId;
+      const openUpCfg = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upCfgRunId, privacyMode: "redacted", strategy: "non-ai" }),
+      });
+      assert.equal(openUpCfg.status, 200);
+      // Simulate saved report produced by single-agent under redacted mode
+      const upCfgReportPath = path.join(runsDir, upCfgRunId, "report.json");
+      const upCfgReport = JSON.parse(fs.readFileSync(upCfgReportPath, "utf8")) as Record<string, unknown>;
+      upCfgReport.strategyId = "single:mock-model";
+      fs.writeFileSync(upCfgReportPath, JSON.stringify(upCfgReport, null, 2), "utf8");
+
+      const reopenDifferentStrategy = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upCfgRunId, privacyMode: "redacted", strategy: "non-ai" }),
+      });
+      assert.equal(reopenDifferentStrategy.status, 200);
+      const reopenedRunId = ((await reopenDifferentStrategy.json()) as { data: { runId: string } }).data.runId;
+      assert.notEqual(
+        reopenedRunId,
+        upCfgRunId,
+        "re-opening upload with non-ai/redacted must not reuse a run whose saved report used single/redacted",
+      );
+
+      // Also check findExistingRunForSheet skips mismatched strategyId on sheet switch
+      const s2ReportPath = path.join(runsDir, s2State.runId, "report.json");
+      const s2Report = JSON.parse(fs.readFileSync(s2ReportPath, "utf8")) as Record<string, unknown>;
+      s2Report.strategyId = "single:mock-model";
+      fs.writeFileSync(s2ReportPath, JSON.stringify(s2Report, null, 2), "utf8");
+
+      const openBackS1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: s1State.runId }),
+      });
+      assert.equal(openBackS1.status, 200);
+      const backS1SessionId = ((await openBackS1.json()) as { data: { sessionId: string } }).data.sessionId;
+      const swS2Fresh = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": backS1SessionId },
+        body: JSON.stringify({ sheet: "S2" }),
+      });
+      assert.equal(swS2Fresh.status, 200);
+      const swS2FreshRunId = ((await swS2Fresh.json()) as { data: { runId: string } }).data.runId;
+      assert.notEqual(
+        swS2FreshRunId,
+        s2State.runId,
+        "sheet switch (non-ai) must not reuse a historical sheet run created by single-agent strategy",
+      );
+
+      // R3 #7: Source drift MUST block POST /api/rules/:id/backtest with 409 and keep rule in `draft`
+      const driftRuleCsv = path.join(dir, "drift_rule.csv");
+      fs.writeFileSync(
+        driftRuleCsv,
+        ["编号,金额,备注", "D1,10.0,无", "D2,20,正常", "D3,1.66e12,无"].join("\n") + "\n",
+        "utf8",
+      );
+      const openDriftRule = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: driftRuleCsv }),
+      });
+      assert.equal(openDriftRule.status, 200);
+      const driftRuleState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const driftRuleCase = driftRuleState.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(driftRuleCase);
+      const draftRes = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": driftRuleState.sessionId },
+        body: JSON.stringify({
+          caseId: driftRuleCase.caseId,
+          reason: "该列不能为0且不能为负",
+          rejectFirst: true,
+          autoBacktest: false,
+          sourceSha256: driftRuleState.sourceSha256,
+          caseVersion: driftRuleCase.caseVersion,
+        }),
+      });
+      assert.equal(draftRes.status, 200);
+      const draftRuleId = ((await draftRes.json()) as { data: { ruleId: string; rule: { stage: string } } }).data
+        .ruleId;
+
+      // Modify source CSV on disk -> backtest MUST reject 409 SOURCE_HASH_DRIFT and keep stage === "draft"
+      fs.appendFileSync(driftRuleCsv, "D4,新增\n", "utf8");
+      const btDrifted = await fetch(`${studio.url}/api/rules/${encodeURIComponent(draftRuleId)}/backtest`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": driftRuleState.sessionId },
+        body: "{}",
+      });
+      assert.equal(btDrifted.status, 409, "backtest on drifted source must fail closed with 409");
+      assert.equal(
+        ((await btDrifted.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
+      const rulesAfterDriftBt = (await (await fetch(`${studio.url}/api/rules`, { headers })).json()) as {
+        rules: Array<{ id: string; stage: string }>;
+      };
+      assert.equal(
+        rulesAfterDriftBt.rules.find((r) => r.id === draftRuleId)?.stage,
+        "draft",
+        "drifted backtest must not transition rule from draft to backtested",
+      );
+
+      // R3 #1 & #9: CLI `studio --run` restoring a 0-case run after source file modification detects drift on /api/state, /api/cases, and blocks /api/compile (409)
+      const openCleanCli = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: cleanCsv }),
+      });
+      assert.equal(openCleanCli.status, 200);
+      const cleanRunId = ((await openCleanCli.json()) as { data: { runId: string } }).data.runId;
+      const cleanRunDir = path.join(runsDir, cleanRunId);
+      // Modify 0-case CSV BEFORE starting CLI `studio --run`
+      fs.appendFileSync(cleanCsv, "C3,丙,30\n", "utf8");
+
+      const cliChild = spawn(
+        process.execPath,
+        ["--no-warnings", "--import", "tsx/esm", "src/cli.ts", "studio", "--run", cleanRunDir, "--port", "0"],
+        { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+      );
+      try {
+        const cliUrl = await new Promise<string>((resolve, reject) => {
+          let stdoutBuf = "";
+          let stderrBuf = "";
+          const timer = setTimeout(() => {
+            reject(new Error(`CLI studio --run timed out. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+          }, 15_000);
+          cliChild.stdout.on("data", (chunk: Buffer) => {
+            stdoutBuf += chunk.toString("utf8");
+            const m = stdoutBuf.match(/listening on (http:\/\/[^\s)]+)/);
+            if (m) {
+              clearTimeout(timer);
+              resolve(m[1]);
+            }
+          });
+          cliChild.stderr.on("data", (chunk: Buffer) => {
+            stderrBuf += chunk.toString("utf8");
+          });
+          cliChild.on("exit", (code) => {
+            clearTimeout(timer);
+            reject(new Error(`CLI studio --run exited early (${code}). stderr=${stderrBuf}`));
+          });
+        });
+
+        const cliHome = await (await fetch(`${cliUrl}/`)).text();
+        const cfgMatch = cliHome.match(/id="dataclinic-studio-config"[^>]*>([\s\S]*?)<\/script>/);
+        assert.ok(cfgMatch, "CLI studio HTML must embed session config");
+        const cliToken = (JSON.parse(cfgMatch[1]) as { sessionToken: string }).sessionToken;
+        const cliHeaders = {
+          "Content-Type": "application/json",
+          "X-Studio-Token": cliToken,
+        };
+        const cliState = (await (await fetch(`${cliUrl}/api/state`, { headers: cliHeaders })).json()) as {
+          sourceDrift: boolean;
+          cases: unknown[];
+        };
+        assert.equal(cliState.cases.length, 0);
+        assert.equal(cliState.sourceDrift, true, "CLI studio --run must detect sourceDrift on modified 0-case run");
+
+        const cliCases = (await (await fetch(`${cliUrl}/api/cases`, { headers: cliHeaders })).json()) as {
+          sourceDrift: boolean;
+          cases: unknown[];
+        };
+        assert.equal(cliCases.cases.length, 0);
+        assert.equal(cliCases.sourceDrift, true, "CLI studio --run /api/cases must report sourceDrift=true");
+
+        const cliCompile = await fetch(`${cliUrl}/api/compile`, {
+          method: "POST",
+          headers: cliHeaders,
+          body: "{}",
+        });
+        assert.equal(cliCompile.status, 409, "CLI studio --run must refuse compile on drifted 0-case run");
+        assert.equal(
+          ((await cliCompile.json()) as { error: { code: string } }).error.code,
+          "SOURCE_HASH_DRIFT",
+        );
+      } finally {
+        cliChild.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 2000);
+          cliChild.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+      }
+
+      // R3 #8: UI switchActiveSheet rolls back <select> value on both error response and network throw
+      const html = renderStudioHtml({ sessionToken: "tok" });
+      const swFnMatch = html.match(/async function switchActiveSheet\([\s\S]*?\n  \}/);
+      assert.ok(swFnMatch, "switchActiveSheet must exist in Studio script");
+      const mockSel = { value: "S2", disabled: false };
+      let mockBehavior: "error-body" | "throw" = "error-body";
+      const sandbox: Record<string, unknown> = {
+        state: { sheetName: "S1" },
+        activeDraft: null,
+        selectedCaseId: null,
+        document: { getElementById: (id: string) => (id === "active-sheet-select" ? mockSel : null) },
+        showToast: () => {},
+        loadState: async () => {},
+        apiJson: async () => {
+          if (mockBehavior === "throw") throw new Error("network down");
+          return { status: 409, body: { ok: false, error: { message: "SOURCE_HASH_DRIFT" } } };
+        },
+      };
+      vm.runInNewContext(`${swFnMatch[0]}\nthis.switchActiveSheet = switchActiveSheet;`, sandbox);
+      const switchActiveSheet = sandbox.switchActiveSheet as (name: string) => Promise<void>;
+
+      await switchActiveSheet("S2");
+      assert.equal(mockSel.value, "S1", "switchActiveSheet must roll back dropdown on server error");
+      assert.equal(mockSel.disabled, false);
+
+      mockSel.value = "S2";
+      mockBehavior = "throw";
+      await switchActiveSheet("S2");
+      assert.equal(mockSel.value, "S1", "switchActiveSheet must roll back dropdown on request throw");
+      assert.equal(mockSel.disabled, false);
     } finally {
       await studio.close();
       fs.rmSync(dir, { recursive: true, force: true });

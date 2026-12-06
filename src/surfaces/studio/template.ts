@@ -1836,7 +1836,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       id: "distill-mode-select",
       className: "compact-select",
       "aria-label": "提炼模式",
-      onChange: (ev) => { void updateDistillMode(ev.target.value); }
+      onChange: (ev) => { void updateDistillMode(ev.target.value, ev.target); }
     }, [
       el("option", { value: "offline", textContent: "离线模板" }),
       el("option", { value: "redacted", textContent: "境内脱敏模型" }),
@@ -2375,6 +2375,7 @@ const STUDIO_APP_SCRIPT = `(() => {
   async function switchActiveSheet(sheetName) {
     if (!sheetName) return;
     const sel = document.getElementById("active-sheet-select");
+    const prevSheet = (state && state.sheetName) || "";
     if (sel) sel.disabled = true;
     showToast("切换工作表并重新体检中…");
     try {
@@ -2383,6 +2384,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         body: JSON.stringify({ sheet: sheetName })
       });
       if (!body || !body.ok) {
+        if (sel && prevSheet) sel.value = prevSheet;
         showToast((body && body.error && body.error.message) || "切换工作表失败", "bad");
         return;
       }
@@ -2391,19 +2393,22 @@ const STUDIO_APP_SCRIPT = `(() => {
       showToast("已切换工作表：" + sheetName, "ok");
       await loadState();
     } catch {
+      if (sel && prevSheet) sel.value = prevSheet;
       showToast("切换工作表请求失败", "bad");
     } finally {
       if (sel) sel.disabled = false;
     }
   }
 
-  async function updateDistillMode(mode) {
+  async function updateDistillMode(mode, selectEl) {
+    const prevMode = (state && state.distillMode) || launcherState.distillMode || "offline";
     try {
       const { body } = await apiJson("/api/session/settings", {
         method: "POST",
         body: JSON.stringify({ distillMode: mode })
       });
       if (!body || !body.ok) {
+        if (selectEl) selectEl.value = prevMode === "redacted" ? "redacted" : "offline";
         showToast((body && body.error && body.error.message) || "更新提炼模式失败", "bad");
         return;
       }
@@ -2411,6 +2416,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       launcherState.distillMode = body.data.distillMode;
       showToast("规则提炼模式：" + (mode === "offline" ? "离线模板" : mode === "redacted" ? "境内脱敏模型" : mode), "ok");
     } catch {
+      if (selectEl) selectEl.value = prevMode === "redacted" ? "redacted" : "offline";
       showToast("更新提炼模式失败", "bad");
     }
   }
@@ -2761,9 +2767,12 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function exportReplay() {
     try {
-      const res = await fetch("/api/export-replay", {
-        headers: { "X-Studio-Token": SESSION_TOKEN }
-      });
+      const headers = {
+        "X-Studio-Token": SESSION_TOKEN,
+        ...(state && state.hasSession && state.sessionId ? { "X-Studio-Session-Id": state.sessionId } : {}),
+        ...(state && state.hasSession && state.runId ? { "X-Studio-Run-Id": state.runId } : {})
+      };
+      const res = await fetch("/api/export-replay", { headers });
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         showToast((err && err.error && err.error.message) || "导出 replay.html 失败", "bad");
