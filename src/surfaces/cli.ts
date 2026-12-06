@@ -567,7 +567,10 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
   let policyOverlays: ProbePolicyOverlays | undefined;
   let outboundPayloadHash: string | undefined;
   let stageOutDir: string | undefined;
+  let stageCompileDir: string | undefined;
+  let singleAgentOutboundPath: string | undefined;
   let stagedOutboundPath: string | undefined;
+  let publishedOutbound = false;
 
   try {
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
@@ -628,6 +631,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       const pluginTools = setupRes.tools ?? [];
       if (values.strategy === "single") {
         stageOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-compile-stage-"));
+        singleAgentOutboundPath = path.join(stageOutDir, "outbound_payload.json");
       }
       const strategy = await resolveStrategy(values.strategy, {
         plugin,
@@ -651,9 +655,8 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       if (values.strategy === 'single') {
         policyOverlays = (res as AgentScanResult).policyOverlays;
         outboundPayloadHash = (res as AgentScanResult).outboundAudit.payloadSha256;
-        if (stageOutDir) {
-          const candidateOutbound = path.join(stageOutDir, "outbound_payload.json");
-          if (fs.existsSync(candidateOutbound)) stagedOutboundPath = candidateOutbound;
+        if (singleAgentOutboundPath && fs.existsSync(singleAgentOutboundPath)) {
+          stagedOutboundPath = singleAgentOutboundPath;
         }
       } else {
         policyOverlays = (res as typeof res & {policyOverlays: ProbePolicyOverlays}).policyOverlays;
@@ -821,7 +824,6 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
 
     const manifest = createDecisionManifest(ws.profile, privacyMode, cases);
-    const manifestPath = path.join(outDir, "cases_manifest.json");
 
     const extraSensitiveColumns = values["sensitive-cols"]
       ? values["sensitive-cols"]
@@ -830,36 +832,42 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           .filter(Boolean)
       : [];
 
+    // Stage DuckDB compilation and all derived artifacts inside a same-FS temp directory under `outDir`
+    // so any compilation, CDC verification, or regression-ledger failure leaves existing `outDir` files untouched.
     fs.mkdirSync(outDir, { recursive: true });
-    const duckdbPath = path.join(outDir, "verified_gate.duckdb");
-    const gateResult = await compileVerifiedDuckDbGate({
+    stageCompileDir = fs.mkdtempSync(path.join(outDir, ".compile-stage-"));
+    const existingSemanticPath = path.join(outDir, "clinic.semantic.yaml");
+    if (fs.existsSync(existingSemanticPath)) {
+      fs.copyFileSync(existingSemanticPath, path.join(stageCompileDir, "clinic.semantic.yaml"));
+    }
+
+    const finalDuckdbPath = path.join(outDir, "verified_gate.duckdb");
+    const finalReceiptPath = path.join(outDir, "gate_receipt.json");
+    const finalMcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
+    const stagedDuckdbPath = path.join(stageCompileDir, "verified_gate.duckdb");
+
+    const rawGateResult = await compileVerifiedDuckDbGate({
       sqlitePath: ws.sqlitePath,
       profile: ws.profile,
       healthIndex,
       cases,
       privacyMode,
-      duckdbPath,
+      duckdbPath: stagedDuckdbPath,
       extraSensitiveColumns,
-      findings, policyOverlays, outboundPayloadHash, rulesSha256: computeRulesetSha256(rules),
+      findings,
+      policyOverlays,
+      outboundPayloadHash,
+      rulesSha256: computeRulesetSha256(rules),
     });
 
-    // Post-compile verification: confirm EVERY active soft-deleted/mirror CDC row was actually quarantined or deduplicated
-    // (catches custom QuarantineRows targeting wrong/0 rows or conflict_routing_policy skip attempts).
+    // Post-compile verification in stageCompileDir: confirm EVERY active soft-deleted/mirror CDC row was isolated.
     if (activeCdcRiskRowIds.length > 0) {
       const isolatedRowIds = new Set<number>([
-        ...gateResult.dryRun.quarantineEntries.map((e) => e.rowId),
-        ...gateResult.dryRun.deduplicatedRowIds,
+        ...rawGateResult.dryRun.quarantineEntries.map((e) => e.rowId),
+        ...rawGateResult.dryRun.deduplicatedRowIds,
       ]);
       const escapedRowIds = activeCdcRiskRowIds.filter((rid) => !isolatedRowIds.has(rid));
       if (escapedRowIds.length > 0) {
-        for (const staleArtifact of [
-          duckdbPath,
-          `${duckdbPath}.wal`,
-          path.join(outDir, "gate_receipt.json"),
-          path.join(outDir, "clinic.semantic.yaml"),
-        ]) {
-          fs.rmSync(staleArtifact, { force: true });
-        }
         throw new ContractError(
           "ILLEGAL_TRANSITION",
           `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${escapedRowIds.length} row(s) escaped).`,
@@ -868,27 +876,28 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       }
     }
 
-    // Commit deferred report, outbound audit, and human regression artifacts ONLY after gate compilation
-    // and post-compile CDC verification succeed so a failed compile never corrupts a reused --out directory.
-    if (stagedOutboundPath) {
-      const targetOutbound = path.join(outDir, "outbound_payload.json");
-      if (path.resolve(stagedOutboundPath) !== targetOutbound) {
-        fs.copyFileSync(stagedOutboundPath, targetOutbound);
-      }
+    const gateResult = {
+      ...rawGateResult,
+      duckdbPath: finalDuckdbPath,
+      receiptPath: finalReceiptPath,
+    };
+
+    // Stage all metadata & manifest artifacts into stageCompileDir before validating/appending regression ledger.
+    const finalOutboundPath = path.join(outDir, "outbound_payload.json");
+    if (stagedOutboundPath && path.resolve(stagedOutboundPath) !== finalOutboundPath) {
+      fs.copyFileSync(stagedOutboundPath, path.join(stageCompileDir, "outbound_payload.json"));
     }
-    const reportPath = path.join(outDir, "report.json");
-    fs.writeFileSync(reportPath, JSON.stringify(reportToPersist, null, 2), "utf8");
+    fs.writeFileSync(
+      path.join(stageCompileDir, "report.json"),
+      JSON.stringify(reportToPersist, null, 2),
+      "utf8",
+    );
     if (shouldWriteReportMd) {
-      fs.writeFileSync(path.join(outDir, "report.md"), renderMarkdownReport(reportToPersist), "utf8");
-    }
-    if (deferredRegressionTarget) {
-      (
-        appendHumanGoldenRegression as (
-          filePath: string,
-          cases: GateCaseFile[],
-          opts?: { datasetKey?: string },
-        ) => number
-      )(deferredRegressionTarget, cases, { datasetKey });
+      fs.writeFileSync(
+        path.join(stageCompileDir, "report.md"),
+        renderMarkdownReport(reportToPersist),
+        "utf8",
+      );
     }
 
     // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
@@ -926,19 +935,21 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       };
       return { ...c, uiHints: nextHints };
     });
-    writeManifest(manifestPath, studioCases);
+    writeManifest(path.join(stageCompileDir, "cases_manifest.json"), studioCases);
 
-    const mcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
     const mcpSnippet = buildReadyMcpConfigSnippet({
       sourceFile: filePath,
-      duckdbPath,
+      duckdbPath: finalDuckdbPath,
     });
-    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpSnippet, null, 2), "utf8");
+    fs.writeFileSync(
+      path.join(stageCompileDir, "mcp_config.snippet.json"),
+      JSON.stringify(mcpSnippet, null, 2),
+      "utf8",
+    );
 
     const deduplicatedRows = gateResult.meta.deduplicated_rows ?? gateResult.deduplicatedRows ?? 0;
-    const gateSummaryJsonPath = path.join(outDir, "gate_summary.json");
     fs.writeFileSync(
-      gateSummaryJsonPath,
+      path.join(stageCompileDir, "gate_summary.json"),
       JSON.stringify(
         {
           meta: {
@@ -960,8 +971,8 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           ...(values.rules ? {rulesPath: new RuleStore(values.rules).rulesPath} : {}),
           includeCanary: values['include-canary'],
           cleanViewDdl: gateResult.cleanViewDdl,
-          duckdbPath,
-          mcpConfigPath,
+          duckdbPath: finalDuckdbPath,
+          mcpConfigPath: finalMcpConfigPath,
         },
         null,
         2,
@@ -969,18 +980,56 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       "utf8",
     );
 
-    const gateSummaryMdPath = path.join(outDir, "gate_summary.md");
     fs.writeFileSync(
-      gateSummaryMdPath,
+      path.join(stageCompileDir, "gate_summary.md"),
       renderGateSummaryMarkdown({
         sourcePath: filePath,
-        duckdbPath,
-        mcpConfigPath,
+        duckdbPath: finalDuckdbPath,
+        mcpConfigPath: finalMcpConfigPath,
         manifest,
         gateResult,
       }),
       "utf8",
     );
+
+    // Validate/append human golden regression ledger BEFORE atomically publishing staged files into `outDir`
+    // so a corrupt/malformed `golden_regression.jsonl` aborts without modifying any existing file in `outDir`.
+    if (deferredRegressionTarget) {
+      (
+        appendHumanGoldenRegression as (
+          filePath: string,
+          cases: GateCaseFile[],
+          opts?: { datasetKey?: string },
+        ) => number
+      )(deferredRegressionTarget, cases, { datasetKey });
+    }
+
+    // Atomically publish staged artifacts into `outDir` (same filesystem).
+    fs.rmSync(`${finalDuckdbPath}.wal`, { force: true });
+    for (const name of [
+      "verified_gate.duckdb",
+      "gate_receipt.json",
+      "clinic.semantic.yaml",
+      "outbound_payload.json",
+      "report.json",
+      "report.md",
+      "cases_manifest.json",
+      "mcp_config.snippet.json",
+      "gate_summary.json",
+      "gate_summary.md",
+    ]) {
+      const stagedFile = path.join(stageCompileDir, name);
+      const finalFile = path.join(outDir, name);
+      if (fs.existsSync(stagedFile)) {
+        fs.renameSync(stagedFile, finalFile);
+        if (name === "outbound_payload.json") publishedOutbound = true;
+      } else if (name === "clinic.semantic.yaml") {
+        fs.rmSync(finalFile, { force: true });
+      }
+    }
+    if (!stagedOutboundPath || path.resolve(stagedOutboundPath) === finalOutboundPath) {
+      publishedOutbound = true;
+    }
 
     if (!quiet) {
       await ensureRunAuditEntry({
@@ -990,7 +1039,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         meta: gateResult.meta,
         cleanViewDdl: gateResult.cleanViewDdl,
         dryRun: gateResult.dryRun as unknown as Record<string, unknown>,
-        duckdbPath,
+        duckdbPath: finalDuckdbPath,
         chainHeadHash: gateResult.chainHeadHash,
         conservation: {
           raw: gateResult.meta.raw_row_count,
@@ -1002,10 +1051,32 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
 
     if(!quiet) console.log(
-      `Gate ready [health=${gateResult.meta.data_health_index} (${gateResult.meta.health_grade}) | clean=${gateResult.meta.clean_row_count}/${gateResult.meta.raw_row_count} | quarantined=${gateResult.meta.quarantined_conflict_rows}] -> ${duckdbPath}`,
+      `Gate ready [health=${gateResult.meta.data_health_index} (${gateResult.meta.health_grade}) | clean=${gateResult.meta.clean_row_count}/${gateResult.meta.raw_row_count} | quarantined=${gateResult.meta.quarantined_conflict_rows}] -> ${finalDuckdbPath}`,
     );
     return gateResult;
+  } catch (err) {
+    // Preserve actually-dispatched single-agent outbound audit to a non-destructive timestamped file
+    // when compile fails, without overwriting any previous successful run's outbound_payload.json.
+    if (!publishedOutbound && singleAgentOutboundPath && fs.existsSync(singleAgentOutboundPath)) {
+      try {
+        fs.mkdirSync(outDir, { recursive: true });
+        const ts = new Date().toISOString().replace(/[:.]/g, "-");
+        let seq = 0;
+        let failedAuditPath = path.join(outDir, `outbound_payload.failed-${ts}.json`);
+        while (fs.existsSync(failedAuditPath)) {
+          seq += 1;
+          failedAuditPath = path.join(outDir, `outbound_payload.failed-${ts}-${seq}.json`);
+        }
+        fs.copyFileSync(singleAgentOutboundPath, failedAuditPath);
+      } catch {
+        // Best-effort audit preservation; never mask the original compile error.
+      }
+    }
+    throw err;
   } finally {
+    if (stageCompileDir) {
+      fs.rmSync(stageCompileDir, { recursive: true, force: true });
+    }
     if (stageOutDir) {
       fs.rmSync(stageOutDir, { recursive: true, force: true });
     }

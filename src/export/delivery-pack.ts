@@ -24,6 +24,30 @@ import { buildXlsxBuffer, escapeFormulaCell, type XlsxSheetInput } from "./xlsx-
 
 export type DeliveryExportFormat = "xlsx" | "csv" | "both";
 
+/**
+ * Deduplicate colliding display headers before emitting CSV / XLSX Sheet 1 while avoiding
+ * both already-emitted headers and reserved later headers (e.g. `["A", "A", "A_2"] -> ["A", "A_3", "A_2"]`).
+ */
+export function deduplicateDisplayHeaders(headers: readonly string[]): string[] {
+  const normalized = headers.map((h) => (h.trim().length > 0 ? h : "unnamed_col"));
+  const reserved = new Set<string>(normalized);
+  const used = new Set<string>();
+  return normalized.map((base) => {
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+    let suffix = 2;
+    let candidate = `${base}_${suffix}`;
+    while (used.has(candidate) || reserved.has(candidate)) {
+      suffix += 1;
+      candidate = `${base}_${suffix}`;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
 export interface DeliveryPackOptions {
   /** Compiled gate run directory containing `verified_gate.duckdb`. */
   runDir: string;
@@ -756,10 +780,11 @@ export async function exportDeliveryPack(
     return typeof val === "number" && redacted === rawStr ? val : redacted;
   };
 
-  // Redact headers directly via redactStringValue (no wrapper object keys and immune to header key collisions).
-  const safeCleanHeaders: string[] = [];
+  // Redact headers directly via redactStringValue (no wrapper object keys and immune to header key collisions),
+  // then deduplicate colliding display headers before emitting CSV and XLSX Sheet 1.
+  const rawSafeCleanHeaders: string[] = [];
   for (const origCol of visibleCleanHeaders) {
-    safeCleanHeaders.push(
+    rawSafeCleanHeaders.push(
       await redactStringValue(origCol, {
         pseudonymKey,
         chain: sharedChain,
@@ -769,6 +794,7 @@ export async function exportDeliveryPack(
       }),
     );
   }
+  const safeCleanHeaders = deduplicateDisplayHeaders(rawSafeCleanHeaders);
 
   // Redact Sheet 1 clean cells positionally per (row, origCol) so every column preserves its exact 1-to-1 values
   // even when two distinct raw headers redact or NER-mask to colliding display strings.

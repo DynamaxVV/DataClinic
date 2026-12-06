@@ -935,6 +935,120 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     assert.notEqual(failWrongDec.status, 0);
     assert.equal(fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8'), priorReportBytes);
     assert.equal(fs.existsSync(path.join(reusedOut, 'golden_regression.jsonl')), false);
+
+    // 10. R8 regressions:
+    // (a) [P1] Corrupt golden_regression.jsonl during re-compile with --decisions aborts BEFORE atomic publish
+    //     so ALL prior outDir artifacts remain byte-for-byte unchanged and mutually consistent.
+    const corruptRegOut = path.join(dir, 'corrupt-reg-out');
+    cli('gate', partialDelCsv, '--out', corruptRegOut);
+    const snapDuckdb = fs.readFileSync(path.join(corruptRegOut, 'verified_gate.duckdb'));
+    const snapReceipt = fs.readFileSync(path.join(corruptRegOut, 'gate_receipt.json'), 'utf8');
+    const snapReport = fs.readFileSync(path.join(corruptRegOut, 'report.json'), 'utf8');
+    const snapManifest = fs.readFileSync(path.join(corruptRegOut, 'cases_manifest.json'), 'utf8');
+    const snapSummary = fs.readFileSync(path.join(corruptRegOut, 'gate_summary.json'), 'utf8');
+
+    // Corrupt golden_regression.jsonl and pass a valid human decision so appendHumanGoldenRegression runs
+    fs.writeFileSync(path.join(corruptRegOut, 'golden_regression.jsonl'), '{corrupt json line\n', 'utf8');
+    const validHumanDecPath = path.join(dir, 'valid-human-dec.json');
+    const validHumanCases = (JSON.parse(snapManifest) as Case[]).map((c) =>
+      c.findingId === 'nonai-exposed-cdc-cols'
+        ? {
+            ...c,
+            status: 'SKIPPED' as const,
+            uiHints: {
+              ...(c.uiHints ?? {}),
+              actor: 'human-operator',
+              selectedOptionKey: 'SKIP',
+              note: '保留技术列待核查',
+              approvedOps: [],
+            },
+          }
+        : c,
+    );
+    fs.writeFileSync(validHumanDecPath, JSON.stringify(validHumanCases), 'utf8');
+    const corruptRegRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', validHumanDecPath, '--out', corruptRegOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(corruptRegRun.status, 0);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(corruptRegOut, 'verified_gate.duckdb')), snapDuckdb), 0);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'gate_receipt.json'), 'utf8'), snapReceipt);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'report.json'), 'utf8'), snapReport);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'cases_manifest.json'), 'utf8'), snapManifest);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'gate_summary.json'), 'utf8'), snapSummary);
+    assert.equal(
+      fs.readdirSync(corruptRegOut).some((n) => n.startsWith('.compile-stage-')),
+      false,
+      'staging directory must be cleaned up on failure',
+    );
+
+    // (b) [P1] Failed `--strategy single` compile preserves actually-dispatched outbound audit to
+    //     `outbound_payload.failed-*.json` without overwriting prior `outbound_payload.json` or `verified_gate.duckdb`.
+    const http = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const mockLlmServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.end(
+        'data: {"id":"cmpl-r8","object":"chat.completion.chunk","created":1,"model":"local-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}\n\n' +
+          'data: [DONE]\n\n',
+      );
+    });
+    await new Promise<void>((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = mockLlmServer.address() as { port: number };
+      const mockBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+      const runCliAsync = (args: string[], extraEnv: Record<string, string>) =>
+        new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', ...args],
+            { cwd: process.cwd(), env: { ...process.env, ...extraEnv } },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (d) => { stdout += String(d); });
+          child.stderr.on('data', (d) => { stderr += String(d); });
+          child.on('error', reject);
+          child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+        });
+
+      const singleOut = path.join(dir, 'single-audit-out');
+      const okSingle = await runCliAsync(
+        ['gate', partialDelCsv, '--mode', 'local-llm', '--strategy', 'single', '--model', 'local-test', '--out', singleOut],
+        { DATACLINIC_BASE_URL: mockBaseUrl, DATACLINIC_API_KEY: 'test-key' },
+      );
+      assert.equal(okSingle.status, 0, okSingle.stderr || okSingle.stdout);
+      const priorOutboundBytes = fs.readFileSync(path.join(singleOut, 'outbound_payload.json'), 'utf8');
+      const priorSingleDuckdb = fs.readFileSync(path.join(singleOut, 'verified_gate.duckdb'));
+
+      const failedSingle = await runCliAsync(
+        ['gate', allDelCsv, '--mode', 'local-llm', '--strategy', 'single', '--model', 'local-test', '--out', singleOut],
+        { DATACLINIC_BASE_URL: mockBaseUrl, DATACLINIC_API_KEY: 'test-key' },
+      );
+      assert.notEqual(failedSingle.status, 0);
+      assert.match(failedSingle.stderr + failedSingle.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+      const failedAuditFiles = fs
+        .readdirSync(singleOut)
+        .filter((f) => f.startsWith('outbound_payload.failed-') && f.endsWith('.json'));
+      assert.equal(failedAuditFiles.length, 1, 'failed single-agent compile must preserve outbound_payload.failed-*.json');
+      const failedAuditJson = JSON.parse(
+        fs.readFileSync(path.join(singleOut, failedAuditFiles[0]), 'utf8'),
+      ) as { source_sha256?: string };
+      assert.ok(typeof failedAuditJson.source_sha256 === 'string' && failedAuditJson.source_sha256.length === 64);
+      assert.equal(
+        fs.readFileSync(path.join(singleOut, 'outbound_payload.json'), 'utf8'),
+        priorOutboundBytes,
+        'failed compile must never overwrite prior successful outbound_payload.json',
+      );
+      assert.equal(
+        Buffer.compare(fs.readFileSync(path.join(singleOut, 'verified_gate.duckdb')), priorSingleDuckdb),
+        0,
+        'failed compile must never overwrite prior verified_gate.duckdb',
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockLlmServer.close(() => resolve()));
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

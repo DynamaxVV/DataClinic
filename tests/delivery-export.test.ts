@@ -1023,16 +1023,25 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
           nerBackend: collideNer,
         });
         const collideSheet1 = readXlsx(fs.readFileSync(collideDelivered.xlsxPath!), "洁净数据_已脱敏");
-        assert.deepEqual(collideSheet1.headers, ["id", collidingHeader2, `${collidingHeader2}_dup_2`]);
+        assert.deepEqual(collideSheet1.headers, ["id", collidingHeader2, `${collidingHeader2}_2`]);
         assert.deepEqual(collideSheet1.rows[0], ["1", "左列值1", "右列值1"]);
         assert.deepEqual(collideSheet1.rows[1], ["2", "左列值2", "右列值2"]);
         assert.equal(JSON.stringify(collideSheet1).includes("陈志明"), false);
 
         const collideCsvText = fs.readFileSync(collideDelivered.csvPath!, "utf8");
         assert.equal(collideCsvText.includes("陈志明"), false);
-        assert.ok(collideCsvText.includes(`id,${collidingHeader2},${collidingHeader2}`));
+        assert.ok(collideCsvText.includes(`id,${collidingHeader2},${collidingHeader2}_2`));
         assert.ok(collideCsvText.includes("1,左列值1,右列值1"));
         assert.ok(collideCsvText.includes("2,左列值2,右列值2"));
+
+        // R8 [P2]: deduplicateDisplayHeaders avoids both already-used and reserved later headers
+        const { deduplicateDisplayHeaders } = await import("../src/export/delivery-pack.js");
+        assert.deepEqual(deduplicateDisplayHeaders(["A", "A"]), ["A", "A_2"]);
+        assert.deepEqual(deduplicateDisplayHeaders(["A", "A", "A_2"]), ["A", "A_3", "A_2"]);
+        assert.deepEqual(
+          deduplicateDisplayHeaders(["", "  ", "unnamed_col_2"]),
+          ["unnamed_col", "unnamed_col_3", "unnamed_col_2"],
+        );
       } finally {
         await wsCollide.close();
       }
