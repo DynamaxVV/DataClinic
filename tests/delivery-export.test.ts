@@ -909,6 +909,133 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
       } finally {
         await wsNerMeta.close();
       }
+
+      // 7. R7 regressions:
+      // (a) Majors #2 & #3: `--sensitive-cols` column containing literal `"header"` and `"病灶ID"` must NEVER corrupt
+      // Sheet 1 headers or skip redacting PII inside Sheet 2 `病灶ID`
+      const literalKeyCsv = path.join(dir, "literal-key-collision.csv");
+      const literalKeyRunDir = path.join(dir, "literal-key-run");
+      fs.mkdirSync(literalKeyRunDir, { recursive: true });
+      fs.writeFileSync(
+        literalKeyCsv,
+        "id,secret_tag,地区\n1,header,杭州\n2,病灶ID,宁波\n",
+        "utf8",
+      );
+      const wsLiteralKey = await createWorkspace({ sourcePath: literalKeyCsv, cacheDir: path.join(dir, "cache-lit-key") });
+      try {
+        const litHealth = computeDataHealthIndex(wsLiteralKey.profile, []);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsLiteralKey.sqlitePath,
+          profile: wsLiteralKey.profile,
+          healthIndex: litHealth,
+          cases: [
+            {
+              caseId: "case-lit-q",
+              findingId: "nonai-dup-pk-13800138000",
+              sourceSha256: wsLiteralKey.profile.sourceHash,
+              title: "dup pk",
+              kind: "constraint_ref",
+              severity: "high",
+              columns: ["id"],
+              affectedCount: 1,
+              status: "quarantined",
+              routingGate: "hold_for_human",
+              options: [],
+              selectedOptionKey: "Q",
+              actor: "human-operator",
+              updatedAt: new Date().toISOString(),
+              approvedOps: [
+                {
+                  op: "QuarantineRows",
+                  findingId: "nonai-dup-pk-13800138000",
+                  conflictKind: "constraint_ref",
+                  selector: { type: "sql", query: "SELECT id FROM dataset WHERE id = '2'" },
+                  reason: "冲突 13800138000",
+                },
+              ],
+            },
+          ],
+          privacyMode: "offline",
+          duckdbPath: path.join(literalKeyRunDir, "verified_gate.duckdb"),
+          extraSensitiveColumns: ["secret_tag"],
+          findings: [],
+        });
+
+        const litDelivered = await exportDeliveryPack({
+          runDir: literalKeyRunDir,
+          format: "both",
+          out: path.join(dir, "lit-key-out"),
+        });
+        const litSheet1 = readXlsx(fs.readFileSync(litDelivered.xlsxPath!), "洁净数据_已脱敏");
+        assert.deepEqual(litSheet1.headers, ["id", "地区"], "Sheet 1 headers must stay intact even when excluded PII contains 'header'");
+        assert.equal(litSheet1.rows[0]?.[1], "杭州");
+        const litCsv = fs.readFileSync(litDelivered.csvPath!, "utf8");
+        assert.ok(litCsv.includes("id,地区"), "CSV headers must stay non-blank");
+
+        const litSheet2 = readXlsx(fs.readFileSync(litDelivered.xlsxPath!), "隔离冲突核查表");
+        const litFidIdx = litSheet2.headers.indexOf("病灶ID");
+        const litReasonIdx = litSheet2.headers.indexOf("隔离原因");
+        assert.equal(JSON.stringify(litSheet2.rows).includes("13800138000"), false, "Sheet 2 leaked raw phone");
+        assert.match(String(litSheet2.rows[0]?.[litFidIdx] ?? ""), /^nonai-dup-pk-\{\{PHONE_[a-z2-7]{8}\}\}$/);
+        assert.match(String(litSheet2.rows[0]?.[litReasonIdx] ?? ""), /\{\{PHONE_[a-z2-7]{8}\}\}/);
+      } finally {
+        await wsLiteralKey.close();
+      }
+
+      // (b) Major #4: Two distinct columns whose headers redact/NER-mask to colliding strings succeed without
+      // throwing "Redacted key collision" and preserve exact 1-to-1 positional cell values in XLSX & CSV
+      const { pseudonymWithDigest } = await import("../src/privacy/index.js");
+      const fixedKey = Buffer.alloc(32, 0x42);
+      const maskedNameToken = pseudonymWithDigest("NAME", "陈志明", fixedKey).placeholder;
+      const collidingHeader2 = `${maskedNameToken}_指标`;
+      const collideCsv = path.join(dir, "colliding-headers.csv");
+      const collideRunDir = path.join(dir, "colliding-headers-run");
+      fs.mkdirSync(collideRunDir, { recursive: true });
+      fs.writeFileSync(
+        collideCsv,
+        `id,陈志明_指标,${collidingHeader2}\n1,左列值1,右列值1\n2,左列值2,右列值2\n`,
+        "utf8",
+      );
+      const wsCollide = await createWorkspace({ sourcePath: collideCsv, cacheDir: path.join(dir, "cache-collide") });
+      try {
+        const collideHealth = computeDataHealthIndex(wsCollide.profile, []);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsCollide.sqlitePath,
+          profile: wsCollide.profile,
+          healthIndex: collideHealth,
+          cases: [],
+          privacyMode: "offline",
+          duckdbPath: path.join(collideRunDir, "verified_gate.duckdb"),
+          findings: [],
+        });
+
+        const collideNer = {
+          async infer(text: string) {
+            const idx = text.indexOf("陈志明");
+            return idx >= 0 ? [{ kind: "NAME" as const, start: idx, end: idx + 3, confidence: 0.97 }] : [];
+          },
+        };
+        const collideDelivered = await exportDeliveryPack({
+          runDir: collideRunDir,
+          format: "both",
+          out: path.join(dir, "collide-out"),
+          pseudonymKey: fixedKey,
+          nerBackend: collideNer,
+        });
+        const collideSheet1 = readXlsx(fs.readFileSync(collideDelivered.xlsxPath!), "洁净数据_已脱敏");
+        assert.deepEqual(collideSheet1.headers, ["id", collidingHeader2, `${collidingHeader2}_dup_2`]);
+        assert.deepEqual(collideSheet1.rows[0], ["1", "左列值1", "右列值1"]);
+        assert.deepEqual(collideSheet1.rows[1], ["2", "左列值2", "右列值2"]);
+        assert.equal(JSON.stringify(collideSheet1).includes("陈志明"), false);
+
+        const collideCsvText = fs.readFileSync(collideDelivered.csvPath!, "utf8");
+        assert.equal(collideCsvText.includes("陈志明"), false);
+        assert.ok(collideCsvText.includes(`id,${collidingHeader2},${collidingHeader2}`));
+        assert.ok(collideCsvText.includes("1,左列值1,右列值1"));
+        assert.ok(collideCsvText.includes("2,左列值2,右列值2"));
+      } finally {
+        await wsCollide.close();
+      }
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });

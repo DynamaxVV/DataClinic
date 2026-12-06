@@ -208,6 +208,29 @@ const CDC_ACTIVE_SOFT_DELETE_VALS = [
   "删除",
 ] as const;
 const CDC_ACTIVE_OP_DELETE_VALS = ["d", "del", "delete", "deleted", "删除"] as const;
+const CDC_SOFT_DEL_IN_SQL = CDC_ACTIVE_SOFT_DELETE_VALS.map(sqlLiteral).join(", ");
+const CDC_OP_DEL_IN_SQL = CDC_ACTIVE_OP_DELETE_VALS.map(sqlLiteral).join(", ");
+
+/**
+ * Build all active CDC risk SQL predicates for a single column using three independent checks
+ * (soft-delete flag, op-type code, mirror payload) so a column matching multiple CDC patterns
+ * (e.g. `cdc_op_更新前数据`) emits every applicable predicate. Excludes only `_row_id`.
+ */
+function buildColumnActiveCdcPredicates(colName: string): string[] {
+  if (colName === "_row_id") return [];
+  const colId = quoteIdent(colName);
+  const predicates: string[] = [];
+  if (CDC_SOFT_DELETE_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${CDC_SOFT_DEL_IN_SQL}))`);
+  }
+  if (CDC_OP_TYPE_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${CDC_OP_DEL_IN_SQL}))`);
+  }
+  if (CDC_MIRROR_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`);
+  }
+  return predicates;
+}
 
 /**
  * Directly query `_row_id`s of all rows carrying active soft-delete flags (`is_deleted`/`del_flag`/`op_type`)
@@ -216,21 +239,7 @@ const CDC_ACTIVE_OP_DELETE_VALS = ["d", "del", "delete", "deleted", "删除"] as
 export async function queryActiveCdcRiskRowIds(ws: Workspace): Promise<number[]> {
   const { profile } = ws;
   if (profile.rowCount <= 0) return [];
-  const predicates: string[] = [];
-  const softDelIn = CDC_ACTIVE_SOFT_DELETE_VALS.map(sqlLiteral).join(", ");
-  const opDelIn = CDC_ACTIVE_OP_DELETE_VALS.map(sqlLiteral).join(", ");
-
-  for (const col of profile.columns) {
-    if (col.name === "_row_id") continue;
-    const colId = quoteIdent(col.name);
-    if (CDC_SOFT_DELETE_COL_RE.test(col.name)) {
-      predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${softDelIn}))`);
-    } else if (CDC_OP_TYPE_COL_RE.test(col.name)) {
-      predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${opDelIn}))`);
-    } else if (CDC_MIRROR_COL_RE.test(col.name)) {
-      predicates.push(`(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`);
-    }
-  }
+  const predicates = profile.columns.flatMap((col) => buildColumnActiveCdcPredicates(col.name));
   if (predicates.length === 0) return [];
   const res = await ws.query(
     `SELECT _row_id FROM dataset WHERE ${predicates.join(" OR ")} ORDER BY _row_id ASC`,
@@ -606,35 +615,15 @@ export async function runDeterministicProbes(
   const softDeleteRowPredicates: string[] = [];
 
   if (profile.rowCount > 0) {
-    const activeSoftDeleteVals = new Set<string>(CDC_ACTIVE_SOFT_DELETE_VALS);
-    const activeOpDeleteVals = new Set<string>(CDC_ACTIVE_OP_DELETE_VALS);
-
     for (const c of profile.columns) {
-      if (c.name === "_row_id") continue;
-      const colId = quoteIdent(c.name);
-      if (CDC_MIRROR_COL_RE.test(c.name)) {
-        const pred = `(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`;
-        const hitRes = await ws.query(`SELECT 1 AS hit FROM dataset WHERE ${pred} LIMIT 1`, 1);
-        if (hitRes.rows.length > 0) {
-          activeRiskCols.push(c.name);
-          softDeleteActiveCols.push(c.name);
-          softDeleteRowPredicates.push(pred);
-        }
-        continue;
-      }
-      if (CDC_SOFT_DELETE_COL_RE.test(c.name) || CDC_OP_TYPE_COL_RE.test(c.name)) {
-        const checkSet = CDC_SOFT_DELETE_COL_RE.test(c.name) ? activeSoftDeleteVals : activeOpDeleteVals;
-        const inSql = [...checkSet].map(sqlLiteral).join(", ");
-        const pred = `(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${inSql}))`;
-        const hitRes = await ws.query(
-          `SELECT 1 AS hit FROM dataset WHERE ${pred} LIMIT 1`,
-          1,
-        );
-        if (hitRes.rows.length > 0) {
-          activeRiskCols.push(c.name);
-          softDeleteActiveCols.push(c.name);
-          softDeleteRowPredicates.push(pred);
-        }
+      const colPreds = buildColumnActiveCdcPredicates(c.name);
+      if (colPreds.length === 0) continue;
+      const combined = colPreds.length === 1 ? colPreds[0] : `(${colPreds.join(" OR ")})`;
+      const hitRes = await ws.query(`SELECT 1 AS hit FROM dataset WHERE ${combined} LIMIT 1`, 1);
+      if (hitRes.rows.length > 0) {
+        activeRiskCols.push(c.name);
+        softDeleteActiveCols.push(c.name);
+        softDeleteRowPredicates.push(combined);
       }
     }
   }

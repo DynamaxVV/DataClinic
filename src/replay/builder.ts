@@ -333,6 +333,108 @@ function collectJsonScalarRanges(json: string): ScalarRange[] {
   return ranges;
 }
 
+function createTrackedPseudonymizer(
+  key: Buffer,
+  fingerprints: Map<string, string> = new Map<string, string>(),
+): (kind: RuntimeDetection["kind"], raw: string) => string {
+  return (kind, raw) => {
+    const { placeholder, digest } = pseudonymWithDigest(kind, raw, key);
+    const existing = fingerprints.get(placeholder);
+    if (existing !== undefined && existing !== digest) {
+      throw new ContractError("OUTBOUND_BLOCKED", "Pseudonym collision");
+    }
+    fingerprints.set(placeholder, digest);
+    return placeholder;
+  };
+}
+
+function applyRedactionSpans(
+  text: string,
+  spans: readonly RuntimeDetection[],
+  pseudonymize: (kind: RuntimeDetection["kind"], raw: string) => string,
+  audit?: PrivacyAudit[],
+): string {
+  if (spans.length === 0) return text;
+  let out = text;
+  for (const span of [...spans].reverse()) {
+    if (span.end > text.length || span.start < 0 || span.start > span.end) {
+      throw new Error("Invalid detector span");
+    }
+    const placeholder = pseudonymize(span.kind, text.slice(span.start, span.end));
+    audit?.push({
+      kind: span.kind,
+      by: span.by,
+      placeholder,
+      len: span.end - span.start,
+    });
+    out = out.slice(0, span.start) + placeholder + out.slice(span.end);
+  }
+  return out;
+}
+
+export interface RedactStringValueOptions {
+  /** Ephemeral 32+ byte key for deterministic HMAC pseudonyms. */
+  pseudonymKey: Buffer;
+  /** Detector chain (typically a pre-seeded PrivacyChain). */
+  chain: OutboundDetector;
+  /** Optional business column name for structured/non-PII context. */
+  column?: string;
+  /** Force free-text NER scanning even when `column` does not match FREE_TEXT_COL_RE. */
+  freeText?: boolean;
+  /** Optional collision-tracking map shared across a batch of redactions. */
+  fingerprints?: Map<string, string>;
+}
+
+/**
+ * Redact a single scalar string directly through `chain` without wrapping it in a container object
+ * (avoiding object-key mutation or key collisions), followed by fail-closed Pass-3 and un-columned Pass-4 checks.
+ */
+export async function redactStringValue(
+  text: string,
+  options: RedactStringValueOptions,
+): Promise<string> {
+  try {
+    if (options.pseudonymKey.length < 32) {
+      throw new Error("Pseudonym key must contain at least 32 bytes");
+    }
+    const col = options.column ?? "";
+    if (isStructuralHashField(col, text)) return text;
+    const freeText = Boolean(options.freeText) || FREE_TEXT_COL_RE.test(col);
+    const pseudonymize = createTrackedPseudonymizer(options.pseudonymKey, options.fingerprints);
+    const spans = mergeSpans(await options.chain.detect(text, col, freeText, false));
+    const out = applyRedactionSpans(text, spans, pseudonymize);
+
+    // Pass 3 (Fail-Closed): verify zero residual PII in the column/free-text context.
+    if ((await options.chain.detect(out, col, freeText, false)).length > 0) {
+      throw new Error("Residual PII detected after string redaction");
+    }
+
+    // Pass 4 (Fail-Closed): un-columned deterministic + known-value recheck.
+    const uncolHits = await options.chain.detect(out, "", false, false);
+    if (uncolHits.length > 0) {
+      for (const hit of uncolHits) {
+        if (hit.by !== "value-rules" || hit.kind === "ID_CARD" || hit.kind === "EMAIL") {
+          throw new Error("Residual PII detected in redacted string");
+        }
+        const allowedNonPii =
+          isStructuralHashField(col, out) ||
+          (isNonPiiColumn(col) && isNonPiiScalarValue(out) && valueRules(out, col).length === 0);
+        if (!allowedNonPii) {
+          throw new Error("Residual PII detected in redacted string");
+        }
+      }
+    }
+
+    return out;
+  } catch (err) {
+    if (err instanceof ContractError) throw err;
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      err instanceof Error ? `Replay privacy check failed: ${err.message}` : "Replay privacy check failed",
+    );
+  }
+}
+
 /**
  * Redact arbitrary JSON data via `src/privacy/` layered PrivacyChain (column-rules + value-rules +
  * known-values + optional local NER) with HMAC pseudonyms, then perform a Fail-Closed residual PII recheck.
@@ -353,16 +455,7 @@ export async function redactReplayData<T>(
     const audit: PrivacyAudit[] = [];
     const snapshot = JSON.parse(JSON.stringify(input)) as JsonValue;
 
-    const fingerprints = new Map<string, string>();
-    const pseudonymizeTracked = (kind: RuntimeDetection["kind"], raw: string): string => {
-      const { placeholder, digest } = pseudonymWithDigest(kind, raw, key);
-      const existing = fingerprints.get(placeholder);
-      if (existing !== undefined && existing !== digest) {
-        throw new ContractError("OUTBOUND_BLOCKED", "Pseudonym collision");
-      }
-      fingerprints.set(placeholder, digest);
-      return placeholder;
-    };
+    const pseudonymizeTracked = createTrackedPseudonymizer(key);
 
     const scan = async (
       text: string,
@@ -404,21 +497,7 @@ export async function redactReplayData<T>(
         }
         const spans = mergeSpans(await scan(text, column, false, forceFreeText));
         if (spans.length === 0) return value;
-        let out = text;
-        for (const span of [...spans].reverse()) {
-          if (span.end > text.length || span.start < 0 || span.start > span.end) {
-            throw new Error("Invalid detector span");
-          }
-          const placeholder = pseudonymizeTracked(span.kind, text.slice(span.start, span.end));
-          audit.push({
-            kind: span.kind,
-            by: span.by,
-            placeholder,
-            len: span.end - span.start,
-          });
-          out = out.slice(0, span.start) + placeholder + out.slice(span.end);
-        }
-        return out;
+        return applyRedactionSpans(text, spans, pseudonymizeTracked, audit);
       }
       if (Array.isArray(value)) {
         const mapped: JsonValue[] = [];

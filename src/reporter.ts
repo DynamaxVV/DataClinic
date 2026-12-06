@@ -443,20 +443,23 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
   return lines.join("\n");
 }
 
-export async function writeReportArtifacts(
-  outputDir: string,
-  params: {
-    ws: Workspace;
-    strategyId: string;
-    pluginName?: string;
-    taskGoal?: string;
-    metrics: RunMetrics;
-    findings: VerifiedFinding[];
-    baselinePath?: string;
-    ignorePath?: string;
-  },
-): Promise<{ report: DiagnosticReport; jsonPath: string; mdPath: string }> {
-  fs.mkdirSync(outputDir, { recursive: true });
+export interface BuildReportArtifactParams {
+  ws: Workspace;
+  strategyId: string;
+  pluginName?: string;
+  taskGoal?: string;
+  metrics: RunMetrics;
+  findings: VerifiedFinding[];
+  baselinePath?: string;
+  ignorePath?: string;
+}
+
+/**
+ * Pure in-memory report builder (no disk I/O) shared by `writeReportArtifacts` and deferred CLI compile writes.
+ */
+export async function buildReportArtifact(
+  params: BuildReportArtifactParams,
+): Promise<DiagnosticReport> {
   const ignoreRules = loadIgnoreRules(params.ignorePath);
   const { active, ignoredCount } = applyIgnoreRules(params.findings, ignoreRules);
 
@@ -468,7 +471,7 @@ export async function writeReportArtifacts(
     baselineComparisons = cmp.comparisons;
   }
 
-  const report: DiagnosticReport = {
+  return {
     generatedAt: new Date().toISOString(),
     strategyId: params.strategyId,
     sourcePath: params.ws.profile.sourcePath,
@@ -481,7 +484,14 @@ export async function writeReportArtifacts(
     ...(schemaDrift ? { schemaDrift, baselineComparisons } : {}),
     ...(ignoredCount > 0 ? { ignoredCount } : {}),
   };
+}
 
+export async function writeReportArtifacts(
+  outputDir: string,
+  params: BuildReportArtifactParams,
+): Promise<{ report: DiagnosticReport; jsonPath: string; mdPath: string }> {
+  fs.mkdirSync(outputDir, { recursive: true });
+  const report = await buildReportArtifact(params);
   const jsonPath = path.join(outputDir, "report.json");
   const mdPath = path.join(outputDir, "report.md");
   fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), "utf8");

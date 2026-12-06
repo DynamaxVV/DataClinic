@@ -864,6 +864,77 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
       !pkDelManifest.some((c) => c.findingId === 'nonai-exposed-cdc-cols'),
       'primary key column is_deleted must remain exempted from nonai-exposed-cdc-cols column-drop',
     );
+
+    // 9. R7 regressions:
+    // (a) Major #1: Column matching multiple CDC regexes (`cdc_op_更新前数据`) applies BOTH op-type and mirror predicates
+    const multiCdcPartialCsv = path.join(dir, 'multi-cdc-partial.csv');
+    fs.writeFileSync(multiCdcPartialCsv, 'id,cdc_op_更新前数据,val\n1,old-a,dirty\n2,,clean\n', 'utf8');
+    const multiCdcNoAutoOut = path.join(dir, 'multi-cdc-no-auto');
+    const multiCdcNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiCdcPartialCsv, '--pk', 'cdc_op_更新前数据', '--no-auto-approve', '--out', multiCdcNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(multiCdcNoAuto.status, 0);
+    assert.match(multiCdcNoAuto.stderr + multiCdcNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(multiCdcNoAutoOut, 'verified_gate.duckdb')), false);
+
+    const multiCdcAutoOut = path.join(dir, 'multi-cdc-auto');
+    cli('gate', multiCdcPartialCsv, '--pk', 'cdc_op_更新前数据', '--out', multiCdcAutoOut);
+    const multiCdcReceipt = JSON.parse(fs.readFileSync(path.join(multiCdcAutoOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(multiCdcReceipt.row_conservation, { raw: 2, clean: 1, quarantined: 1, deduplicated: 0, balanced: true });
+
+    // Also verify when `cdc_op_更新前数据` is unique non-empty and literally binds as profile.primaryKey
+    const multiCdcPkCsv = path.join(dir, 'multi-cdc-pk.csv');
+    fs.writeFileSync(multiCdcPkCsv, 'id,cdc_op_更新前数据,val\n1,old-a,dirty1\n2,old-b,dirty2\n', 'utf8');
+    const multiCdcPkNoAutoOut = path.join(dir, 'multi-cdc-pk-no-auto');
+    const multiCdcPkNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiCdcPkCsv, '--pk', 'cdc_op_更新前数据', '--no-auto-approve', '--out', multiCdcPkNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(multiCdcPkNoAuto.status, 0);
+    assert.match(multiCdcPkNoAuto.stderr + multiCdcPkNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(multiCdcPkNoAutoOut, 'report.json')), false);
+
+    // (b) Major #5: Failing compile targeting an existing --out directory never overwrites prior report.json or gate artifacts
+    const reusedOut = path.join(dir, 'reused-out');
+    cli('gate', partialDelCsv, '--out', reusedOut);
+    const priorReportBytes = fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8');
+    const priorReceiptBytes = fs.readFileSync(path.join(reusedOut, 'gate_receipt.json'), 'utf8');
+    const priorReportObj = JSON.parse(priorReportBytes) as { sourceHash: string };
+
+    // Re-run with a DIFFERENT dataset that fails pre-compile CDC isolation against the SAME --out
+    const failDiffDataset = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', allDelCsv, '--out', reusedOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failDiffDataset.status, 0);
+    assert.equal(
+      fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8'),
+      priorReportBytes,
+      'failed compile must leave prior report.json byte-for-byte untouched',
+    );
+    assert.equal(
+      (JSON.parse(fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8')) as { sourceHash: string }).sourceHash,
+      priorReportObj.sourceHash,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(reusedOut, 'gate_receipt.json'), 'utf8'),
+      priorReceiptBytes,
+      'failed compile must leave prior gate_receipt.json untouched',
+    );
+
+    // Also verify failing with wrong-quarantine --decisions against reusedOut leaves report.json & golden_regression.jsonl untouched
+    const failWrongDec = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', wrongQDecPath, '--out', reusedOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failWrongDec.status, 0);
+    assert.equal(fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8'), priorReportBytes);
+    assert.equal(fs.existsSync(path.join(reusedOut, 'golden_regression.jsonl')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

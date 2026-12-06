@@ -18,6 +18,7 @@ import {
 } from '../inspect/probes.js';
 import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -28,7 +29,7 @@ import { computeDataHealthIndex } from "../health-index.js";
 import { buildReadyMcpConfigSnippet } from "../mcp/config-snippet.js";
 import { runStdioGateMcpServer } from "../mcp/read-only-server.js";
 import { mergeFindings } from "../merger.js";
-import { writeReportArtifacts } from "../reporter.js";
+import { buildReportArtifact, renderMarkdownReport, writeReportArtifacts } from "../reporter.js";
 import {
   appendHumanGoldenRegression,
   applyHumanDecisions,
@@ -562,19 +563,26 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
   const outDir = values.out
     ? path.resolve(values.out)
     : defaultRunDir(filePath, `gate-${values.strategy}`);
-  fs.mkdirSync(outDir, { recursive: true });
   const rules = activeRules(values.rules, values['include-canary']);
   let policyOverlays: ProbePolicyOverlays | undefined;
   let outboundPayloadHash: string | undefined;
+  let stageOutDir: string | undefined;
+  let stagedOutboundPath: string | undefined;
 
   try {
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
     const expectedDatasetKey = computeDatasetKey(ws.profile);
     let findings: VerifiedFinding[];
+    let reportToPersist: DiagnosticReport & {
+      datasetKey?: string;
+      sheetName?: string | null;
+      availableSheets?: string[];
+    };
+    let shouldWriteReportMd = false;
     if (values.report) {
       const existingReport = JSON.parse(
         fs.readFileSync(path.resolve(values.report), "utf8"),
-      ) as DiagnosticReport & { datasetKey?: string; sheetName?: string | null };
+      ) as DiagnosticReport & { datasetKey?: string; sheetName?: string | null; availableSheets?: string[] };
       if (existingReport.sourceHash !== ws.profile.sourceHash) {
         throw new Error(
           `SOURCE_HASH_DRIFT: --report hash (${existingReport.sourceHash.slice(0, 12)}) does not match dataset (${ws.profile.sourceHash.slice(0, 12)}).`,
@@ -606,8 +614,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       if (existingReport.outboundPayloadHash) {
         const auditPath = path.join(path.dirname(path.resolve(values.report)), 'outbound_payload.json');
         outboundPayloadHash = readOutboundPayloadHash(auditPath, ws.profile.sourceHash, existingReport.outboundPayloadHash);
-        const target = path.join(outDir, 'outbound_payload.json');
-        if (auditPath !== target) fs.copyFileSync(auditPath, target);
+        stagedOutboundPath = auditPath;
       }
       const probes = await runDeterministicProbes(ws, {plugin, rules, includeCanary: values['include-canary']});
       const probeIds = new Set(probes.findings.map((f) => f.id));
@@ -616,12 +623,18 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         ...existingReport.findings.filter((f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id)),
       ];
       policyOverlays = probes.policyOverlays;
+      reportToPersist = { ...existingReport };
     } else {
       const pluginTools = setupRes.tools ?? [];
+      if (values.strategy === "single") {
+        stageOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-compile-stage-"));
+      }
       const strategy = await resolveStrategy(values.strategy, {
         plugin,
         model: values.model,
-        rules, includeCanary: values['include-canary'], outDir,
+        rules,
+        includeCanary: values['include-canary'],
+        outDir: stageOutDir ?? outDir,
       });
       const baseTools = ws.createBaseTools(() => {}, {
         redactSensitive: privacyMode !== "local-llm",
@@ -638,11 +651,15 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       if (values.strategy === 'single') {
         policyOverlays = (res as AgentScanResult).policyOverlays;
         outboundPayloadHash = (res as AgentScanResult).outboundAudit.payloadSha256;
+        if (stageOutDir) {
+          const candidateOutbound = path.join(stageOutDir, "outbound_payload.json");
+          if (fs.existsSync(candidateOutbound)) stagedOutboundPath = candidateOutbound;
+        }
       } else {
         policyOverlays = (res as typeof res & {policyOverlays: ProbePolicyOverlays}).policyOverlays;
       }
 
-      await writeReportArtifacts(outDir, {
+      reportToPersist = await buildReportArtifact({
         ws,
         strategyId: strategy.id,
         pluginName: plugin?.name,
@@ -650,33 +667,27 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         metrics: res.metrics,
         findings,
       });
+      shouldWriteReportMd = true;
     }
 
     const healthIndex = computeDataHealthIndex(ws.profile, findings, values.catalog);
     const dimensions = deriveHealthDimensions(healthIndex);
     const datasetKey = computeDatasetKey(ws.profile);
-    const reportPath = path.join(outDir, 'report.json');
-    if (values.report && path.resolve(values.report) !== reportPath) fs.copyFileSync(path.resolve(values.report), reportPath);
-    const persistedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport & {
-      datasetKey?: string;
-      sheetName?: string | null;
-      availableSheets?: string[];
-    };
-    persistedReport.sourcePath = path.resolve(filePath);
-    persistedReport.findings = findings;
-    persistedReport.privacyMode = privacyMode;
-    if (outboundPayloadHash) persistedReport.outboundPayloadHash = outboundPayloadHash;
-    persistedReport.healthIndex = healthIndex;
-    persistedReport.datasetKey = datasetKey;
-    persistedReport.sheetName = ws.profile.sheetName ?? null;
-    persistedReport.availableSheets = ws.profile.availableSheets ?? [];
-    fs.writeFileSync(reportPath, JSON.stringify(persistedReport, null, 2));
+    reportToPersist.sourcePath = path.resolve(filePath);
+    reportToPersist.findings = findings;
+    reportToPersist.privacyMode = privacyMode;
+    if (outboundPayloadHash) reportToPersist.outboundPayloadHash = outboundPayloadHash;
+    reportToPersist.healthIndex = healthIndex;
+    reportToPersist.datasetKey = datasetKey;
+    reportToPersist.sheetName = ws.profile.sheetName ?? null;
+    reportToPersist.availableSheets = ws.profile.availableSheets ?? [];
     let cases = buildGateCaseFiles(ws.profile, findings, {
       autoApproveDeterministic: !values["no-auto-approve"],
       autoQuarantineConflicts: !values["no-auto-approve"],
       rules,
     });
 
+    let deferredRegressionTarget: string | undefined;
     if (values.decisions) {
       const parsedDec = parseHumanDecisionsFile(path.resolve(values.decisions));
       if (parsedDec.studioCases && parsedDec.pinnedSha256 !== ws.profile.sourceHash) throw new Error('SOURCE_HASH_DRIFT: decision manifest does not match source');
@@ -754,16 +765,9 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         parsedDec.decisions,
         parsedDec.pinnedSha256,
       );
-      const regTarget = values["regression-out"]
+      deferredRegressionTarget = values["regression-out"]
         ? path.resolve(values["regression-out"])
         : path.join(outDir, "golden_regression.jsonl");
-      (
-        appendHumanGoldenRegression as (
-          filePath: string,
-          cases: GateCaseFile[],
-          opts?: { datasetKey?: string },
-        ) => number
-      )(regTarget, cases, { datasetKey });
     }
 
     // Directly query active soft-delete / mirror CDC risk rows on ws independent of conflict_routing_policy rules.
@@ -826,6 +830,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           .filter(Boolean)
       : [];
 
+    fs.mkdirSync(outDir, { recursive: true });
     const duckdbPath = path.join(outDir, "verified_gate.duckdb");
     const gateResult = await compileVerifiedDuckDbGate({
       sqlitePath: ws.sqlitePath,
@@ -861,6 +866,29 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           { escapedRowCount: escapedRowIds.length },
         );
       }
+    }
+
+    // Commit deferred report, outbound audit, and human regression artifacts ONLY after gate compilation
+    // and post-compile CDC verification succeed so a failed compile never corrupts a reused --out directory.
+    if (stagedOutboundPath) {
+      const targetOutbound = path.join(outDir, "outbound_payload.json");
+      if (path.resolve(stagedOutboundPath) !== targetOutbound) {
+        fs.copyFileSync(stagedOutboundPath, targetOutbound);
+      }
+    }
+    const reportPath = path.join(outDir, "report.json");
+    fs.writeFileSync(reportPath, JSON.stringify(reportToPersist, null, 2), "utf8");
+    if (shouldWriteReportMd) {
+      fs.writeFileSync(path.join(outDir, "report.md"), renderMarkdownReport(reportToPersist), "utf8");
+    }
+    if (deferredRegressionTarget) {
+      (
+        appendHumanGoldenRegression as (
+          filePath: string,
+          cases: GateCaseFile[],
+          opts?: { datasetKey?: string },
+        ) => number
+      )(deferredRegressionTarget, cases, { datasetKey });
     }
 
     // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
@@ -978,6 +1006,9 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     );
     return gateResult;
   } finally {
+    if (stageOutDir) {
+      fs.rmSync(stageOutDir, { recursive: true, force: true });
+    }
     await ws.close();
   }
 }

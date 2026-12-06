@@ -2,19 +2,22 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
+import { ContractError } from "../contracts/envelope.js";
 import { HEALTH_INDEX_COMPLIANCE_NOTICE, computeDataHealthIndex } from "../health-index.js";
 import {
   PLACEHOLDER_EXACT_RE,
   PrivacyChain,
   columnKind,
   columnRules,
+  freeTextColumn,
   isMaskedValue,
   isPrivacySentinel,
+  pseudonymWithDigest,
   valueRules,
   type LocalNerBackend,
 } from "../privacy/index.js";
 import { detectSensitiveColumns } from "../redaction.js";
-import { redactReplayData, redactRowsForDisplay } from "../replay/builder.js";
+import { redactRowsForDisplay, redactStringValue } from "../replay/builder.js";
 import { RuleStore } from "../rules/store.js";
 import type { DataGateMeta, DiagnosticReport, TableProfile } from "../types.js";
 import { buildXlsxBuffer, escapeFormulaCell, type XlsxSheetInput } from "./xlsx-writer.js";
@@ -695,61 +698,91 @@ export async function exportDeliveryPack(
     return true;
   });
 
-  const cleanProjectionRows = rawCleanRows.map((r) => {
-    const obj: Record<string, unknown> = {};
-    for (const col of visibleCleanHeaders) {
-      setOwnProp(obj, col, Object.hasOwn(r, col) ? (r[col] ?? null) : null);
+  const fingerprints = new Map<string, string>();
+  const trackPseudonym = (kind: Parameters<typeof pseudonymWithDigest>[0], raw: string): string => {
+    const { placeholder, digest } = pseudonymWithDigest(kind, raw, pseudonymKey);
+    const existing = fingerprints.get(placeholder);
+    if (existing !== undefined && existing !== digest) {
+      throw new ContractError("OUTBOUND_BLOCKED", "Pseudonym collision");
     }
-    return obj;
-  });
+    fingerprints.set(placeholder, digest);
+    return placeholder;
+  };
 
-  // Defense-in-depth redaction on clean rows so no inline PII or PII-named PK slips into exports.
-  const safeCleanRows = await redactRowsForDisplay(cleanProjectionRows, effectiveProfile, {
-    pseudonymKey,
-    chain: sharedChain,
-    nerBackend: options.nerBackend,
-    extraSensitiveColumns: excludedSensitiveCols,
-  });
+  const profileSensitiveLower = new Set<string>();
+  for (const col of detectSensitiveColumns(effectiveProfile as TableProfile, rawCleanRows)) {
+    profileSensitiveLower.add(col.toLowerCase());
+  }
+  for (const col of effectiveProfile.columns) {
+    if (columnKind(col.name)) profileSensitiveLower.add(col.name.toLowerCase());
+  }
+  if (effectiveProfile.primaryKey && columnKind(effectiveProfile.primaryKey)) {
+    profileSensitiveLower.add(effectiveProfile.primaryKey.toLowerCase());
+  }
 
-  // Redact emitted column headers consistently through sharedChain + options.nerBackend (including when 0 clean rows)
-  // and align cell lookup against both NER-redacted headers and non-freeText row keys so sensitive-named columns
-  // never leak raw PII in CSV/XLSX headers and never silently drop non-null cell values.
-  const { data: safeHeaderEntries } = await redactReplayData(
-    visibleCleanHeaders.map((h) => ({ header: h })),
-    {
+  const redactCleanCell = async (
+    val: unknown,
+    origCol: string,
+  ): Promise<string | number | boolean | null> => {
+    if (val === null || val === undefined) return null;
+    if (typeof val === "boolean") return val;
+    const rawStr = String(val);
+    if (rawStr === "") return "";
+    const lower = origCol.toLowerCase();
+    const kind = columnKind(origCol);
+    if (excludedLower.has(lower)) {
+      return "[REDACTED]";
+    }
+    if (kind) {
+      const trimmed = rawStr.trim();
+      if (
+        trimmed &&
+        !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+        !isPrivacySentinel(trimmed) &&
+        columnRules(rawStr, origCol).length === 0
+      ) {
+        return trackPseudonym(kind, trimmed);
+      }
+    } else if (profileSensitiveLower.has(lower)) {
+      return "[REDACTED]";
+    }
+    const redacted = await redactStringValue(rawStr, {
       pseudonymKey,
       chain: sharedChain,
-      nerBackend: options.nerBackend,
-      freeTextColumns: new Set(["header"]),
-    },
-  );
-  const { data: rowKeyEntries } = await redactReplayData(
-    visibleCleanHeaders.map((h) => ({ k: h })),
-    {
-      pseudonymKey,
-      chain: sharedChain,
-      nerBackend: options.nerBackend,
-    },
-  );
-  const safeCleanHeaders = safeHeaderEntries.map((entry) => entry.header);
-  const cleanRowKeys = rowKeyEntries.map((entry) => entry.k);
+      column: origCol,
+      freeText: freeTextColumn.test(origCol),
+      fingerprints,
+    });
+    return typeof val === "number" && redacted === rawStr ? val : redacted;
+  };
 
-  const cleanMatrix = safeCleanRows.map((row) =>
-    visibleCleanHeaders.map((origCol, idx) => {
-      const safeHeader = safeCleanHeaders[idx] ?? origCol;
-      const rowKey = cleanRowKeys[idx] ?? origCol;
-      const val = Object.hasOwn(row, safeHeader)
-        ? row[safeHeader]
-        : Object.hasOwn(row, rowKey)
-          ? row[rowKey]
-          : Object.hasOwn(row, origCol)
-            ? row[origCol]
-            : null;
-      return val === undefined ? null : (val as string | number | boolean | null);
-    }),
-  );
+  // Redact headers directly via redactStringValue (no wrapper object keys and immune to header key collisions).
+  const safeCleanHeaders: string[] = [];
+  for (const origCol of visibleCleanHeaders) {
+    safeCleanHeaders.push(
+      await redactStringValue(origCol, {
+        pseudonymKey,
+        chain: sharedChain,
+        column: "",
+        freeText: true,
+        fingerprints,
+      }),
+    );
+  }
 
-  // Sheet 2: 隔离冲突核查表 (strictly redacted; zero raw PII)
+  // Redact Sheet 1 clean cells positionally per (row, origCol) so every column preserves its exact 1-to-1 values
+  // even when two distinct raw headers redact or NER-mask to colliding display strings.
+  const cleanMatrix: Array<Array<string | number | boolean | null>> = [];
+  for (const row of rawCleanRows) {
+    const outRow: Array<string | number | boolean | null> = [];
+    for (const origCol of visibleCleanHeaders) {
+      const rawVal = Object.hasOwn(row, origCol) ? (row[origCol] ?? null) : null;
+      outRow.push(await redactCleanCell(rawVal, origCol));
+    }
+    cleanMatrix.push(outRow);
+  }
+
+  // Sheet 2: 隔离冲突核查表 (strictly redacted; zero raw PII and zero wrapper-key mutation)
   const redactedQuarantineRecords = await redactRowsForDisplay(
     quarantineParsedRecords,
     effectiveProfile,
@@ -763,25 +796,38 @@ export async function exportDeliveryPack(
   const pkIsSensitive =
     Boolean(meta.primary_key) &&
     (Boolean(columnKind(meta.primary_key)) || excludedLower.has(meta.primary_key.toLowerCase()));
-  const pkDisplayKey = pkIsSensitive ? meta.primary_key : "主键值";
-  const metaExtraSensitive = pkIsSensitive && columnKind(meta.primary_key)
-    ? excludedSensitiveCols.filter((c) => c.toLowerCase() !== meta.primary_key.toLowerCase())
-    : excludedSensitiveCols;
-  const redactedQuarantineMeta = await redactRowsForDisplay(
-    quarantineMetaRows.map((m) => ({
-      [pkDisplayKey]: m.pkVal,
-      病灶ID: m.findingId,
-      隔离原因: m.reason,
-    })),
-    effectiveProfile,
-    {
+  const redactPkVal = async (pkVal: string): Promise<string> => {
+    if (!pkVal) return "";
+    if (pkIsSensitive) {
+      const kind = meta.primary_key ? columnKind(meta.primary_key) : undefined;
+      if (kind) {
+        const trimmed = pkVal.trim();
+        if (
+          trimmed &&
+          !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+          !isPrivacySentinel(trimmed) &&
+          columnRules(pkVal, meta.primary_key).length === 0
+        ) {
+          return trackPseudonym(kind, trimmed);
+        }
+        return redactStringValue(pkVal, {
+          pseudonymKey,
+          chain: sharedChain,
+          column: meta.primary_key,
+          freeText: false,
+          fingerprints,
+        });
+      }
+      return "[REDACTED]";
+    }
+    return redactStringValue(pkVal, {
       pseudonymKey,
       chain: sharedChain,
-      nerBackend: options.nerBackend,
-      extraSensitiveColumns: metaExtraSensitive,
-      freeTextColumns: new Set(["病灶ID", "隔离原因"]),
-    },
-  );
+      column: meta.primary_key || "",
+      freeText: Boolean(meta.primary_key && freeTextColumn.test(meta.primary_key)),
+      fingerprints,
+    });
+  };
 
   const quarantineHeaders = [
     "_row_id",
@@ -792,28 +838,36 @@ export async function exportDeliveryPack(
     "隔离时间",
     "脱敏记录摘要",
   ];
-  const quarantineMatrix = quarantineMetaRows.map((m, idx) => {
-    const metaRow = redactedQuarantineMeta[idx] ?? {};
-    const pkFallbackKey = Object.keys(metaRow).find((k) => k !== "病灶ID" && k !== "隔离原因");
-    const safePkVal = Object.hasOwn(metaRow, pkDisplayKey)
-      ? metaRow[pkDisplayKey]
-      : pkFallbackKey && Object.hasOwn(metaRow, pkFallbackKey)
-        ? metaRow[pkFallbackKey]
-        : pkIsSensitive
-          ? "[REDACTED]"
-          : m.pkVal;
-    return [
+  const quarantineMatrix: Array<Array<string | number>> = [];
+  for (let idx = 0; idx < quarantineMetaRows.length; idx += 1) {
+    const m = quarantineMetaRows[idx];
+    const safePkVal = await redactPkVal(m.pkVal);
+    const safeFindingId = await redactStringValue(m.findingId, {
+      pseudonymKey,
+      chain: sharedChain,
+      column: "findingId",
+      freeText: true,
+      fingerprints,
+    });
+    const safeReason = await redactStringValue(m.reason, {
+      pseudonymKey,
+      chain: sharedChain,
+      column: "reason",
+      freeText: true,
+      fingerprints,
+    });
+    quarantineMatrix.push([
       m.rowId,
-      String(safePkVal),
-      String(metaRow["病灶ID"] ?? m.findingId),
+      safePkVal,
+      safeFindingId,
       m.conflictKind,
-      String(metaRow["隔离原因"] ?? m.reason),
+      safeReason,
       m.quarantinedAt,
       JSON.stringify(redactedQuarantineRecords[idx] ?? {}),
-    ];
-  });
+    ]);
+  }
 
-  // Sheet 3: 体检与守恒验收单 (redact free-text metadata strings such as source_file basename and column lists via sharedChain + NER)
+  // Sheet 3: 体检与守恒验收单 (redact free-text metadata strings directly via redactStringValue + NER)
   const deduplicatedRowCount = meta.deduplicated_rows ?? 0;
   const conservationBalanced =
     meta.raw_row_count ===
@@ -826,24 +880,37 @@ export async function exportDeliveryPack(
     ? "已启用本地离线 NER 扫描自由文本"
     : "未启用本地 NER（仅执行确定性正则与已知敏感值匹配，自由文本中未出现在敏感列的未知姓名未经模型扫描）";
 
-  const { data: redactedReceiptMeta } = await redactReplayData(
-    {
-      sourceFile: path.basename(meta.source_file),
-      excludedCols: excludedSensitiveCols.length > 0 ? excludedSensitiveCols.join(", ") : "无",
-      droppedCols:
-        meta.dropped_redundant_columns.length > 0 ? meta.dropped_redundant_columns.join(", ") : "无",
-    },
-    {
-      pseudonymKey,
-      chain: sharedChain,
-      nerBackend: options.nerBackend,
-      freeTextColumns: new Set(["sourceFile", "excludedCols", "droppedCols"]),
-    },
-  );
+  const safeSourceFile = await redactStringValue(path.basename(meta.source_file), {
+    pseudonymKey,
+    chain: sharedChain,
+    column: "sourceFile",
+    freeText: true,
+    fingerprints,
+  });
+  const safeExcludedCols =
+    excludedSensitiveCols.length > 0
+      ? await redactStringValue(excludedSensitiveCols.join(", "), {
+          pseudonymKey,
+          chain: sharedChain,
+          column: "excludedCols",
+          freeText: true,
+          fingerprints,
+        })
+      : "无";
+  const safeDroppedCols =
+    meta.dropped_redundant_columns.length > 0
+      ? await redactStringValue(meta.dropped_redundant_columns.join(", "), {
+          pseudonymKey,
+          chain: sharedChain,
+          column: "droppedCols",
+          freeText: true,
+          fingerprints,
+        })
+      : "无";
 
   const receiptHeaders = ["核验项目", "验收结果", "说明"];
   const receiptMatrix: Array<[string, string | number, string]> = [
-    ["源文件", redactedReceiptMeta.sourceFile, "原始输入数据文件名（已脱敏）"],
+    ["源文件", safeSourceFile, "原始输入数据文件名（已脱敏）"],
     ["源表 SHA-256", meta.source_sha256, "原始源文件内容指纹（防漂移钉版）"],
     ["审计哈希链头 (chain_head_hash)", chainHeadHash, "audit_lineage_log 最终链头摘要，可用于离线验真"],
     ["原始总行数 (raw)", meta.raw_row_count, "导入快照的有效结构化记录总数"],
@@ -868,12 +935,12 @@ export async function exportDeliveryPack(
     ],
     [
       "物理剥离敏感列",
-      redactedReceiptMeta.excludedCols,
+      safeExcludedCols,
       "已从 clean_verified_view 与交付表中物理移除",
     ],
     [
       "剥离冗余/技术列",
-      redactedReceiptMeta.droppedCols,
+      safeDroppedCols,
       "全空列、全伪空列或 CDC 技术列",
     ],
     ["已生效规则数", activeRulesCount, `规则集 SHA-256: ${meta.rules_sha256 ?? "default"}`],
