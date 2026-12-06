@@ -22,7 +22,7 @@ export function detectDeclaredTableFormat(sourcePath: string): TableFormat {
 
 export function assertTextTableBuffer(raw: Buffer, sourcePath: string): void {
   const fileName = path.basename(sourcePath);
-  if (raw.subarray(0, 4).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0]))) {
+  if (raw.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))) {
     throw new Error(`Disguised binary format: '${fileName}' is an OLE2 (.xls) binary file masquerading as a text table; convert to UTF-8 CSV or load its JSON export instead.`);
   }
   if (raw.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
@@ -82,8 +82,11 @@ class XlsxArchive {
     const count = raw.readUInt16LE(end + 10);
     const centralSize = raw.readUInt32LE(end + 12);
     let pos = raw.readUInt32LE(end + 16);
+    if (count === 0xffff || raw.readUInt16LE(end + 8) === 0xffff || centralSize === 0xffffffff || pos === 0xffffffff) {
+      throw new Error("ZIP64 is not supported");
+    }
     if (raw.readUInt16LE(end + 4) !== 0 || raw.readUInt16LE(end + 6) !== 0 ||
-        raw.readUInt16LE(end + 8) !== count || count === 0xffff || count > ZIP_COUNT_LIMIT ||
+        raw.readUInt16LE(end + 8) !== count || count > ZIP_COUNT_LIMIT ||
         pos + centralSize > end) throw new Error("Invalid XLSX ZIP: unsupported or oversized central directory");
     this.centralOffset = pos;
     const centralEnd = pos + centralSize;
@@ -91,7 +94,8 @@ class XlsxArchive {
     for (let i = 0; i < count; i++) {
       if (pos + 46 > centralEnd || raw.readUInt32LE(pos) !== 0x02014b50) throw new Error("Invalid XLSX ZIP central directory");
       const flags = raw.readUInt16LE(pos + 8), method = raw.readUInt16LE(pos + 10);
-      const compressed = raw.readUInt32LE(pos + 20), size = raw.readUInt32LE(pos + 24);
+      const compressed = raw.readUInt32LE(pos + 20), size = raw.readUInt32LE(pos + 24), offset = raw.readUInt32LE(pos + 42);
+      if (size === 0xffffffff || compressed === 0xffffffff || offset === 0xffffffff) throw new Error("ZIP64 is not supported");
       const nameLen = raw.readUInt16LE(pos + 28), extraLen = raw.readUInt16LE(pos + 30), commentLen = raw.readUInt16LE(pos + 32);
       const next = pos + 46 + nameLen + extraLen + commentLen;
       if (next > centralEnd) throw new Error("Invalid XLSX ZIP entry length");
@@ -101,11 +105,11 @@ class XlsxArchive {
       }
       if (this.entries.has(name)) throw new Error(`Invalid XLSX ZIP: duplicate entry ${name}`);
       total += size;
-      if (size === 0xffffffff || compressed === 0xffffffff || total > ZIP_TOTAL_LIMIT || (/\.xml(?:\.rels)?$/i.test(name) && size > ZIP_ENTRY_LIMIT)) {
+      if (total > ZIP_TOTAL_LIMIT || (/\.xml(?:\.rels)?$/i.test(name) && size > ZIP_ENTRY_LIMIT)) {
         throw new Error("XLSX ZIP decompressed size exceeds limit");
       }
       if ((flags & 1) !== 0 || (method !== 0 && method !== 8)) throw new Error("Invalid XLSX ZIP: encrypted or unsupported compression");
-      this.entries.set(name, { flags, method, compressed, size, offset: raw.readUInt32LE(pos + 42), crc: raw.readUInt32LE(pos + 16) });
+      this.entries.set(name, { flags, method, compressed, size, offset, crc: raw.readUInt32LE(pos + 16) });
       pos = next;
     }
     if (pos !== centralEnd) throw new Error("Invalid XLSX ZIP central directory size");
@@ -142,10 +146,11 @@ class XlsxArchive {
   }
 }
 
+const KNOWN_XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
 function decodeXml(value: string): string {
   return value.replace(/&([^;]+);/g, (_all, entity: string) => {
-    const known: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-    if (known[entity] !== undefined) return known[entity];
+    if (Object.hasOwn(KNOWN_XML_ENTITIES, entity)) return KNOWN_XML_ENTITIES[entity];
     if (/^#(?:\d+|x[\da-f]+)$/i.test(entity)) {
       const cp = entity[1].toLowerCase() === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
       if (cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) return String.fromCodePoint(cp);
@@ -155,8 +160,7 @@ function decodeXml(value: string): string {
 }
 
 function excelText(text: string): string {
-  return text.replace(/_x005f_(_x[\da-f]{4}_)?|_x([\da-f]{4})_/gi, (_m, literal: string | undefined, hex: string | undefined) =>
-    literal ? literal : hex ? String.fromCharCode(parseInt(hex, 16)) : "_");
+  return text.replace(/_x([\da-f]{4})_/gi, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 type XmlHandler = (event: "start" | "end" | "text", name: string, attrs: Record<string, string>, stack: string[]) => void;
@@ -201,7 +205,7 @@ function readXml(xml: string, handler: XmlHandler): void {
 }
 
 interface Sheet { name: string; id: string; target: string }
-function workbook(archive: XlsxArchive): { sheets: Sheet[]; date1904: boolean } {
+function workbook(archive: XlsxArchive): { sheets: Sheet[]; date1904: boolean; sharedStringsPath: string; stylesPath: string } {
   const xml = archive.xml("xl/workbook.xml", true)!;
   const sheets: { name: string; id: string }[] = [];
   let root = false, date1904 = false;
@@ -217,23 +221,37 @@ function workbook(archive: XlsxArchive): { sheets: Sheet[]; date1904: boolean } 
   });
   if (!root || !sheets.length) throw new Error("Invalid XLSX: workbook has no sheets");
   const rels = new Map<string, string>();
+  let sharedStringsPath: string | undefined, stylesPath: string | undefined;
   readXml(archive.xml("xl/_rels/workbook.xml.rels", true)!, (event, name, attrs) => {
     if (event !== "start" || name !== "Relationship" || !attrs.Id || !attrs.Target) return;
     if (attrs.TargetMode?.toLowerCase() === "external") return;
-    const target = attrs.Target.replace(/^\//, "");
-    const resolved = path.posix.normalize(target.startsWith("xl/") ? target : `xl/${target}`);
-    if (!resolved.startsWith("xl/") || resolved.includes("\\")) throw new Error("Invalid XLSX worksheet relationship target");
+    const target = attrs.Target;
+    let resolved = target.startsWith("/")
+      ? path.posix.normalize(target.slice(1))
+      : path.posix.normalize(path.posix.join("xl", target));
+    if (!resolved || resolved === "." || resolved === ".." || resolved.startsWith("../") || resolved.startsWith("/") || resolved.includes("\\")) {
+      throw new Error("Invalid XLSX worksheet relationship target");
+    }
+    // Some producers use a package-root-relative xl/ target without the leading slash.
+    if (!archive.has(resolved) && target.startsWith("xl/") && archive.has(target)) resolved = target;
     rels.set(attrs.Id, resolved);
+    if (attrs.Type?.endsWith("/sharedStrings")) sharedStringsPath = resolved;
+    if (attrs.Type?.endsWith("/styles")) stylesPath = resolved;
   });
-  return { date1904, sheets: sheets.map((sheet) => {
-    const target = rels.get(sheet.id);
-    if (!target || !archive.has(target)) throw new Error(`Invalid XLSX: missing worksheet relationship or target for ${sheet.name}`);
-    return { ...sheet, target };
-  }) };
+  return {
+    date1904,
+    sharedStringsPath: sharedStringsPath ?? "xl/sharedStrings.xml",
+    stylesPath: stylesPath ?? "xl/styles.xml",
+    sheets: sheets.map((sheet) => {
+      const target = rels.get(sheet.id);
+      if (!target || !archive.has(target)) throw new Error(`Invalid XLSX: missing worksheet relationship or target for ${sheet.name}`);
+      return { ...sheet, target };
+    }),
+  };
 }
 
-function strings(archive: XlsxArchive): string[] {
-  const xml = archive.xml("xl/sharedStrings.xml");
+function strings(archive: XlsxArchive, partPath: string): string[] {
+  const xml = archive.xml(partPath);
   if (!xml) return [];
   const result: string[] = [];
   let value: string | undefined;
@@ -245,8 +263,8 @@ function strings(archive: XlsxArchive): string[] {
   return result;
 }
 
-function dateStyleIds(archive: XlsxArchive): Set<number> {
-  const xml = archive.xml("xl/styles.xml");
+function dateStyleIds(archive: XlsxArchive, partPath: string): Set<number> {
+  const xml = archive.xml(partPath);
   const result = new Set<number>();
   if (!xml) return result;
   const formats = new Map<number, string>();
@@ -259,7 +277,12 @@ function dateStyleIds(archive: XlsxArchive): Set<number> {
   xfs.forEach((id, index) => {
     const builtin = (id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58);
     const fmt = (formats.get(id) ?? "").replace(/"[^"]*"|\\.|\[[^\]]*\]|_.|\*./g, "");
-    if (builtin || /[ydhs]/i.test(fmt) || /m{2,}/i.test(fmt)) result.add(index);
+    const withoutFractionalSeconds = fmt.replace(/ss\.0+/gi, "ss.");
+    const numeric = /[0#]/.test(withoutFractionalSeconds);
+    const dateTokens = /(?<![a-z])(?:[ymdhs]*(?:yy|dd|hh|ss)[ymdhs]*|am\/pm)(?![a-z])/i.test(withoutFractionalSeconds)
+      || /(?:(?<![a-z])[ymdhs]+\s*[-/:年月日时分秒]|[-/:年月日时分秒]\s*[ymdhs]+(?![a-z]))/i.test(withoutFractionalSeconds);
+    const namedNumeric = /^(?:general|standard)$/i.test(fmt.trim());
+    if (builtin || (!namedNumeric && !numeric && dateTokens)) result.add(index);
   });
   return result;
 }
@@ -295,11 +318,11 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     ? Number.isInteger(selector) && selector >= 0 ? book.sheets[selector] : undefined
     : book.sheets.find((s) => s.name === selector);
   if (!selected) throw new Error(`Invalid worksheet ${String(selector)}; available sheets: ${names.join(", ")}`);
-  const shared = strings(archive), dateStyles = dateStyleIds(archive);
+  const shared = strings(archive, book.sharedStringsPath), dateStyles = dateStyleIds(archive, book.stylesPath);
   const rows: (string | null)[][] = [], malformed: ParsedTable["malformed"] = [];
   let headers: string[] | undefined, row: (string | null)[] | undefined, pending: (string | null)[][] = [];
   let rowNo = 0, nextColumn = 0;
-  let cell: { col: number; type: string; style: number; value: string; inline: string } | undefined;
+  let cell: { col: number; type: string; style: number; value: string; inline: string; hasValue: boolean; hasInline: boolean } | undefined;
   readXml(archive.xml(selected.target, true)!, (event, name, attrs, stack) => {
     const parent = stack.at(-1)?.split(":").pop();
     if (event === "start" && name === "row" && parent === "sheetData") {
@@ -307,11 +330,16 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     } else if (event === "start" && name === "c" && row) {
       const col = attrs.r ? columnIndex(attrs.r) : nextColumn;
       if (col < nextColumn || col >= 16_384) throw new Error("Invalid XLSX: duplicate or out-of-order cell");
-      nextColumn = col + 1; cell = { col, type: attrs.t ?? "n", style: Number(attrs.s ?? 0), value: "", inline: "" };
+      nextColumn = col + 1; cell = { col, type: attrs.t ?? "n", style: Number(attrs.s ?? 0), value: "", inline: "", hasValue: false, hasInline: false };
+    } else if (event === "start" && cell && name === "v" && parent === "c") {
+      cell.hasValue = true;
+    } else if (event === "start" && cell && name === "is" && parent === "c") {
+      cell.hasInline = true;
     } else if (event === "text" && cell) {
       if (parent === "v") cell.value += name;
       if (parent === "t" && stack.some((s) => s.split(":").pop() === "is") && !stack.some((s) => s.split(":").pop() === "rPh")) cell.inline += name;
     } else if (event === "end" && name === "c" && cell && row) {
+      if (!cell.hasValue && !cell.hasInline) { cell = undefined; return; }
       let value = cell.value;
       if (cell.type === "s") {
         const i = Number(value);
@@ -325,8 +353,10 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     } else if (event === "end" && name === "row" && row) {
       const current = Array.from({ length: row.length }, (_, i) => row![i] ?? null);
       const nonempty = current.some((v) => v !== null && v !== "");
-      if (!headers && nonempty) headers = sanitizeHeaders(current.map((v) => v ?? ""));
-      else if (headers) {
+      if (!headers && nonempty) {
+        while (current.length && (current.at(-1) === null || current.at(-1) === "")) current.pop();
+        headers = sanitizeHeaders(current.map((v) => v ?? ""));
+      } else if (headers) {
         if (!nonempty) pending.push(current);
         else {
           rows.push(...pending.map(() => headers!.map(() => null))); pending = [];
@@ -349,7 +379,9 @@ export function validateTableSource(raw: Buffer, sourcePath: string): TableForma
   const format = detectDeclaredTableFormat(sourcePath);
   if (format === "xlsx") workbook(new XlsxArchive(raw));
   else if (format === "parquet") {
-    if (raw.length < 8 || raw.subarray(0, 4).toString("ascii") !== "PAR1" || raw.subarray(-4).toString("ascii") !== "PAR1") throw new Error("Invalid Parquet file: expected PAR1 magic bytes at start and end");
+    if (raw.length < 12 || raw.subarray(0, 4).toString("ascii") !== "PAR1" || raw.subarray(-4).toString("ascii") !== "PAR1" || raw.readUInt32LE(raw.length - 8) > raw.length - 12) {
+      throw new Error("Invalid Parquet file: expected PAR1 magic bytes and a valid footer length");
+    }
   } else assertTextTableBuffer(raw, sourcePath);
   return format;
 }
@@ -366,7 +398,8 @@ export function readRegularFile(sourcePath: string): Buffer {
 export async function inspectTableSource(sourcePath: string): Promise<TableSourceInspection> {
   const absSource = path.resolve(sourcePath);
   const raw = readRegularFile(absSource);
-  const format = validateTableSource(raw, absSource);
+  const declared = detectDeclaredTableFormat(absSource);
+  const format = declared === "xlsx" ? declared : validateTableSource(raw, absSource);
   const sheets = format === "xlsx" ? workbook(new XlsxArchive(raw)).sheets.map((sheet) => sheet.name) : [];
   return { sourcePath: absSource, format, sheets, ...(sheets.length ? { defaultSheet: sheets[0] } : {}) };
 }
@@ -384,7 +417,7 @@ export async function readParquet(raw: Buffer): Promise<ParsedTable> {
       const conn = await instance.connect();
       try {
         const escaped = snapshotPath.replaceAll("'", "''");
-        const reader = await conn.runAndReadAll(`SELECT * FROM read_parquet('${escaped}')`);
+        const reader = await conn.runAndReadAll(`SELECT * FROM read_parquet('${escaped}', hive_partitioning = false)`);
         try {
           const headers = sanitizeHeaders(reader.columnNames());
           const rows = reader.getRows().map((row) => row.map((value) => value == null ? null : String(value).replaceAll("\0", "")));

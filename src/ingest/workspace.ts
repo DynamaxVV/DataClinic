@@ -264,7 +264,7 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
   const cacheRoot = resolveCacheRoot(options.cacheDir);
   const sourceHash = createHash("sha256").update(readRegularFile(absSource)).digest("hex");
   const selector = options.sheet === undefined ? null : [typeof options.sheet, String(options.sheet)];
-  const pluginSalt = JSON.stringify([options.preferredPk ?? null, selector, sourceHash, "formats-v1"]);
+  const pluginSalt = JSON.stringify([options.preferredPk ?? null, selector, sourceHash, "formats-v2"]);
   const cachePaths = getSnapshotCachePaths(cacheRoot, absSource, pluginSalt);
 
   let profile = readCachedSnapshot(cachePaths);

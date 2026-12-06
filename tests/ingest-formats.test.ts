@@ -52,7 +52,7 @@ function zip(entries: FixtureEntry[]): Buffer {
 
 const workbook = `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr/><sheets><sheet name="停车&amp;数据" sheetId="1" r:id="rId1"/><sheet name="第二表" sheetId="2" r:id="rId2"/><sheet name="0" sheetId="3" r:id="rId3"/></sheets></workbook>`;
 const rels = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="xl/worksheets/sheet3.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
-const shared = `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>编号</t></si><si><r><t>公厕</t></r><r><t>名称</t></r></si><si><t>东湖 &amp; 西湖</t></si><si><r><t>富</t></r><r><t>文本&#x1F31F;</t></r></si><si><t>_x4E2D__x005F__x0041_</t></si></sst>`;
+const shared = `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>编号</t></si><si><r><t>公厕</t></r><r><t>名称</t></r></si><si><t>东湖 &amp; 西湖</t></si><si><r><t>富</t></r><r><t>文本&#x1F31F;</t></r></si><si><t>_x4E2D__x005F_x0041_</t></si></sst>`;
 const styles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="165"/></cellXfs></styleSheet>`;
 const sheet1 = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1"/><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="s"><v>1</v></c><c r="C2" t="inlineStr"><is><t>经度</t></is></c><c r="D2" t="inlineStr"><is><t>纬度</t></is></c><c r="E2" t="inlineStr"><is><t>日期</t></is></c><c r="F2" t="inlineStr"><is><t>时间</t></is></c><c r="G2" t="inlineStr"><is><t>状态</t></is></c><c r="H2" t="inlineStr"><is><t>公式</t></is></c><c r="I2" t="inlineStr"><is><t>备注</t></is></c><c r="AA2" t="inlineStr"><is><t>远列</t></is></c></row>
@@ -114,6 +114,90 @@ describe("multi-format ingestion", () => {
       await assert.rejects(() => createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: NaN }), /available sheets/);
       await assert.rejects(() => createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: "不存在" }), /available sheets/);
     } finally { await Promise.all([second.close(), index.close(), zeroName.close(), zeroIndex.close()]); }
+  });
+
+  it("treats empty styled cells as null and excludes trailing empty header cells", async () => {
+    const content = `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>name</t></is></c><c r="Z1" s="1"/><c r="AA1" t="inlineStr"><is><t></t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2" t="s"/><c r="Z2" s="1"/></row><row r="3"><c r="A3"><v>2</v></c><c r="B3" s="1"/></row></sheetData></worksheet>`;
+    const sourcePath = path.join(root, "empty-cells.xlsx");
+    fs.writeFileSync(sourcePath, zip(workbookEntries().map((e) => e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: content } : e)));
+    const ws = await createWorkspace({ sourcePath, cacheDir });
+    try {
+      assert.deepEqual(ws.profile.columns.map((c) => c.name), ["id", "name"]);
+      assert.equal(ws.profile.rowCount, 2);
+      assert.equal(ws.profile.columns[1].nullCount, 2);
+      assert.equal(ws.profile.sampleRows[0].name, null);
+      assert.equal(ws.profile.sampleRows[1].name, null);
+    } finally { await ws.close(); }
+  });
+
+  it("resolves worksheet and auxiliary relationships relative to the package root", async () => {
+    const changedRels = rels.replace('Target="worksheets/sheet1.xml"', 'Target="../worksheets/first.xml"')
+      .replace('Target="sharedStrings.xml"', 'Target="../customXml/strings.xml"')
+      .replace('Target="styles.xml"', 'Target="/docProps/styles.xml"')
+      .replace('</Relationships>', '<Relationship Id="rId6" Type="custom" Target="../customXml/item1.xml"/><Relationship Id="rId7" Type="metadata" Target="/docProps/meta.xml"/></Relationships>');
+    const entries = workbookEntries().map((e) => e.name === "xl/_rels/workbook.xml.rels" ? { ...e, data: changedRels }
+      : e.name === "xl/worksheets/sheet1.xml" ? { ...e, name: "worksheets/first.xml" }
+      : e.name === "xl/sharedStrings.xml" ? { ...e, name: "customXml/strings.xml" }
+      : e.name === "xl/styles.xml" ? { ...e, name: "docProps/styles.xml" } : e);
+    entries.push({ name: "customXml/item1.xml", data: "<item/>" }, { name: "docProps/meta.xml", data: "<meta/>" });
+    const sourcePath = path.join(root, "package-relationships.xlsx"); fs.writeFileSync(sourcePath, zip(entries));
+    const info = await inspectTableSource(sourcePath); assert.equal(info.defaultSheet, "停车&数据");
+    const ws = await createWorkspace({ sourcePath, cacheDir });
+    try { assert.equal(ws.profile.sampleRows[0]["公厕名称"], "东湖 & 西湖"); assert.equal(ws.profile.sampleRows[0]["日期"], "2024-01-01"); }
+    finally { await ws.close(); }
+    const defaults = path.join(root, "default-aux-parts.xlsx");
+    const defaultRels = rels.replace(/<Relationship Id="rId[45]"[^>]*\/>/g, "");
+    fs.writeFileSync(defaults, zip(workbookEntries().map((e) => e.name === "xl/_rels/workbook.xml.rels" ? { ...e, data: defaultRels } : e)));
+    const defaultWs = await createWorkspace({ sourcePath: defaults, cacheDir });
+    try { assert.equal(defaultWs.profile.sampleRows[0]["日期"], "2024-01-01"); assert.equal(defaultWs.profile.sampleRows[0]["公厕名称"], "东湖 & 西湖"); }
+    finally { await defaultWs.close(); }
+    const unsafe = path.join(root, "unsafe-relationship.xlsx");
+    fs.writeFileSync(unsafe, zip(entries.map((e) => e.name === "xl/_rels/workbook.xml.rels" ? { ...e, data: changedRels.replace("../customXml/item1.xml", "../../escape.xml") } : e)));
+    await assert.rejects(() => inspectTableSource(unsafe), /relationship target/);
+  });
+
+  it("distinguishes date formats from numeric formats that contain date letters", async () => {
+    const formatCodes = ["Standard", "General", "USD #,##0.00", "CNY #,##0.00", "0.00 s", "Address", "Business", "yy/mm/dd", "ss.000", "m/d/y"];
+    const customStyles = `<styleSheet><numFmts>${formatCodes.map((fmt, i) => `<numFmt numFmtId="${165 + i}" formatCode="${fmt}"/>`).join("")}</numFmts><cellXfs>${formatCodes.map((_fmt, i) => `<xf numFmtId="${165 + i}"/>`).join("")}</cellXfs></styleSheet>`;
+    const names = formatCodes.map((_v, i) => String.fromCharCode(65 + i));
+    const content = `<worksheet><sheetData><row>${names.map((col) => `<c r="${col}1" t="inlineStr"><is><t>${col}</t></is></c>`).join("")}</row><row>${names.map((col, i) => `<c r="${col}2" s="${i}"><v>45292.5</v></c>`).join("")}</row></sheetData></worksheet>`;
+    const sourcePath = path.join(root, "number-formats.xlsx");
+    fs.writeFileSync(sourcePath, zip(workbookEntries().map((e) => e.name === "xl/styles.xml" ? { ...e, data: customStyles } : e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: content } : e)));
+    const ws = await createWorkspace({ sourcePath, cacheDir });
+    try {
+      const row = ws.profile.sampleRows[0];
+      for (const col of names.slice(0, 7)) assert.equal(row[col], "45292.5", `${col} should remain numeric`);
+      for (const col of names.slice(7)) assert.equal(row[col], "2024-01-01 12:00:00", `${col} should be a date`);
+    } finally { await ws.close(); }
+  });
+
+  it("decodes Excel escapes once and rejects prototype-name XML entities", async () => {
+    const text = shared.replace("东湖 &amp; 西湖", "_x005F_x0041_").replace("_x4E2D__x005F_x0041_", "_x005F__x000A_");
+    const sourcePath = path.join(root, "excel-escapes.xlsx");
+    fs.writeFileSync(sourcePath, zip(workbookEntries().map((e) => e.name === "xl/sharedStrings.xml" ? { ...e, data: text } : e)));
+    const ws = await createWorkspace({ sourcePath, cacheDir });
+    try { assert.equal(ws.profile.sampleRows[0]["公厕名称"], "_x0041_"); assert.equal(ws.profile.sampleRows[2]["公厕名称"], "_\n"); }
+    finally { await ws.close(); }
+    for (const entity of ["toString", "constructor"]) {
+      const broken = path.join(root, `${entity}.xlsx`);
+      fs.writeFileSync(broken, zip(workbookEntries().map((e) => e.name === "xl/sharedStrings.xml" ? { ...e, data: shared.replace("东湖 &amp; 西湖", `&${entity};`) } : e)));
+      await assert.rejects(() => createWorkspace({ sourcePath: broken, cacheDir }), /Invalid XML entity/);
+    }
+  });
+
+  it("rejects empty sheets and ZIP64 sentinel fields with a clear error", async () => {
+    const empty = path.join(root, "empty-sheet.xlsx");
+    fs.writeFileSync(empty, zip(workbookEntries().map((e) => e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: '<worksheet><sheetData><row><c r="A1" t="s"/><c r="Z1" s="1"/></row></sheetData></worksheet>' } : e)));
+    await assert.rejects(() => createWorkspace({ sourcePath: empty, cacheDir }), /sheet .* is empty/);
+    const base = zip(workbookEntries());
+    for (const [name, offset, size] of [
+      ["eocd-count", base.length - 22 + 10, 2], ["eocd-size", base.length - 22 + 12, 4], ["eocd-offset", base.length - 22 + 16, 4],
+      ["cd-compressed", base.readUInt32LE(base.length - 6) + 20, 4], ["cd-size", base.readUInt32LE(base.length - 6) + 24, 4], ["cd-offset", base.readUInt32LE(base.length - 6) + 42, 4],
+    ] as const) {
+      const data = Buffer.from(base); if (size === 2) data.writeUInt16LE(0xffff, offset); else data.writeUInt32LE(0xffffffff, offset);
+      const sourcePath = path.join(root, `zip64-${name}.xlsx`); fs.writeFileSync(sourcePath, data);
+      await assert.rejects(() => inspectTableSource(sourcePath), /ZIP64 is not supported/);
+    }
   });
 
   it("does not reuse a cached snapshot when bytes change but size and timestamp do not", async () => {
@@ -180,8 +264,14 @@ describe("multi-format ingestion", () => {
     try { await decoyConn.run(`COPY (SELECT 999 AS id) TO '${decoy.replaceAll("'", "''")}' (FORMAT PARQUET)`); }
     finally { decoyConn.closeSync(); decoyInstance.closeSync(); }
     assert.equal((await inspectTableSource(sourcePath)).format, "parquet");
-    const ws = await createWorkspace({ sourcePath, cacheDir });
+    const savedTmpDir = process.env.TMPDIR;
+    const partitionTmpDir = path.join(root, "env=prod"); fs.mkdirSync(partitionTmpDir, { recursive: true });
+    process.env.TMPDIR = partitionTmpDir;
+    let ws;
+    try { ws = await createWorkspace({ sourcePath, cacheDir }); }
+    finally { if (savedTmpDir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpDir; }
     try {
+      assert.ok(!ws.profile.columns.some((column) => column.name === "env"));
       assert.equal(ws.profile.sourceFormat, "parquet"); assert.equal(ws.profile.rowCount, 2);
       assert.equal(ws.profile.sourceHash, createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex"));
       assert.equal(ws.profile.columns.find((c) => c.name === "空值")?.nullCount, 1);
@@ -203,12 +293,16 @@ describe("multi-format ingestion", () => {
       await assert.rejects(() => buildSqliteSnapshotAsync({ sourcePath, sqlitePath: path.join(root, `${name}.sqlite`), profilePath: path.join(root, `${name}.json`) }), expected);
     };
     await bad("zip.csv", fs.readFileSync(xlsxPath), /ZIP\/XLSX/);
-    await bad("ole.csv", Buffer.from([0xd0,0xcf,0x11,0xe0]), /OLE2/);
-    await bad("legacy.xls", Buffer.from([0xd0,0xcf,0x11,0xe0]), /Excel 97-2003.*\.xlsx.*\.csv/);
+    await bad("ole.csv", Buffer.from([0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]), /OLE2/);
+    await bad("legacy.xls", Buffer.from([0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]), /Excel 97-2003.*\.xlsx.*\.csv/);
     await bad("html.xlsx", "<!doctype html><html></html>", /Invalid XLSX/);
     await bad("pdf.xlsx", "%PDF-1.7", /Invalid XLSX/);
     await bad("other.xlsx", zip([{ name: "other.xml", data: "<root/>" }]), /workbook.xml/);
     await bad("bad.parquet", "PAR1xxxxNOPE", /PAR1/);
+    await bad("short.parquet", "PAR1PAR1", /Parquet/);
+    await bad("oversized-footer.parquet", Buffer.from("PAR1ffffPAR1"), /Parquet/);
+    await bad("zip.tsv", fs.readFileSync(xlsxPath), /ZIP\/XLSX/);
+    await bad("ole.jsonl", Buffer.from([0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1]), /OLE2/);
     await bad("traversal.xlsx", zip([...workbookEntries(), { name: "../escape.xml", data: "<x/>" }]), /path traversal/);
     const huge = Buffer.alloc(64 * 1024 * 1024 + 1, 65);
     await bad("bomb.xlsx", zip([{ name: "xl/workbook.xml", data: huge, descriptor: true, reportedSize: 1 }]), /oversized|limit/);
