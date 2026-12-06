@@ -1934,8 +1934,192 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       });
       assert.equal(built[0]?.routingGate, "hold_for_human", "truncated >80-char topValues must never bypass hold_for_human");
       assert.equal(built[0]?.status, "pending_review");
+
+      // R5 Minor: Independently test truncation guard when distinctTop.size === colStats.distinctCount (count check alone would pass)
+      const equalCountTruncatedProfile = {
+        ...wsLong.profile,
+        columns: wsLong.profile.columns.map((c) =>
+          c.name === "长占位列"
+            ? {
+                ...c,
+                distinctCount: 2,
+                topValues: truncatedTopValues.slice(0, 2),
+                patternSketch: [],
+              }
+            : c,
+        ),
+        sampleRows: wsLong.profile.sampleRows.filter((r) => r["长占位列"] !== "无").slice(0, 2),
+      };
+      const builtEqualTrunc = buildGateCaseFiles(equalCountTruncatedProfile, [allSentinelFinding], {
+        autoApproveDeterministic: true,
+      });
+      assert.equal(
+        builtEqualTrunc[0]?.routingGate,
+        "hold_for_human",
+        "truncation guard alone must hold when distinctTop.size === distinctCount and entries are truncated (>80 chars / '…')",
+      );
+      assert.equal(builtEqualTrunc[0]?.status, "pending_review");
+
+      // Positive control: 2 short untruncated unambiguous sentinels with distinctTop.size === distinctCount auto-recommend cleanly
+      const shortControlProfile = {
+        ...wsLong.profile,
+        columns: wsLong.profile.columns.map((c) =>
+          c.name === "长占位列"
+            ? {
+                ...c,
+                distinctCount: 2,
+                topValues: [
+                  { value: "暂无信息", count: 10 },
+                  { value: "N/A", count: 7 },
+                ],
+                patternSketch: [],
+              }
+            : c,
+        ),
+        sampleRows: [{ id: "1", 长占位列: "暂无信息" }, { id: "2", 长占位列: "N/A" }],
+      };
+      const shortControlFinding = {
+        ...allSentinelFinding,
+        sampleRows: [{ id: "1", 长占位列: "暂无信息" }, { id: "2", 长占位列: "N/A" }],
+      };
+      const builtControl = buildGateCaseFiles(shortControlProfile, [shortControlFinding], {
+        autoApproveDeterministic: true,
+      });
+      assert.equal(builtControl[0]?.routingGate, "auto_recommend");
+      assert.equal(builtControl[0]?.status, "approved_auto");
     } finally {
       await wsLong.close();
+    }
+
+    // 1b. R5 Major: reconcileStudioCases invalidates COMPILED auto-origin cases when baseline.routingGate === "hold_for_human"
+    //     (with identical affectedCount & findingFingerprint), while preserving human-origin COMPILED cases.
+    {
+      const { reconcileStudioCases } = await import("../src/state-machine.js");
+      const sha = "a".repeat(64);
+      const holdBaseline: import("../src/types.js").GateCaseFile = {
+        caseId: "case-r5-compiled-sent",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        kind: "field_pollution",
+        severity: "medium",
+        routingGate: "hold_for_human",
+        status: "pending_review",
+        title: "备注列伪空值",
+        columns: ["备注"],
+        affectedCount: 4,
+        findingFingerprint: "fp-r5-same",
+        options: [
+          {
+            key: "A",
+            label: "归一为 NULL",
+            ops: [
+              {
+                op: "NormalizeColumnFormat",
+                findingId: "nonai-sentinel-备注",
+                column: "备注",
+                rule: "sentinel_to_null",
+                reason: "sentinel",
+              },
+            ],
+          },
+        ],
+        selectedOptionKey: null,
+        approvedOps: [],
+        actor: "unassigned",
+        updatedAt: "2026-12-06T00:00:00Z",
+      };
+
+      // (a) COMPILED via evidence transition from AUTO_APPROVED -> invalidated & reopened as pending_review
+      const compiledAutoEvidence: import("../src/contracts/case.js").Case = {
+        caseId: "case-r5-auto-ev",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        evidence: [{ transition: "COMPILED", from: "AUTO_APPROVED" }],
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+          actor: "deterministic-auto",
+          selectedOptionKey: "A",
+        },
+      };
+      const resAutoEv = reconcileStudioCases([compiledAutoEvidence], [holdBaseline]);
+      assert.equal(resAutoEv.cases.length, 1);
+      assert.equal(
+        resAutoEv.cases[0].status,
+        "pending_review",
+        "COMPILED auto-origin (evidence) must reopen to pending_review when baseline routingGate is hold_for_human",
+      );
+      assert.equal(resAutoEv.newCases.length, 1);
+      assert.equal(resAutoEv.reconciledStudioCases.length, 1);
+      assert.equal(resAutoEv.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+
+      // (b) COMPILED without evidence, actor === "deterministic-auto" fallback -> invalidated & reopened as pending_review
+      const compiledAutoFallback: import("../src/contracts/case.js").Case = {
+        caseId: "case-r5-auto-fb",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+          actor: "deterministic-auto",
+          selectedOptionKey: "A",
+        },
+      };
+      const resAutoFb = reconcileStudioCases([compiledAutoFallback], [holdBaseline]);
+      assert.equal(resAutoFb.cases.length, 1);
+      assert.equal(
+        resAutoFb.cases[0].status,
+        "pending_review",
+        "COMPILED auto-origin (uiHints actor fallback) must reopen to pending_review when baseline routingGate is hold_for_human",
+      );
+      assert.equal(resAutoFb.newCases.length, 1);
+      assert.equal(resAutoFb.reconciledStudioCases.length, 1);
+      assert.equal(resAutoFb.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+
+      // (c1) COMPILED with human origin via evidence (from: "APPROVED") -> retained, NOT reopened
+      const compiledHumanEvidence: import("../src/contracts/case.js").Case = {
+        caseId: "case-r5-human-ev",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        evidence: [{ transition: "COMPILED", from: "APPROVED" }],
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+          actor: "human-operator",
+          selectedOptionKey: "A",
+        },
+      };
+      const resHumanEv = reconcileStudioCases([compiledHumanEvidence], [holdBaseline]);
+      assert.equal(resHumanEv.cases.length, 1);
+      assert.equal(resHumanEv.cases[0].status, "approved_human");
+      assert.equal(resHumanEv.cases[0].actor, "human-operator");
+      assert.equal(resHumanEv.newCases.length, 0);
+
+      // (c2) COMPILED with human origin via actor fallback (no evidence) -> retained, NOT reopened
+      const compiledHumanFallback: import("../src/contracts/case.js").Case = {
+        caseId: "case-r5-human-fb",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+          actor: "human-operator",
+          selectedOptionKey: "A",
+        },
+      };
+      const resHumanFb = reconcileStudioCases([compiledHumanFallback], [holdBaseline]);
+      assert.equal(resHumanFb.cases.length, 1);
+      assert.equal(resHumanFb.cases[0].status, "approved_human");
+      assert.equal(resHumanFb.cases[0].actor, "human-operator");
+      assert.equal(resHumanFb.newCases.length, 0);
     }
 
     // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view

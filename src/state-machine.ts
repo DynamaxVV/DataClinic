@@ -596,6 +596,39 @@ export function toStudioCases(cases: readonly GateCaseFile[]): Case[] {
   }));
 }
 
+function resolveCompiledPriorStatus(
+  c: Case,
+): "AUTO_APPROVED" | "APPROVED" | "QUARANTINED" | null {
+  const transition = [...(c.evidence ?? [])]
+    .reverse()
+    .find(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        (entry as { transition?: unknown }).transition === "COMPILED",
+    ) as { from?: unknown } | undefined;
+  if (
+    transition?.from === "AUTO_APPROVED" ||
+    transition?.from === "APPROVED" ||
+    transition?.from === "QUARANTINED"
+  ) {
+    return transition.from;
+  }
+  const prior = c.uiHints?.actor;
+  const selected = c.uiHints?.selectedOptionKey;
+  if (prior === "deterministic-auto" && typeof selected === "string") {
+    return "AUTO_APPROVED";
+  }
+  if (prior === "human-operator" && typeof selected === "string") {
+    return (c.uiHints?.approvedOps as RepairOp[] | undefined)?.some(
+      (op) => op.op === "QuarantineRows",
+    )
+      ? "QUARANTINED"
+      : "APPROVED";
+  }
+  return null;
+}
+
 export function studioCasesToGate(cases: readonly Case[], baseline: readonly GateCaseFile[]): GateCaseFile[] {
   return cases.map((c) => {
     const original = baseline.find((b) => b.findingId === c.findingId);
@@ -605,13 +638,9 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
     const note = extractCaseNote(c);
     let status = c.status;
     if (status === 'COMPILED') {
-      const transition = [...(c.evidence ?? [])].reverse().find((entry) => entry && typeof entry === 'object' && (entry as {transition?: unknown}).transition === 'COMPILED') as {from?: unknown} | undefined;
-      const prior = c.uiHints?.actor;
-      const selected = c.uiHints?.selectedOptionKey;
-      if (transition?.from === 'AUTO_APPROVED' || transition?.from === 'APPROVED' || transition?.from === 'QUARANTINED') status = transition.from;
-      else if (prior === 'deterministic-auto' && typeof selected === 'string') status = 'AUTO_APPROVED';
-      else if (prior === 'human-operator' && typeof selected === 'string') status = (c.uiHints?.approvedOps as RepairOp[] | undefined)?.some((op) => op.op === 'QuarantineRows') ? 'QUARANTINED' : 'APPROVED';
-      else throw new Error(`Compiled case ${c.caseId} has no recorded disposition`);
+      const resolved = resolveCompiledPriorStatus(c);
+      if (!resolved) throw new Error(`Compiled case ${c.caseId} has no recorded disposition`);
+      status = resolved;
     }
     if (status === 'AUTO_APPROVED') {
       const key = c.uiHints?.selectedOptionKey;
@@ -763,8 +792,11 @@ function hasCaseSnapshotDrifted(c: Case, base: GateCaseFile): boolean {
 }
 
 function isAutoApprovedInvalidated(c: Case, base: GateCaseFile): boolean {
+  const isAutoOrigin =
+    c.status === "AUTO_APPROVED" ||
+    (c.status === "COMPILED" && resolveCompiledPriorStatus(c) === "AUTO_APPROVED");
   return (
-    c.status === "AUTO_APPROVED" &&
+    isAutoOrigin &&
     (base.routingGate === "hold_for_human" || hasCaseSnapshotDrifted(c, base))
   );
 }
@@ -825,7 +857,7 @@ export function reconcileStudioCases(
       c.status === "QUARANTINED" ||
       c.status === "COMPILED"
     ) {
-      if (!drifted) {
+      if (!isAutoApprovedInvalidated(c, base) && !drifted) {
         validNonArchivedFindings.add(c.findingId);
       }
     } else {
