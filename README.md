@@ -39,13 +39,13 @@
 | 已实现（有代码、测试与 ADR，见 [docs/adr/README.md](docs/adr/README.md)） | 后续按需补齐（非核心闸门阻塞项） |
 |---|---|
 | **S0 统一契约与引擎**：TypeBox 唯一事实源、`src/engine.ts`、11 错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链（`ADR-0007`） | `Shield for Data` 自由文本未授权数字硬熔断（结构化计数字段已由 SQL 确定性回算） |
-| **L1 只读接入**：魔数拦截（OLE2 `.xls` / ZIP / PDF / HTML）、UTF-8 严格解码与 `GB18030` 自动回退、`_malformed_rows` 隔离与大表笛卡尔自连接拦截（`ADR-0001`） | `plugins/export-adapters/` 合规与业务文书导出插件（如三证协同预检单、入表凭单等） |
+| **L1 多格式只读接入**：支持 `.csv` / `.tsv` / `.jsonl` / 纯 Node 零依赖多工作表 `.xlsx` / `.parquet`（`--sheet` 指定工作表，`.xls` 返回转换提示），魔数拦截伪装文件（`GC-001`）、UTF-8 严格解码与 `GB18030` 自动回退、`_malformed_rows` 隔离与大表笛卡尔自连接拦截（`ADR-0001`） | `plugins/export-adapters/` 合规与业务文书导出插件（如三证协同预检单、入表凭单等） |
 | **S1+S8 AST 查询闸门与语义层**：DuckDB 原生 `extractStatements` + `json_serialize_sql` AST 五道关、`enable_external_access=false` / `lock_configuration=true`、`clinic.semantic.yaml` 混指标护栏（含单位括号/百分比文本列自动生成）与模板化查询、`provenance` 分档计量（`ADR-0008`） | 赛事在线 REST API 自动拉取适配器（当前面向本地只读文件/目录接入） |
 | **S2+S3 状态机与证明闸门**：案卷迁移白名单、`caseVersion` 乐观锁、源哈希漂移检测、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算、独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 手册检索（`ADR-0009`） | |
 | **S4+S7 分层隐私与 AstrLink 本地 NER**：列级校验位（身份证 Mod-11 / 银行卡 Luhn / 手机号段）、值级规则与 Unicode 等长索引防护、`<8B` 已知值追踪、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理（Rust `tokenizers` + `O_NOFOLLOW` 零 TOCTOU 加载）、HMAC Base32 假名与 Fail-Closed 出域闸门 `outbound_payload.json`（`ADR-0010`） | |
 | **S5 探针升级与规则飞轮**：全空/伪空/未命名列修复、全行重复与主键冲突拆分、科学计数法/时间倒挂/混指标探针、单 Agent 安全加固、5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`，`distill -> backtest -> canary -> enforced`）与哈希链回归账本 `golden_regression.jsonl`（`ADR-0011`） | |
 | **S6 哈希链、独立验真与黄金总测**：DuckDB 流式三表内容哈希链与 `gate_receipt.json`、物理隔离的 `src/verify/`（`verify` / `verify:export`）、9 项一键黄金总测 `npm run eval`（`ADR-0012`） | |
-| **S6 演播室 Local Studio 与离线 `replay.html`**：零依赖 HTTP+SSE 审查台（防 DNS rebinding、单键 `A`/`Q`/`R`、Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图、投屏/暗色/移动适配）与零外链 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底）（`ADR-0013`） | |
+| **S6 演播室 Local Studio 与离线 `replay.html`**：`npm start` / 零参 `npm run studio` 一键启动工作台（浏览器内拖入/上传表、本机路径直开、多 Sheet 切换与最近任务恢复、单键 `A`/`Q`/`R`、Step-3 信任交付、即贴即用 `mcp.json` 与红/绿盾试探、P1–P99 内联 SVG 直方图、投屏/暗色/移动适配）与零外链 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底）（`ADR-0013`） | |
 | **实表 Demo、最小样例与客户端配置**：3 套实表端到端可复现脚本（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及跨工作目录客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
 
 > 表格统计与隐私判断不走 RAG，也不允许生成式模型直接重写原表或绕过确定性闸门执行任意 SQL。
@@ -89,7 +89,7 @@ DataClinic/
 │   ├── strategies/               # non-ai 与 single-agent 诊断策略
 │   └── dsl.ts / state-machine.ts / health-index.ts / llm.ts / redaction.ts / bench.ts / reporter.ts
 ├── golden/                       # 黄金场景评测（GC-001..GC-008 + 54 条对抗 SQL，npm run eval）
-├── tests/                        # 12 个测试文件、131 项单测与端到端协议/真机 NER 测试
+├── tests/                        # 13 个测试文件、150 项单测与端到端协议/多格式/真机 NER 测试
 ├── demos/                        # 3 套实表可复现 Demo（ai-failure-vs-mcp / rule-flywheel / tamper-verify）
 ├── examples/
 │   ├── mcp-configs/              # Cursor / Cherry Studio / Claude Desktop 只读 stdio MCP 接入配置
@@ -115,10 +115,21 @@ npm test
 npm run eval
 ```
 
-### 1. 运行单表质量诊断（`diagnose`）
+### 1. 一键启动 Local Studio 工作台（推荐）
+
+无需记忆命令行参数，直接启动本地工作台，在浏览器中拖入表格（`.csv` / `.tsv` / `.jsonl` / `.xlsx` / `.parquet`）或输入本机路径、切换 Excel 工作表、一键体检编译闸门并复制即贴即用的 `mcp.json`：
 
 ```bash
-# 纯离线确定性扫描（默认 --mode offline，物理阻断外网调用）
+# 零参数启动（默认 127.0.0.1:4318，端口占用自动回退；加 --open 自动拉起浏览器）
+npm start
+# 或显式传入已有产物目录与本地 CPU NER 模型
+npm run studio -- --run runs/demo-gate --source /path/to/data.xlsx --sheet Sheet1 --ner-model-dir /path/to/models/astrlink-guard
+```
+
+### 2. CLI 单表诊断与编译验真（`diagnose` / `gate` / `verify` / `mcp`）
+
+```bash
+# 纯离线确定性扫描（默认 --mode offline，物理阻断外网调用；.xlsx 可加 --sheet）
 npm run diagnose -- /path/to/data.csv --mode offline --strategy non-ai --out runs/demo-check
 
 # 脱敏网关 + 境内/本地模型单 Agent 深度语义探查
@@ -127,13 +138,9 @@ npm run diagnose -- /path/to/data.csv \
   --strategy single \
   --model auto/deepseek-v4.1-flash \
   --out runs/demo-redacted
-```
 
-### 2. 编译可信数据闸门与独立离线验真（`gate` / `verify` / `verify:export`）
-
-```bash
-# 编译 verified_gate.duckdb + gate_receipt.json + cases_manifest.json + mcp_config.snippet.json
-npm run gate -- /path/to/data.csv --mode offline --out runs/demo-gate
+# 编译 verified_gate.duckdb + gate_receipt.json + cases_manifest.json + 即用 mcp_config.snippet.json
+npm run gate -- /path/to/data.xlsx --sheet Sheet1 --mode offline --out runs/demo-gate
 
 # 应用已生效规则；需要试用 canary 时显式加 --include-canary
 npm run gate -- /path/to/data.csv --mode offline --rules runs/demo-gate/clinic.rules.json --include-canary --out runs/demo-rules
@@ -143,19 +150,12 @@ npm run verify -- runs/demo-gate/verified_gate.duckdb --receipt runs/demo-gate/g
 
 # 在 Studio 导出 replay.html 后，不依赖 DuckDB 验证该文件
 npm run verify:export -- /path/to/replay.html
-```
-
-### 3. 启动本地演播室与只读计量 MCP（`studio` / `mcp`）
-
-```bash
-# 启动零依赖 Local Studio 演播室（可选挂载 AstrLink Guard 本地 CPU ONNX NER 模型）
-npm run studio -- --run runs/demo-gate --source /path/to/data.csv --ner-model-dir /path/to/models/astrlink-guard
 
 # 启动强制 READ_ONLY + AST 五道关 + MAX_ROWS=50 + 调用计量的 stdio MCP 服务
 npm run mcp -- --db runs/demo-gate/verified_gate.duckdb
 ```
 
-### 4. 运行实表端到端演示与领域评测（`demos/` / `bench`）
+### 3. 运行实表端到端演示与领域评测（`demos/` / `bench`）
 
 ```bash
 # 3 套实表端到端对比 Demo（详见 demos/README.md）

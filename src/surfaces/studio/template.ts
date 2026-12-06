@@ -662,9 +662,9 @@ tr:last-child td { border-bottom: none; }
 .outbound-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .chain-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  overflow-x: auto;
   padding-bottom: 4px;
 }
 .chain-node {
@@ -2501,7 +2501,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       type: "text",
       className: "path-input",
       id: pathInputId,
-      placeholder: "或输入本机文件路径直开（例如 data/sample.csv）",
+      placeholder: "或输入本机文件路径（如 data/sample.csv）",
       "aria-label": "本机文件路径",
       value: launcherState.localPath,
       disabled: launcherState.busy

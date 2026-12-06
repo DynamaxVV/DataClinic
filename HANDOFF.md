@@ -3,21 +3,21 @@
 > 用途：跨模型/跨会话断点续跑文件。任何模型接手时先读本文件与 `DECISIONS.md`，再看 `git log -n 8 --oneline`。
 > 架构唯一事实源：`docs/architecture/GOLDEN_SKELETON.md`（冲突时优先于 `DESIGN.md`）。
 
-## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路接线 + AstrLink ONNX 真机推理 + Magpie 实表 Demo + Studio 演播室升级全部收官）
+## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路 + 多格式接入与零参 Studio Workbench 全部收官）
 
-- **时间点**：2026-12-05 20:15（EST）
+- **时间点**：2026-12-05 22:25（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI、赛前安全与经纬度探针加固及全仓文档/截图口径收口均已落地，Worktree 清零，未动 `zj-opendata-hub`）
+- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI、多格式 `.xlsx`/`.tsv`/`.parquet` 接入 + 零参 Workbench + 即贴即用 `mcp.json` 升级 W-WB 均已落地，Worktree 清零，未动 `zj-opendata-hub`）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
   - **`typecheck`**：0 错误（含 3 份 `demos/*/run.ts` 严格检查 0 错误）
-  - **`npm test`**：**131 / 131 通过**（13 套件，0 跳过，含单 Agent 防伪造、审计 Diff 脱敏、全表流式结构化 PII 早停、经纬度零占位/浮点漂移区分与 Studio 冲突样本列优先排序回归）
+  - **`npm test`**：**150 / 150 通过**（14 套件，0 跳过，含多格式 `.xlsx`/`.tsv`/`.parquet` 13 项单测、Workbench 零参启动与多工作表隔离、跨目录 `StdioClientTransport` 实跑及跨会话身份/源哈希漂移/规则隔离全链路回归）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
-  - **路径清洁度**：`src/`、`scripts/`、`tests/`、`demos/`、`examples/` 个人绝对路径扫描清零。
+  - **路径清洁度**：`src/`、`scripts/`、`tests/`、`demos/`、`examples/` 个人绝对路径扫描清零；`GET /api/state` 全程保持 `<DATACLINIC_ROOT>` / `<GATE_DB>` 脱敏占位。
   - **AstrLink Guard ONNX 真机 CPU 推理**：模型已验证落盘至 `/Volumes/E/cache/dataclinic/models/astrlink-guard`（单次 `O_NOFOLLOW` 内存字节加载零 TOCTOU）；《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
   - **Magpie 国产模型实表 Demo（`demos/`）**：3 套端到端脚本（`ai-failure-vs-mcp`、`rule-flywheel`、`tamper-verify`）与跨目录 `examples/mcp-configs/` 模板全部实跑通过且经隐私扫描 0 手机号/身份证泄漏。
-  - **视觉验收闸口（`codex / gpt-6.1-terra`, `max`）**：**PASS**（第 2 轮复核覆盖桌面浅色、桌面投屏暗色、390×844 移动端上/中/下 7 张实拍图，验证直方图 HTML/CSS 刻度零变形、浅/暗禁用态 A/Q/R 按钮高对比度虚线框与 Step-3 红盾拦截无溢出）。
+  - **视觉验收闸口（`codex / gpt-6.1-terra`, `max`）**：**PASS**（覆盖零参启动页 1280×900 / 390×844、多 Sheet `.xlsx` 活跃工作台桌面与移动端、顶部「打开 / 切换表」弹窗及暗色 Step-3 信任交付与红盾 `QUERY_REJECTED` 共 6 张实拍图，横向零溢出、0 Blocker / 0 Major，2 项 Minor 排版细节已顺手收口）。
 
 ## 2. 波次状态矩阵
 
@@ -34,6 +34,7 @@
 | **Visual Gate** | Studio & `replay.html` 客观视觉验收 + Minor 排版闭环 + 关键截图交用户终审 | ✅ 客观项 PASS | `codex/gpt-6.1-terra` | 2 轮 Terra 复核 PASS | `e5cb2ed` |
 | **P0–P1 (`W-A/B/C`)** | CLI/Studio 主链路接线 + AstrLink Guard CPU ONNX 推理 + 3 套 Magpie 国产模型实表 Demo + MCP 模板 | ✅ 已完成 | `gemini-4-neon` / `gemini-4-hydrogen` | `codex/gpt-6.1-terra max` 过审 + Visual Gate PASS | `e12882a` |
 | **UI 升级 (`W-UI`)** | `replay.html` 纯 JS SHA-256 兜底 + Studio Step-3 信任交付与 MCP 试探 + P1–P99 SVG 直方图叠加 + 投屏/浅色高对比度 + 个人路径清理 | ✅ 已完成 | `gemini-4-neon` | `codex/gpt-6.1-terra max` 3 轮代码审查 + 2 轮视觉验收 PASS | `ce675c0`+ |
+| **Workbench 升级 (`W-WB`)** | 零依赖 `.xlsx`/`.tsv`/`.parquet` 接入 + `npm start` 零参 Workbench（浏览器上传/直开/切表/历史任务）+ 即贴即用 `mcp.json` | ✅ 已完成 | `codex/gpt-6.1-terra max` (A) + `gemini-4-neon` (B) | A: `gemini-4-neon` R2 PASS；B: `codex/gpt-6.1-terra max` R1–R4 收口 + Visual Gate PASS | `ea45fe3`+ |
 
 ## 3. 赛方 `hzdata` 标靶实表端到端验证记录（只读，未改源表）
 
