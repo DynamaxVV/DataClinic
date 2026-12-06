@@ -53,11 +53,11 @@ function assertZeroExternalUrls(html: string): void {
 function extractEmbeddedReplay(html: string): {
   rawJsonText: string;
   payload: Replay;
-  anchor: { entryCount: string; headHash: string };
+  anchor: { entryCount: string; headHash: string; payloadSha256?: string };
   verifierScript: string;
 } {
   const dataMatch = html.match(
-    /<script id="dataclinic-replay-data" type="application\/json" data-entry-count="([^"]+)" data-head-hash="([^"]+)">([\s\S]*?)<\/script>/,
+    /<script id="dataclinic-replay-data" type="application\/json" data-entry-count="([^"]+)" data-head-hash="([^"]+)"(?: data-payload-sha256="([^"]+)")?>([\s\S]*?)<\/script>/,
   );
   assert.ok(dataMatch, "replay.html must embed #dataclinic-replay-data with export anchors");
 
@@ -66,8 +66,12 @@ function extractEmbeddedReplay(html: string): {
   );
   assert.ok(verifierMatch, "replay.html must embed #dataclinic-replay-verifier script");
 
-  const anchor = { entryCount: dataMatch[1], headHash: dataMatch[2] };
-  const rawJsonText = dataMatch[3];
+  const anchor = {
+    entryCount: dataMatch[1],
+    headHash: dataMatch[2],
+    ...(dataMatch[3] !== undefined ? { payloadSha256: dataMatch[3] } : {}),
+  };
+  const rawJsonText = dataMatch[4];
   const payload = JSON.parse(rawJsonText) as Replay;
   return { rawJsonText, payload, anchor, verifierScript: verifierMatch[1] };
 }
