@@ -269,7 +269,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   background: var(--surface-2);
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line);
   border-radius: var(--radius-md);
   padding: 3px;
   gap: 3px;
@@ -278,11 +278,11 @@ html, body {
 }
 .tab-btn {
   appearance: none;
-  border: 1.5px solid transparent;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--ink-2);
-  border-radius: 7px;
-  padding: 5px 11px;
+  border-radius: 6px;
+  padding: 5px 12px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -300,12 +300,7 @@ html, body {
   border-color: var(--edge);
   box-shadow: 0 1px 0 var(--edge);
 }
-.tab-btn[data-tab="stage"][aria-selected="true"] {
-  background: var(--a-soft);
-  color: var(--a-ink);
-  border-color: var(--edge);
-}
-:root[data-presenter="on"] .tab-btn { font-size: 15px; padding: 6px 13px; }
+:root[data-presenter="on"] .tab-btn { font-size: 15px; padding: 6px 14px; }
 .tab-count {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -384,7 +379,7 @@ html, body {
   transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease), transform 120ms var(--ease);
 }
 :root[data-presenter="on"] .btn { font-size: 15px; padding: 7px 14px; }
-.btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--edge); }
+.btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--b); }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled {
   opacity: 1;
@@ -394,7 +389,7 @@ html, body {
   border-color: var(--line);
   border-style: dashed;
 }
-.btn.active { border-color: var(--edge); color: var(--b-ink); background: var(--b-soft); }
+.btn.active { border-color: var(--b); color: var(--b-ink); background: var(--b-soft); }
 .btn.primary {
   background: var(--b);
   color: var(--primary-fg);
@@ -407,27 +402,43 @@ html, body {
   border: 1.5px solid var(--edge);
   box-shadow: 0 2px 0 var(--edge);
 }
-:root[data-theme="dark"] .btn.coral {
-  color: #171614;
-}
+:root[data-theme="dark"] .btn.coral { color: #171614; }
 .btn.coral:hover:not(:disabled) {
   background: var(--a-2);
   border-color: var(--edge);
 }
 .btn.btn-hero {
-  padding: 12px 22px;
-  font-size: 16px;
+  padding: 11px 22px;
+  font-size: 15.5px;
   font-weight: 700;
   border-radius: var(--radius-md);
 }
-:root[data-presenter="on"] .btn.btn-hero { font-size: 19px; padding: 14px 26px; }
+:root[data-presenter="on"] .btn.btn-hero { font-size: 18px; padding: 13px 26px; }
 .btn.warn { background: var(--c-soft); color: var(--c-ink); border-color: var(--c); }
-.btn.warn:hover:not(:disabled) { border-color: var(--edge); }
+.btn.warn:hover:not(:disabled) { border-color: var(--c-ink); }
 .btn.bad { background: var(--bad-soft); color: var(--bad-ink); border-color: var(--bad); }
-.btn.bad:hover:not(:disabled) { border-color: var(--edge); }
+.btn.bad:hover:not(:disabled) { border-color: var(--bad-ink); }
 .btn.ok-soft { background: var(--ok-soft); color: var(--ok-ink); border-color: var(--ok); }
-.btn.ok-soft:hover:not(:disabled) { border-color: var(--edge); }
+.btn.ok-soft:hover:not(:disabled) { border-color: var(--ok-ink); }
 .btn.sm { padding: 4px 9px; font-size: 12px; }
+.help-icon-btn {
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-family: var(--font-mono);
+}
+.help-icon-btn:hover { color: var(--b-ink); border-color: var(--b); background: var(--b-soft); }
 .kbd {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -445,7 +456,7 @@ html, body {
   gap: 10px;
   padding: 10px 14px;
   border-radius: var(--radius);
-  border: 1.5px solid var(--bad);
+  border: 1px solid var(--bad);
   background: var(--bad-soft);
   color: var(--bad-ink);
   font-weight: 600;
@@ -475,6 +486,12 @@ html, body {
   padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
 }
+.card-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .card-title {
   font-size: 15px;
   font-weight: 700;
@@ -495,6 +512,20 @@ html, body {
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
+}
+
+.badge-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--b-soft);
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--b-ink);
+  font-family: var(--font-mono);
 }
 
 /* ============================================================
@@ -567,7 +598,6 @@ html, body {
 .stage-dot.c { background: var(--c); }
 .stage-dot.b { background: var(--b); }
 .stage-dot.bad { background: var(--bad); }
-
 .stage-triptych {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) 28px minmax(0, 1.12fr);
@@ -597,7 +627,6 @@ html, body {
 .stage-flow-path.tone-b { stroke: var(--b); }
 .stage-flow-path.tone-bad { stroke: var(--bad); }
 .stage-flow-path.tone-muted { stroke: var(--line-2); animation: none; }
-
 .stage-frame {
   background: var(--face);
   border: 1.5px solid var(--edge);
@@ -615,13 +644,8 @@ html, body {
 .stage-frame.active-focus {
   box-shadow: 0 0 0 2px var(--a-soft), 0 4px 0 var(--edge);
 }
-.stage-frame-gate {
-  border-top: 4px solid var(--b);
-}
-.stage-frame-app {
-  border-top: 4px solid var(--a);
-  padding-top: 16px;
-}
+.stage-frame-gate { border-top: 4px solid var(--b); }
+.stage-frame-app { border-top: 4px solid var(--a); padding-top: 16px; }
 .stage-frame-app.anim-shake {
   animation: gh-shake 0.42s var(--ease);
   border-color: var(--bad);
@@ -648,7 +672,6 @@ html, body {
 .stage-callout.tone-bad { background: var(--bad-soft); color: var(--bad-ink); }
 .stage-callout.tone-c { background: var(--c-soft); color: var(--c-ink); }
 :root[data-presenter="on"] .stage-callout { font-size: 13px; }
-
 .stage-frame-head {
   display: flex;
   flex-wrap: wrap;
@@ -666,20 +689,9 @@ html, body {
   color: var(--muted);
   text-transform: uppercase;
 }
-.stage-frame-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--ink);
-  margin: 1px 0 0;
-}
+.stage-frame-title { font-size: 13.5px; font-weight: 700; color: var(--ink); margin: 1px 0 0; }
 :root[data-presenter="on"] .stage-frame-title { font-size: 16px; }
-.stage-frame-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  min-width: 0;
-}
-
+.stage-frame-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 .stage-mini-row {
   display: flex;
   align-items: center;
@@ -692,9 +704,7 @@ html, body {
   font-size: 12px;
   min-width: 0;
 }
-.stage-mini-row.anim-flash {
-  animation: rr-flash 1.4s var(--ease);
-}
+.stage-mini-row.anim-flash { animation: rr-flash 1.4s var(--ease); }
 .stage-mini-row.anim-tug {
   animation: row-tug 0.85s var(--ease);
   border-color: var(--c);
@@ -708,14 +718,7 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.stage-mini-row-meta {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--muted);
-  white-space: nowrap;
-  flex: none;
-}
-
+.stage-mini-row-meta { font-family: var(--font-mono); font-size: 11px; color: var(--muted); white-space: nowrap; flex: none; }
 .stage-metric-box {
   padding: 8px 10px;
   border-radius: 8px;
@@ -724,10 +727,7 @@ html, body {
   display: grid;
   gap: 6px;
 }
-.stage-metric-box.anim-fill-in {
-  animation: fill-in 0.7s var(--ease) forwards;
-  border-color: var(--ok);
-}
+.stage-metric-box.anim-fill-in { animation: fill-in 0.7s var(--ease) forwards; border-color: var(--ok); }
 .stage-health-jump {
   display: flex;
   flex-wrap: wrap;
@@ -736,18 +736,8 @@ html, body {
   gap: 6px;
   font-variant-numeric: tabular-nums;
 }
-.stage-score-big {
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink);
-}
-.stage-bar-track {
-  height: 7px;
-  border-radius: 4px;
-  background: var(--surface-3);
-  overflow: hidden;
-}
+.stage-score-big { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
+.stage-bar-track { height: 7px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
 .stage-bar-fill {
   display: block;
   height: 100%;
@@ -759,7 +749,6 @@ html, body {
 .stage-bar-fill.tone-ok { background: var(--ok); }
 .stage-bar-fill.tone-a { background: var(--a); }
 .stage-bar-fill.tone-c { background: var(--c); }
-
 .stage-strip-badge {
   display: inline-flex;
   align-items: center;
@@ -772,16 +761,8 @@ html, body {
   color: var(--b-ink);
   border: 1px dashed var(--b);
 }
-.stage-strip-badge.raw-risk {
-  background: var(--bad-soft);
-  color: var(--bad-ink);
-  border-color: var(--bad);
-}
-
-.stage-risk-list {
-  display: grid;
-  gap: 6px;
-}
+.stage-strip-badge.raw-risk { background: var(--bad-soft); color: var(--bad-ink); border-color: var(--bad); }
+.stage-risk-list { display: grid; gap: 6px; }
 .stage-risk-item {
   padding: 7px 9px;
   border-radius: 7px;
@@ -795,21 +776,9 @@ html, body {
 .stage-risk-item.bad { border-left-color: var(--bad); background: var(--bad-soft); color: var(--bad-ink); }
 .stage-risk-item.ok { border-left-color: var(--ok); background: var(--ok-soft); color: var(--ok-ink); }
 .stage-risk-item.teal { border-left-color: var(--b); background: var(--b-soft); color: var(--b-ink); }
-
-.stage-action-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-.stage-action-grid.single {
-  grid-template-columns: minmax(0, 1fr);
-}
-.stage-action-grid .btn {
-  white-space: normal;
-  text-align: center;
-  line-height: 1.3;
-  padding: 8px 10px;
-}
+.stage-action-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.stage-action-grid.single { grid-template-columns: minmax(0, 1fr); }
+.stage-action-grid .btn { white-space: normal; text-align: center; line-height: 1.3; padding: 8px 10px; }
 .stage-live-box {
   padding: 8px 10px;
   border-radius: 8px;
@@ -821,20 +790,9 @@ html, body {
   font-size: 12px;
   min-width: 0;
 }
-.stage-live-box.ok {
-  border-color: var(--ok);
-  animation: fill-in 0.6s var(--ease) forwards;
-}
-.stage-live-box.bad {
-  border-color: var(--bad);
-  background: var(--bad-soft);
-  color: var(--bad-ink);
-}
-.stage-attack-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
+.stage-live-box.ok { border-color: var(--ok); animation: fill-in 0.6s var(--ease) forwards; }
+.stage-live-box.bad { border-color: var(--bad); background: var(--bad-soft); color: var(--bad-ink); }
+.stage-attack-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .stage-attack-chip {
   appearance: none;
   border: 1px solid var(--line-2);
@@ -847,12 +805,7 @@ html, body {
   cursor: pointer;
   font-family: inherit;
 }
-.stage-attack-chip.active {
-  border-color: var(--bad);
-  background: var(--bad-soft);
-  color: var(--bad-ink);
-}
-
+.stage-attack-chip.active { border-color: var(--bad); background: var(--bad-soft); color: var(--bad-ink); }
 .stage-footer-controls {
   display: flex;
   flex-wrap: wrap;
@@ -865,19 +818,8 @@ html, body {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow);
 }
-.stage-playback-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.stage-step-rail {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
+.stage-playback-group { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.stage-step-rail { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
 .stage-step-btn {
   appearance: none;
   border: 1px solid var(--line-2);
@@ -906,13 +848,7 @@ html, body {
   border-color: var(--b);
 }
 :root[data-presenter="on"] .stage-step-btn { font-size: 14px; padding: 6px 12px; }
-
-/* Right 32% Guided Inspector Rail */
-.stage-rail {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
+.stage-rail { display: grid; gap: 12px; min-width: 0; }
 .stage-story-card {
   background: var(--face);
   border: 1.5px solid var(--edge);
@@ -923,13 +859,7 @@ html, body {
   gap: 10px;
   min-width: 0;
 }
-.stage-story-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
+.stage-story-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 .stage-step-counter {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -939,20 +869,9 @@ html, body {
   background: var(--ink);
   color: var(--face);
 }
-.stage-story-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 800;
-  line-height: 1.35;
-  color: var(--ink);
-}
+.stage-story-title { margin: 0; font-size: 16px; font-weight: 800; line-height: 1.35; color: var(--ink); }
 :root[data-presenter="on"] .stage-story-title { font-size: 19px; }
-.stage-story-copy {
-  margin: 0;
-  font-size: 13px;
-  color: var(--ink-2);
-  line-height: 1.6;
-}
+.stage-story-copy { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.55; }
 :root[data-presenter="on"] .stage-story-copy { font-size: 15px; }
 .stage-story-nav {
   display: flex;
@@ -964,7 +883,6 @@ html, body {
   border-top: 1px solid var(--line);
 }
 .stage-story-nav .btn { flex: 1 1 auto; }
-
 .stage-telemetry-card {
   background: var(--surface);
   border: 1px solid var(--line-2);
@@ -1013,11 +931,7 @@ html, body {
   max-height: 190px;
   overflow-y: auto;
 }
-.stage-code-pre.hl-danger {
-  background: var(--code-hl);
-  padding: 8px;
-  border-radius: 6px;
-}
+.stage-code-pre.hl-danger { background: var(--code-hl); padding: 8px; border-radius: 6px; }
 
 /* Tab 1: Overview & Privacy */
 .overview-hero-grid {
@@ -1033,14 +947,20 @@ html, body {
 }
 .health-body {
   display: grid;
-  grid-template-columns: 164px minmax(0, 1fr);
-  gap: 16px;
-  align-items: center;
+  grid-template-columns: minmax(200px, 240px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+:root[data-presenter="on"] .health-body {
+  grid-template-columns: minmax(236px, 280px) minmax(0, 1fr);
+  gap: 20px;
 }
 .health-gauge-box {
   display: grid;
   justify-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 .health-gauge-svg {
   width: 152px;
@@ -1053,6 +973,7 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  max-width: 100%;
   font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -1178,8 +1099,82 @@ html, body {
 
 .matrix-row-clickable { cursor: pointer; }
 .matrix-row-clickable:hover td { background: var(--surface-2); }
+.matrix-detail-tr td {
+  background: var(--surface-2);
+  padding: 12px 14px;
+  white-space: normal;
+}
+.matrix-detail-box {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.matrix-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.matrix-expand-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.table-level-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--c-soft);
+  border: 1px solid var(--c);
+  color: var(--c-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
 
-/* NER Sandbox */
+.preview-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+th.preview-col-excluded, td.preview-col-excluded {
+  background: var(--bad-soft);
+  color: var(--bad-ink);
+}
+
+/* Outbound Attribution Bars & NER Sandbox */
+.outbound-summary-grid {
+  display: grid;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--face);
+  border: 1px solid var(--line);
+}
+.outbound-bar-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 54px;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+}
+.outbound-bar-track {
+  height: 7px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.outbound-bar-track i {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--b);
+}
 .ner-controls {
   display: flex;
   flex-wrap: wrap;
@@ -1207,7 +1202,7 @@ html, body {
   gap: 10px 12px;
   padding: 10px 14px;
   background: var(--face);
-  border: 1.5px solid var(--edge);
+  border: 1px solid var(--line-2);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
@@ -1225,7 +1220,7 @@ html, body {
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  border-radius: 6px;
+  border-radius: 5px;
   padding: 4px 10px;
   font-size: 12px;
   font-weight: 600;
@@ -1237,8 +1232,8 @@ html, body {
 .seg-btn:hover { color: var(--ink); }
 .seg-btn[aria-selected="true"] {
   background: var(--face);
-  color: var(--ink);
-  border-color: var(--edge);
+  color: var(--b-ink);
+  border-color: var(--b);
 }
 .kbd-hints {
   display: inline-flex;
@@ -1458,17 +1453,72 @@ th, td {
 th { background: var(--surface-2); color: var(--muted); font-weight: 600; }
 tr:last-child td { border-bottom: none; }
 td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
+td.cell-conflict-diff, th.cell-conflict-diff {
+  background: var(--c-soft);
+  color: var(--c-ink);
+  font-weight: 700;
+  border-bottom-color: var(--c);
+}
+
+.stage2-details {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 8px 12px;
+  display: grid;
+  gap: 8px;
+}
+.stage2-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--b-ink);
+  user-select: none;
+}
+.stage2-body {
+  display: grid;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.kv-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--face);
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.kv-k { font-size: 11px; color: var(--muted); font-weight: 600; }
+.kv-v { font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
 
 .runbook-card {
   border-left: 3px solid var(--b);
   padding: 8px 12px;
-  background: var(--surface-2);
+  background: var(--face);
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   display: grid;
   gap: 4px;
 }
 .runbook-ref { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 .runbook-text { margin: 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.impact-hints {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
 
 .actions-bar {
   display: grid;
@@ -1481,10 +1531,10 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   padding: 8px 10px;
   background: var(--face);
   color: var(--ink);
-  border: 1.5px solid var(--line-2);
+  border: 1px solid var(--line-2);
   font-weight: 600;
 }
-.decision-btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--edge); }
+.decision-btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--b); }
 .decision-btn.tone-ok { border-color: var(--ok); color: var(--ok-ink); }
 .decision-btn.tone-warn { border-color: var(--c); color: var(--c-ink); }
 .decision-btn.tone-bad { border-color: var(--bad); color: var(--bad-ink); }
@@ -1628,7 +1678,35 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   gap: 6px;
 }
 
-/* Tab 3: AI Fuse Arena, Tamper Drill, Verify & Delivery */
+/* Cross-Period Offline Recheck */
+.cross-period-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.cross-period-hero {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+.cp-metric {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  display: grid;
+  gap: 3px;
+}
+.cp-metric.highlight {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+}
+.cp-metric-k { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.cp-metric-v { font-size: 17px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.cp-metric.highlight .cp-metric-v { color: var(--ok-ink); }
+
+/* Tab 3: AI Fuse Arena, Tamper Drill, Verify & Dual-Track Delivery */
 .delivery-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
@@ -1681,6 +1759,40 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
 }
 .probe-input:focus { outline: 2px solid var(--b); outline-offset: -1px; }
 .probe-result { display: grid; gap: 8px; }
+.ast-pipeline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ast-gate-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.ast-gate-chip.pass { background: var(--ok-soft); border-color: var(--ok); color: var(--ok-ink); }
+.ast-gate-chip.blocked { background: var(--bad-soft); border-color: var(--bad); color: var(--bad-ink); }
+.bare-contrast-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--c);
+  background: var(--c-soft);
+  color: var(--c-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
 .shield-banner {
   display: flex;
   flex-wrap: wrap;
@@ -1693,8 +1805,8 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.shield-banner.ok { background: var(--ok-soft); color: var(--ok-ink); border: 1.5px solid var(--ok); }
-.shield-banner.bad { background: var(--bad-soft); color: var(--bad-ink); border: 1.5px solid var(--bad); }
+.shield-banner.ok { background: var(--ok-soft); color: var(--ok-ink); border: 1px solid var(--ok); }
+.shield-banner.bad { background: var(--bad-soft); color: var(--bad-ink); border: 1px solid var(--bad); }
 .shield-banner.anim-shake { animation: gh-shake 0.42s var(--ease); }
 .receipt-strip {
   display: flex;
@@ -1736,6 +1848,58 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   font-weight: 700;
 }
 
+.dual-track-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.track-card {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-2);
+  background: var(--face);
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+}
+.track-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.track-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.checklist-grid {
+  display: grid;
+  gap: 6px;
+}
+.checklist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.track-boundary-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
 .export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .artifact-list { display: grid; gap: 6px; }
 .artifact-row {
@@ -1751,7 +1915,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   font-size: 12px;
 }
 
-/* Zero-Friction Drafting-Paper Launcher */
+/* Precision Launcher */
 .launcher-shell {
   width: 100%;
   max-width: 1120px;
@@ -1760,10 +1924,11 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   gap: 14px;
 }
 .launcher-hero {
-  border: 1.5px solid var(--edge);
+  background: var(--surface);
+  border: 1px solid var(--line-2);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  padding: 26px 24px;
+  padding: 24px;
   display: grid;
   justify-items: center;
   text-align: center;
@@ -1816,7 +1981,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   min-width: 0;
 }
 .dropzone {
-  border: 1.5px dashed var(--edge);
+  border: 1.5px dashed var(--line-2);
   border-radius: var(--radius-md);
   background: var(--face);
   padding: 20px 14px;
@@ -1828,8 +1993,8 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
 }
 .dropzone:hover, .dropzone.dragover {
-  border-color: var(--a);
-  background: var(--a-soft);
+  border-color: var(--b);
+  background: var(--b-soft);
 }
 .dropzone-title { font-size: 14.5px; font-weight: 700; color: var(--ink); }
 .format-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 5px; }
@@ -1841,7 +2006,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   gap: 8px;
   padding: 9px 11px;
   border-radius: var(--radius-sm);
-  border: 1.5px solid var(--b);
+  border: 1px solid var(--b);
   background: var(--b-soft);
   min-width: 0;
 }
@@ -1868,6 +2033,41 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   font-size: 12px;
 }
 .path-input:focus { outline: 2px solid var(--b); outline-offset: -1px; }
+.ref-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--face);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.ref-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ref-chip-rm {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.ref-chip-rm:hover { color: var(--ink); }
 .launcher-options {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
@@ -1907,8 +2107,8 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
 }
 .demo-preset-btn:hover:not(:disabled) {
-  border-color: var(--edge);
-  background: var(--a-soft);
+  border-color: var(--b);
+  background: var(--b-soft);
 }
 .demo-preset-btn:disabled { cursor: not-allowed; opacity: 0.65; }
 .demo-preset-title { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
@@ -1939,17 +2139,17 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   min-width: 0;
 }
 .recent-item:hover:not(:disabled) {
-  border-color: var(--edge);
+  border-color: var(--b);
   background: var(--surface-2);
 }
 .recent-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
 .recent-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 
-/* Modals & Toast */
+/* Modals, Help & Toast */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(31, 29, 26, 0.56);
+  background: rgba(17, 24, 39, 0.56);
   display: none;
   align-items: center;
   justify-content: center;
@@ -1963,14 +2163,14 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   max-height: calc(100vh - 24px);
   overflow-y: auto;
   background: var(--surface);
-  border: 1.5px solid var(--edge);
+  border: 1px solid var(--line-2);
   border-radius: var(--radius);
   padding: 18px;
   display: grid;
   gap: 14px;
-  box-shadow: 0 20px 50px rgba(31, 29, 26, 0.28);
+  box-shadow: 0 20px 50px rgba(17, 24, 39, 0.28);
 }
-.modal-dialog.compact { max-width: 520px; }
+.modal-dialog.compact { max-width: 560px; }
 .modal-head {
   display: flex;
   align-items: center;
@@ -1988,6 +2188,64 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   border-top: 1px solid var(--line);
 }
 .modal-copy { margin: 0; font-size: 13px; color: var(--ink); }
+.help-sections { display: grid; gap: 10px; }
+.help-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--face);
+  display: grid;
+  gap: 4px;
+}
+.help-item strong { font-size: 13px; color: var(--ink); }
+.help-item p { margin: 0; font-size: 12.5px; color: var(--ink-2); }
+.settings-grid { display: grid; gap: 10px; }
+.settings-grid.hidden { display: none; }
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--face);
+  margin-bottom: 10px;
+}
+.settings-tab-btn {
+  appearance: none;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.settings-tab-btn[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.settings-mono-preview {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.settings-row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 560px) { .settings-row-2 { grid-template-columns: minmax(0, 1fr); } }
+.settings-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.settings-feedback {
+  border: 1px solid var(--line-2);
+  background: var(--face);
+  color: var(--ink-2);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.settings-feedback.ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok-ink); }
+.settings-feedback.bad { border-color: var(--bad); background: var(--bad-soft); color: var(--bad-ink); }
 .reject-top {
   display: flex;
   flex-wrap: wrap;
@@ -2010,7 +2268,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   max-width: calc(100vw - 32px);
   padding: 10px 14px;
   border-radius: var(--radius-md);
-  border: 1.5px solid var(--edge);
+  border: 1px solid var(--line-2);
   background: var(--face);
   color: var(--ink);
   font-size: 13px;
@@ -2059,6 +2317,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   .overview-hero-grid,
   .overview-bottom-grid,
   .delivery-grid,
+  .dual-track-grid,
   .workspace {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2068,20 +2327,15 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
-  .stage-connector {
-    height: 22px;
-  }
-  .stage-connector-svg {
-    transform: rotate(90deg);
-    height: 24px;
-  }
+  .stage-connector { height: 22px; }
+  .stage-connector-svg { transform: rotate(90deg); height: 24px; }
 }
 @media (max-width: 640px) {
   .app { padding: 10px 10px 24px; gap: 10px; }
   .topbar { padding: 10px 12px; gap: 8px; }
   .topbar-right { margin-left: 0; width: 100%; justify-content: flex-start; }
   .tab-nav { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tab-btn { justify-content: center; padding: 6px 6px; font-size: 12px; }
+  .tab-btn { justify-content: center; padding: 6px 4px; font-size: 11.5px; }
   .stage-canvas { padding: 12px; gap: 12px; }
   .stage-action-grid { grid-template-columns: minmax(0, 1fr); }
   .stage-footer-controls { padding: 8px; }
@@ -2089,7 +2343,7 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
   .stage-step-btn { flex: 1 1 auto; text-align: center; font-size: 11.5px; padding: 5px 8px; }
   .launcher-hero { padding: 18px 14px; }
   .launcher-hero-title { font-size: 19px; }
-  .health-body { grid-template-columns: minmax(0, 1fr); justify-items: stretch; }
+  .health-body, :root[data-presenter="on"] .health-body { grid-template-columns: minmax(0, 1fr); justify-items: stretch; }
   .kpi-inline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .actions-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .detail-panel, .card-pad, .launcher-col { padding: 12px; }
@@ -2154,49 +2408,75 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   const SESSION_TOKEN = readSessionToken();
+  const TAMPER_STEP_LABELS = {
+    clean_copy_verify: "原件副本验真",
+    inject_data_tamper: "副本篡改注入",
+    verify_data_tamper: "SHA-256 瞬间拦截"
+  };
   let state = null;
   let activeTab = "stage";
-  let stageStep = 1;
-  let stageAutoplayTimer = null;
-  let stageAutoplayActive = false;
-  let stageSelectedAttack = "pii";
-  let stageNerResult = null;
-  let stageProbeResult = null;
-  let stageProbeSql = "";
-  let stageProbeShaking = false;
-  let stageTamperResult = null;
-  let stageCompileFlash = false;
-  let stageExportBusy = false;
-  let stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
   let caseFilter = "all";
   let selectedCaseId = null;
   let activeDraft = null;
   let toastTimer = null;
   let outboundOpen = false;
   let rulesDrawerOpen = false;
+  let helpModalOpen = false;
+  let helpModalTrigger = null;
+  let settingsModalOpen = false;
+  let settingsModalTrigger = null;
+  let settingsActiveTab = "llm";
+  let settingsClearKeyPending = false;
+  let settingsResetEndpointPending = false;
+  let settingsBusy = false;
+  let gwClearBillingSecretPending = false;
+  let gwClearMeteringSecretPending = false;
+  let gwBusy = false;
+  let tablePreviewMode = "raw";
+  const expandedMatrixCols = new Set();
   let lastVerify = null;
   let switcherOpen = false;
   let compileConfirmOpen = false;
   let compileConfirmTrigger = null;
   let compileInFlight = false;
+  let compileBlockedByPending = false;
+  let stageStep = 1;
+  let stageAutoplayActive = false;
+  let stageAutoplayTimer = null;
+  let stageNerResult = null;
+  let stageProbeResult = null;
+  let stageProbeSql = "";
+  let stageProbeShaking = false;
+  let stageSelectedAttack = "pii";
+  let stageTamperResult = null;
+  let stageCompileFlash = false;
+  let stageExportBusy = false;
+  let stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
   let sessionGen = 0;
   let stateReqSeq = 0;
   let activeSessionKey = "";
   let demoPresetsCache = { loadedForKey: null, inFlightGen: -1, datasets: [], sqlProbes: [] };
   let lastDeliveryArtifacts = [];
+  let lastPurificationManifest = null;
+  let mcpPreviewCache = { loadedForGen: -1, snippet: null };
   const evidenceCache = new Map();
 
   const launcherState = {
     sourceMode: null,
     runId: null,
     localPath: "",
+    refPathDraft: "",
+    referencePaths: [],
+    referenceFiles: [],
     filename: null,
     format: null,
     sizeBytes: null,
     sheets: [],
     selectedSheet: "",
-    scanChoice: "offline",
+    scanChoice: "redacted",
+    scanChoiceTouched: false,
     distillMode: "offline",
+    lastAction: null,
     busy: false,
     busyText: "",
     error: "",
@@ -2371,6 +2651,387 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
+  function openHelpModal(triggerEl) {
+    const modal = document.getElementById("help-modal");
+    if (!modal) return;
+    helpModalTrigger = triggerEl || (typeof document !== "undefined" ? document.activeElement : null);
+    helpModalOpen = true;
+    modal.className = "modal-backdrop show";
+    const closeBtn = document.getElementById("close-help-btn");
+    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+  }
+
+  function closeHelpModal() {
+    const modal = document.getElementById("help-modal");
+    helpModalOpen = false;
+    if (modal) modal.className = "modal-backdrop";
+    const trig = helpModalTrigger;
+    helpModalTrigger = null;
+    if (trig && typeof trig.focus === "function") trig.focus();
+  }
+
+  function settingsModeLabel(mode) {
+    if (mode === "local-llm") return "本地/内网模型";
+    if (mode === "redacted") return "境内脱敏模型";
+    return "纯离线";
+  }
+
+  function setSettingsFeedback(kind, message) {
+    const box = document.getElementById("settings-feedback");
+    if (!box) return;
+    if (!message) {
+      box.textContent = "";
+      box.className = "settings-feedback hidden";
+      return;
+    }
+    box.textContent = String(message);
+    box.className = "settings-feedback " + (kind === "ok" ? "ok" : kind === "bad" ? "bad" : "");
+  }
+
+  function setGatewayFeedback(kind, message) {
+    const box = document.getElementById("gw-feedback");
+    if (!box) return;
+    if (!message) {
+      box.textContent = "";
+      box.className = "settings-feedback hidden";
+      return;
+    }
+    box.textContent = String(message);
+    box.className = "settings-feedback " + (kind === "ok" ? "ok" : kind === "bad" ? "bad" : "");
+  }
+
+  function switchSettingsTab(nextTab) {
+    settingsActiveTab = nextTab === "gateway" ? "gateway" : "llm";
+    const llmTab = document.getElementById("settings-tab-llm");
+    const gwTab = document.getElementById("settings-tab-gateway");
+    const llmPane = document.getElementById("settings-pane-llm");
+    const gwPane = document.getElementById("settings-pane-gateway");
+    if (llmTab) llmTab.setAttribute("aria-selected", settingsActiveTab === "llm" ? "true" : "false");
+    if (gwTab) gwTab.setAttribute("aria-selected", settingsActiveTab === "gateway" ? "true" : "false");
+    if (llmPane) llmPane.className = settingsActiveTab === "llm" ? "settings-grid" : "settings-grid hidden";
+    if (gwPane) gwPane.className = settingsActiveTab === "gateway" ? "settings-grid" : "settings-grid hidden";
+  }
+
+  function syncGatewaySettingsForm(cfg) {
+    const gw = cfg || (state && state.gatewayConfig) || null;
+    if (!gw || !gw.billingMode) return;
+    const statusRow = document.getElementById("gw-status-row");
+    if (statusRow) {
+      clearNode(statusRow);
+      statusRow.appendChild(el("span", { className: "pill neutral", textContent: gw.profile === "local" ? "档位：本机完整" : "档位：对外 2+1" }));
+      statusRow.appendChild(el("span", { className: "pill neutral", textContent: "束口：" + String(gw.billingMode) }));
+      statusRow.appendChild(el("span", {
+        className: "pill " + (gw.hasBillingSecret && !gwClearBillingSecretPending ? "ok" : "neutral"),
+        textContent: gwClearBillingSecretPending ? "验签密钥：待清除" : gw.hasBillingSecret ? ("验签密钥：" + (gw.billingSecretMasked || "已配置")) : "验签密钥：未配置"
+      }));
+      statusRow.appendChild(el("span", {
+        className: "pill " + (gw.hasMeteringSecret && !gwClearMeteringSecretPending ? "ok" : "neutral"),
+        textContent: gwClearMeteringSecretPending ? "推量密钥：待清除" : gw.hasMeteringSecret ? ("推量密钥：" + (gw.meteringSecretMasked || "已配置")) : "推量密钥：未配置"
+      }));
+    }
+    const profileSel = document.getElementById("gw-profile-select");
+    if (profileSel) profileSel.value = gw.profile || "commerce";
+    const modeSel = document.getElementById("gw-billing-mode");
+    if (modeSel) modeSel.value = gw.billingMode || "local-key";
+    const numMap = [
+      ["gw-max-rows", gw.maxRows, 50],
+      ["gw-max-offset", gw.maxOffset, 100],
+      ["gw-max-concurrent", gw.maxConcurrentPerCaller, 2],
+      ["gw-max-rpm", gw.maxRequestsPerMinute, 60],
+      ["gw-max-daily-calls", gw.maxDailyCalls, 200],
+      ["gw-max-daily-rows", gw.maxDailyRows, 500]
+    ];
+    for (const pair of numMap) {
+      const inp = document.getElementById(pair[0]);
+      if (inp) inp.value = String(pair[1] !== undefined && pair[1] !== null ? pair[1] : pair[2]);
+    }
+    const billEp = document.getElementById("gw-billing-endpoint");
+    if (billEp) billEp.value = gw.billingVerifyEndpoint || "";
+    const billSec = document.getElementById("gw-billing-secret");
+    if (billSec) {
+      billSec.value = "";
+      billSec.placeholder = gw.hasBillingSecret ? ("已配置 (" + (gw.billingSecretMasked || "****") + ")，留空不变") : "留空表示不修改";
+    }
+    const metEp = document.getElementById("gw-metering-endpoint");
+    if (metEp) metEp.value = gw.meteringPushEndpoint || "";
+    const metSec = document.getElementById("gw-metering-secret");
+    if (metSec) {
+      metSec.value = "";
+      metSec.placeholder = gw.hasMeteringSecret ? ("已配置 (" + (gw.meteringSecretMasked || "****") + ")，留空不变") : "留空表示不修改";
+    }
+    const cliPreview = document.getElementById("gw-cli-preview");
+    if (cliPreview) cliPreview.value = gw.cliCommandPreview || "";
+  }
+
+  function syncSettingsForm(cfg) {
+    const llm = cfg || (state && state.llmConfig) || null;
+    if (!llm) return;
+    const statusRow = document.getElementById("settings-status-row");
+    if (statusRow) {
+      clearNode(statusRow);
+      statusRow.appendChild(el("span", { className: "pill neutral", textContent: "模式：" + settingsModeLabel(llm.mode) }));
+      statusRow.appendChild(el("span", { className: "pill neutral", textContent: llm.endpointSource === "studio" ? "接口：自定义" : "接口：默认/环境" }));
+      statusRow.appendChild(el("span", {
+        className: "pill " + (llm.hasApiKey && !settingsClearKeyPending ? "ok" : "neutral"),
+        id: "settings-key-pill",
+        textContent: settingsClearKeyPending
+          ? "密钥：待保存清除"
+          : llm.hasApiKey
+            ? ("密钥：" + (llm.apiKeyMasked || "已配置"))
+            : "密钥：未配置"
+      }));
+      if (llm.complianceValid === false && llm.complianceError) {
+        statusRow.appendChild(el("span", { className: "pill bad", textContent: "合规拦截：" + llm.complianceError }));
+      }
+    }
+
+    const presetSel = document.getElementById("settings-preset-select");
+    const presets = Array.isArray(llm.presets) ? llm.presets : [];
+    if (presetSel) {
+      clearNode(presetSel);
+      presetSel.appendChild(el("option", { value: "", textContent: "自定义接入…" }));
+      for (const p of presets) {
+        presetSel.appendChild(el("option", { value: p.id, textContent: p.label }));
+      }
+      const matched = presets.find((p) => p.endpoint === llm.endpoint && p.modelId === llm.modelId);
+      presetSel.value = matched ? matched.id : "";
+    }
+
+    const modeSel = document.getElementById("settings-mode-select");
+    if (modeSel) modeSel.value = llm.mode || "offline";
+    const scanSel = document.getElementById("settings-scan-mode-select");
+    if (scanSel) scanSel.value = llm.defaultPrivacyMode || llm.privacyMode || "offline";
+    const endpointInput = document.getElementById("settings-endpoint-input");
+    if (endpointInput && !settingsResetEndpointPending) endpointInput.value = llm.endpoint || "";
+    const modelInput = document.getElementById("settings-model-input");
+    if (modelInput) modelInput.value = llm.modelId || "";
+    const keyInput = document.getElementById("settings-apikey-input");
+    if (keyInput) {
+      keyInput.value = "";
+      keyInput.placeholder = llm.hasApiKey ? ("已配置 (" + (llm.apiKeyMasked || "****") + ")，留空保持不变") : "输入 API Key（本机 Ollama 可留空）";
+    }
+  }
+
+  function applySettingsPreset(presetId) {
+    const presets = state && state.llmConfig && Array.isArray(state.llmConfig.presets) ? state.llmConfig.presets : [];
+    const preset = presets.find((p) => p.id === presetId);
+    if (!preset) return;
+    settingsResetEndpointPending = false;
+    const endpointInput = document.getElementById("settings-endpoint-input");
+    const modelInput = document.getElementById("settings-model-input");
+    const modeSel = document.getElementById("settings-mode-select");
+    if (endpointInput) endpointInput.value = preset.endpoint || "";
+    if (modelInput) modelInput.value = preset.modelId || "";
+    if (modeSel && preset.recommendedMode) modeSel.value = preset.recommendedMode;
+    setSettingsFeedback("", "");
+  }
+
+  function openSettingsModal(triggerEl) {
+    const modal = document.getElementById("settings-modal");
+    if (!modal) return;
+    settingsModalTrigger = triggerEl || (typeof document !== "undefined" ? document.activeElement : null);
+    settingsModalOpen = true;
+    settingsClearKeyPending = false;
+    settingsResetEndpointPending = false;
+    gwClearBillingSecretPending = false;
+    gwClearMeteringSecretPending = false;
+    switchSettingsTab("llm");
+    setSettingsFeedback("", "");
+    setGatewayFeedback("", "");
+    syncSettingsForm();
+    syncGatewaySettingsForm();
+    modal.className = "modal-backdrop show";
+    const closeBtn = document.getElementById("close-settings-btn");
+    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+    void apiJson("/api/settings/llm").then(({ body }) => {
+      if (!settingsModalOpen) return;
+      if (body && body.ok && body.data) {
+        if (state) state.llmConfig = body.data;
+        syncSettingsForm(body.data);
+      }
+    }).catch(() => {});
+    void apiJson("/api/settings/gateway").then(({ body }) => {
+      if (!settingsModalOpen) return;
+      if (body && body.ok && body.data && body.data.billingMode) {
+        if (state) state.gatewayConfig = body.data;
+        syncGatewaySettingsForm(body.data);
+      }
+    }).catch(() => {});
+  }
+
+  function closeSettingsModal() {
+    const modal = document.getElementById("settings-modal");
+    settingsModalOpen = false;
+    if (modal) modal.className = "modal-backdrop";
+    const trig = settingsModalTrigger;
+    settingsModalTrigger = null;
+    if (trig && typeof trig.focus === "function") trig.focus();
+  }
+
+  async function testLlmSettings() {
+    if (settingsBusy) return;
+    const modeSel = document.getElementById("settings-mode-select");
+    const endpointInput = document.getElementById("settings-endpoint-input");
+    const modelInput = document.getElementById("settings-model-input");
+    const keyInput = document.getElementById("settings-apikey-input");
+    const testBtn = document.getElementById("settings-test-btn");
+    settingsBusy = true;
+    if (testBtn) testBtn.disabled = true;
+    setSettingsFeedback("", "正在检查合规策略与接口连通性…");
+    try {
+      const payload = {
+        ...(modeSel ? { mode: modeSel.value } : {}),
+        ...(endpointInput && endpointInput.value.trim() ? { endpoint: endpointInput.value.trim() } : {}),
+        ...(modelInput && modelInput.value.trim() ? { modelId: modelInput.value.trim() } : {}),
+        ...(keyInput && keyInput.value.trim() ? { apiKey: keyInput.value.trim() } : {}),
+        ...(state && state.hasSession && state.sessionId ? { sessionId: state.sessionId } : {})
+      };
+      const { body } = await apiJson("/api/settings/llm/test", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (!body || !body.ok || !body.data) {
+        const msg = (body && body.error && body.error.message) || "连通性校验被拦截或失败";
+        setSettingsFeedback("bad", msg);
+        return;
+      }
+      const d = body.data;
+      if (d.reachable) {
+        const modelInfo = Array.isArray(d.discoveredModels) && d.discoveredModels.length > 0
+          ? (" · 发现模型：" + d.discoveredModels.slice(0, 4).join(", "))
+          : "";
+        setSettingsFeedback("ok", "连通正常 · HTTP " + (d.status || 200) + " · " + (d.latencyMs || 0) + "ms" + modelInfo);
+      } else {
+        setSettingsFeedback("bad", "接口未就绪 · " + (d.message || ("HTTP " + (d.status || "error"))) + " (" + (d.latencyMs || 0) + "ms)");
+      }
+    } catch {
+      setSettingsFeedback("bad", "连通性测试请求失败");
+    } finally {
+      settingsBusy = false;
+      if (testBtn) testBtn.disabled = false;
+    }
+  }
+
+  async function saveLlmSettings() {
+    if (settingsBusy) return;
+    const modeSel = document.getElementById("settings-mode-select");
+    const scanSel = document.getElementById("settings-scan-mode-select");
+    const endpointInput = document.getElementById("settings-endpoint-input");
+    const modelInput = document.getElementById("settings-model-input");
+    const keyInput = document.getElementById("settings-apikey-input");
+    const saveBtn = document.getElementById("settings-save-btn");
+    settingsBusy = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const nextMode = modeSel ? modeSel.value : "offline";
+      const nextScanMode = scanSel ? scanSel.value : "offline";
+      const rawEndpoint = endpointInput ? endpointInput.value.trim() : "";
+      const rawModel = modelInput ? modelInput.value.trim() : "";
+      const rawKey = keyInput ? keyInput.value.trim() : "";
+      const payload = {
+        mode: nextMode,
+        distillMode: nextMode,
+        defaultPrivacyMode: nextScanMode,
+        ...(rawModel ? { modelId: rawModel } : {}),
+        ...(settingsResetEndpointPending ? { resetEndpoint: true } : { endpoint: rawEndpoint }),
+        ...(settingsClearKeyPending ? { clearApiKey: true } : rawKey ? { apiKey: rawKey } : {}),
+        ...(state && state.hasSession && state.sessionId ? { sessionId: state.sessionId } : {})
+      };
+      const { body } = await apiJson("/api/settings/llm", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (!body || !body.ok || !body.data) {
+        const msg = (body && body.error && body.error.message) || "保存设置失败";
+        setSettingsFeedback("bad", msg);
+        showToast(msg, "bad");
+        return;
+      }
+      if (keyInput) keyInput.value = "";
+      settingsClearKeyPending = false;
+      settingsResetEndpointPending = false;
+      if (state) {
+        state.llmConfig = body.data;
+        state.distillMode = body.data.distillMode;
+        state.modelId = body.data.modelId;
+      }
+      launcherState.distillMode = body.data.distillMode;
+      launcherState.scanChoice = body.data.defaultPrivacyMode || "offline";
+      launcherState.scanChoiceTouched = true;
+      closeSettingsModal();
+      showToast("已保存外部模型与模式设置", "ok");
+      await loadState();
+    } catch {
+      setSettingsFeedback("bad", "保存设置请求失败");
+      showToast("保存设置请求失败", "bad");
+    } finally {
+      settingsBusy = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  async function saveGatewaySettings() {
+    if (gwBusy) return;
+    const saveBtn = document.getElementById("gw-save-btn");
+    const parseIntInput = (id) => {
+      const elNode = document.getElementById(id);
+      if (!elNode) return undefined;
+      const n = Number(elNode.value);
+      return Number.isFinite(n) ? Math.trunc(n) : NaN;
+    };
+    const profileSel = document.getElementById("gw-profile-select");
+    const modeSel = document.getElementById("gw-billing-mode");
+    const billEp = document.getElementById("gw-billing-endpoint");
+    const billSec = document.getElementById("gw-billing-secret");
+    const metEp = document.getElementById("gw-metering-endpoint");
+    const metSec = document.getElementById("gw-metering-secret");
+    gwBusy = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const rawBillSec = billSec ? billSec.value.trim() : "";
+      const rawMetSec = metSec ? metSec.value.trim() : "";
+      const payload = {
+        ...(profileSel ? { profile: profileSel.value } : {}),
+        ...(modeSel ? { billingMode: modeSel.value } : {}),
+        maxRows: parseIntInput("gw-max-rows"),
+        maxOffset: parseIntInput("gw-max-offset"),
+        maxConcurrentPerCaller: parseIntInput("gw-max-concurrent"),
+        maxRequestsPerMinute: parseIntInput("gw-max-rpm"),
+        maxDailyCalls: parseIntInput("gw-max-daily-calls"),
+        maxDailyRows: parseIntInput("gw-max-daily-rows"),
+        ...(billEp ? { billingVerifyEndpoint: billEp.value.trim() } : {}),
+        ...(gwClearBillingSecretPending ? { clearBillingSecret: true } : rawBillSec ? { billingSecret: rawBillSec } : {}),
+        ...(metEp ? { meteringPushEndpoint: metEp.value.trim() } : {}),
+        ...(gwClearMeteringSecretPending ? { clearMeteringSecret: true } : rawMetSec ? { meteringSecret: rawMetSec } : {}),
+        ...(state && state.hasSession && state.sessionId ? { sessionId: state.sessionId } : {})
+      };
+      const { body } = await apiJson("/api/settings/gateway", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (!body || !body.ok || !body.data) {
+        const msg = (body && body.error && body.error.message) || "保存供数配置失败";
+        setGatewayFeedback("bad", msg);
+        showToast(msg, "bad");
+        return;
+      }
+      if (billSec) billSec.value = "";
+      if (metSec) metSec.value = "";
+      gwClearBillingSecretPending = false;
+      gwClearMeteringSecretPending = false;
+      if (state) state.gatewayConfig = body.data;
+      syncGatewaySettingsForm(body.data);
+      setGatewayFeedback("ok", "已保存供数与协议束口配置");
+      showToast("已保存供数与协议束口配置", "ok");
+    } catch {
+      setGatewayFeedback("bad", "保存供数配置请求失败");
+      showToast("保存供数配置请求失败", "bad");
+    } finally {
+      gwBusy = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
   function switchTab(nextTab) {
     if (!["stage", "overview", "review", "delivery"].includes(nextTab)) return;
     if (nextTab !== "stage") stopStageAutoplay();
@@ -2388,14 +3049,15 @@ const STUDIO_APP_SCRIPT = `(() => {
         else panel.classList.add("hidden");
       }
     }
-    if (activeTab === "stage" && state && state.hasSession !== false) {
+    if (activeTab === "stage" && state && state.hasSession) {
       renderStageTab();
     }
     if (activeTab === "review" && selectedCaseId && !evidenceCache.has(selectedCaseId)) {
       void loadEvidenceFor(selectedCaseId);
     }
-    if (activeTab === "delivery" && !lastVerify && state && state.hasSession) {
-      void runVerify(false);
+    if (activeTab === "delivery" && state && state.hasSession) {
+      if (!lastVerify) void runVerify(false);
+      void loadMcpPreviewBestEffort();
     }
   }
 
@@ -2419,56 +3081,6 @@ const STUDIO_APP_SCRIPT = `(() => {
     return [st.sessionId || "", st.runId || "", st.sheetName || "", st.sourceSha256 || ""].join(":");
   }
 
-  function stopStageAutoplay() {
-    if (stageAutoplayTimer) {
-      clearTimeout(stageAutoplayTimer);
-      stageAutoplayTimer = null;
-    }
-    stageAutoplayActive = false;
-    const playBtn = document.getElementById("stage-autoplay-btn");
-    if (playBtn) {
-      playBtn.textContent = "▶ 自动演示";
-      playBtn.setAttribute("aria-pressed", "false");
-      playBtn.className = "btn sm";
-    }
-  }
-
-  function resetSessionPanels() {
-    stopStageAutoplay();
-    stageStep = 1;
-    stageNerResult = null;
-    stageProbeResult = null;
-    stageProbeSql = "";
-    stageProbeShaking = false;
-    stageTamperResult = null;
-    stageCompileFlash = false;
-    stageExportBusy = false;
-    stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
-    lastDeliveryArtifacts = [];
-    lastVerify = null;
-    outboundOpen = false;
-    const dlList = document.getElementById("delivery-export-list");
-    if (dlList) clearNode(dlList);
-    const batchBox = document.getElementById("batch-recheck-result");
-    if (batchBox) clearNode(batchBox);
-    const tamperBox = document.getElementById("tamper-drill-result");
-    if (tamperBox) {
-      clearNode(tamperBox);
-      tamperBox.appendChild(el("div", { className: "empty", textContent: "待运行" }));
-    }
-    const nerBox = document.getElementById("ner-sandbox-result");
-    if (nerBox) clearNode(nerBox);
-    const nerMeta = document.getElementById("ner-sandbox-meta");
-    if (nerMeta) nerMeta.textContent = "";
-    const probeBox = document.getElementById("probe-result");
-    if (probeBox) clearNode(probeBox);
-    const verifyChecks = document.getElementById("verify-checks");
-    if (verifyChecks) clearNode(verifyChecks);
-    const chainStrip = document.getElementById("chain-strip");
-    if (chainStrip) clearNode(chainStrip);
-    renderOutboundDrawer(null);
-  }
-
   const STAGE_STEPS_META = [
     {
       step: 1,
@@ -2483,23 +3095,23 @@ const STUDIO_APP_SCRIPT = `(() => {
       short: "2 隐私剥离",
       tag: "本地脱敏",
       tagTone: "accent",
-      title: "敏感信息不出门：物理剥离 + 本地脱敏",
+      title: "敏感列物理剥离，自由文本本地脱敏",
       nextLabel: "下一步：拍板编译 →"
     },
     {
       step: 3,
       short: "3 拍板编译",
-      tag: "守恒试算",
-      tagTone: "coral",
-      title: "高危留给人工拍板，行守恒编译可信闸门",
+      tag: "守恒编译",
+      tagTone: "accent",
+      title: "高危冲突人机共裁，行守恒编译可信闸门",
       nextLabel: "下一步：AI 攻防 →"
     },
     {
       step: 4,
       short: "4 AI 攻防",
-      tag: "熔断防火墙",
+      tag: "AST 拦截",
       tagTone: "bad",
-      title: "AI 熔断防火墙：安全查询放行，越权秒拒",
+      title: "只放行安全聚合，越权偷查与误算秒级熔断",
       nextLabel: "下一步：铁证交付 →"
     },
     {
@@ -2609,6 +3221,20 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
+  function stopStageAutoplay() {
+    if (stageAutoplayTimer) {
+      clearTimeout(stageAutoplayTimer);
+      stageAutoplayTimer = null;
+    }
+    stageAutoplayActive = false;
+    const playBtn = document.getElementById("stage-autoplay-btn");
+    if (playBtn) {
+      playBtn.textContent = "▶ 自动演示";
+      playBtn.setAttribute("aria-pressed", "false");
+      playBtn.className = "btn sm";
+    }
+  }
+
   function setStageStep(nextStep, moveFocus) {
     const clamped = Math.max(1, Math.min(5, Number(nextStep) || 1));
     stageStep = clamped;
@@ -2632,12 +3258,6 @@ const STUDIO_APP_SCRIPT = `(() => {
     renderStageTab();
     showToast("已重置主舞台演示进度", "ok");
   }
-
-  const TAMPER_STEP_LABELS = {
-    clean_copy_verify: "原件副本验真",
-    inject_data_tamper: "副本篡改注入",
-    verify_data_tamper: "SHA-256 瞬间拦截"
-  };
 
   function toggleStageAutoplay() {
     if (stageAutoplayActive) {
@@ -2791,7 +3411,6 @@ const STUDIO_APP_SCRIPT = `(() => {
     const stepMeta = STAGE_STEPS_META[stageStep - 1] || STAGE_STEPS_META[0];
     const probes = pickStageProbes();
 
-    // Update 5-step horizontal rail
     for (let i = 1; i <= 5; i += 1) {
       const sBtn = document.getElementById("stage-step-btn-" + i);
       if (!sBtn) continue;
@@ -2801,7 +3420,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       sBtn.className = "stage-step-btn" + (i < stageStep ? " visited" : "");
     }
 
-    // Card 1: RAW SOURCE
     const rawCard = document.getElementById("stage-card-raw");
     const rawFileEl = document.getElementById("stage-raw-file");
     const rawRowsEl = document.getElementById("stage-raw-rows-pill");
@@ -2846,7 +3464,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
     }
 
-    // Connectors
     const conn1 = document.getElementById("stage-conn-1");
     const conn2 = document.getElementById("stage-conn-2");
     if (conn1) {
@@ -2864,7 +3481,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       conn2.appendChild(renderStageConnectorSvg(c2Tone));
     }
 
-    // Card 2: DATACLINIC GATE
     const gateCard = document.getElementById("stage-card-gate");
     const gatePill = document.getElementById("stage-gate-status-pill");
     const gateBody = document.getElementById("stage-gate-body");
@@ -2875,13 +3491,12 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
     if (gateBody) {
       clearNode(gateBody);
-      // Health score jump
       const healthBox = el("div", { className: "stage-metric-box" });
       const beforeScore = model ? model.score : null;
       const afterScore = model && model.afterScore !== null ? model.afterScore : null;
       const deltaScore = beforeScore !== null && afterScore !== null ? afterScore - beforeScore : null;
       const deltaTone = deltaScore === null ? "accent" : deltaScore > 0 ? "ok" : deltaScore < 0 ? "warn" : "accent";
-      const jumpHead = el("div", { className: "stage-health-jump" }, [
+      healthBox.appendChild(el("div", { className: "stage-health-jump" }, [
         el("span", { className: "sub-label", textContent: "健康度跃迁" }),
         beforeScore !== null
           ? el("span", {
@@ -2891,8 +3506,7 @@ const STUDIO_APP_SCRIPT = `(() => {
                 : beforeScore.toFixed(1) + " · " + (model ? model.grade : "")
             })
           : el("span", { className: "pill neutral", textContent: "待体检" })
-      ]);
-      healthBox.appendChild(jumpHead);
+      ]));
       const beforeTrack = el("div", { className: "stage-bar-track" }, [
         (() => {
           const fill = el("i", { className: "stage-bar-fill tone-c" });
@@ -2902,18 +3516,16 @@ const STUDIO_APP_SCRIPT = `(() => {
       ]);
       healthBox.appendChild(beforeTrack);
       if (afterScore !== null) {
-        const afterTrack = el("div", { className: "stage-bar-track" }, [
+        healthBox.appendChild(el("div", { className: "stage-bar-track" }, [
           (() => {
             const fill = el("i", { className: "stage-bar-fill tone-ok" });
             fill.style.width = Math.max(4, Math.min(100, afterScore)) + "%";
             return fill;
           })()
-        ]);
-        healthBox.appendChild(afterTrack);
+        ]));
       }
       gateBody.appendChild(healthBox);
 
-      // Stripped PII columns
       const piiBox = el("div", { className: "stage-metric-box" }, [
         el("div", { className: "sub-label" }, [
           el("span", { textContent: "clean_verified_view 敏感剥离" }),
@@ -2931,7 +3543,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       piiBox.appendChild(piiChipWrap);
       gateBody.appendChild(piiBox);
 
-      // Row conservation bar
       const denom = Math.max(1, c.raw || 0);
       const consBar = el("div", { className: "bar" });
       for (const [cls, val] of [["seg-clean", c.clean || 0], ["seg-quar", c.quarantined || 0], ["seg-dedup", c.deduplicated || 0]]) {
@@ -2940,7 +3551,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         seg.style.width = ((val / denom) * 100).toFixed(2) + "%";
         consBar.appendChild(seg);
       }
-      const consBox = el("div", {
+      gateBody.appendChild(el("div", {
         className: "stage-metric-box" + ((stageStep === 3 && (stageCompileFlash || state.gateAvailable)) ? " anim-fill-in" : "")
       }, [
         el("div", { className: "sub-label" }, [
@@ -2956,11 +3567,9 @@ const STUDIO_APP_SCRIPT = `(() => {
           el("span", { textContent: "隔离 " + fmtNum(c.quarantined) }),
           el("span", { textContent: "去重 " + fmtNum(c.deduplicated) })
         ])
-      ]);
-      gateBody.appendChild(consBox);
+      ]));
     }
 
-    // Card 3: AI & DELIVERY
     const aiCard = document.getElementById("stage-card-ai");
     const aiCallout = document.getElementById("stage-ai-callout");
     const aiBody = document.getElementById("stage-ai-body");
@@ -3014,19 +3623,19 @@ const STUDIO_APP_SCRIPT = `(() => {
         list.appendChild(el("div", {
           className: "stage-risk-item " + (excluded.length > 0 ? "bad" : "ok"),
           textContent: excluded.length > 0
-            ? excluded.length + " 个敏感列若直喂 AI 将明文裸奔：" + excluded.slice(0, 3).join("、") + (excluded.length > 3 ? " 等" : "")
+            ? excluded.length + " 个敏感列直喂即泄露：" + excluded.slice(0, 3).join("、") + (excluded.length > 3 ? " 等" : "")
             : "未检出明文 PII 敏感列"
         }));
         list.appendChild(el("div", {
           className: "stage-risk-item " + (pendingCases.length > 0 ? "" : "ok"),
           textContent: pendingCases.length > 0
-            ? pendingCases.length + " 件高危冲突/口径问题待拍板（直接交给 AI 聚合必算错）"
+            ? pendingCases.length + " 件高危冲突/口径问题待拍板"
             : "高危冲突已全部处理完毕"
         }));
         list.appendChild(el("div", {
           className: "stage-risk-item teal",
-          textContent: "共检出 " + cases.length + " 项病灶（影响 " + fmtNum(totalAffected) + " 行）" +
-            (model ? " · 当前健康度 " + model.score.toFixed(1) + " 分 (" + model.grade + " 级)" : "")
+          textContent: "共检出 " + cases.length + " 项病灶（" + fmtNum(totalAffected) + " 行）" +
+            (model ? " · 基线 " + model.score.toFixed(1) + " 分 (" + model.grade + ")" : "")
         }));
         aiBody.appendChild(list);
       } else if (stageStep === 2) {
@@ -3072,11 +3681,11 @@ const STUDIO_APP_SCRIPT = `(() => {
           el("div", {
             className: "stage-risk-item " + (pendingCases.length > 0 ? "" : "ok"),
             textContent: "高危待人工拍板：" + pendingCases.length + " 项" +
-              (pendingCases.length > 0 ? "（如：" + (pendingCases[0].title || pendingCases[0].caseId) + "）" : "（全部已裁决）")
+              (pendingCases.length > 0 ? "（" + (pendingCases[0].title || pendingCases[0].caseId) + "）" : "（已清零）")
           }),
           el("div", {
             className: "stage-risk-item teal",
-            textContent: "已处理/自动归一：" + autoCases.length + " 项 · 严守行守恒，绝不猜值覆盖冲突"
+            textContent: "已处理/自动归一：" + autoCases.length + " 项 · 守恒校验，不猜值覆盖"
           })
         ]));
         aiBody.appendChild(el("div", { className: "stage-action-grid" }, [
@@ -3264,7 +3873,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
     }
 
-    // Right 32% Card 1: Plain-Language Story Card
     const stepBadge = document.getElementById("stage-step-badge");
     const stepTag = document.getElementById("stage-step-tag");
     const storyTitle = document.getElementById("stage-story-title");
@@ -3280,24 +3888,23 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (storyCopy) {
       let copy = "";
       if (stageStep === 1) {
-        copy = "当前表共 " + fmtNum(c.raw) + " 行，检出 " + cases.length + " 项病灶与 " + excluded.length + " 个敏感列。若不经体检直接把原表交给 AI，统计口径偏差与个人敏感信息外泄会同时发生。";
+        copy = "当前表 " + fmtNum(c.raw) + " 行，检出 " + cases.length + " 项病灶与 " + excluded.length + " 个敏感列，先定量评估再进后续流程。";
       } else if (stageStep === 2) {
         copy = (state.privacyMode || "offline") === "offline"
-          ? "数诊在本地物理剥离敏感列，并用 4 层隐私检测为自由文本打上可追踪假名。纯离线模式下 0 字节外联，原始 PII 绝不离开本机。"
-          : "数诊在本地物理剥离敏感列，并用 4 层隐私检测为自由文本打上可追踪假名。当前为 " + String(state.privacyMode) + " 模式，仅经出域闸门脱敏后的受限摘要可出域，原始明文绝不离开本机。";
+          ? "本地物理剥离敏感列并四层脱敏自由文本，纯离线模式下 0 字节外联。"
+          : "本地物理剥离敏感列并四层脱敏自由文本，" + String(state.privacyMode) + " 模式下仅受限摘要经闸门出域。";
       } else if (stageStep === 3) {
-        copy = "确定性格式问题自动归一，存在业务歧义的 " + pendingCases.length + " 件高危案卷交由人工拍板。编译时严格校验「原表 = 洁净 + 隔离 + 去重」行守恒，绝不静默丢行或猜值。";
+        copy = "确定性问题自动归一，" + pendingCases.length + " 件高危冲突交由人工拍板，按行守恒编译。";
       } else if (stageStep === 4) {
-        copy = "下游 AI 只能通过只读 AST 白名单视图查询洁净数据，无法直读原始表或已剥离敏感列。点击按钮即可现场对照「合规聚合放行」与「越权偷查/删表秒拒」。";
+        copy = "下游 AI 仅查洁净视图，越权访问原始表、未分组混指标聚合与写操作全部物理阻断。";
       } else {
-        copy = "闸门容器与审计记录由流式 SHA-256 哈希链锁死，哪怕篡改副本中 1 个字节也会被独立验真器瞬间拦下。确认无误后一键导出 WPS/Excel 与零外链离线签核单。";
+        copy = "流式 SHA-256 哈希链锚定内容与审计记录，支持副本篡改演练与静态包/Replay 验真。";
       }
       storyCopy.textContent = copy;
     }
     if (prevBtn) prevBtn.disabled = stageStep <= 1;
-    if (nextBtn) nextBtn.textContent = stepMeta.nextLabel;
+    if (nextBtn) nextBtn.textContent = stepMeta.nextLabel || "下一步 →";
 
-    // Right 32% Card 2: Live Telemetry Card
     const teleBody = document.getElementById("stage-telemetry-body");
     if (teleBody) {
       clearNode(teleBody);
@@ -3311,7 +3918,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         const dimWrap = el("div", { className: "health-dims" });
         for (const d of dims) {
           const pct = typeof d.score === "number" ? Math.max(0, Math.min(100, d.score)) : 0;
-          const fill = el("i", { className: "stage-bar-fill" });
+          const fill = el("i");
           fill.style.width = pct + "%";
           dimWrap.appendChild(el("div", { className: "dim-row" }, [
             el("span", { className: "dim-label", textContent: d.label }),
@@ -3320,7 +3927,6 @@ const STUDIO_APP_SCRIPT = `(() => {
           ]));
         }
         teleBody.appendChild(dimWrap);
-        teleBody.appendChild(el("p", { className: "compliance-note", textContent: model ? model.complianceNotice : DEFAULT_COMPLIANCE_NOTICE }));
       } else if (stageStep === 2) {
         const mode = state.privacyMode || "offline";
         if (mode !== "offline" && stageOutboundCache.loadedForGen !== sessionGen && stageOutboundCache.inFlightGen !== sessionGen) {
@@ -3375,7 +3981,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           const err = stageProbeResult.error || {};
           teleBody.appendChild(el("div", { className: "chip-list" }, [
             el("span", { className: "pill bad", textContent: err.code || "QUERY_REJECTED" }),
-            err.stage ? el("span", { className: "pill neutral", textContent: "拦截层级：" + err.stage }) : null
+            err.stage ? el("span", { className: "pill accent", textContent: "闸口：" + err.stage }) : null
           ]));
           teleBody.appendChild(el("div", { className: "muted", textContent: err.message || "越权 SQL 已被物理阻断" }));
         } else {
@@ -3405,7 +4011,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
     }
 
-    // Right 32% Card 3: Dark Code & Audit Receipt Card
     const codeBadge = document.getElementById("stage-code-badge");
     const codeBody = document.getElementById("stage-code-body");
     if (codeBody) {
@@ -3480,6 +4085,51 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
+  function resetSessionPanels() {
+    stopStageAutoplay();
+    stageStep = 1;
+    stageNerResult = null;
+    stageProbeResult = null;
+    stageProbeSql = "";
+    stageProbeShaking = false;
+    stageTamperResult = null;
+    stageCompileFlash = false;
+    stageExportBusy = false;
+    stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
+    expandedMatrixCols.clear();
+    tablePreviewMode = "raw";
+    lastDeliveryArtifacts = [];
+    lastPurificationManifest = null;
+    mcpPreviewCache = { loadedForGen: -1, snippet: null };
+    lastVerify = null;
+    outboundOpen = false;
+    closeHelpModal();
+    const dlList = document.getElementById("delivery-export-list");
+    if (dlList) clearNode(dlList);
+    const mcpPre = document.getElementById("mcp-preview-code");
+    if (mcpPre) mcpPre.textContent = "等待获取当前闸门 MCP 配置…";
+    const batchBox = document.getElementById("batch-recheck-result");
+    if (batchBox) clearNode(batchBox);
+    const recheckPath = document.getElementById("recheck-target-path");
+    if (recheckPath) recheckPath.value = "";
+    const tamperBox = document.getElementById("tamper-drill-result");
+    if (tamperBox) {
+      clearNode(tamperBox);
+      tamperBox.appendChild(el("div", { className: "empty", textContent: "待运行" }));
+    }
+    const nerBox = document.getElementById("ner-sandbox-result");
+    if (nerBox) clearNode(nerBox);
+    const nerMeta = document.getElementById("ner-sandbox-meta");
+    if (nerMeta) nerMeta.textContent = "";
+    const probeBox = document.getElementById("probe-result");
+    if (probeBox) clearNode(probeBox);
+    const verifyChecks = document.getElementById("verify-checks");
+    if (verifyChecks) clearNode(verifyChecks);
+    const chainStrip = document.getElementById("chain-strip");
+    if (chainStrip) clearNode(chainStrip);
+    renderOutboundDrawer(null);
+  }
+
   function isYourCallCase(c) {
     if (!c) return false;
     if (c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED" || c.status === "REJECTED" || c.status === "STALE") {
@@ -3542,7 +4192,6 @@ const STUDIO_APP_SCRIPT = `(() => {
     setElHidden("source-info", !hasSession);
     setElHidden("main-tab-nav", !hasSession);
     setElHidden("top-health", !hasSession);
-    setElHidden("top-pending", !hasSession);
     setElHidden("open-switcher-btn", !hasSession);
     setElHidden("studio-tabs-root", !hasSession);
     setElHidden("launcher-shell", hasSession);
@@ -3551,15 +4200,18 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (state.distillMode && !launcherState.busy) {
         launcherState.distillMode = state.distillMode;
       }
+      if (state.llmConfig && state.llmConfig.defaultPrivacyMode && !launcherState.busy && !launcherState.scanChoiceTouched) {
+        launcherState.scanChoice = state.llmConfig.defaultPrivacyMode;
+      }
       renderActiveLauncher();
       return;
     }
 
     const fileEl = document.getElementById("source-file");
     const hashEl = document.getElementById("source-hash");
+    const refsPill = document.getElementById("top-refs-pill");
     const sheetSel = document.getElementById("active-sheet-select");
     const healthPill = document.getElementById("top-health");
-    const pendingPill = document.getElementById("top-pending");
     const tabPending = document.getElementById("tab-pending-count");
 
     if (fileEl) {
@@ -3567,6 +4219,18 @@ const STUDIO_APP_SCRIPT = `(() => {
       fileEl.title = state.sourceFile || "";
     }
     if (hashEl) hashEl.textContent = (state.sourceSha256 || "").slice(0, 10);
+    if (refsPill) {
+      const refs = Array.isArray(state.referenceTables) ? state.referenceTables : [];
+      if (refs.length > 0) {
+        refsPill.textContent = "关联表 +" + refs.length;
+        refsPill.title = refs.map((r) => r.alias + ": " + r.sourceFile + " (" + r.rowCount + "行)").join("\\n");
+        refsPill.classList.remove("hidden");
+      } else {
+        refsPill.textContent = "";
+        refsPill.title = "";
+        refsPill.classList.add("hidden");
+      }
+    }
     if (sheetSel) {
       const sheets = Array.isArray(state.availableSheets) ? state.availableSheets : [];
       if (sheets.length > 1) {
@@ -3589,10 +4253,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       healthPill.className = "pill " + (score === null ? "neutral" : score >= 90 ? "ok" : score >= 75 ? "accent" : score >= 60 ? "warn" : "bad");
     }
     const pending = Array.isArray(state.cases) ? state.cases.filter(isPendingCase).length : 0;
-    if (pendingPill) {
-      pendingPill.textContent = "待裁 " + pending;
-      pendingPill.className = "pill " + (pending > 0 ? "warn" : "ok");
-    }
     if (tabPending) {
       tabPending.textContent = String(pending);
       tabPending.className = "tab-count" + (pending > 0 ? " has-pending" : "");
@@ -3609,6 +4269,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     const afterRaw = h.afterEstimate || h.after_governance_estimate || null;
     const afterScore = afterRaw && typeof afterRaw.score === "number" ? afterRaw.score : null;
     const afterGrade = afterRaw && afterRaw.grade ? afterRaw.grade : null;
+    const potentialRaw = h.potentialAfterAllResolved || null;
+    const potentialScore = potentialRaw && typeof potentialRaw.score === "number" ? potentialRaw.score : null;
+    const potentialGrade = potentialRaw && potentialRaw.grade ? potentialRaw.grade : null;
     let dims = [];
     if (Array.isArray(h.dimensions) && h.dimensions.length) {
       dims = h.dimensions.map((d) => ({
@@ -3624,7 +4287,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
     }
     const complianceNotice = h.complianceNotice || h.compliance_notice || DEFAULT_COMPLIANCE_NOTICE;
-    return { score, grade, afterScore, afterGrade, dims, complianceNotice };
+    return { score, grade, afterScore, afterGrade, potentialScore, potentialGrade, dims, complianceNotice };
   }
 
   function renderHealthGaugeSvg(model) {
@@ -3713,18 +4376,31 @@ const STUDIO_APP_SCRIPT = `(() => {
       gaugeWrap.appendChild(renderHealthGaugeSvg(model));
     }
     if (hGradePill) {
-      hGradePill.textContent = model ? ("体检前 " + model.score.toFixed(1) + " · " + model.grade) : "待体检";
+      hGradePill.textContent = model ? ("基线 " + model.score.toFixed(1) + " · " + model.grade) : "待体检";
       hGradePill.className = "pill " + (!model ? "neutral" : model.score >= 90 ? "ok" : model.score >= 75 ? "accent" : model.score >= 60 ? "warn" : "bad");
     }
     if (afterMeta) {
       clearNode(afterMeta);
       if (model && model.afterScore !== null) {
         const lift = Number((model.afterScore - model.score).toFixed(1));
-        afterMeta.appendChild(el("span", { textContent: "治理后预估 " + model.afterScore.toFixed(1) + (model.afterGrade ? " · " + model.afterGrade : "") }));
-        afterMeta.appendChild(el("span", {
-          className: "pill " + (lift > 0 ? "ok" : "neutral"),
-          textContent: (lift >= 0 ? "+" : "") + lift.toFixed(1)
-        }));
+        if (model.potentialScore !== null) {
+          const potLift = Number((model.potentialScore - model.score).toFixed(1));
+          afterMeta.appendChild(el("span", { textContent: "基线 " + model.score.toFixed(1) + " → 自动 " + model.afterScore.toFixed(1) }));
+          afterMeta.appendChild(el("span", {
+            className: "pill " + (lift > 0 ? "ok" : "neutral"),
+            textContent: (lift >= 0 ? "+" : "") + lift.toFixed(1)
+          }));
+          afterMeta.appendChild(el("span", {
+            className: "pill accent",
+            textContent: "全拍板预期 " + model.potentialScore.toFixed(1) + (model.potentialGrade ? " · " + model.potentialGrade : "") + " (" + (potLift >= 0 ? "+" : "") + potLift.toFixed(1) + ")"
+          }));
+        } else {
+          afterMeta.appendChild(el("span", { textContent: "治理后预估 " + model.afterScore.toFixed(1) + (model.afterGrade ? " · " + model.afterGrade : "") }));
+          afterMeta.appendChild(el("span", {
+            className: "pill " + (lift > 0 ? "ok" : "neutral"),
+            textContent: (lift >= 0 ? "+" : "") + lift.toFixed(1)
+          }));
+        }
       }
     }
     if (hDims) {
@@ -3850,6 +4526,14 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
 
     renderColumnQualityMatrix();
+    renderTablePreviewCard();
+  }
+
+  function formatPrivacyDisposition(disp, isSensitive) {
+    if (disp === "excluded" || (!disp && isSensitive)) return { label: "EXCLUDE 物理剥离", tone: "bad" };
+    if (disp === "free_text_ner") return { label: "37M 净化", tone: "warn" };
+    if (disp === "allowed_exposed") return { label: "人工批准放行", tone: "accent" };
+    return { label: "安全放行", tone: "ok" };
   }
 
   function renderColumnQualityMatrix() {
@@ -3859,15 +4543,40 @@ const STUDIO_APP_SCRIPT = `(() => {
     clearNode(wrap);
 
     const excludedSet = new Set(Array.isArray(state.excludedColumns) ? state.excludedColumns : []);
+    const allCases = Array.isArray(state.cases) ? state.cases : [];
+    const caseById = new Map();
     const caseByCol = new Map();
-    for (const c of Array.isArray(state.cases) ? state.cases : []) {
+    for (const c of allCases) {
+      caseById.set(c.caseId, c);
       const cols = [];
       if (Array.isArray(c.columns)) cols.push(...c.columns);
       if (c.columnProfile && c.columnProfile.name) cols.push(c.columnProfile.name);
       for (const col of cols) {
         if (!caseByCol.has(col)) caseByCol.set(col, []);
-        caseByCol.get(col).push(c);
+        if (!caseByCol.get(col).some((x) => x.caseId === c.caseId)) {
+          caseByCol.get(col).push(c);
+        }
       }
+    }
+
+    const tableLevelIds = Array.isArray(state.tableLevelCaseIds) ? state.tableLevelCaseIds : [];
+    if (tableLevelIds.length) {
+      const chips = tableLevelIds.map((cid) => {
+        const c = caseById.get(cid);
+        return el("button", {
+          type: "button",
+          className: "chip-btn",
+          textContent: (c ? (c.title || c.findingId || cid) : cid) + (c && isPendingCase(c) ? " · 待裁" : ""),
+          onClick: () => {
+            selectCaseById(cid);
+            switchTab("review");
+          }
+        });
+      });
+      wrap.appendChild(el("div", { className: "table-level-banner", id: "table-level-banner" }, [
+        el("span", { textContent: "表级病灶（不计入单列误判，共 " + tableLevelIds.length + " 项）" }),
+        el("div", { className: "chip-row" }, chips)
+      ]));
     }
 
     const rows = [];
@@ -3883,28 +4592,56 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (!name || seen.has(name)) continue;
       seen.add(name);
       const nullCount = (col.nullCount || 0) + (col.emptyCount || 0);
+      const explicitIds = Array.isArray(col.directCaseIds)
+        ? col.directCaseIds
+        : Array.isArray(col.caseIds)
+          ? col.caseIds
+          : null;
+      const linkedCases = explicitIds !== null
+        ? explicitIds.map((id) => caseById.get(id)).filter(Boolean)
+        : (caseByCol.get(name) || []);
+      const sensitive = Boolean(col.isSensitive || excludedSet.has(name));
       rows.push({
         name,
         type: col.inferredType || col.type || "text",
         missingText: typeof col.missingPct === "number" ? col.missingPct.toFixed(1) + "%" : fmtNum(nullCount),
         distinctText: typeof col.distinctCount === "number" ? fmtNum(col.distinctCount) : "—",
-        sensitive: Boolean(col.isSensitive || excludedSet.has(name)),
-        linkedCases: caseByCol.get(name) || []
+        sensitive,
+        disposition: col.privacyDisposition || (sensitive ? "excluded" : "safe"),
+        privacyReasons: Array.isArray(col.privacyReasons) ? col.privacyReasons : [],
+        topValues: Array.isArray(col.topValues) ? col.topValues : [],
+        patternSketch: Array.isArray(col.patternSketch) ? col.patternSketch : [],
+        samplePreview: Array.isArray(col.samplePreview) ? col.samplePreview : [],
+        linkedCases,
+        hasRichDetail: Boolean(
+          (Array.isArray(col.patternSketch) && col.patternSketch.length) ||
+          (Array.isArray(col.topValues) && col.topValues.length) ||
+          (Array.isArray(col.privacyReasons) && col.privacyReasons.length) ||
+          (Array.isArray(col.samplePreview) && col.samplePreview.length) ||
+          linkedCases.length
+        )
       });
     }
 
     if (!rows.length) {
-      for (const c of Array.isArray(state.cases) ? state.cases : []) {
+      for (const c of allCases) {
         const cp = c.columnProfile;
         if (cp && cp.name && !seen.has(cp.name)) {
           seen.add(cp.name);
+          const sensitive = excludedSet.has(cp.name);
           rows.push({
             name: cp.name,
             type: cp.inferredType || "text",
             missingText: fmtNum((cp.nullCount || 0) + (cp.emptyCount || 0)),
             distinctText: fmtNum(cp.distinctCount || 0),
-            sensitive: excludedSet.has(cp.name),
-            linkedCases: caseByCol.get(cp.name) || [c]
+            sensitive,
+            disposition: sensitive ? "excluded" : "safe",
+            privacyReasons: [],
+            topValues: Array.isArray(cp.topValues) ? cp.topValues : [],
+            patternSketch: [],
+            samplePreview: [],
+            linkedCases: caseByCol.get(cp.name) || [c],
+            hasRichDetail: true
           });
         }
       }
@@ -3917,7 +4654,13 @@ const STUDIO_APP_SCRIPT = `(() => {
           missingText: "—",
           distinctText: "已脱敏",
           sensitive: true,
-          linkedCases: caseByCol.get(colName) || []
+          disposition: "excluded",
+          privacyReasons: [],
+          topValues: [],
+          patternSketch: [],
+          samplePreview: [],
+          linkedCases: caseByCol.get(colName) || [],
+          hasRichDetail: false
         });
       }
     }
@@ -3931,15 +4674,16 @@ const STUDIO_APP_SCRIPT = `(() => {
     const thead = el("thead", {}, [
       el("tr", {}, [
         el("th", { textContent: "列名" }),
-        el("th", { textContent: "推断类型" }),
+        el("th", { textContent: "类型" }),
         el("th", { textContent: "空值/缺失" }),
         el("th", { textContent: "唯一值" }),
-        el("th", { textContent: "治理状态" })
+        el("th", { textContent: "隐私处置与病灶" })
       ])
     ]);
-    const tbody = el("tbody", {}, rows.map((r) => {
-      const statusNodes = [];
-      if (r.sensitive) statusNodes.push(el("span", { className: "pill bad", textContent: "敏感剥离" }));
+    const tbodyNodes = [];
+    for (const r of rows) {
+      const dispMeta = formatPrivacyDisposition(r.disposition, r.sensitive);
+      const statusNodes = [el("span", { className: "pill " + dispMeta.tone, textContent: dispMeta.label })];
       if (r.linkedCases.length) {
         const pendingCnt = r.linkedCases.filter(isPendingCase).length;
         statusNodes.push(el("span", {
@@ -3947,17 +4691,35 @@ const STUDIO_APP_SCRIPT = `(() => {
           textContent: pendingCnt > 0 ? ("待裁 " + pendingCnt + " 项") : ("已处理 " + r.linkedCases.length + " 项")
         }));
       }
-      if (!statusNodes.length) {
-        statusNodes.push(el("span", { className: "pill ok", textContent: "正常" }));
+      const isExpanded = expandedMatrixCols.has(r.name);
+      if (r.hasRichDetail) {
+        statusNodes.push(el("button", {
+          type: "button",
+          className: "btn sm matrix-expand-btn",
+          "aria-expanded": isExpanded ? "true" : "false",
+          textContent: isExpanded ? "收起 ▴" : "详情 ▾",
+          onClick: (ev) => {
+            if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+            if (expandedMatrixCols.has(r.name)) expandedMatrixCols.delete(r.name);
+            else expandedMatrixCols.add(r.name);
+            renderColumnQualityMatrix();
+          }
+        }));
       }
       const tr = el("tr", {
-        className: r.linkedCases.length ? "matrix-row-clickable" : "",
+        className: r.linkedCases.length ? "matrix-row-clickable" : (r.hasRichDetail ? "matrix-row-expandable" : ""),
         onClick: r.linkedCases.length
           ? () => {
               selectCaseById(r.linkedCases[0].caseId);
               switchTab("review");
             }
-          : undefined
+          : r.hasRichDetail
+            ? () => {
+                if (expandedMatrixCols.has(r.name)) expandedMatrixCols.delete(r.name);
+                else expandedMatrixCols.add(r.name);
+                renderColumnQualityMatrix();
+              }
+            : undefined
       }, [
         el("td", {}, [el("code", { className: "mono-tag", textContent: r.name })]),
         el("td", { textContent: r.type }),
@@ -3965,9 +4727,131 @@ const STUDIO_APP_SCRIPT = `(() => {
         el("td", { className: "tabular", textContent: r.distinctText }),
         el("td", {}, [el("div", { className: "chip-list" }, statusNodes)])
       ]);
-      return tr;
-    }));
-    wrap.appendChild(el("div", { className: "table-wrap" }, [el("table", {}, [thead, tbody])]));
+      tbodyNodes.push(tr);
+
+      if (isExpanded) {
+        const detailCols = [];
+        if (r.patternSketch.length) {
+          detailCols.push(el("div", { className: "kv-card" }, [
+            el("div", { className: "kv-k", textContent: "格式簇分布 (Pattern Sketch)" }),
+            el("div", { className: "chip-list" }, r.patternSketch.slice(0, 6).map((p) =>
+              el("span", {
+                className: "mono-tag",
+                textContent: p.pattern + " · " + fmtNum(p.count) + " (" + Math.round((p.ratio || 0) * 100) + "%)"
+              })
+            ))
+          ]));
+        }
+        if (r.topValues.length) {
+          detailCols.push(el("div", { className: "kv-card" }, [
+            el("div", { className: "kv-k", textContent: "高频分布 Top-K" }),
+            el("div", { className: "chip-list" }, r.topValues.slice(0, 5).map((tv) =>
+              el("span", {
+                className: "pill neutral",
+                textContent: (tv.value === "" ? "(空)" : String(tv.value)) + " ×" + fmtNum(tv.count)
+              })
+            ))
+          ]));
+        }
+        if (r.privacyReasons.length || r.samplePreview.length) {
+          detailCols.push(el("div", { className: "kv-card" }, [
+            el("div", { className: "kv-k", textContent: "脱敏归因与脱敏抽样" }),
+            r.privacyReasons.length
+              ? el("div", { className: "kv-v", textContent: r.privacyReasons.join("；") })
+              : null,
+            r.samplePreview.length
+              ? el("div", { className: "chip-list" }, r.samplePreview.slice(0, 4).map((sp) =>
+                  el("code", { className: "mono-tag", textContent: "#" + sp.rowId + " " + String(sp.value) })
+                ))
+              : null
+          ]));
+        }
+        if (r.linkedCases.length) {
+          detailCols.push(el("div", { className: "kv-card" }, [
+            el("div", { className: "kv-k", textContent: "关联病灶案卷" }),
+            el("div", { className: "chip-row" }, r.linkedCases.map((lc) =>
+              el("button", {
+                type: "button",
+                className: "chip-btn",
+                textContent: (lc.title || lc.caseId) + " → 裁决",
+                onClick: () => {
+                  selectCaseById(lc.caseId);
+                  switchTab("review");
+                }
+              })
+            ))
+          ]));
+        }
+        tbodyNodes.push(el("tr", { className: "matrix-detail-tr" }, [
+          el("td", { colspan: "5" }, [
+            el("div", { className: "matrix-detail-box" }, [
+              el("div", { className: "matrix-detail-grid" }, detailCols)
+            ])
+          ])
+        ]));
+      }
+    }
+    wrap.appendChild(el("div", { className: "table-wrap" }, [el("table", {}, [thead, el("tbody", {}, tbodyNodes)])]));
+  }
+
+  function renderTablePreviewCard() {
+    const card = document.getElementById("table-preview-card");
+    const body = document.getElementById("table-preview-body");
+    const metaEl = document.getElementById("table-preview-meta");
+    const rawBtn = document.getElementById("preview-mode-raw");
+    const cleanBtn = document.getElementById("preview-mode-clean");
+    if (!card || !body) return;
+
+    const tp = state && state.tablePreview ? state.tablePreview : null;
+    if (!tp || (!Array.isArray(tp.rawRedactedRows) && !Array.isArray(tp.cleanPreviewRows))) {
+      card.classList.add("hidden");
+      clearNode(body);
+      return;
+    }
+    card.classList.remove("hidden");
+    if (rawBtn) rawBtn.setAttribute("aria-selected", tablePreviewMode === "raw" ? "true" : "false");
+    if (cleanBtn) cleanBtn.setAttribute("aria-selected", tablePreviewMode === "clean" ? "true" : "false");
+
+    const isClean = tablePreviewMode === "clean";
+    const fullCols = isClean
+      ? (Array.isArray(tp.cleanColumns) ? tp.cleanColumns : [])
+      : (Array.isArray(tp.columns) ? tp.columns : []);
+    const excludedSet = new Set(Array.isArray(tp.excludedColumns) ? tp.excludedColumns : []);
+    const previewRows = (isClean ? tp.cleanPreviewRows : tp.rawRedactedRows) || [];
+    const displayCols = fullCols.slice(0, 10);
+    const truncatedCols = Math.max(0, fullCols.length - displayCols.length);
+
+    if (metaEl) {
+      metaEl.textContent = (isClean ? "洁净视图 " : "脱敏原表 ") +
+        "前 " + previewRows.length + " 行 · " + fullCols.length + " 列" +
+        (truncatedCols > 0 ? "（仅展示前 10 列，另 " + truncatedCols + " 列已折叠）" : "");
+    }
+    clearNode(body);
+    if (!displayCols.length || !previewRows.length) {
+      body.appendChild(el("div", { className: "empty", textContent: isClean ? "当前视图无洁净样本行" : "暂无脱敏预览行" }));
+      return;
+    }
+
+    const thead = el("thead", {}, [
+      el("tr", {}, displayCols.map((col) => {
+        const isExcl = !isClean && excludedSet.has(col);
+        return el("th", {
+          className: isExcl ? "preview-col-excluded" : "",
+          textContent: isExcl ? col + " (EXCLUDE)" : col
+        });
+      }))
+    ]);
+    const tbody = el("tbody", {}, previewRows.slice(0, 8).map((row) =>
+      el("tr", {}, displayCols.map((col) => {
+        const isExcl = !isClean && excludedSet.has(col);
+        const val = row[col];
+        return el("td", {
+          className: isExcl ? "preview-col-excluded" : "",
+          textContent: val === null || val === undefined ? "NULL" : String(val)
+        });
+      }))
+    ));
+    body.appendChild(el("div", { className: "table-wrap" }, [el("table", { className: "mono-table" }, [thead, tbody])]));
   }
 
   function renderFilterCounts() {
@@ -4365,6 +5249,25 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
+  function formatEvidenceTier(tier) {
+    if (tier === "deterministic") return { label: "确定性探针", tone: "ok" };
+    if (tier === "reference_kb") return { label: "参考库对照", tone: "accent" };
+    if (tier === "single_agent") return { label: "单 Agent 语义", tone: "warn" };
+    return null;
+  }
+
+  function shouldShowColumnDistribution(c) {
+    if (!c) return false;
+    const fid = String(c.findingId || "").toLowerCase();
+    const kind = String(c.issueKind || "").toLowerCase();
+    return (
+      fid.includes("sentinel") ||
+      fid.includes("metric-mix") ||
+      kind === "sentinel" ||
+      kind === "metric_mix"
+    );
+  }
+
   function renderDetail() {
     const pane = document.getElementById("detail-panel");
     if (!pane) return;
@@ -4380,12 +5283,14 @@ const STUDIO_APP_SCRIPT = `(() => {
     const c = detail ? { ...summaryCase, ...detail } : summaryCase;
     const canDecide = c.status === "AWAITING_HUMAN";
     const allowReject = canRejectCase(c);
+    const tierMeta = formatEvidenceTier(c.evidenceTier);
 
     pane.appendChild(el("div", { className: "detail-head" }, [
       el("div", { className: "detail-title-wrap" }, [
         el("h1", { className: "detail-title", textContent: c.title || c.findingId || c.caseId }),
         el("div", { className: "detail-sub" }, [
           el("code", { className: "mono-tag", textContent: c.caseId }),
+          tierMeta ? el("span", { className: "pill " + tierMeta.tone, textContent: tierMeta.label }) : null,
           c.findingId ? el("span", { textContent: c.findingId }) : null,
           typeof c.affectedCount === "number" ? el("span", { textContent: fmtNum(c.affectedCount) + " 行受影响" }) : null,
           el("span", { textContent: "版本 " + (c.caseVersion || "").slice(0, 15) })
@@ -4398,58 +5303,60 @@ const STUDIO_APP_SCRIPT = `(() => {
       pane.appendChild(renderQualityBar(c.columnSummary.qualityBar));
     }
 
-    if (c.columnSummary && c.columnSummary.distribution) {
-      const dist = c.columnSummary.distribution;
-      const cp = c.columnProfile;
-      const metaText = cp
-        ? cp.inferredType + " · 空 " + fmtNum(cp.nullCount + cp.emptyCount) + " · 唯一 " + fmtNum(cp.distinctCount)
-        : (c.columnSummary.isSensitive ? "敏感列已脱敏" : "");
-      if (dist.kind === "numeric") {
-        pane.appendChild(el("section", { className: "section" }, [
-          el("h2", { className: "section-title" }, [
-            el("span", { textContent: "列分布 · " + c.columnSummary.column }),
-            el("span", { className: "muted", textContent: metaText })
-          ]),
-          renderHistogramSvg(dist)
-        ]));
-      } else if (Array.isArray(dist.topValues) && dist.topValues.length) {
-        const maxCount = Math.max(1, ...dist.topValues.map((v) => v.count || 0));
-        const bars = el("div", { className: "dist" });
-        for (const item of dist.topValues.slice(0, 6)) {
+    if (shouldShowColumnDistribution(c)) {
+      if (c.columnSummary && c.columnSummary.distribution) {
+        const dist = c.columnSummary.distribution;
+        const cp = c.columnProfile;
+        const metaText = cp
+          ? cp.inferredType + " · 空 " + fmtNum(cp.nullCount + cp.emptyCount) + " · 唯一 " + fmtNum(cp.distinctCount)
+          : (c.columnSummary.isSensitive ? "敏感列已脱敏" : "");
+        if (dist.kind === "numeric") {
+          pane.appendChild(el("section", { className: "section" }, [
+            el("h2", { className: "section-title" }, [
+              el("span", { textContent: "列分布 · " + c.columnSummary.column }),
+              el("span", { className: "muted", textContent: metaText })
+            ]),
+            renderHistogramSvg(dist)
+          ]));
+        } else if (Array.isArray(dist.topValues) && dist.topValues.length) {
+          const maxCount = Math.max(1, ...dist.topValues.map((v) => v.count || 0));
+          const bars = el("div", { className: "dist" });
+          for (const item of dist.topValues.slice(0, 5)) {
+            const pct = Math.max(2, Math.round(((item.count || 0) / maxCount) * 100));
+            const fill = el("i");
+            fill.style.width = pct + "%";
+            bars.appendChild(el("code", { textContent: item.value === "" ? "(空串)" : String(item.value) }));
+            bars.appendChild(el("div", { className: "track" + (item.isSentinel ? " warn" : "") }, [fill]));
+            bars.appendChild(el("span", { className: "dist-n", textContent: fmtNum(item.count) }));
+          }
+          pane.appendChild(el("section", { className: "section" }, [
+            el("h2", { className: "section-title" }, [
+              el("span", { textContent: "字段分布 · " + c.columnSummary.column }),
+              el("span", { className: "muted", textContent: metaText })
+            ]),
+            bars
+          ]));
+        }
+      } else if (c.columnProfile && Array.isArray(c.columnProfile.topValues) && c.columnProfile.topValues.length) {
+        const cp = c.columnProfile;
+        const maxCount = Math.max(1, ...cp.topValues.map((v) => v.count || 0));
+        const dist = el("div", { className: "dist" });
+        for (const item of cp.topValues.slice(0, 5)) {
           const pct = Math.max(2, Math.round(((item.count || 0) / maxCount) * 100));
           const fill = el("i");
           fill.style.width = pct + "%";
-          bars.appendChild(el("code", { textContent: item.value === "" ? "(空串)" : String(item.value) }));
-          bars.appendChild(el("div", { className: "track" + (item.isSentinel ? " warn" : "") }, [fill]));
-          bars.appendChild(el("span", { className: "dist-n", textContent: fmtNum(item.count) }));
+          dist.appendChild(el("code", { textContent: item.value === "" ? "(空串)" : String(item.value) }));
+          dist.appendChild(el("div", { className: "track" }, [fill]));
+          dist.appendChild(el("span", { className: "dist-n", textContent: fmtNum(item.count) }));
         }
         pane.appendChild(el("section", { className: "section" }, [
           el("h2", { className: "section-title" }, [
-            el("span", { textContent: "字段分布 · " + c.columnSummary.column }),
-            el("span", { className: "muted", textContent: metaText })
+            el("span", { textContent: "字段画像 · " + cp.name }),
+            el("span", { className: "muted", textContent: cp.inferredType + " · 空 " + fmtNum(cp.nullCount + cp.emptyCount) + " · 唯一 " + fmtNum(cp.distinctCount) })
           ]),
-          bars
+          dist
         ]));
       }
-    } else if (c.columnProfile && Array.isArray(c.columnProfile.topValues) && c.columnProfile.topValues.length) {
-      const cp = c.columnProfile;
-      const maxCount = Math.max(1, ...cp.topValues.map((v) => v.count || 0));
-      const dist = el("div", { className: "dist" });
-      for (const item of cp.topValues.slice(0, 6)) {
-        const pct = Math.max(2, Math.round(((item.count || 0) / maxCount) * 100));
-        const fill = el("i");
-        fill.style.width = pct + "%";
-        dist.appendChild(el("code", { textContent: item.value === "" ? "(空串)" : String(item.value) }));
-        dist.appendChild(el("div", { className: "track" }, [fill]));
-        dist.appendChild(el("span", { className: "dist-n", textContent: fmtNum(item.count) }));
-      }
-      pane.appendChild(el("section", { className: "section" }, [
-        el("h2", { className: "section-title" }, [
-          el("span", { textContent: "字段画像 · " + cp.name }),
-          el("span", { className: "muted", textContent: cp.inferredType + " · 空 " + fmtNum(cp.nullCount + cp.emptyCount) + " · 唯一 " + fmtNum(cp.distinctCount) })
-        ]),
-        dist
-      ]));
     }
 
     if (Array.isArray(c.trialDiffs) && c.trialDiffs.length) {
@@ -4458,7 +5365,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           el("th", { textContent: "行标识" }),
           el("th", { textContent: "列" }),
           el("th", { textContent: "变更前（已脱敏）" }),
-          el("th", { textContent: "变更后" })
+          el("th", { textContent: "变更后 / 处置" })
         ])
       ]);
       const tbody = el("tbody", {}, c.trialDiffs.slice(0, 8).map((d) =>
@@ -4466,7 +5373,10 @@ const STUDIO_APP_SCRIPT = `(() => {
           el("td", { textContent: d.rowId !== undefined ? "#" + String(d.rowId) : "—" }),
           el("td", { textContent: d.column ? String(d.column) : "—" }),
           el("td", { className: "diff-del", textContent: d.before === null || d.before === undefined ? "NULL" : String(d.before) }),
-          el("td", { className: "diff-ins", textContent: d.after === null || d.after === undefined ? "NULL" : String(d.after) })
+          el("td", { className: "diff-ins" }, [
+            el("span", { textContent: d.after === null || d.after === undefined ? "NULL" : String(d.after) }),
+            d.reason ? el("div", { className: "muted", textContent: String(d.reason) }) : null
+          ])
         ])
       ));
       pane.appendChild(el("section", { className: "section" }, [
@@ -4479,47 +5389,123 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
 
     if (Array.isArray(c.conflictSamples) && c.conflictSamples.length) {
+      const conflictDiffSet = new Set(Array.isArray(c.conflictDiffColumns) ? c.conflictDiffColumns : []);
       const focusList = [];
+      if (Array.isArray(c.conflictDiffColumns)) focusList.push(...c.conflictDiffColumns);
       if (Array.isArray(c.columns)) focusList.push(...c.columns);
       if (c.columnSummary && c.columnSummary.column) focusList.push(c.columnSummary.column);
       const cols = selectConflictSampleColumns(c.conflictSamples[0], focusList, 6);
-      const thead = el("thead", {}, [el("tr", {}, cols.map((k) => el("th", { textContent: k })))]);
+      const thead = el("thead", {}, [el("tr", {}, cols.map((k) => el("th", {
+        className: conflictDiffSet.has(k) ? "cell-conflict-diff" : "",
+        textContent: k
+      })))]);
       const tbody = el("tbody", {}, c.conflictSamples.slice(0, 6).map((row) =>
-        el("tr", {}, cols.map((k) => el("td", { textContent: row[k] === null || row[k] === undefined ? "NULL" : String(row[k]) })))
+        el("tr", {}, cols.map((k) => el("td", {
+          className: conflictDiffSet.has(k) ? "cell-conflict-diff" : "",
+          textContent: row[k] === null || row[k] === undefined ? "NULL" : String(row[k])
+        })))
       ));
       pane.appendChild(el("section", { className: "section" }, [
-        el("h2", { className: "section-title", textContent: "冲突样本对照" }),
+        el("h2", { className: "section-title" }, [
+          el("span", { textContent: "冲突样本对照" }),
+          conflictDiffSet.size > 0
+            ? el("span", { className: "pill warn", textContent: "高亮冲突列：" + Array.from(conflictDiffSet).join("、") })
+            : null
+        ]),
         el("div", { className: "table-wrap" }, [el("table", { className: "mono-table" }, [thead, tbody])])
       ]));
     }
 
+    const stage2Items = [];
+    if (c.rootCause || c.suggestion) {
+      stage2Items.push(el("div", { className: "kv-grid" }, [
+        c.rootCause ? el("div", { className: "kv-card" }, [
+          el("div", { className: "kv-k", textContent: "根因说明 (rootCause)" }),
+          el("div", { className: "kv-v", textContent: String(c.rootCause) })
+        ]) : null,
+        c.suggestion ? el("div", { className: "kv-card" }, [
+          el("div", { className: "kv-k", textContent: "治理建议 (suggestion)" }),
+          el("div", { className: "kv-v", textContent: String(c.suggestion) })
+        ]) : null
+      ]));
+    }
+    if (c.selectorSql) {
+      stage2Items.push(el("div", {}, [
+        el("div", { className: "kv-k", textContent: "确定性定位 SQL (selectorSql)" }),
+        el("pre", { className: "code-pre", textContent: String(c.selectorSql) })
+      ]));
+    }
+    if (Array.isArray(c.recommendedOps) && c.recommendedOps.length) {
+      stage2Items.push(el("div", {}, [
+        el("div", { className: "kv-k", textContent: "封闭算子方案 (RepairOp)" }),
+        el("div", { className: "chip-list" }, c.recommendedOps.map((op) =>
+          el("code", { className: "mono-tag", textContent: op.op + " · " + op.summary })
+        ))
+      ]));
+    }
+    if (Array.isArray(c.counterExampleRows) && c.counterExampleRows.length) {
+      const ceCols = Object.keys(c.counterExampleRows[0] || {}).slice(0, 6);
+      if (ceCols.length) {
+        const ceHead = el("thead", {}, [el("tr", {}, ceCols.map((k) => el("th", { textContent: k })))]);
+        const ceBody = el("tbody", {}, c.counterExampleRows.slice(0, 5).map((row) =>
+          el("tr", {}, ceCols.map((k) => el("td", { textContent: row[k] === null || row[k] === undefined ? "NULL" : String(row[k]) })))
+        ));
+        stage2Items.push(el("div", {}, [
+          el("div", { className: "kv-k", textContent: "反例样本 (counterExampleRows)" }),
+          el("div", { className: "table-wrap" }, [el("table", { className: "mono-table" }, [ceHead, ceBody])])
+        ]));
+      }
+    }
+    if (c.baselineDelta && typeof c.baselineDelta === "object") {
+      stage2Items.push(el("div", { className: "kv-card" }, [
+        el("div", { className: "kv-k", textContent: "基线对照偏差 (baselineDelta)" }),
+        el("div", { className: "kv-v", textContent: JSON.stringify(c.baselineDelta) })
+      ]));
+    }
     if (Array.isArray(c.runbookExcerpts) && c.runbookExcerpts.length) {
-      const sec = el("section", { className: "section" }, [
-        el("h2", { className: "section-title" }, [
-          el("span", { textContent: "参考手册摘录" }),
-          el("span", { className: "pill neutral", textContent: "只读参考" })
-        ])
+      const rbWrap = el("div", { className: "section" }, [
+        el("div", { className: "kv-k", textContent: "参考手册摘录（只读参考）" })
       ]);
       for (const rb of c.runbookExcerpts.slice(0, 3)) {
-        sec.appendChild(el("div", { className: "runbook-card" }, [
+        rbWrap.appendChild(el("div", { className: "runbook-card" }, [
           el("div", { className: "runbook-ref", textContent: rb.file + ":" + rb.line }),
           el("p", { className: "runbook-text", textContent: rb.text })
         ]));
       }
-      pane.appendChild(sec);
+      stage2Items.push(rbWrap);
     }
 
+    if (stage2Items.length) {
+      pane.appendChild(el("details", { className: "stage2-details", id: "case-stage2-details" }, [
+        el("summary", { className: "stage2-summary", textContent: "查看工程证据：根因 / 定位 SQL / 封闭算子 / 反例" }),
+        el("div", { className: "stage2-body" }, stage2Items)
+      ]));
+    }
+
+    if (c.conservationImpact && typeof c.conservationImpact === "object") {
+      const appImp = c.conservationImpact.approve || {};
+      const quarImp = c.conservationImpact.quarantine || {};
+      pane.appendChild(el("div", { className: "impact-hints", id: "case-conservation-impact" }, [
+        el("span", { textContent: "批准预估：净表 " + (appImp.cleanDelta >= 0 ? "+" : "") + fmtNum(appImp.cleanDelta || 0) + " 行" }),
+        el("span", { textContent: "隔离预估：隔离 +" + fmtNum(quarImp.quarantinedDelta || 0) + " 行 / 净表 " + fmtNum(quarImp.cleanDelta || 0) + " 行" })
+      ]));
+    }
+
+    const canApproveBtn = canDecide && c.canApprove !== false;
+    const canQuarantineBtn = canDecide && c.canQuarantine !== false;
     const actions = el("div", { className: "actions-bar" }, [
       el("button", {
         type: "button",
         className: "btn decision-btn tone-ok",
-        disabled: !canDecide,
+        disabled: !canApproveBtn,
+        title: canDecide && c.canApprove === false ? "该案卷仅支持隔离或驳回" : undefined,
         onClick: () => { void decideActive("APPROVED"); }
       }, ["批准", el("span", { className: "kbd", textContent: "A" })]),
       el("button", {
         type: "button",
         className: "btn decision-btn tone-warn",
-        disabled: !canDecide,
+        disabled: !canQuarantineBtn,
+        title: canDecide && c.canQuarantine === false ? "该案卷仅支持批准或驳回" : undefined,
         onClick: () => { void decideActive("QUARANTINED"); }
       }, ["隔离", el("span", { className: "kbd", textContent: "Q" })]),
       el("button", {
@@ -4572,7 +5558,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     }, [
       el("option", { value: "offline", textContent: "离线模板" }),
       el("option", { value: "redacted", textContent: "境内脱敏模型" }),
-      ...(currentDistill === "local-llm" ? [el("option", { value: "local-llm", textContent: "本地模型" })] : [])
+      el("option", { value: "local-llm", textContent: "本地/内网模型" })
     ]);
     distillSelect.value = currentDistill;
     const rejectTop = el("div", { className: "reject-top" }, [
@@ -4637,6 +5623,42 @@ const STUDIO_APP_SCRIPT = `(() => {
           void runProbeQuery(p.sql || "");
         }
       }));
+    }
+  }
+
+  function renderRecheckPresets() {
+    const sel = document.getElementById("recheck-preset-select");
+    const pathInp = document.getElementById("recheck-target-path");
+    if (!sel) return;
+    const prevVal = sel.value;
+    clearNode(sel);
+    const datasets = Array.isArray(demoPresetsCache.datasets) ? demoPresetsCache.datasets : [];
+    const curFile = state && state.sourceFile ? String(state.sourceFile) : "";
+    const sorted = [...datasets].sort((a, b) => {
+      const aNext = String(a.fileName || a.path || "").includes("next_month") ? 0 : 1;
+      const bNext = String(b.fileName || b.path || "").includes("next_month") ? 0 : 1;
+      if (aNext !== bNext) return aNext - bNext;
+      const aSame = String(a.fileName || "") === curFile ? 1 : 0;
+      const bSame = String(b.fileName || "") === curFile ? 1 : 0;
+      return aSame - bSame;
+    });
+    if (!sorted.length) {
+      sel.appendChild(el("option", { value: "", textContent: "手工输入路径或等待预设加载…" }));
+      return;
+    }
+    for (const d of sorted) {
+      sel.appendChild(el("option", {
+        value: d.path || "",
+        textContent: (d.label || d.fileName || d.path) + (d.fileName === curFile ? " (当前表)" : "")
+      }));
+    }
+    if (prevVal && sorted.some((x) => x.path === prevVal)) {
+      sel.value = prevVal;
+    } else if (sorted[0] && sorted[0].path) {
+      sel.value = sorted[0].path;
+      if (pathInp && !pathInp.value.trim()) {
+        pathInp.value = sorted[0].path;
+      }
     }
   }
 
@@ -4707,6 +5729,12 @@ const STUDIO_APP_SCRIPT = `(() => {
       ]));
       return;
     }
+    const detectorLabels = [
+      ["column-rules", "L1 列级规则"],
+      ["value-rules", "L2 值级校验"],
+      ["known-values", "L3 <8B 已知值"],
+      ["ner", "L4 本地 37M NER"]
+    ];
     for (const f of data.files) {
       if (f.valid === false) {
         box.appendChild(el("div", { className: "outbound-meta" }, [
@@ -4723,8 +5751,32 @@ const STUDIO_APP_SCRIPT = `(() => {
         f.model ? el("span", { className: "pill neutral", textContent: f.model }) : null,
         f.sha256 ? el("code", { className: "mono-tag", textContent: f.sha256.slice(0, 12) }) : null
       ]));
+      if (f.auditSummary && f.auditSummary.byDetector) {
+        const byDet = f.auditSummary.byDetector;
+        const maxDet = Math.max(1, ...detectorLabels.map(([k]) => Number(byDet[k] || 0)));
+        const grid = el("div", { className: "outbound-summary-grid" }, [
+          el("div", { className: "sub-label" }, [
+            el("span", { textContent: "四层脱敏归因分布" }),
+            el("span", { className: "tabular", textContent: "共拦截 " + fmtNum(f.auditSummary.total || 0) + " 次" })
+          ])
+        ]);
+        for (const [k, label] of detectorLabels) {
+          const val = Number(byDet[k] || 0);
+          const fill = el("i");
+          fill.style.width = (val > 0 ? Math.max(6, Math.round((val / maxDet) * 100)) : 0) + "%";
+          grid.appendChild(el("div", { className: "outbound-bar-row" }, [
+            el("span", { textContent: label }),
+            el("div", { className: "outbound-bar-track" }, [fill]),
+            el("span", { className: "dist-n", textContent: fmtNum(val) })
+          ]));
+        }
+        box.appendChild(grid);
+      }
       if (f.previewJson) {
-        box.appendChild(el("pre", { className: "code-pre", textContent: f.previewJson }));
+        box.appendChild(el("details", { className: "stage2-details" }, [
+          el("summary", { className: "stage2-summary", textContent: "查看出域摘要载荷 JSON" }),
+          el("pre", { className: "code-pre", textContent: f.previewJson })
+        ]));
       }
     }
   }
@@ -4752,6 +5804,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
     box.appendChild(el("div", { className: "ner-meta-row" }, [
       el("span", { className: "pill " + (engine === "onnx-local" ? "ok" : "warn"), textContent: engineLabel }),
+      d.sourceColumn ? el("span", { className: "pill accent", textContent: "当前表样本 · " + d.sourceColumn + (d.sourceRowId !== undefined ? " #" + d.sourceRowId : "") }) : null,
       el("span", { className: "pill neutral", textContent: "检出实体 " + entities.length + " 处" }),
       latency !== null ? el("span", { className: "mono-tag", textContent: latency.toFixed(1) + " ms" }) : null
     ]));
@@ -4775,12 +5828,41 @@ const STUDIO_APP_SCRIPT = `(() => {
     clearNode(box);
     if (!payload) return;
 
+    if (Array.isArray(payload.astGates) && payload.astGates.length) {
+      box.appendChild(el("div", { className: "ast-pipeline", id: "probe-ast-pipeline" }, payload.astGates.map((g) => {
+        const st = g.status === "pass" ? "pass" : g.status === "blocked" ? "blocked" : "skipped";
+        const icon = st === "pass" ? "✓ " : st === "blocked" ? "✕ " : "– ";
+        return el("span", { className: "ast-gate-chip " + st, textContent: icon + g.label });
+      })));
+    }
+
     if (!payload.ok) {
       const err = payload.error || {};
       box.appendChild(el("div", { className: "shield-banner bad anim-shake" }, [
         el("span", { textContent: "BLOCKED · " + (err.code || "QUERY_REJECTED") + (err.stage ? " [" + err.stage + "]" : "") }),
-        el("span", { textContent: err.message || "查询被闸门拒绝" })
+        el("span", { textContent: err.humanReason || err.message || "查询被闸门拒绝" })
       ]));
+      if (err.bareTableRisk || err.suggestedSafeSql) {
+        box.appendChild(el("div", { className: "bare-contrast-strip", id: "probe-bare-contrast" }, [
+          el("span", { textContent: "裸表对照风险：" + (err.bareTableRisk || "未受控原表存在越权或错算风险") }),
+          err.suggestedSafeSql ? el("button", {
+            type: "button",
+            className: "btn sm ok-soft probe-safe-retry-btn",
+            textContent: /\\bGROUP\\s+BY\\b/i.test(err.suggestedSafeSql) ? "试跑合规分组查询" : "试跑合规安全查询",
+            onClick: () => {
+              const input = document.getElementById("probe-sql");
+              if (input) input.value = err.suggestedSafeSql;
+              void runProbeQuery(err.suggestedSafeSql);
+            }
+          }) : null
+        ]));
+      }
+      if (err.message && err.humanReason && err.message !== err.humanReason) {
+        box.appendChild(el("details", { className: "stage2-details" }, [
+          el("summary", { className: "stage2-summary", textContent: "查看底层校验详情" }),
+          el("pre", { className: "code-pre", textContent: err.message })
+        ]));
+      }
       return;
     }
 
@@ -4811,6 +5893,12 @@ const STUDIO_APP_SCRIPT = `(() => {
         el("tr", {}, cols.map((k) => el("td", { textContent: row[k] === null || row[k] === undefined ? "NULL" : String(row[k]) })))
       ));
       box.appendChild(el("div", { className: "table-wrap" }, [el("table", { className: "mono-table" }, [thead, tbody])]));
+    }
+    if (payload.metering_receipt || payload.data_gate_meta) {
+      box.appendChild(el("details", { className: "stage2-details" }, [
+        el("summary", { className: "stage2-summary", textContent: "查看计量凭据 (metering_receipt)" }),
+        el("pre", { className: "code-pre", textContent: JSON.stringify({ metering_receipt: payload.metering_receipt, data_gate_meta: payload.data_gate_meta }, null, 2) })
+      ]));
     }
   }
 
@@ -4877,6 +5965,15 @@ const STUDIO_APP_SCRIPT = `(() => {
       d.originalHeadHash ? el("code", { className: "mono-tag", textContent: String(d.originalHeadHash).slice(0, 12) }) : null
     ]));
 
+    if (d.tamperTarget && d.tamperTarget.table) {
+      box.appendChild(el("div", { className: "chip-list" }, [
+        el("span", {
+          className: "pill warn",
+          textContent: "篡改靶标：" + d.tamperTarget.table + "." + (d.tamperTarget.column || "?") + (d.tamperTarget.rowId !== null && d.tamperTarget.rowId !== undefined ? " #" + d.tamperTarget.rowId : "")
+        })
+      ]));
+    }
+
     if (steps.length) {
       const list = el("div", { className: "drill-steps" });
       for (const st of steps) {
@@ -4890,6 +5987,12 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
       box.appendChild(list);
     }
+    if (d.beforeContentHashes && typeof d.beforeContentHashes === "object") {
+      box.appendChild(el("details", { className: "stage2-details" }, [
+        el("summary", { className: "stage2-summary", textContent: "查看篡改前流式表内容 SHA-256 锚点" }),
+        el("pre", { className: "code-pre", textContent: JSON.stringify(d.beforeContentHashes, null, 2) })
+      ]));
+    }
   }
 
   function renderBatchRecheckResult(body) {
@@ -4898,14 +6001,55 @@ const STUDIO_APP_SCRIPT = `(() => {
     clearNode(box);
     if (!body || !body.ok) {
       box.appendChild(el("div", { className: "shield-banner bad" }, [
-        el("span", { textContent: (body && body.error && body.error.message) || "批量复检失败" })
+        el("span", { textContent: (body && body.error && body.error.message) || "复检失败" })
       ]));
       return;
     }
     const d = body.data || body;
+    const cp = d.crossPeriod || null;
+    if (cp && typeof cp === "object") {
+      box.appendChild(el("div", { className: "chip-list" }, [
+        el("code", { className: "mono-tag", textContent: "下期样本：" + cp.targetFile }),
+        el("span", { className: "pill neutral", textContent: fmtNum(cp.rowCount) + " 行" }),
+        el("span", { className: "pill accent", textContent: "生效规则 " + fmtNum(cp.activeRulesCount) + " 条" })
+      ]));
+      box.appendChild(el("div", { className: "cross-period-hero", id: "cross-period-hero" }, [
+        el("div", { className: "cp-metric" }, [
+          el("div", { className: "cp-metric-k", textContent: "命中异常行数对照" }),
+          el("div", { className: "cp-metric-v", textContent: fmtNum(cp.beforeAffectedRows) + " → " + fmtNum(cp.afterAffectedRows) })
+        ]),
+        el("div", { className: "cp-metric highlight" }, [
+          el("div", { className: "cp-metric-k", textContent: "规则消除误报行数" }),
+          el("div", { className: "cp-metric-v", textContent: "-" + fmtNum(cp.eliminatedFalsePositiveRows) + " 行" })
+        ]),
+        el("div", { className: "cp-metric" }, [
+          el("div", { className: "cp-metric-k", textContent: "离线复诊耗时" }),
+          el("div", { className: "cp-metric-v", textContent: (typeof cp.elapsedMs === "number" ? cp.elapsedMs.toFixed(1) : "0") + " ms" })
+        ]),
+        el("div", { className: "cp-metric highlight" }, [
+          el("div", { className: "cp-metric-k", textContent: "外网流量 / AI Token" }),
+          el("div", { className: "cp-metric-v", textContent: fmtNum(cp.outboundBytes || 0) + " B · " + fmtNum(cp.tokensUsed || 0) + " Token" })
+        ])
+      ]));
+      if (Array.isArray(cp.eliminatedFindings) && cp.eliminatedFindings.length) {
+        const thead = el("thead", {}, [el("tr", {}, [el("th", { textContent: "病灶" }), el("th", { textContent: "命中前" }), el("th", { textContent: "命中后" })])]);
+        const tbody = el("tbody", {}, cp.eliminatedFindings.map((ef) => el("tr", {}, [
+          el("td", { textContent: ef.title || ef.findingId }),
+          el("td", { className: "tabular", textContent: fmtNum(ef.beforeRows) + " 行" }),
+          el("td", { className: "tabular", textContent: fmtNum(ef.afterRows) + " 行" })
+        ])));
+        box.appendChild(el("details", { className: "stage2-details" }, [
+          el("summary", { className: "stage2-summary", textContent: "查看消除误报分项明细 (" + cp.eliminatedFindings.length + " 项)" }),
+          el("div", { className: "table-wrap" }, [el("table", {}, [thead, tbody])])
+        ]));
+      }
+    }
+
     const rows = Array.isArray(d.results) ? d.results : (Array.isArray(d.sheets) ? d.sheets : (Array.isArray(d.runs) ? d.runs : (Array.isArray(d.items) ? d.items : [])));
     if (!rows.length) {
-      box.appendChild(el("div", { className: "empty", textContent: "当前无其他工作表或历史任务可复检" }));
+      if (!cp) {
+        box.appendChild(el("div", { className: "empty", textContent: "当前无其他工作表或历史任务可复检" }));
+      }
       return;
     }
     const thead = el("thead", {}, [
@@ -4937,6 +6081,40 @@ const STUDIO_APP_SCRIPT = `(() => {
       ]);
     }));
     box.appendChild(el("div", { className: "table-wrap" }, [el("table", {}, [thead, tbody])]));
+  }
+
+  function renderStaticPurificationChecklist() {
+    const box = document.getElementById("static-purification-checklist");
+    if (!box) return;
+    clearNode(box);
+    const rd = state && state.deliveryReadiness ? state.deliveryReadiness : null;
+    const pm = lastPurificationManifest || null;
+    if (!rd && !pm) {
+      box.appendChild(el("div", { className: "muted", textContent: "加载会话后自动生成静态净表净化清单" }));
+      return;
+    }
+    const exclCount = pm
+      ? (Array.isArray(pm.excludedColumns) ? pm.excludedColumns.length : 0)
+      : (rd && Array.isArray(rd.excludedColumns) ? rd.excludedColumns.length : 0);
+    const nerOnnx = pm
+      ? (Boolean(pm.freeTextNerApplied) && !/(?:回退|fallback|降级|未启用|兜底)/i.test(String(pm.freeTextNerStatus || "")))
+      : Boolean(rd && rd.nerAvailable);
+    const nerLabel = pm ? pm.freeTextNerStatus : (nerOnnx ? "ONNX 37M 已就绪" : "正则兜底 (含告警)");
+    const quarRows = pm ? (pm.quarantinedRowCount || 0) : (rd ? (rd.quarantinedRows || 0) : 0);
+    const pendingCnt = state && Array.isArray(state.cases) ? state.cases.filter(isPendingCase).length : 0;
+
+    const items = [
+      { label: "物理剥离敏感列", status: exclCount > 0 ? "已剥离 " + exclCount + " 列" : "无敏感列", tone: "ok" },
+      { label: "自由文本本地净化", status: nerLabel, tone: nerOnnx ? "ok" : "warn" },
+      { label: "冲突行隔离与导出分流", status: "隔离 " + fmtNum(quarRows) + " 行", tone: "accent" },
+      { label: "待人工拍板项清零", status: pendingCnt === 0 ? "已清零" : ("剩 " + pendingCnt + " 项待裁"), tone: pendingCnt === 0 ? "ok" : "warn" }
+    ];
+    for (const it of items) {
+      box.appendChild(el("div", { className: "checklist-row" }, [
+        el("span", { textContent: it.label }),
+        el("span", { className: "pill " + it.tone, textContent: it.status })
+      ]));
+    }
   }
 
   function renderDeliveryArtifacts() {
@@ -5002,13 +6180,18 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (cancelBtn && typeof cancelBtn.focus === "function") cancelBtn.focus();
   }
 
-  function closeCompileConfirmModal() {
+  function closeCompileConfirmModal(skipReload) {
+    const wasBlocked = compileBlockedByPending;
+    compileBlockedByPending = false;
     const modal = document.getElementById("compile-confirm-modal");
     compileConfirmOpen = false;
     if (modal) modal.className = "modal-backdrop";
     const trig = compileConfirmTrigger;
     compileConfirmTrigger = null;
     if (trig && typeof trig.focus === "function") trig.focus();
+    if (!skipReload && wasBlocked && state && state.hasSession !== false) {
+      void loadState();
+    }
   }
 
   async function apiJson(url, options) {
@@ -5087,11 +6270,29 @@ const STUDIO_APP_SCRIPT = `(() => {
       demoPresetsCache.loadedForKey = reqKey;
       renderActiveLauncher();
       renderProbePresets();
-      if (state && state.hasSession !== false) renderStageTab();
+      renderRecheckPresets();
     } catch {
       if (reqGen === sessionGen) demoPresetsCache.loadedForKey = reqKey;
     } finally {
       if (demoPresetsCache.inFlightGen === reqGen) demoPresetsCache.inFlightGen = -1;
+    }
+  }
+
+  async function loadMcpPreviewBestEffort() {
+    if (!state || !state.hasSession) return;
+    const reqGen = sessionGen;
+    if (mcpPreviewCache.loadedForGen === reqGen) return;
+    mcpPreviewCache.loadedForGen = reqGen;
+    try {
+      const { body } = await apiJson("/api/mcp-config?format=sanitized");
+      if (reqGen !== sessionGen) return;
+      if (body && body.ok && body.data && body.data.snippet) {
+        mcpPreviewCache.snippet = body.data.snippet;
+        const pre = document.getElementById("mcp-preview-code");
+        if (pre) pre.textContent = JSON.stringify(body.data.snippet, null, 2);
+      }
+    } catch {
+      // Ignore best-effort preview fetch failure
     }
   }
 
@@ -5120,7 +6321,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (body && body.ok) {
         lastVerify = body;
         renderVerifySection(body);
-        if (state && state.hasSession !== false) renderStageTab();
+        if (state && state.hasSession !== false && activeTab === "stage") renderStageTab();
         if (showFeedback) {
           if (body.gate && body.gate.available) {
             if (body.gate.allChecksPassed === true) {
@@ -5150,46 +6351,37 @@ const STUDIO_APP_SCRIPT = `(() => {
     try {
       const { body } = await apiJson("/api/outbound");
       if (reqGen !== sessionGen) return;
-      const bytes = extractOutboundTotalBytes(body);
-      stageOutboundCache = {
-        loadedForGen: reqGen,
-        inFlightGen: -1,
-        totalBytes: bytes,
-        mode: (body && body.mode) || (state && state.privacyMode) || "offline",
-        error: !(body && body.ok)
-      };
       renderOutboundDrawer(body);
-      if (state && state.hasSession !== false) renderStageTab();
     } catch {
       if (reqGen === sessionGen) showToast("读取出域审计失败", "bad");
     }
   }
 
-  async function runNerSandbox() {
+  async function runNerSandbox(useActiveSample) {
     const input = document.getElementById("ner-sandbox-input");
-    const btn = document.getElementById("ner-sandbox-run");
-    if (!input) return;
-    const text = input.value.trim();
-    if (!text) {
+    const runBtn = document.getElementById("ner-sandbox-run");
+    const activeBtn = document.getElementById("ner-sandbox-active-table");
+    const payload = useActiveSample ? { useActiveTableSample: true } : { text: input ? input.value.trim() : "" };
+    if (!useActiveSample && !payload.text) {
       showToast("请输入待扫描文本", "bad");
-      input.focus();
+      if (input) input.focus();
       return;
     }
     const reqGen = sessionGen;
-    if (btn) btn.disabled = true;
+    if (runBtn) runBtn.disabled = true;
+    if (activeBtn) activeBtn.disabled = true;
     try {
       const { body } = await apiJson("/api/privacy/ner-sandbox", {
         method: "POST",
-        body: JSON.stringify({ text })
+        body: JSON.stringify(payload)
       });
       if (reqGen !== sessionGen) return;
-      stageNerResult = body;
       renderNerSandboxResult(body);
-      if (state && state.hasSession !== false) renderStageTab();
     } catch {
       if (reqGen === sessionGen) renderNerSandboxResult({ ok: false, error: { message: "本地脱敏扫描请求失败" } });
     } finally {
-      if (btn) btn.disabled = false;
+      if (runBtn) runBtn.disabled = false;
+      if (activeBtn) activeBtn.disabled = false;
     }
   }
 
@@ -5203,9 +6395,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         body: JSON.stringify({})
       });
       if (reqGen !== sessionGen) return;
-      stageTamperResult = body;
       renderTamperDrillResult(body);
-      if (state && state.hasSession !== false) renderStageTab();
       if (body && body.ok) {
         const d = body.data || body;
         const okDrill = evaluateTamperDrillPass(d, Array.isArray(d.steps) ? d.steps : []);
@@ -5218,10 +6408,34 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
-  async function runBatchRecheck() {
-    const btn = document.getElementById("batch-recheck-btn");
+  async function runBatchRecheck(explicitTargetPath) {
+    const sheetBtn = document.getElementById("batch-recheck-btn");
+    const crossBtn = document.getElementById("cross-period-recheck-btn");
+    const isCrossPeriod = typeof explicitTargetPath === "string";
     const reqGen = sessionGen;
-    if (btn) { btn.disabled = true; btn.textContent = "批量复检中…"; }
+    if (isCrossPeriod) {
+      const trimmed = explicitTargetPath.trim();
+      if (!trimmed) {
+        showToast("请选择或输入下期数据文件路径", "bad");
+        return;
+      }
+      if (crossBtn) { crossBtn.disabled = true; crossBtn.textContent = "离线复诊中…"; }
+      try {
+        const { body } = await apiJson("/api/batch-recheck", {
+          method: "POST",
+          body: JSON.stringify({ targetPath: trimmed })
+        });
+        if (reqGen !== sessionGen) return;
+        renderBatchRecheckResult(body);
+        if (body && body.ok) showToast("规则跨期离线复诊完成", "ok");
+      } catch {
+        if (reqGen === sessionGen) renderBatchRecheckResult({ ok: false, error: { message: "跨期离线复诊请求失败" } });
+      } finally {
+        if (crossBtn) { crossBtn.disabled = false; crossBtn.textContent = "规则跨期离线复诊"; }
+      }
+      return;
+    }
+    if (sheetBtn) { sheetBtn.disabled = true; sheetBtn.textContent = "批量复检中…"; }
     try {
       const { body } = await apiJson("/api/batch-recheck", {
         method: "POST",
@@ -5233,7 +6447,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     } catch {
       if (reqGen === sessionGen) renderBatchRecheckResult({ ok: false, error: { message: "批量复检请求失败" } });
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = "批量复检工作表"; }
+      if (sheetBtn) { sheetBtn.disabled = false; sheetBtn.textContent = "批量复检工作表"; }
     }
   }
 
@@ -5242,15 +6456,10 @@ const STUDIO_APP_SCRIPT = `(() => {
     compileInFlight = true;
     const reqGen = sessionGen;
     const compileBtn = document.getElementById("compile-gate");
-    const stageCompileBtn = document.getElementById("stage-compile-btn");
     const proceedBtn = document.getElementById("compile-confirm-proceed");
     if (compileBtn) {
       compileBtn.disabled = true;
       compileBtn.textContent = "编译中…";
-    }
-    if (stageCompileBtn) {
-      stageCompileBtn.disabled = true;
-      stageCompileBtn.textContent = "编译中…";
     }
     if (proceedBtn) {
       proceedBtn.disabled = true;
@@ -5265,6 +6474,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       const errCode = (body && body.error && body.error.code) || (body && body.code) || "";
       if (!body || !body.ok) {
         if (status === 409 && errCode === "PENDING_CASES_BLOCK" && !allowPending) {
+          compileBlockedByPending = true;
           openCompileConfirmModal(body, triggerEl || compileBtn);
           return;
         }
@@ -5274,8 +6484,10 @@ const STUDIO_APP_SCRIPT = `(() => {
         }
         throw new Error((body && body.error && body.error.message) || "编译失败");
       }
-      closeCompileConfirmModal();
+      closeCompileConfirmModal(true);
       stageCompileFlash = true;
+      stageProbeResult = null;
+      stageTamperResult = null;
       showToast("闸门已重新编译", "ok");
       await loadState();
     } catch (err) {
@@ -5286,11 +6498,6 @@ const STUDIO_APP_SCRIPT = `(() => {
         compileBtn.disabled = false;
         compileBtn.textContent = "重新编译闸门";
       }
-      const curStageBtn = document.getElementById("stage-compile-btn");
-      if (curStageBtn) {
-        curStageBtn.disabled = false;
-        curStageBtn.textContent = "立即编译可信闸门";
-      }
       if (proceedBtn) {
         proceedBtn.disabled = false;
         proceedBtn.textContent = "确认含待裁决继续编译";
@@ -5300,15 +6507,8 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function exportDelivery(format) {
     const reqGen = sessionGen;
-    const isStageBundle = format === "all";
-    if (isStageBundle) {
-      stageExportBusy = true;
-      const stageBtn = document.getElementById("stage-export-all-btn");
-      if (stageBtn) {
-        stageBtn.disabled = true;
-        stageBtn.textContent = "导出中…";
-      }
-    }
+    stageExportBusy = true;
+    if (state && state.hasSession !== false) renderStageTab();
     try {
       const { status, body } = await apiJson("/api/export-delivery", {
         method: "POST",
@@ -5324,6 +6524,10 @@ const STUDIO_APP_SCRIPT = `(() => {
         return;
       }
       const d = body.data || body;
+      if (d.purificationManifest && typeof d.purificationManifest === "object") {
+        lastPurificationManifest = d.purificationManifest;
+        renderStaticPurificationChecklist();
+      }
       const rawArtifacts = Array.isArray(d.files)
         ? d.files
         : Array.isArray(d.artifacts)
@@ -5351,7 +6555,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
       lastDeliveryArtifacts = normalized;
       renderDeliveryArtifacts();
-      if (state && state.hasSession !== false) renderStageTab();
       for (const art of normalized) {
         if (reqGen !== sessionGen) return;
         await downloadAuthedArtifact(art.downloadUrl, art.fileName);
@@ -5360,13 +6563,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     } catch (err) {
       if (reqGen === sessionGen) showToast((err && err.message) || "导出交付物失败", "bad");
     } finally {
-      if (isStageBundle && reqGen === sessionGen) {
+      if (reqGen === sessionGen) {
         stageExportBusy = false;
-        const curStageBtn = document.getElementById("stage-export-all-btn");
-        if (curStageBtn) {
-          curStageBtn.disabled = false;
-          curStageBtn.textContent = "导出 WPS/Excel + 离线签核单";
-        }
+        if (state && state.hasSession !== false) renderStageTab();
       }
     }
   }
@@ -5380,6 +6579,8 @@ const STUDIO_APP_SCRIPT = `(() => {
         return;
       }
       const text = JSON.stringify(body.data.snippet, null, 2);
+      const mcpPre = document.getElementById("mcp-preview-code");
+      if (mcpPre) mcpPre.textContent = text;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -5399,6 +6600,9 @@ const STUDIO_APP_SCRIPT = `(() => {
   function resetLauncherSelection() {
     launcherState.sourceMode = null;
     launcherState.runId = null;
+    launcherState.referenceFiles = [];
+    launcherState.referencePaths = [];
+    launcherState.refPathDraft = "";
     launcherState.filename = null;
     launcherState.format = null;
     launcherState.sizeBytes = null;
@@ -5413,6 +6617,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     st.localPath = String(nextPath == null ? "" : nextPath);
     st.sourceMode = null;
     st.runId = null;
+    st.referenceFiles = [];
     st.filename = null;
     st.format = null;
     st.sizeBytes = null;
@@ -5426,6 +6631,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     st.localPath = "";
     st.sourceMode = null;
     st.runId = null;
+    st.referenceFiles = [];
+    st.referencePaths = [];
+    st.refPathDraft = "";
     st.filename = null;
     st.format = null;
     st.sizeBytes = null;
@@ -5457,6 +6665,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     switcherOpen = true;
     launcherState.error = "";
     if (state && state.distillMode) launcherState.distillMode = state.distillMode;
+    if (state && state.llmConfig && state.llmConfig.defaultPrivacyMode && !launcherState.scanChoiceTouched) {
+      launcherState.scanChoice = state.llmConfig.defaultPrivacyMode;
+    }
     backdrop.className = "modal-backdrop show";
     renderActiveLauncher();
     void fetchRecentRuns();
@@ -5482,11 +6693,53 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
-  async function uploadSelectedFile(file) {
-    if (!file) return;
+  async function uploadReferenceFilesToRun(files, runId) {
+    for (const refFile of files) {
+      if (launcherState.referenceFiles.length >= 10) {
+        showToast("最多支持挂载 10 张关联参照表", "bad");
+        break;
+      }
+      const res = await fetch("/api/sources/upload", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": SESSION_TOKEN,
+          "X-Upload-Role": "reference",
+          "X-Run-Id": runId,
+          "X-Filename": encodeURIComponent(refFile.name)
+        },
+        body: refFile
+      });
+      const body = await res.json();
+      if (!res.ok || !body.ok) {
+        const msg = (body && body.error && body.error.message) || ("参照表上传失败：" + refFile.name);
+        launcherState.error = msg;
+        launcherState.errorSource = "upload";
+        showToast(msg, "bad");
+        return false;
+      }
+      const rd = body.data;
+      launcherState.referenceFiles.push({
+        filename: rd.filename,
+        refFilename: rd.refFilename || rd.filename,
+        format: rd.format,
+        sizeBytes: rd.sizeBytes
+      });
+    }
+    return true;
+  }
+
+  async function uploadSelectedFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    if (files.length > 11) {
+      showToast("1 张主表 + 最多 10 张参照表，已截取前 11 个文件", "bad");
+    }
+    const primary = files[0];
+    const refs = files.slice(1, 11);
     applyLauncherUploadStart(launcherState);
     launcherState.busy = true;
-    launcherState.busyText = "上传并校验中…";
+    launcherState.busyText = refs.length > 0 ? "上传主表与参照表中…" : "上传并校验中…";
     renderActiveLauncher();
     try {
       const res = await fetch("/api/sources/upload", {
@@ -5494,9 +6747,9 @@ const STUDIO_APP_SCRIPT = `(() => {
         headers: {
           "Content-Type": "application/octet-stream",
           "X-Studio-Token": SESSION_TOKEN,
-          "X-Filename": encodeURIComponent(file.name)
+          "X-Filename": encodeURIComponent(primary.name)
         },
-        body: file
+        body: primary
       });
       const body = await res.json();
       if (!res.ok || !body.ok) {
@@ -5516,7 +6769,14 @@ const STUDIO_APP_SCRIPT = `(() => {
       launcherState.selectedSheet = d.defaultSheet || launcherState.sheets[0] || "";
       launcherState.error = "";
       launcherState.errorSource = null;
-      showToast("已识别：" + d.filename, "ok");
+      if (refs.length > 0) {
+        const okRefs = await uploadReferenceFilesToRun(refs, d.runId);
+        if (okRefs) {
+          showToast("已识别主表与 " + launcherState.referenceFiles.length + " 张参照表", "ok");
+        }
+      } else {
+        showToast("已识别：" + d.filename, "ok");
+      }
     } catch {
       launcherState.error = "上传请求失败";
       launcherState.errorSource = "upload";
@@ -5526,6 +6786,31 @@ const STUDIO_APP_SCRIPT = `(() => {
       launcherState.busyText = "";
       renderActiveLauncher();
     }
+  }
+
+  async function appendReferenceUploads(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length || launcherState.sourceMode !== "upload" || !launcherState.runId) return;
+    launcherState.busy = true;
+    launcherState.busyText = "上传参照表中…";
+    launcherState.error = "";
+    renderActiveLauncher();
+    try {
+      const ok = await uploadReferenceFilesToRun(files, launcherState.runId);
+      if (ok) showToast("已附加 " + launcherState.referenceFiles.length + " 张参照表", "ok");
+    } catch {
+      launcherState.error = "参照表上传失败";
+      launcherState.errorSource = "upload";
+      showToast("参照表上传失败", "bad");
+    } finally {
+      launcherState.busy = false;
+      launcherState.busyText = "";
+      renderActiveLauncher();
+    }
+  }
+
+  async function uploadSelectedFile(file) {
+    if (file) await uploadSelectedFiles([file]);
   }
 
   async function inspectPathSource(rawPath) {
@@ -5605,8 +6890,11 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function openDemoPreset(preset) {
     if (!preset || launcherState.busy || preset.available === false) return;
-    const privacyMode = launcherState.scanChoice === "redacted" ? "redacted" : "offline";
-    const strategy = launcherState.scanChoice === "redacted" ? "single" : "non-ai";
+    launcherState.lastAction = { kind: "preset", preset };
+    const privacyMode = launcherState.scanChoice === "local-llm"
+      ? "local-llm"
+      : (launcherState.scanChoice === "redacted" ? "redacted" : "offline");
+    const strategy = launcherState.scanChoice === "offline" ? "non-ai" : "single";
     launcherState.busy = true;
     launcherState.busyText = "加载演示数据并体检中…";
     launcherState.error = "";
@@ -5642,7 +6930,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
       activeDraft = null;
       selectedCaseId = null;
-      stageStep = 1;
       switchTab("stage");
       closeLauncherModal();
       showToast("已加载演示数据集：" + (preset.label || preset.title || preset.id), "ok");
@@ -5665,16 +6952,33 @@ const STUDIO_APP_SCRIPT = `(() => {
       renderActiveLauncher();
       return;
     }
-    const privacyMode = launcherState.scanChoice === "redacted" ? "redacted" : "offline";
-    const strategy = launcherState.scanChoice === "redacted" ? "single" : "non-ai";
+    launcherState.lastAction = { kind: "launcher" };
+    const privacyMode = launcherState.scanChoice === "local-llm"
+      ? "local-llm"
+      : (launcherState.scanChoice === "redacted" ? "redacted" : "offline");
+    const strategy = launcherState.scanChoice === "offline" ? "non-ai" : "single";
     launcherState.busy = true;
     launcherState.busyText = "体检与编译闸门中…";
     launcherState.error = "";
     renderActiveLauncher();
     try {
+      const refPathsToSend = launcherState.referencePaths.slice(0, 10);
+      const draftRef = launcherState.refPathDraft.trim();
+      if (mode === "path" && draftRef && !refPathsToSend.includes(draftRef) && refPathsToSend.length < 10) {
+        refPathsToSend.push(draftRef);
+      }
+      const refFilesToSend = launcherState.referenceFiles.map((r) => r.refFilename || r.filename).slice(0, 10);
       const payload = {
         mode,
-        ...(mode === "upload" ? { runId: launcherState.runId } : { path: rawPath }),
+        ...(mode === "upload"
+          ? {
+              runId: launcherState.runId,
+              ...(refFilesToSend.length > 0 ? { referenceFiles: refFilesToSend } : {}),
+            }
+          : {
+              path: rawPath,
+              ...(refPathsToSend.length > 0 ? { referencePaths: refPathsToSend } : {}),
+            }),
         ...(launcherState.selectedSheet ? { sheet: launcherState.selectedSheet } : {}),
         privacyMode,
         strategy,
@@ -5692,7 +6996,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
       activeDraft = null;
       selectedCaseId = null;
-      stageStep = 1;
       switchTab("stage");
       resetLauncherSelection();
       launcherState.localPath = "";
@@ -5728,7 +7031,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       }
       activeDraft = null;
       selectedCaseId = null;
-      stageStep = 1;
       switchTab("stage");
       closeLauncherModal();
       showToast("已切换到：" + (body.data && body.data.sourceFile ? body.data.sourceFile : runId), "ok");
@@ -5779,15 +7081,15 @@ const STUDIO_APP_SCRIPT = `(() => {
         body: JSON.stringify({ distillMode: mode })
       });
       if (!body || !body.ok) {
-        if (selectEl) selectEl.value = prevMode === "redacted" ? "redacted" : "offline";
+        if (selectEl) selectEl.value = prevMode;
         showToast((body && body.error && body.error.message) || "更新提炼模式失败", "bad");
         return;
       }
       if (state) state.distillMode = body.data.distillMode;
       launcherState.distillMode = body.data.distillMode;
-      showToast("规则提炼模式：" + (mode === "offline" ? "离线模板" : mode === "redacted" ? "境内脱敏模型" : mode), "ok");
+      showToast("规则提炼模式：" + settingsModeLabel(mode), "ok");
     } catch {
-      if (selectEl) selectEl.value = prevMode === "redacted" ? "redacted" : "offline";
+      if (selectEl) selectEl.value = prevMode;
       showToast("更新提炼模式失败", "bad");
     }
   }
@@ -5798,8 +7100,8 @@ const STUDIO_APP_SCRIPT = `(() => {
     const defaultPreset = pickDefaultDemoPreset();
 
     if (!isModal) {
-      const hero = el("div", { className: "launcher-hero drafting-grid", id: "launcher-hero" }, [
-        el("span", { className: "stage-breadcrumb-pill", textContent: "LOCAL TRUSTED DATA GATE · 100% 本地离线优先" }),
+      const hero = el("div", { className: "launcher-hero", id: "launcher-hero" }, [
+        el("span", { className: "badge-eyebrow", textContent: "LOCAL TRUSTED DATA GATE · 100% 本地离线优先" }),
         el("h1", { className: "launcher-hero-title", textContent: "数诊 DataClinic · 本地可信数据闸门工作台" }),
         el("div", { className: "launcher-hero-actions" }, [
           el("button", {
@@ -5841,20 +7143,32 @@ const STUDIO_APP_SCRIPT = `(() => {
     const fileInput = el("input", {
       type: "file",
       accept: ".csv,.tsv,.jsonl,.ndjson,.xlsx,.parquet",
+      multiple: true,
       className: "hidden",
       id: isModal ? "modal-file-input" : "launcher-file-input"
     });
     fileInput.addEventListener("change", () => {
-      const f = fileInput.files && fileInput.files[0];
-      if (f) void uploadSelectedFile(f);
+      if (fileInput.files && fileInput.files.length > 0) void uploadSelectedFiles(fileInput.files);
       fileInput.value = "";
+    });
+
+    const refFileInput = el("input", {
+      type: "file",
+      accept: ".csv,.tsv,.jsonl,.ndjson,.xlsx,.parquet",
+      multiple: true,
+      className: "hidden",
+      id: isModal ? "modal-ref-file-input" : "launcher-ref-file-input"
+    });
+    refFileInput.addEventListener("change", () => {
+      if (refFileInput.files && refFileInput.files.length > 0) void appendReferenceUploads(refFileInput.files);
+      refFileInput.value = "";
     });
 
     const dropzone = el("div", {
       className: "dropzone",
       role: "button",
       tabindex: "0",
-      "aria-label": "拖入或选择表格文件"
+      "aria-label": "拖入或选择主表及可选参照表"
     }, [
       el("div", { className: "dropzone-title", textContent: "拖入或选择表格文件" }),
       el("div", { className: "format-chips" }, [
@@ -5881,31 +7195,64 @@ const STUDIO_APP_SCRIPT = `(() => {
       ev.preventDefault();
       dropzone.classList.remove("dragover");
       if (launcherState.busy) return;
-      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
-      if (f) void uploadSelectedFile(f);
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+        void uploadSelectedFiles(ev.dataTransfer.files);
+      }
     });
     uploadCol.appendChild(fileInput);
+    uploadCol.appendChild(refFileInput);
     uploadCol.appendChild(dropzone);
 
     if (launcherState.filename) {
-      uploadCol.appendChild(el("div", { className: "selected-source" }, [
+      const actionBtns = [];
+      if (launcherState.sourceMode === "upload" && launcherState.runId && launcherState.referenceFiles.length < 10) {
+        actionBtns.push(el("button", {
+          type: "button",
+          className: "btn sm",
+          disabled: launcherState.busy,
+          textContent: "+ 参照表",
+          onClick: () => { if (!launcherState.busy) refFileInput.click(); }
+        }));
+      }
+      actionBtns.push(el("button", {
+        type: "button",
+        className: "btn sm",
+        disabled: launcherState.busy,
+        textContent: "清除",
+        onClick: () => {
+          resetLauncherSelection();
+          renderActiveLauncher();
+        }
+      }));
+      const chipNodes = launcherState.referenceFiles.map((refItem, idx) =>
+        el("span", { className: "ref-chip", title: refItem.filename }, [
+          el("span", { className: "ref-chip-name", textContent: "ref_" + (idx + 1) + ": " + refItem.filename }),
+          el("button", {
+            type: "button",
+            className: "ref-chip-rm",
+            "aria-label": "移除参照表",
+            disabled: launcherState.busy,
+            textContent: "×",
+            onClick: () => {
+              launcherState.referenceFiles.splice(idx, 1);
+              renderActiveLauncher();
+            }
+          })
+        ])
+      );
+      const selectedChildren = [
         el("div", { className: "selected-source-meta" }, [
           el("span", { textContent: launcherState.filename }),
           launcherState.format ? el("span", { className: "mono-tag", textContent: launcherState.format.toUpperCase() }) : null,
           launcherState.sizeBytes !== null ? el("span", { className: "pill neutral", textContent: fmtBytes(launcherState.sizeBytes) }) : null,
           launcherState.sheets.length > 1 ? el("span", { className: "pill ok", textContent: launcherState.sheets.length + " 个工作表" }) : null
         ]),
-        el("button", {
-          type: "button",
-          className: "btn sm",
-          disabled: launcherState.busy,
-          textContent: "清除",
-          onClick: () => {
-            resetLauncherSelection();
-            renderActiveLauncher();
-          }
-        })
-      ]));
+        el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" }, actionBtns)
+      ];
+      uploadCol.appendChild(el("div", { className: "selected-source" }, selectedChildren));
+      if (chipNodes.length > 0) {
+        uploadCol.appendChild(el("div", { className: "ref-chip-row" }, chipNodes));
+      }
     }
 
     const optFields = [];
@@ -5927,10 +7274,14 @@ const STUDIO_APP_SCRIPT = `(() => {
       className: "compact-select",
       id: isModal ? "modal-scan-select" : "launcher-scan-select",
       disabled: launcherState.busy,
-      onChange: (ev) => { launcherState.scanChoice = ev.target.value; }
+      onChange: (ev) => {
+        launcherState.scanChoice = ev.target.value;
+        launcherState.scanChoiceTouched = true;
+      }
     }, [
       el("option", { value: "offline", textContent: "纯离线" }),
-      el("option", { value: "redacted", textContent: "脱敏单 Agent" })
+      el("option", { value: "redacted", textContent: "脱敏单 Agent" }),
+      el("option", { value: "local-llm", textContent: "本地/内网大模型" })
     ]);
     scanSel.value = launcherState.scanChoice;
     optFields.push(el("label", { className: "opt-field" }, [
@@ -5945,9 +7296,10 @@ const STUDIO_APP_SCRIPT = `(() => {
       onChange: (ev) => { launcherState.distillMode = ev.target.value; }
     }, [
       el("option", { value: "offline", textContent: "离线规则模板" }),
-      el("option", { value: "redacted", textContent: "境内脱敏模型" })
+      el("option", { value: "redacted", textContent: "境内脱敏模型" }),
+      el("option", { value: "local-llm", textContent: "本地/内网模型" })
     ]);
-    distillSel.value = launcherState.distillMode === "redacted" ? "redacted" : "offline";
+    distillSel.value = launcherState.distillMode || "offline";
     optFields.push(el("label", { className: "opt-field" }, [
       el("span", { className: "opt-label", textContent: "规则提炼" }),
       distillSel
@@ -5956,7 +7308,27 @@ const STUDIO_APP_SCRIPT = `(() => {
     uploadCol.appendChild(el("div", { className: "launcher-options" }, optFields));
 
     if (launcherState.error && launcherState.errorSource !== "path") {
-      uploadCol.appendChild(el("div", { className: "launcher-err", role: "alert", textContent: launcherState.error }));
+      const errChildren = [el("span", { textContent: launcherState.error })];
+      if (launcherState.scanChoice !== "offline") {
+        errChildren.push(
+          el("button", {
+            type: "button",
+            className: "btn sm",
+            id: isModal ? "modal-retry-offline-btn" : "launcher-retry-offline-btn",
+            textContent: "切回纯离线重试",
+            onClick: () => {
+              launcherState.scanChoice = "offline";
+              launcherState.error = "";
+              if (launcherState.lastAction && launcherState.lastAction.kind === "preset") {
+                void openDemoPreset(launcherState.lastAction.preset);
+              } else {
+                void openFromLauncher();
+              }
+            }
+          })
+        );
+      }
+      uploadCol.appendChild(el("div", { className: "launcher-err", role: "alert" }, errChildren));
     }
 
     const ctaBtn = el("button", {
@@ -6019,13 +7391,99 @@ const STUDIO_APP_SCRIPT = `(() => {
     });
     pathCol.appendChild(el("div", { className: "path-row" }, [pathInput, inspectBtn]));
 
+    const refPathInputId = isModal ? "modal-ref-path-input" : "launcher-ref-path-input";
+    const refPathInput = el("input", {
+      type: "text",
+      className: "path-input",
+      id: refPathInputId,
+      placeholder: "可选：添加关联参照表路径",
+      "aria-label": "参照表文件路径",
+      value: launcherState.refPathDraft,
+      disabled: launcherState.busy || launcherState.referencePaths.length >= 10
+    });
+    refPathInput.addEventListener("input", () => {
+      launcherState.refPathDraft = refPathInput.value;
+    });
+    const addRefPath = () => {
+      const candidate = String(refPathInput.value || "").trim();
+      if (!candidate) return;
+      if (launcherState.referencePaths.length >= 10) {
+        showToast("最多添加 10 张参照表", "bad");
+        return;
+      }
+      if (!launcherState.referencePaths.includes(candidate)) {
+        launcherState.referencePaths.push(candidate);
+      }
+      launcherState.refPathDraft = "";
+      renderActiveLauncher();
+    };
+    refPathInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !launcherState.busy) {
+        ev.preventDefault();
+        addRefPath();
+      }
+    });
+    const addRefPathBtn = el("button", {
+      type: "button",
+      className: "btn",
+      id: isModal ? "modal-add-ref-path-btn" : "launcher-add-ref-path-btn",
+      disabled: launcherState.busy || launcherState.referencePaths.length >= 10,
+      textContent: "+ 参照表",
+      onClick: addRefPath
+    });
+    pathCol.appendChild(el("div", { className: "path-row" }, [refPathInput, addRefPathBtn]));
+
+    if (launcherState.referencePaths.length > 0) {
+      pathCol.appendChild(
+        el(
+          "div",
+          { className: "ref-chip-row" },
+          launcherState.referencePaths.map((rp, idx) => {
+            const labelName = String(rp).split("/").filter(Boolean).pop()?.split("\\\\").filter(Boolean).pop() || rp;
+            return el("span", { className: "ref-chip", title: rp }, [
+              el("span", { className: "ref-chip-name", textContent: "ref_" + (idx + 1) + ": " + labelName }),
+              el("button", {
+                type: "button",
+                className: "ref-chip-rm",
+                "aria-label": "移除参照表路径",
+                disabled: launcherState.busy,
+                textContent: "×",
+                onClick: () => {
+                  launcherState.referencePaths.splice(idx, 1);
+                  renderActiveLauncher();
+                }
+              })
+            ]);
+          })
+        )
+      );
+    }
+
     if (launcherState.error && launcherState.errorSource === "path") {
-      pathCol.appendChild(el("div", {
-        className: "launcher-err",
-        id: isModal ? "modal-path-err" : "launcher-path-err",
-        role: "alert",
-        textContent: launcherState.error
-      }));
+      const pathErrChildren = [el("span", { textContent: launcherState.error })];
+      if (launcherState.scanChoice !== "offline") {
+        pathErrChildren.push(
+          el("button", {
+            type: "button",
+            className: "btn sm",
+            id: isModal ? "modal-path-retry-offline-btn" : "launcher-path-retry-offline-btn",
+            textContent: "切回纯离线重试",
+            onClick: () => {
+              launcherState.scanChoice = "offline";
+              launcherState.error = "";
+              launcherState.errorSource = null;
+              void openFromLauncher();
+            }
+          })
+        );
+      }
+      pathCol.appendChild(
+        el("div", {
+          className: "launcher-err",
+          id: isModal ? "modal-path-err" : "launcher-path-err",
+          role: "alert"
+        }, pathErrChildren)
+      );
     } else if (launcherState.sourceMode === "path" && launcherState.filename) {
       pathCol.appendChild(el("div", {
         className: "selected-source",
@@ -6127,11 +7585,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         body: JSON.stringify({ sql })
       });
       if (reqGen !== sessionGen) return;
-      stageProbeSql = sql;
-      stageProbeResult = body;
-      stageProbeShaking = Boolean(!body || !body.ok);
       renderProbeResult(body);
-      if (state && state.hasSession !== false) renderStageTab();
     } catch {
       if (reqGen === sessionGen) showToast("试探查询请求失败", "bad");
     }
@@ -6154,7 +7608,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       selectedCaseId = null;
       demoPresetsCache.sqlProbes = [];
       demoPresetsCache.loadedForKey = null;
-      closeCompileConfirmModal();
+      closeCompileConfirmModal(true);
       resetSessionPanels();
     }
     if (state.hasSession === false) {
@@ -6165,7 +7619,6 @@ const STUDIO_APP_SCRIPT = `(() => {
       return;
     }
     if (wasLauncher) {
-      stageStep = 1;
       switchTab("stage");
     }
     const visible = getOrderedVisibleCases();
@@ -6176,12 +7629,14 @@ const STUDIO_APP_SCRIPT = `(() => {
       selectedCaseId = next ? next.caseId : null;
     }
     renderTopbar();
-    renderStageTab();
     renderOverviewTab();
+    renderStageTab();
     renderQueue();
     renderDetail();
     renderRulesDrawer();
     renderProbePresets();
+    renderRecheckPresets();
+    renderStaticPurificationChecklist();
     if (sessionChanged) {
       void fetchDemoPresets(true);
     }
@@ -6194,6 +7649,14 @@ const STUDIO_APP_SCRIPT = `(() => {
   async function decideActive(to) {
     const c = activeCase();
     if (!c || c.status !== "AWAITING_HUMAN") return;
+    if (to === "APPROVED" && c.canApprove === false) {
+      showToast("该案卷仅支持隔离或驳回", "warn");
+      return;
+    }
+    if (to === "QUARANTINED" && c.canQuarantine === false) {
+      showToast("该案卷仅支持批准或驳回", "warn");
+      return;
+    }
     const { body } = await apiJson("/api/cases/" + encodeURIComponent(c.caseId) + "/decide", {
       method: "POST",
       body: JSON.stringify({
@@ -6362,7 +7825,14 @@ const STUDIO_APP_SCRIPT = `(() => {
     es.addEventListener("rule_committed", refresh);
     es.addEventListener("rule_archived", refresh);
     es.addEventListener("gate_compiled", refresh);
-    es.addEventListener("session_changed", () => {
+    es.addEventListener("session_changed", (ev) => {
+      try {
+        const parsed = ev && ev.data ? JSON.parse(ev.data) : null;
+        if (parsed && parsed.payload && parsed.payload.reason === "llm_settings_updated") {
+          void loadState();
+          return;
+        }
+      } catch {}
       sessionGen += 1;
       activeSessionKey = "";
       activeDraft = null;
@@ -6400,6 +7870,16 @@ const STUDIO_APP_SCRIPT = `(() => {
         return;
       }
       if (ev.key === "Escape") {
+        if (settingsModalOpen) {
+          ev.preventDefault();
+          closeSettingsModal();
+          return;
+        }
+        if (helpModalOpen) {
+          ev.preventDefault();
+          closeHelpModal();
+          return;
+        }
         if (compileConfirmOpen) {
           ev.preventDefault();
           closeCompileConfirmModal();
@@ -6411,7 +7891,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           return;
         }
       }
-      if (ev.repeat || switcherOpen || compileConfirmOpen || !state || state.hasSession === false) return;
+      if (ev.repeat || switcherOpen || compileConfirmOpen || helpModalOpen || settingsModalOpen || !state || state.hasSession === false) return;
       const target = ev.target;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
@@ -6425,15 +7905,11 @@ const STUDIO_APP_SCRIPT = `(() => {
         handleMainTabNavKeydown(ev);
         return;
       }
-      if (inStageRail && activeTab === "stage" && ["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) {
+      if (inStageRail && ["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) {
         handleStageRailKeydown(ev);
         return;
       }
-      if (!inMainTabs && !ev._dcTabHandled && !ev._dcStageRailHandled && activeTab === "stage" && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
-        stopStageAutoplay();
-        ev.preventDefault();
-        setStageStep(stageStep + (ev.key === "ArrowRight" ? 1 : -1), false);
-      } else if (key === "j") {
+      if (key === "j") {
         if (activeTab !== "review") switchTab("review");
         ev.preventDefault();
         stepCaseSelection(1);
@@ -6479,9 +7955,9 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   function handleStageRailKeydown(ev) {
-    if (!ev || ev._dcStageRailHandled) return;
+    if (!ev || ev._dcStageHandled) return;
     if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) return;
-    ev._dcStageRailHandled = true;
+    ev._dcStageHandled = true;
     ev.preventDefault();
     stopStageAutoplay();
     let nextStep = stageStep;
@@ -6506,36 +7982,124 @@ const STUDIO_APP_SCRIPT = `(() => {
         btn.addEventListener("keydown", handleMainTabNavKeydown);
       }
     }
+
     const stageStepRail = document.getElementById("stage-step-rail");
     if (stageStepRail) stageStepRail.addEventListener("keydown", handleStageRailKeydown);
-    for (let s = 1; s <= 5; s += 1) {
-      const sBtn = document.getElementById("stage-step-btn-" + s);
+    for (let i = 1; i <= 5; i += 1) {
+      const sBtn = document.getElementById("stage-step-btn-" + i);
       if (sBtn) {
         sBtn.addEventListener("click", () => {
           stopStageAutoplay();
-          setStageStep(s, false);
+          setStageStep(i, false);
         });
         sBtn.addEventListener("keydown", handleStageRailKeydown);
       }
     }
-    const stagePlayBtn = document.getElementById("stage-autoplay-btn");
-    if (stagePlayBtn) stagePlayBtn.addEventListener("click", () => { toggleStageAutoplay(); });
+    const stageAutoBtn = document.getElementById("stage-autoplay-btn");
+    if (stageAutoBtn) stageAutoBtn.addEventListener("click", () => { toggleStageAutoplay(); });
     const stageResetBtn = document.getElementById("stage-reset-btn");
     if (stageResetBtn) stageResetBtn.addEventListener("click", () => { resetStageDemo(); });
     const stagePrevBtn = document.getElementById("stage-prev-btn");
     if (stagePrevBtn) stagePrevBtn.addEventListener("click", () => {
       stopStageAutoplay();
-      setStageStep(stageStep - 1);
+      setStageStep(stageStep - 1, false);
     });
     const stageNextBtn = document.getElementById("stage-next-btn");
     if (stageNextBtn) stageNextBtn.addEventListener("click", () => {
       stopStageAutoplay();
-      if (stageStep >= 5) {
-        switchTab("delivery");
-      } else {
-        setStageStep(stageStep + 1);
-      }
+      if (stageStep >= 5) switchTab("delivery");
+      else setStageStep(stageStep + 1, false);
     });
+
+    const helpDrawerBtn = document.getElementById("help-drawer-btn");
+    if (helpDrawerBtn) helpDrawerBtn.addEventListener("click", () => { openHelpModal(helpDrawerBtn); });
+    const settingsDrawerBtn = document.getElementById("settings-drawer-btn");
+    if (settingsDrawerBtn) settingsDrawerBtn.addEventListener("click", () => { openSettingsModal(settingsDrawerBtn); });
+    const closeSettingsBtn = document.getElementById("close-settings-btn");
+    if (closeSettingsBtn) closeSettingsBtn.addEventListener("click", () => { closeSettingsModal(); });
+    const settingsModal = document.getElementById("settings-modal");
+    if (settingsModal) settingsModal.addEventListener("click", (ev) => {
+      if (ev.target === settingsModal) closeSettingsModal();
+    });
+    const settingsPresetSel = document.getElementById("settings-preset-select");
+    if (settingsPresetSel) settingsPresetSel.addEventListener("change", () => { applySettingsPreset(settingsPresetSel.value); });
+    const settingsEndpointInput = document.getElementById("settings-endpoint-input");
+    if (settingsEndpointInput) settingsEndpointInput.addEventListener("input", () => { settingsResetEndpointPending = false; });
+    const settingsResetEndpointBtn = document.getElementById("settings-reset-endpoint-btn");
+    if (settingsResetEndpointBtn) settingsResetEndpointBtn.addEventListener("click", () => {
+      settingsResetEndpointPending = true;
+      if (settingsEndpointInput) settingsEndpointInput.value = "";
+      setSettingsFeedback("", "保存后将恢复环境变量或默认本机网关地址");
+    });
+    const settingsClearKeyBtn = document.getElementById("settings-clear-apikey-btn");
+    if (settingsClearKeyBtn) settingsClearKeyBtn.addEventListener("click", () => {
+      settingsClearKeyPending = true;
+      const keyInput = document.getElementById("settings-apikey-input");
+      if (keyInput) keyInput.value = "";
+      syncSettingsForm();
+      setSettingsFeedback("", "保存后将清除已存储的自定义密钥");
+    });
+    const settingsKeyInput = document.getElementById("settings-apikey-input");
+    if (settingsKeyInput) settingsKeyInput.addEventListener("input", () => {
+      if (settingsKeyInput.value.trim()) settingsClearKeyPending = false;
+    });
+    const settingsTestBtn = document.getElementById("settings-test-btn");
+    if (settingsTestBtn) settingsTestBtn.addEventListener("click", () => { void testLlmSettings(); });
+    const settingsSaveBtn = document.getElementById("settings-save-btn");
+    if (settingsSaveBtn) settingsSaveBtn.addEventListener("click", () => { void saveLlmSettings(); });
+    const settingsTabLlm = document.getElementById("settings-tab-llm");
+    if (settingsTabLlm) settingsTabLlm.addEventListener("click", () => { switchSettingsTab("llm"); });
+    const settingsTabGw = document.getElementById("settings-tab-gateway");
+    if (settingsTabGw) settingsTabGw.addEventListener("click", () => {
+      switchSettingsTab("gateway");
+      syncGatewaySettingsForm();
+    });
+    const gwClearBillBtn = document.getElementById("gw-clear-billing-secret");
+    if (gwClearBillBtn) gwClearBillBtn.addEventListener("click", () => {
+      gwClearBillingSecretPending = true;
+      const inp = document.getElementById("gw-billing-secret");
+      if (inp) inp.value = "";
+      syncGatewaySettingsForm();
+      setGatewayFeedback("", "保存后将清除已存储的验签密钥");
+    });
+    const gwBillInput = document.getElementById("gw-billing-secret");
+    if (gwBillInput) gwBillInput.addEventListener("input", () => {
+      if (gwBillInput.value.trim()) gwClearBillingSecretPending = false;
+    });
+    const gwClearMetBtn = document.getElementById("gw-clear-metering-secret");
+    if (gwClearMetBtn) gwClearMetBtn.addEventListener("click", () => {
+      gwClearMeteringSecretPending = true;
+      const inp = document.getElementById("gw-metering-secret");
+      if (inp) inp.value = "";
+      syncGatewaySettingsForm();
+      setGatewayFeedback("", "保存后将清除已存储的推量密钥");
+    });
+    const gwMetInput = document.getElementById("gw-metering-secret");
+    if (gwMetInput) gwMetInput.addEventListener("input", () => {
+      if (gwMetInput.value.trim()) gwClearMeteringSecretPending = false;
+    });
+    const gwSaveBtn = document.getElementById("gw-save-btn");
+    if (gwSaveBtn) gwSaveBtn.addEventListener("click", () => { void saveGatewaySettings(); });
+    const healthHelpBtn = document.getElementById("health-help-btn");
+    if (healthHelpBtn) healthHelpBtn.addEventListener("click", () => { openHelpModal(healthHelpBtn); });
+    const closeHelpBtn = document.getElementById("close-help-btn");
+    if (closeHelpBtn) closeHelpBtn.addEventListener("click", () => { closeHelpModal(); });
+    const helpModal = document.getElementById("help-modal");
+    if (helpModal) helpModal.addEventListener("click", (ev) => {
+      if (ev.target === helpModal) closeHelpModal();
+    });
+
+    const previewRawBtn = document.getElementById("preview-mode-raw");
+    if (previewRawBtn) previewRawBtn.addEventListener("click", () => {
+      tablePreviewMode = "raw";
+      renderTablePreviewCard();
+    });
+    const previewCleanBtn = document.getElementById("preview-mode-clean");
+    if (previewCleanBtn) previewCleanBtn.addEventListener("click", () => {
+      tablePreviewMode = "clean";
+      renderTablePreviewCard();
+    });
+
     for (const fKey of ["all", "pending", "resolved"]) {
       const fBtn = document.getElementById("filter-btn-" + fKey);
       if (fBtn) fBtn.addEventListener("click", () => {
@@ -6600,11 +8164,25 @@ const STUDIO_APP_SCRIPT = `(() => {
         ta.focus();
       }
     });
+    const nerActiveBtn = document.getElementById("ner-sandbox-active-table");
+    if (nerActiveBtn) nerActiveBtn.addEventListener("click", () => { void runNerSandbox(true); });
     const nerRunBtn = document.getElementById("ner-sandbox-run");
-    if (nerRunBtn) nerRunBtn.addEventListener("click", () => { void runNerSandbox(); });
+    if (nerRunBtn) nerRunBtn.addEventListener("click", () => { void runNerSandbox(false); });
 
     const batchRecheckBtn = document.getElementById("batch-recheck-btn");
     if (batchRecheckBtn) batchRecheckBtn.addEventListener("click", () => { void runBatchRecheck(); });
+    const recheckSel = document.getElementById("recheck-preset-select");
+    if (recheckSel) recheckSel.addEventListener("change", () => {
+      const tp = document.getElementById("recheck-target-path");
+      if (tp && recheckSel.value) tp.value = recheckSel.value;
+    });
+    const crossPeriodBtn = document.getElementById("cross-period-recheck-btn");
+    if (crossPeriodBtn) crossPeriodBtn.addEventListener("click", () => {
+      const tp = document.getElementById("recheck-target-path");
+      const sel = document.getElementById("recheck-preset-select");
+      const targetPath = ((tp && tp.value) || (sel && sel.value) || "").trim();
+      void runBatchRecheck(targetPath);
+    });
 
     const tamperBtn = document.getElementById("tamper-drill-btn");
     if (tamperBtn) tamperBtn.addEventListener("click", () => { void runTamperDrill(); });
@@ -6626,7 +8204,6 @@ const STUDIO_APP_SCRIPT = `(() => {
     const exportMap = [
       ["export-delivery-xlsx", "xlsx"],
       ["export-delivery-csv", "csv"],
-      ["export-delivery-replay", "replay"],
       ["export-delivery-bundle", "all"]
     ];
     for (const [btnId, fmt] of exportMap) {
@@ -6649,8 +8226,8 @@ const STUDIO_APP_SCRIPT = `(() => {
 /**
  * Render the zero-dependency, single-page Local Studio HTML UI.
  * Uses only inline styles/scripts, injects the per-session token safely for `X-Studio-Token`,
- * defaults to warm archival drafting-paper editorial Light mode with Dark/Presenter toggles,
- * 5-step interactive guided stage, and 390px responsiveness.
+ * defaults to warm archival Light mode with Dark/Presenter toggles,
+ * a unified 4-tab guided-stage workbench, and 390px responsiveness.
  */
 export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
   const title = escapeHtml(options.title?.trim() || "DataClinic 数诊 · Local Studio");
@@ -6671,6 +8248,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
     <div class="source-info" id="source-info">
       <span class="source-name" id="source-file">—</span>
       <code class="mono-tag" id="source-hash">—</code>
+      <span class="pill accent hidden" id="top-refs-pill"></span>
       <select class="compact-select hidden" id="active-sheet-select" aria-label="切换工作表"></select>
     </div>
     <nav class="tab-nav" id="main-tab-nav" role="tablist" aria-label="工作台视图">
@@ -6681,9 +8259,10 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
     </nav>
     <div class="topbar-right">
       <span class="pill neutral" id="top-health">健康度 —</span>
-      <span class="pill neutral" id="top-pending">待裁 0</span>
       <span class="pill neutral"><i class="sse-dot" id="sse-dot"></i><span id="sse-label">连接中</span></span>
       <button type="button" class="btn hidden" id="open-switcher-btn">切换表</button>
+      <button type="button" class="btn" id="settings-drawer-btn" aria-label="外部模型与系统设置" title="外部模型与系统设置">设置</button>
+      <button type="button" class="btn sm" id="help-drawer-btn" aria-label="边界与合规说明" title="边界与合规说明">?</button>
       <button type="button" class="btn" id="presenter-toggle" aria-pressed="false">投屏</button>
       <button type="button" class="btn" id="theme-toggle" aria-label="切换主题">暗色</button>
     </div>
@@ -6801,7 +8380,10 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
       <div class="overview-hero-grid">
         <article class="panel card-pad" id="health-card">
           <div class="card-head">
-            <h2 class="card-title">数据健康度指数</h2>
+            <div class="card-title-group">
+              <h2 class="card-title">数据健康度指数</h2>
+              <button type="button" class="help-icon-btn" id="health-help-btn" aria-label="指标说明" title="边界与合规说明">?</button>
+            </div>
             <span class="pill neutral" id="health-grade-pill">待体检</span>
           </div>
           <div class="health-body">
@@ -6811,7 +8393,6 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
             </div>
             <div class="health-dims" id="health-dims"></div>
           </div>
-          <p class="compliance-note" id="health-compliance-notice"></p>
         </article>
 
         <article class="panel card-pad" id="conservation-card">
@@ -6834,10 +8415,24 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 
       <article class="panel card-pad" id="column-matrix-card">
         <div class="card-head">
-          <h2 class="card-title">列质量矩阵</h2>
+          <h2 class="card-title">全表列质量与隐私矩阵</h2>
           <span class="pill neutral tabular" id="column-matrix-count">0 列</span>
         </div>
         <div id="column-quality-matrix"></div>
+      </article>
+
+      <article class="panel card-pad hidden" id="table-preview-card">
+        <div class="card-head">
+          <h2 class="card-title">脱敏数据对照抽样</h2>
+          <div class="card-actions">
+            <div class="segmented" role="tablist" aria-label="表格抽样视图切换">
+              <button type="button" class="seg-btn" id="preview-mode-raw" role="tab" aria-selected="true">脱敏原表前 8 行</button>
+              <button type="button" class="seg-btn" id="preview-mode-clean" role="tab" aria-selected="false">洁净视图前 8 行</button>
+            </div>
+          </div>
+        </div>
+        <div class="preview-meta-row" id="table-preview-meta"></div>
+        <div id="table-preview-body"></div>
       </article>
 
       <div class="overview-bottom-grid">
@@ -6854,13 +8449,14 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 
         <article class="panel card-pad" id="ner-sandbox-card">
           <div class="card-head">
-            <h2 class="card-title">本地 NER 脱敏沙箱</h2>
+            <h2 class="card-title">本地 37M NER 脱敏实测</h2>
             <div class="card-actions">
               <span class="pill neutral" id="ner-status-pill">正则规则回退</span>
+              <button type="button" class="btn sm" id="ner-sandbox-active-table">实测当前表自由文本</button>
               <button type="button" class="btn sm" id="ner-sandbox-sample">填入示例文本</button>
             </div>
           </div>
-          <textarea class="input" id="ner-sandbox-input" rows="3" aria-label="输入待扫描中文文本" placeholder="输入包含姓名、手机号、身份证、地址或邮箱的自由文本，验证纯本地脱敏"></textarea>
+          <textarea class="input" id="ner-sandbox-input" rows="3" aria-label="输入待扫描中文文本" placeholder="点击「实测当前表自由文本」或输入自由文本，验证纯本地四层脱敏"></textarea>
           <div class="ner-controls">
             <button type="button" class="btn primary" id="ner-sandbox-run">执行本地脱敏扫描</button>
             <span class="muted tabular" id="ner-sandbox-meta"></span>
@@ -6904,8 +8500,15 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 
       <article class="panel card-pad" id="batch-recheck-card">
         <div class="card-head">
-          <h2 class="card-title">多工作表批量复检</h2>
+          <h2 class="card-title">规则跨期离线复诊与多工作表复检</h2>
           <button type="button" class="btn" id="batch-recheck-btn">批量复检工作表</button>
+        </div>
+        <div class="cross-period-row">
+          <select class="compact-select" id="recheck-preset-select" aria-label="选择下期样例表">
+            <option value="">加载样例中…</option>
+          </select>
+          <input type="text" class="path-input" id="recheck-target-path" placeholder="选择或输入下期 CSV/XLSX 路径（如 examples/sample-data/clinic_minimal_next_month.csv）" aria-label="下期数据路径">
+          <button type="button" class="btn primary" id="cross-period-recheck-btn">规则跨期离线复诊</button>
         </div>
         <div id="batch-recheck-result"></div>
       </article>
@@ -6937,10 +8540,8 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 
         <article class="panel card-pad" id="verify-mcp-card">
           <div class="card-head">
-            <h2 class="card-title">独立验真与 MCP 接入</h2>
+            <h2 class="card-title">独立验真与审计哈希链</h2>
             <div class="card-actions">
-              <button type="button" class="btn" id="copy-mcp">复制 mcp.json</button>
-              <button type="button" class="btn" id="copy-mcp-sanitized">复制脱敏模板</button>
               <button type="button" class="btn primary" id="run-verify">一键验真</button>
             </div>
           </div>
@@ -6954,18 +8555,219 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 
       <article class="panel card-pad" id="delivery-export-card">
         <div class="card-head">
-          <h2 class="card-title">交付包导出与离线签核回放</h2>
+          <h2 class="card-title">双轨可信交付</h2>
         </div>
-        <div class="export-actions">
-          <button type="button" class="btn" id="export-delivery-xlsx">XLSX</button>
-          <button type="button" class="btn" id="export-delivery-csv">CSV</button>
-          <button type="button" class="btn" id="export-delivery-replay">Replay HTML</button>
-          <button type="button" class="btn primary" id="export-delivery-bundle">完整交付包</button>
-          <button type="button" class="btn" id="export-replay">导出离线校验 Replay</button>
+        <div class="dual-track-grid">
+          <section class="track-card" id="track-mcp-card" aria-label="轨道 A：AI 只读 MCP 动态闸门">
+            <div class="track-head">
+              <h3 class="track-title">轨道 A · AI 只读 MCP 动态闸门</h3>
+              <span class="pill accent">AST 防越权</span>
+            </div>
+            <div class="chip-list">
+              <span class="pill ok">READ_ONLY</span>
+              <span class="pill ok">AST 五道关</span>
+              <span class="pill accent">50 行硬截断</span>
+              <span class="pill accent">0 敏感列可见</span>
+            </div>
+            <div class="export-actions">
+              <button type="button" class="btn primary" id="copy-mcp">复制 mcp.json</button>
+              <button type="button" class="btn" id="copy-mcp-sanitized">复制脱敏模板</button>
+            </div>
+            <details class="stage2-details" id="mcp-preview-details">
+              <summary class="stage2-summary">查看 mcp.json 配置预览</summary>
+              <pre class="code-pre" id="mcp-preview-code">等待获取当前闸门 MCP 配置…</pre>
+            </details>
+          </section>
+
+          <section class="track-card" id="track-static-card" aria-label="轨道 B：静态净表出厂交付">
+            <div class="track-head">
+              <h3 class="track-title">轨道 B · 静态净表出厂交付</h3>
+              <span class="pill neutral">人工/BI 离线分发</span>
+            </div>
+            <div class="checklist-grid" id="static-purification-checklist"></div>
+            <div class="export-actions">
+              <button type="button" class="btn primary" id="export-delivery-bundle">完整交付包</button>
+              <button type="button" class="btn" id="export-delivery-xlsx">XLSX</button>
+              <button type="button" class="btn" id="export-delivery-csv">CSV</button>
+              <button type="button" class="btn" id="export-replay">导出离线校验 Replay</button>
+            </div>
+            <p class="track-boundary-note">静态文件不含运行期 SQL 熔断；如需防混指标聚合，请使用左侧 MCP 闸门。</p>
+            <div id="delivery-export-list"></div>
+          </section>
         </div>
-        <div id="delivery-export-list"></div>
       </article>
     </section>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="help-modal" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
+  <div class="modal-dialog compact">
+    <div class="modal-head">
+      <h2 class="card-title" id="help-modal-title">边界与合规说明</h2>
+      <button type="button" class="btn sm" id="close-help-btn" aria-label="关闭">关闭</button>
+    </div>
+    <p class="compliance-note" id="health-compliance-notice"></p>
+    <div class="help-sections">
+      <div class="help-item">
+        <strong>1. 健康度指数口径边界</strong>
+        <p>由本地确定性探针加权计算（data_health_index），用于体检辅助研判，不替代持牌机构官方测评结论。</p>
+      </div>
+      <div class="help-item">
+        <strong>2. 三档隐私运行模式</strong>
+        <p>offline 物理禁止外网；redacted 仅允许去标识列画像经过 Fail-Closed 出域闸门；local-llm 仅对接本机离线推理端点。</p>
+      </div>
+      <div class="help-item">
+        <strong>3. 流式哈希链与独立验真</strong>
+        <p>verified_gate.duckdb 逐行流式计算三表 SHA-256 锚点，独立验真器与 replay.html 均可断网重算校验。</p>
+      </div>
+      <div class="help-item">
+        <strong>4. 动态 MCP 闸门 vs 静态交付</strong>
+        <p>MCP 动态闸门在查询期拦截写操作、敏感列与混指标聚合；静态导出文件仅含脱敏净表与离线回放凭单。</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+  <div class="modal-dialog compact">
+    <div class="modal-head">
+      <h2 class="card-title" id="settings-modal-title">系统与接口设置</h2>
+      <button type="button" class="btn sm" id="close-settings-btn" aria-label="关闭">关闭</button>
+    </div>
+    <div class="settings-tabs" role="tablist" aria-label="设置分组">
+      <button type="button" class="settings-tab-btn" id="settings-tab-llm" role="tab" aria-selected="true" aria-controls="settings-pane-llm">模型与模式</button>
+      <button type="button" class="settings-tab-btn" id="settings-tab-gateway" role="tab" aria-selected="false" aria-controls="settings-pane-gateway">供数与协议束口</button>
+    </div>
+    <div class="settings-grid" id="settings-pane-llm" role="tabpanel" aria-labelledby="settings-tab-llm">
+      <div class="settings-status-row" id="settings-status-row"></div>
+      <label class="opt-field">
+        <span class="opt-label">服务商预设</span>
+        <select class="compact-select" id="settings-preset-select">
+          <option value="">自定义接入…</option>
+        </select>
+      </label>
+      <div class="settings-row-2">
+        <label class="opt-field">
+          <span class="opt-label">规则提炼默认模式</span>
+          <select class="compact-select" id="settings-mode-select">
+            <option value="offline">纯离线模板</option>
+            <option value="redacted">境内脱敏模型</option>
+            <option value="local-llm">本地/内网模型</option>
+          </select>
+        </label>
+        <label class="opt-field">
+          <span class="opt-label">扫描默认策略</span>
+          <select class="compact-select" id="settings-scan-mode-select">
+            <option value="offline">纯离线体检</option>
+            <option value="redacted">脱敏单 Agent</option>
+            <option value="local-llm">本地/内网大模型</option>
+          </select>
+        </label>
+      </div>
+      <label class="opt-field">
+        <span class="opt-label">OpenAI 兼容接口地址</span>
+        <div class="path-row">
+          <input type="url" class="path-input" id="settings-endpoint-input" placeholder="OpenAI 兼容 /v1 接口地址（本地回环或国内合规 API）" autocomplete="off">
+          <button type="button" class="btn sm" id="settings-reset-endpoint-btn">恢复默认</button>
+        </div>
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">模型名称 (Model ID)</span>
+        <input type="text" class="path-input" id="settings-model-input" placeholder="deepseek-chat / qwen-plus / qwen2.5:14b" autocomplete="off">
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">API Key</span>
+        <div class="path-row">
+          <input type="password" class="path-input" id="settings-apikey-input" placeholder="输入 API Key，留空保持当前配置" autocomplete="off">
+          <button type="button" class="btn sm" id="settings-clear-apikey-btn">清除密钥</button>
+        </div>
+      </label>
+      <div class="settings-feedback hidden" id="settings-feedback" role="status" aria-live="polite"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="settings-test-btn">测试连通性</button>
+        <button type="button" class="btn primary" id="settings-save-btn">保存设置</button>
+      </div>
+    </div>
+    <div class="settings-grid hidden" id="settings-pane-gateway" role="tabpanel" aria-labelledby="settings-tab-gateway">
+      <div class="settings-status-row" id="gw-status-row"></div>
+      <div class="settings-row-2">
+        <label class="opt-field">
+          <span class="opt-label">对外 MCP 工具档位</span>
+          <select class="compact-select" id="gw-profile-select">
+            <option value="commerce">对外供数 2+1（先验货再买数）</option>
+            <option value="local">本机完整（含明细诊断工具）</option>
+          </select>
+        </label>
+        <label class="opt-field">
+          <span class="opt-label">鉴权与计费束口模式</span>
+          <select class="compact-select" id="gw-billing-mode">
+            <option value="local-key">本机 Key + 配额</option>
+            <option value="custom-http-402">预留 HTTP 402 束口</option>
+            <option value="gateway-passthrough">预留云市场网关透传</option>
+          </select>
+        </label>
+      </div>
+      <div class="settings-row-2">
+        <label class="opt-field">
+          <span class="opt-label">单次最大返回行 (MAX_ROWS)</span>
+          <input type="number" class="path-input" id="gw-max-rows" min="1" max="50" value="50">
+        </label>
+        <label class="opt-field">
+          <span class="opt-label">最大分页深度 (maxOffset)</span>
+          <input type="number" class="path-input" id="gw-max-offset" min="0" max="10000" value="100">
+        </label>
+      </div>
+      <div class="settings-row-2">
+        <label class="opt-field">
+          <span class="opt-label">单 Key 并发上限</span>
+          <input type="number" class="path-input" id="gw-max-concurrent" min="1" max="32" value="2">
+        </label>
+        <label class="opt-field">
+          <span class="opt-label">单 Key 每分钟频控 (RPM)</span>
+          <input type="number" class="path-input" id="gw-max-rpm" min="1" max="600" value="60">
+        </label>
+      </div>
+      <div class="settings-row-2">
+        <label class="opt-field">
+          <span class="opt-label">单日收费调用上限</span>
+          <input type="number" class="path-input" id="gw-max-daily-calls" min="1" max="100000" value="200">
+        </label>
+        <label class="opt-field">
+          <span class="opt-label">单日累计返回行封顶</span>
+          <input type="number" class="path-input" id="gw-max-daily-rows" min="1" max="1000000" value="500">
+        </label>
+      </div>
+      <label class="opt-field">
+        <span class="opt-label">预留支付/验签回调地址</span>
+        <input type="url" class="path-input" id="gw-billing-endpoint" placeholder="本地回环或 HTTPS 验签接口（可选）" autocomplete="off">
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">预留验签密钥</span>
+        <div class="path-row">
+          <input type="password" class="path-input" id="gw-billing-secret" placeholder="留空表示不修改" autocomplete="off">
+          <button type="button" class="btn sm" id="gw-clear-billing-secret">清除</button>
+        </div>
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">预留计量推量地址</span>
+        <input type="url" class="path-input" id="gw-metering-endpoint" placeholder="本地回环或 HTTPS 计量接收接口（可选）" autocomplete="off">
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">预留推量密钥</span>
+        <div class="path-row">
+          <input type="password" class="path-input" id="gw-metering-secret" placeholder="留空表示不修改" autocomplete="off">
+          <button type="button" class="btn sm" id="gw-clear-metering-secret">清除</button>
+        </div>
+      </label>
+      <label class="opt-field">
+        <span class="opt-label">对应 HTTP MCP 启动参数预览</span>
+        <input type="text" class="path-input settings-mono-preview" id="gw-cli-preview" readonly value="dataclinic mcp-http --registry <GATES_REGISTRY.json> --keys <CALLER_KEYS.json> --profile commerce --max-rows 50 --max-offset 100 --max-concurrent 2 --max-rpm 60 --max-daily-calls 200 --max-daily-rows 500">
+      </label>
+      <div class="settings-feedback hidden" id="gw-feedback" role="status" aria-live="polite"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn primary" id="gw-save-btn">保存供数配置</button>
+      </div>
+    </div>
   </div>
 </div>
 

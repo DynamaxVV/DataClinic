@@ -224,7 +224,7 @@ async function main() {
     `- 拒绝说明：${step1Env.error.message}`,
     `- 审计链留痕：\`audit.seq=${step1Env.audit.seq}\`，\`entryHash=${step1Env.audit.entryHash}\``,
     "",
-    "## Step 2：GB18030 自动回退编译与 6 项独立只读验真（江山市城市公厕信息）",
+    "## Step 2：GB18030 自动回退编译与 10 项独立只读验真（江山市城市公厕信息）",
     "",
     `- 输入文件：\`${path.basename(PATHS.jiangshanToilets)}\`（自动识别编码：\`${report.profile.detectedEncoding}\`）`,
     `- 行级守恒核验：**${intactReport.conservation.raw} = ${intactReport.conservation.clean} + ${intactReport.conservation.quarantined} + ${intactReport.conservation.deduplicated}**`,

@@ -4,10 +4,13 @@ import { DEFAULT_SENTINEL_TOKENS } from "../dsl.js";
 import type { PrivacyDecision } from "../contracts/privacy.js";
 import type { ClinicRule, RuleStage } from "../contracts/rule.js";
 import { isRuleActive } from "../rules/schema.js";
+import { discoverCrossTableRelations, runCrossTableProbes } from "./cross-table.js";
 import type {
   DiagnosticPlugin,
   DiagnosticStrategy,
   FindingDraft,
+  MetricMixSemanticSpec,
+  NonAdditiveGuardSpec,
   StrategyContext,
   StrategyResult,
   TableProfile,
@@ -67,6 +70,7 @@ export interface ProbePolicyOverlays {
     ruleId: string;
     valueColumn: string;
     dimensionColumn: string;
+    dimensionColumns?: string[];
     requireFilterOnAggregate: boolean;
     stage: RuleStage;
     rationale: string;
@@ -90,26 +94,33 @@ function sqlLiteral(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
 }
 
-function buildSciNotationWhere(colId: string): string {
-  const t = `LOWER(TRIM(${colId}))`;
+export function buildSciNotationWhere(expr: string): string {
+  const t = `LOWER(TRIM(CAST(${expr} AS TEXT)))`;
+  const mantissa = `substr(${t}, 1, instr(${t}, 'e') - 1)`;
+  const expPart = `substr(${t}, instr(${t}, 'e') + 1)`;
+  const expDigits = `ltrim(${expPart}, '+-')`;
   return (
-    `${colId} IS NOT NULL AND TRIM(${colId}) <> '' ` +
+    `${expr} IS NOT NULL AND TRIM(CAST(${expr} AS TEXT)) <> '' ` +
     `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
     `AND (${t} GLOB '*[0-9]e[0-9]*' OR ${t} GLOB '*[0-9]e+[0-9]*' OR ${t} GLOB '*[0-9]e-[0-9]*') ` +
     `AND ${t} GLOB '*[0-9]' ` +
     `AND ${t} NOT GLOB '*[^0-9.+e-]*' ` +
     `AND ${t} NOT GLOB '*e*e*' ` +
-    `AND substr(${t}, 1, instr(${t}, 'e') - 1) NOT GLOB '*.*.*' ` +
+    `AND ${mantissa} NOT GLOB '*.*.*' ` +
     `AND substr(${t}, 2, CASE WHEN instr(${t}, 'e') > 2 THEN instr(${t}, 'e') - 2 ELSE 0 END) NOT GLOB '*[+-]*' ` +
-    `AND substr(${t}, instr(${t}, 'e') + 1) NOT GLOB '*.*' ` +
-    `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*'`
+    `AND ${expPart} NOT GLOB '*.*' ` +
+    `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*' ` +
+    // Exclude 18-char alphanumeric codes (e.g. Unified Social Credit Code with 'E' at pos 9 or pos 15-17).
+    `AND NOT (instr(${mantissa}, '.') = 0 AND ${expPart} NOT GLOB '[+-]*' AND length(ltrim(${mantissa}, '+-')) >= 11) ` +
+    `AND length(${expDigits}) BETWEEN 1 AND 3 ` +
+    `AND CAST(${expPart} AS INTEGER) BETWEEN -324 AND 308`
   );
 }
 
-function buildPlainDecimalWhere(colId: string): string {
-  const t = `TRIM(${colId})`;
+export function buildPlainDecimalWhere(expr: string): string {
+  const t = `TRIM(CAST(${expr} AS TEXT))`;
   return (
-    `${colId} IS NOT NULL AND ${t} <> '' ` +
+    `${expr} IS NOT NULL AND ${t} <> '' ` +
     `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
     `AND ${t} GLOB '*[0-9]*' ` +
     `AND ${t} NOT GLOB '*[^0-9.+-]*' ` +
@@ -441,6 +452,136 @@ export function resolveConflictRouting(
   };
 }
 
+const GRAIN_UNIT_COL_RE =
+  /(?:计量单位|统计单位|单位名称|^单位$|(?<![a-z])unit(?:_?name)?(?![a-z]))/i;
+const GRAIN_ATTR_COL_RE =
+  /(?:^属性$|属性名称|统计口径|口径|核算方式|统计方式|basis|scope)/i;
+const GRAIN_METRIC_COL_RE =
+  /(?:指标|项目|统计项|metric|indicator|stat_?type)/i;
+const GRAIN_BREAKDOWN_COL_RE =
+  /(?:分组项|分组|分类|类别|类型|category|group_?item)/i;
+const GRAIN_REPORT_COL_RE = /(?:报表|表名|report)/i;
+const GRAIN_EXCLUDE_COL_RE =
+  /(?:序号|编号|流水|主键|地区|区域|区县|省份|城市|街道|乡镇|社区|村|年份|月份|季度|日期|时间|期别|报告期|发布时间|更新时间|备注|附注|说明|描述|地址|网址|url|内容|摘要|date|time|year|month|quarter|period|region|area|city|county|province|comment|note|remark|desc)/i;
+const ORG_UNIT_COL_RE =
+  /(?:发布|管理|提供|处罚|做地|承担|主持|建设|施工|所属|主管|收件|寄件|联系|所在|申报|审批|执法|监管|检测|检验|抽样|投标|招标|代理|业务|实施)单位/i;
+
+const NON_ADDITIVE_UNIT_VAL_RE = /(?:%|‰|\/|每|指数|倍数|比重|比例)/i;
+const NON_ADDITIVE_DIM_VAL_RE =
+  /(?:累计值|累计|同比增长|环比增长|累计增长率|增长率|增速|同比|环比|占比|比重|百分比|率$|指数|=100|人均|均价|平均|单价|价格|密度|(?<![a-z])(?:rate|ratio|percent|index|avg|mean|per_capita|cumulative|ytd|yoy|mom)(?![a-z]))/i;
+
+function parseGrainColStem(colName: string): { stem: string; isCode: boolean } {
+  const codeMatch = /^(.*?)(?:代码|编码|_?code)$/i.exec(colName.trim());
+  if (codeMatch && codeMatch[1].trim()) {
+    return { stem: codeMatch[1].trim().toLowerCase(), isCode: true };
+  }
+  const nameMatch = /^(.*?)(?:名称|_?name)$/i.exec(colName.trim());
+  if (nameMatch && nameMatch[1].trim()) {
+    return { stem: nameMatch[1].trim().toLowerCase(), isCode: false };
+  }
+  return { stem: colName.trim().toLowerCase(), isCode: false };
+}
+
+function classifyGrainPriority(colName: string): number {
+  if (GRAIN_UNIT_COL_RE.test(colName) && !ORG_UNIT_COL_RE.test(colName)) return 1;
+  if (GRAIN_ATTR_COL_RE.test(colName)) return 2;
+  if (GRAIN_METRIC_COL_RE.test(colName)) return 3;
+  if (GRAIN_BREAKDOWN_COL_RE.test(colName)) return 4;
+  if (GRAIN_REPORT_COL_RE.test(colName)) return 5;
+  return 99;
+}
+
+async function isCodeToNameFunctional(
+  ws: Workspace,
+  codeCol: string,
+  nameCol: string,
+): Promise<boolean> {
+  const cId = quoteIdent(codeCol);
+  const nId = quoteIdent(nameCol);
+  const cTrim = `TRIM(CAST(${cId} AS TEXT))`;
+  const nTrim = `COALESCE(TRIM(CAST(${nId} AS TEXT)), '')`;
+  const sql =
+    `SELECT 1 FROM (` +
+    `SELECT ${cTrim} AS k FROM dataset ` +
+    `WHERE ${cId} IS NOT NULL AND ${cTrim} <> '' ` +
+    `GROUP BY ${cTrim} HAVING COUNT(DISTINCT ${nTrim}) > 1` +
+    `) LIMIT 1`;
+  const multiName = await ws.query(sql, 1);
+  if (multiName.rows.length > 0) return false;
+  const missingName = await ws.query(
+    `SELECT 1 FROM dataset WHERE ${cId} IS NOT NULL AND ${cTrim} <> '' AND ${nTrim} = '' LIMIT 1`,
+    1,
+  );
+  return missingName.rows.length === 0;
+}
+
+async function isFunctionallyDetermined(
+  ws: Workspace,
+  keyCols: readonly string[],
+  targetCol: string,
+): Promise<boolean> {
+  if (keyCols.length === 0) return false;
+  const keyExprs = keyCols.map((c) => `COALESCE(TRIM(CAST(${quoteIdent(c)} AS TEXT)), '')`).join(", ");
+  const targetExpr = `COALESCE(TRIM(CAST(${quoteIdent(targetCol)} AS TEXT)), '')`;
+  const res = await ws.query(
+    `SELECT 1 FROM (SELECT ${keyExprs} FROM dataset GROUP BY ${keyExprs} HAVING COUNT(DISTINCT ${targetExpr}) > 1) LIMIT 1`,
+    1,
+  );
+  return res.rows.length === 0;
+}
+
+async function detectGroupNonAdditive(
+  ws: Workspace,
+  groupCols: readonly string[],
+): Promise<NonAdditiveGuardSpec | null> {
+  const dimCol = groupCols[0];
+  const dimId = quoteIdent(dimCol);
+  const distinctRes = await ws.query(
+    `SELECT DISTINCT TRIM(CAST(${dimId} AS TEXT)) AS v FROM dataset WHERE ${dimId} IS NOT NULL AND TRIM(CAST(${dimId} AS TEXT)) <> '' LIMIT 100`,
+    100,
+  );
+  const vals = distinctRes.rows.map((r) => String(r.v ?? "").trim()).filter(Boolean);
+  if (vals.length === 0) return null;
+
+  const isUnit = classifyGrainPriority(dimCol) === 1;
+  const nonAdditiveRe = isUnit ? NON_ADDITIVE_UNIT_VAL_RE : NON_ADDITIVE_DIM_VAL_RE;
+  const badVals = vals.filter((v) => nonAdditiveRe.test(v));
+  if (badVals.length === 0) return null;
+
+  const equivalentValues: Record<string, string[]> = {};
+  const badLits = badVals.map(sqlLiteral).join(", ");
+  for (const codeCol of groupCols.slice(1)) {
+    const codeId = quoteIdent(codeCol);
+    const badCodeRes = await ws.query(
+      `SELECT DISTINCT TRIM(CAST(${codeId} AS TEXT)) AS c FROM dataset ` +
+        `WHERE TRIM(CAST(${dimId} AS TEXT)) IN (${badLits}) AND ${codeId} IS NOT NULL AND TRIM(CAST(${codeId} AS TEXT)) <> '' LIMIT 100`,
+      100,
+    );
+    const addCodeRes = await ws.query(
+      `SELECT DISTINCT TRIM(CAST(${codeId} AS TEXT)) AS c FROM dataset ` +
+        `WHERE TRIM(CAST(${dimId} AS TEXT)) NOT IN (${badLits}) AND ${codeId} IS NOT NULL AND TRIM(CAST(${codeId} AS TEXT)) <> '' LIMIT 100`,
+      100,
+    );
+    const addSet = new Set(addCodeRes.rows.map((r) => String(r.c ?? "").trim()).filter(Boolean));
+    const pureBadCodes = badCodeRes.rows
+      .map((r) => String(r.c ?? "").trim())
+      .filter((c) => c.length > 0 && !addSet.has(c));
+    if (pureBadCodes.length > 0) {
+      equivalentValues[codeCol] = pureBadCodes;
+    }
+  }
+
+  return {
+    dimension: dimCol,
+    values: badVals,
+    ...(Object.keys(equivalentValues).length > 0 ? { equivalentValues } : {}),
+    forbiddenAggregates: ["sum", "total"],
+    reason: isUnit
+      ? `单位「${badVals.slice(0, 3).join(" / ")}」属于比率或单价/指数类量纲，禁止直接 SUM`
+      : `口径「${badVals.slice(0, 3).join(" / ")}」属于累计值、均值、价格或比率类不可加口径，禁止直接 SUM`,
+  };
+}
+
 /**
  * Run upgraded deterministic inspection probes and apply active `clinic.rules.json` rules.
  */
@@ -480,10 +621,14 @@ export async function runDeterministicProbes(
       columnNames.has(rule.valueColumn) &&
       columnNames.has(rule.dimensionColumn)
     ) {
+      const validExtraDims = (rule.dimensionColumns ?? []).filter(
+        (d) => columnNames.has(d) && d !== rule.valueColumn,
+      );
       policyOverlays.metricMixGuards.push({
         ruleId: rule.id,
         valueColumn: rule.valueColumn,
         dimensionColumn: rule.dimensionColumn,
+        ...(validExtraDims.length > 0 ? { dimensionColumns: validExtraDims } : {}),
         requireFilterOnAggregate: rule.requireFilterOnAggregate,
         stage: rule.stage,
         rationale: rule.rationale,
@@ -1207,13 +1352,14 @@ export async function runDeterministicProbes(
     }
   }
 
-  // 10. Single-column mixed-metric detection (cross-unit values sharing one numeric column)
+  // 10. Single-column mixed-metric detection (multi-dimension grain + non-additive guards)
   // Pre-seed valueColumns explicitly exempted by `metric_mix_guard` with `requireFilterOnAggregate === false`.
-  const detectedMetricMixValCols = new Set<string>(
+  const exemptMetricMixValCols = new Set<string>(
     policyOverlays.metricMixGuards
       .filter((g) => g.requireFilterOnAggregate === false)
       .map((g) => g.valueColumn),
   );
+  const coveredMetricMixPairs = new Set<string>();
   if (profile.rowCount >= 2) {
     const pickMetricValueCol = (dimColName: string, dimIdx: number) => {
       const valCandidates = profile.columns
@@ -1223,7 +1369,7 @@ export async function runDeterministicProbes(
             c.name !== pk &&
             c.name !== dimColName &&
             !trulyEmptySet.has(c.name) &&
-            !detectedMetricMixValCols.has(c.name) &&
+            !exemptMetricMixValCols.has(c.name) &&
             !/(?:序号|编号|年份|月份|日期|时间|主键|代码|id$|_id$|code$|year|month|date)/i.test(c.name) &&
             (c.inferredType === "int" ||
               c.inferredType === "float" ||
@@ -1242,16 +1388,46 @@ export async function runDeterministicProbes(
       return valCandidates[0]?.col;
     };
 
+    interface MetricMixTrigger {
+      valCol: TableProfile["columns"][number];
+      seedDims: string[];
+      physUnits?: string[];
+      hasPctMix?: boolean;
+      plainCnt?: number;
+      pctCnt?: number;
+    }
+    const triggeredByValCol = new Map<string, MetricMixTrigger>();
+    const recordTrigger = (
+      valCol: TableProfile["columns"][number],
+      dimColName: string,
+      extra?: { physUnits?: string[]; hasPctMix?: boolean; plainCnt?: number; pctCnt?: number },
+    ): void => {
+      const prev = triggeredByValCol.get(valCol.name);
+      if (prev) {
+        if (!prev.seedDims.includes(dimColName)) prev.seedDims.push(dimColName);
+        if (extra?.physUnits && !prev.physUnits) prev.physUnits = extra.physUnits;
+        if (extra?.hasPctMix) {
+          prev.hasPctMix = true;
+          prev.plainCnt = extra.plainCnt;
+          prev.pctCnt = extra.pctCnt;
+        }
+        return;
+      }
+      triggeredByValCol.set(valCol.name, {
+        valCol,
+        seedDims: [dimColName],
+        ...extra,
+      });
+    };
+
     // 10a. Explicit measurement-unit column holding >=2 distinct physical units (e.g. %, 元, 元/平方米, 万吨)
     const unitDimCandidates = profile.columns.filter(
       (c) =>
         c.name !== pk &&
         c.distinctCount >= 2 &&
         c.distinctCount <= 30 &&
-        /(?:计量单位|统计单位|单位名称|^单位$|(?<![a-z])unit(?:_?name)?(?![a-z]))/i.test(c.name) &&
-        !/(?:发布|管理|提供|处罚|做地|承担|主持|建设|施工|所属|主管|收件|寄件|联系|所在|申报|审批|执法|监管|检测|检验|抽样|投标|招标|代理|业务|实施)单位/i.test(
-          c.name,
-        ),
+        GRAIN_UNIT_COL_RE.test(c.name) &&
+        !ORG_UNIT_COL_RE.test(c.name),
     );
     for (const unitCol of unitDimCandidates) {
       const unitId = quoteIdent(unitCol.name);
@@ -1271,21 +1447,7 @@ export async function runDeterministicProbes(
         (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ?? 0,
       );
       if (cnt > 0) {
-        detectedMetricMixValCols.add(valCol.name);
-        const draft: FindingDraft = {
-          id: `nonai-metric-mix-${valCol.name}`,
-          kind: "constraint_ref",
-          tier: "deterministic",
-          severity: "high",
-          columns: [unitCol.name, valCol.name],
-          title: `数值列「${valCol.name}」按「${unitCol.name}」混放多种物理量纲（${physUnits.slice(0, 4).join(" / ")}），禁止无维度过滤直接聚合`,
-          selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-          rootCause: `计量单位列「${unitCol.name}」包含 ${physUnits.length} 种不同量纲，直接对「${valCol.name}」执行 SUM/AVG 会将不同单位数值错误相加。`,
-          suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${unitCol.name}」过滤或分组。`,
-        };
-        const verified = await ws.verifyDraft(draft);
-        verified.routingGate = "hold_for_human";
-        findings.push(verified);
+        recordTrigger(valCol, unitCol.name, { physUnits });
       }
     }
 
@@ -1323,21 +1485,7 @@ export async function runDeterministicProbes(
               ?.cnt ?? 0,
           );
           if (cnt > 0) {
-            detectedMetricMixValCols.add(valCol.name);
-            const draft: FindingDraft = {
-              id: `nonai-metric-mix-${valCol.name}`,
-              kind: "constraint_ref",
-              tier: "deterministic",
-              severity: "high",
-              columns: [dimCol.name, valCol.name],
-              title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放不同指标，禁止无维度过滤直接聚合`,
-              selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-              rootCause: `维度列「${dimCol.name}」同时包含绝对量纲与比率/增速类指标，直接对「${valCol.name}」执行 SUM/AVG 会产生无意义跨量纲汇总。`,
-              suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
-            };
-            const verified = await ws.verifyDraft(draft);
-            verified.routingGate = "hold_for_human";
-            findings.push(verified);
+            recordTrigger(valCol, dimCol.name);
             continue;
           }
         }
@@ -1351,7 +1499,7 @@ export async function runDeterministicProbes(
             c.name !== pk &&
             c.name !== dimCol.name &&
             !trulyEmptySet.has(c.name) &&
-            !detectedMetricMixValCols.has(c.name) &&
+            !exemptMetricMixValCols.has(c.name) &&
             c.inferredType === "text" &&
             !/(?:序号|编号|年份|月份|日期|时间|主键|名称|地区|区县|地址|备注|说明|类型|id$|_id$|code$|year|month|date)/i.test(c.name),
         );
@@ -1367,25 +1515,164 @@ export async function runDeterministicProbes(
           const plainCnt = Number(mixStats.rows[0]?.plain_cnt ?? 0);
           const pctCnt = Number(mixStats.rows[0]?.pct_cnt ?? 0);
           if (plainCnt > 0 && pctCnt > 0) {
-            detectedMetricMixValCols.add(valCol.name);
-            const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
-            const draft: FindingDraft = {
-              id: `nonai-metric-mix-${valCol.name}`,
-              kind: "constraint_ref",
-              tier: "deterministic",
-              severity: "high",
-              columns: [dimCol.name, valCol.name],
-              title: `数值列「${valCol.name}」按「${dimCol.name}」跨量纲混放绝对值与百分比，禁止无维度过滤直接聚合`,
-              selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-              rootCause: `维度列「${dimCol.name}」同时包含绝对期别与比率/增速项，列「${valCol.name}」混存 ${plainCnt} 行纯数值与 ${pctCnt} 行百分比字符串，直接 SUM/AVG 会算错口径。`,
-              suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${dimCol.name}」过滤或分组。`,
-            };
-            const verified = await ws.verifyDraft(draft);
-            verified.routingGate = "hold_for_human";
-            findings.push(verified);
+            recordTrigger(valCol, dimCol.name, { hasPctMix: true, plainCnt, pctCnt });
           }
         }
       }
+    }
+
+    for (const trigger of triggeredByValCol.values()) {
+      const { valCol, seedDims } = trigger;
+      const seedSet = new Set(seedDims);
+      const valId = quoteIdent(valCol.name);
+      const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+
+      // Collect all grain-defining categorical dimensions on this confirmed EAV/mixed-metric value column
+      const eligible = profile.columns
+        .map((c, idx) => ({ col: c, idx, ...parseGrainColStem(c.name), priority: classifyGrainPriority(c.name) }))
+        .filter((item) => {
+          const { col: c, isCode, priority } = item;
+          if (c.name === pk || c.name === valCol.name || c.name === "_row_id") return false;
+          if (trulyEmptySet.has(c.name) || /^Unnamed_\d+$/i.test(c.name)) return false;
+          if (CDC_TECH_COL_RE.test(c.name)) return false;
+          if (c.distinctCount < 2 || c.distinctCount > 100) return false;
+          if (seedSet.has(c.name)) return true;
+          if (triggeredByValCol.has(c.name)) return false;
+          if (ORG_UNIT_COL_RE.test(c.name)) return false;
+          if (GRAIN_EXCLUDE_COL_RE.test(c.name)) return false;
+          if (c.uniqueRatio > 0.35) return false;
+          if ((c.inferredType === "int" || c.inferredType === "float") && !isCode) return false;
+          return priority < 99 || isCode;
+        });
+
+      const primaryByStem = new Map<string, (typeof eligible)[number]>();
+      for (const item of eligible) {
+        if (!item.isCode && item.priority < 99) {
+          if (!primaryByStem.has(item.stem)) primaryByStem.set(item.stem, item);
+        }
+      }
+
+      const rawGroups: Array<{
+        primary: string;
+        codes: string[];
+        isSeed: boolean;
+        priority: number;
+        idx: number;
+      }> = [];
+      const seenPrimary = new Set<string>();
+
+      for (const item of eligible) {
+        if (item.isCode && primaryByStem.has(item.stem)) continue;
+        if (!seedSet.has(item.col.name) && item.priority >= 99) continue;
+        if (seenPrimary.has(item.col.name)) continue;
+        seenPrimary.add(item.col.name);
+
+        const codes: string[] = [];
+        for (const cand of eligible) {
+          if (cand.isCode && cand.stem === item.stem && cand.col.name !== item.col.name) {
+            if (await isCodeToNameFunctional(ws, cand.col.name, item.col.name)) {
+              codes.push(cand.col.name);
+            }
+          }
+        }
+        rawGroups.push({
+          primary: item.col.name,
+          codes,
+          isSeed: seedSet.has(item.col.name),
+          priority: item.priority,
+          idx: item.idx,
+        });
+      }
+
+      rawGroups.sort((a, b) => {
+        if (a.isSeed !== b.isSeed) return a.isSeed ? 0 : 1;
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        return a.idx - b.idx;
+      });
+
+      const keptGroups: Array<{ primary: string; codes: string[] }> = [];
+      for (const grp of rawGroups) {
+        if (grp.isSeed || keptGroups.length === 0) {
+          keptGroups.push({ primary: grp.primary, codes: grp.codes });
+          continue;
+        }
+        const redundant = await isFunctionallyDetermined(
+          ws,
+          keptGroups.map((k) => k.primary),
+          grp.primary,
+        );
+        if (!redundant) {
+          keptGroups.push({ primary: grp.primary, codes: grp.codes });
+        }
+      }
+
+      if (keptGroups.length === 0) continue;
+
+      const nonAdditive: NonAdditiveGuardSpec[] = [];
+      for (const grp of keptGroups) {
+        const spec = await detectGroupNonAdditive(ws, [grp.primary, ...grp.codes]);
+        if (spec) nonAdditive.push(spec);
+      }
+
+      const dimensionSpecs: Array<string | string[]> = keptGroups.map((grp) =>
+        grp.codes.length > 0 ? [grp.primary, ...grp.codes] : grp.primary,
+      );
+      const metricMixSpec: MetricMixSemanticSpec = {
+        valueColumn: valCol.name,
+        dimensions: dimensionSpecs,
+        ...(nonAdditive.length > 0 ? { nonAdditive } : {}),
+      };
+
+      for (const grp of keptGroups) {
+        for (const col of [grp.primary, ...grp.codes]) {
+          coveredMetricMixPairs.add(`${valCol.name}\0${col.toLowerCase()}`);
+        }
+      }
+
+      const primaryDims = keptGroups.map((g) => g.primary);
+      const primaryDim = primaryDims[0];
+      const otherDims = primaryDims.slice(1);
+      const dimsLabel = primaryDims.map((d) => `「${d}」`).join("×");
+      const nonAddNote =
+        nonAdditive.length > 0
+          ? `；且 ${nonAdditive.map((r) => `「${r.dimension}」含不可加口径(${r.values.slice(0, 3).join("/")})`).join("、")} 禁止直接 SUM`
+          : "";
+
+      let title: string;
+      let rootCause: string;
+      if (primaryDims.length > 1) {
+        const unitSummary = trigger.physUnits
+          ? `（含物理量纲 ${trigger.physUnits.slice(0, 4).join(" / ")} 及 ${otherDims.length} 个正交口径维度）`
+          : `（共 ${primaryDims.length} 个口径维度）`;
+        title = `数值列「${valCol.name}」按 ${dimsLabel} 多维混放不同口径指标${unitSummary}，禁止缺维过滤或对不可加口径直接 SUM`;
+        rootCause = `仅按单一维度过滤仍会将不同口径混在一起${nonAddNote}。查询「${valCol.name}」时必须同时过滤或分组 ${dimsLabel}（同名代码列等价放行）${nonAdditive.length > 0 ? "，且不可加口径仅允许 AVG/MIN/MAX" : ""}。`;
+      } else if (trigger.physUnits) {
+        title = `数值列「${valCol.name}」按「${primaryDim}」混放多种物理量纲（${trigger.physUnits.slice(0, 4).join(" / ")}），禁止无维度过滤直接聚合`;
+        rootCause = `计量单位列「${primaryDim}」包含 ${trigger.physUnits.length} 种不同量纲，直接对「${valCol.name}」执行 SUM/AVG 会将不同单位数值错误相加${nonAddNote}。`;
+      } else if (trigger.hasPctMix) {
+        title = `数值列「${valCol.name}」按「${primaryDim}」跨量纲混放绝对值与百分比，禁止无维度过滤直接聚合`;
+        rootCause = `维度列「${primaryDim}」同时包含绝对期别与比率/增速项，列「${valCol.name}」混存 ${trigger.plainCnt} 行纯数值与 ${trigger.pctCnt} 行百分比字符串，直接 SUM/AVG 会算错口径${nonAddNote}。`;
+      } else {
+        title = `数值列「${valCol.name}」按「${primaryDim}」跨量纲混放不同指标，禁止无维度过滤直接聚合`;
+        rootCause = `维度列「${primaryDim}」同时包含绝对量纲与比率/增速类指标，直接对「${valCol.name}」执行 SUM/AVG 会产生无意义跨量纲汇总${nonAddNote}。`;
+      }
+
+      const draft: FindingDraft = {
+        id: `nonai-metric-mix-${valCol.name}`,
+        kind: "constraint_ref",
+        tier: "deterministic",
+        severity: "high",
+        // Keep columns[0]=primaryDim and columns[1]=valCol.name for downstream rule/Studio compatibility.
+        columns: [primaryDim, valCol.name, ...otherDims],
+        title,
+        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+        rootCause,
+        suggestion: `配置 metric_mix_guard 规则并在下游查询强制按 ${dimsLabel} 过滤或分组${nonAdditive.length > 0 ? "，对不可加口径改用 AVG/MIN/MAX" : ""}。`,
+        metricMixSpec,
+      };
+      const verified = await ws.verifyDraft(draft);
+      verified.routingGate = "hold_for_human";
+      findings.push(verified);
     }
   }
 
@@ -1450,7 +1737,12 @@ export async function runDeterministicProbes(
   // 12. Active `metric_mix_guard` rules not already covered by heuristic detection
   for (const guard of policyOverlays.metricMixGuards) {
     if (!guard.requireFilterOnAggregate) continue;
-    if (detectedMetricMixValCols.has(guard.valueColumn) || profile.rowCount === 0) continue;
+    if (exemptMetricMixValCols.has(guard.valueColumn) || profile.rowCount === 0) continue;
+    const allGuardDims = [guard.dimensionColumn, ...(guard.dimensionColumns ?? [])];
+    const uncoveredDims = allGuardDims.filter(
+      (d) => !coveredMetricMixPairs.has(`${guard.valueColumn}\0${d.toLowerCase()}`),
+    );
+    if (uncoveredDims.length === 0) continue;
     const valId = quoteIdent(guard.valueColumn);
     const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
     const cnt = Number(
@@ -1458,16 +1750,21 @@ export async function runDeterministicProbes(
         0,
     );
     if (cnt > 0) {
+      const dimsDesc = uncoveredDims.map((d) => `「${d}」`).join("×");
       const draft: FindingDraft = {
         id: `rule-metric-mix-${guard.ruleId}`,
         kind: "constraint_ref",
         tier: "deterministic",
         severity: "high",
-        columns: [guard.dimensionColumn, guard.valueColumn],
-        title: `规则 [${guard.ruleId}] 声明列「${guard.valueColumn}」按「${guard.dimensionColumn}」混放指标`,
+        columns: [uncoveredDims[0], guard.valueColumn, ...uncoveredDims.slice(1)],
+        title: `规则 [${guard.ruleId}] 声明列「${guard.valueColumn}」按${dimsDesc}混放指标`,
         selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-        rootCause: `已生效指标混放护栏要求查询「${guard.valueColumn}」聚合时强制按「${guard.dimensionColumn}」过滤或分组。理由：${guard.rationale}`,
-        suggestion: `下游查询必须携带「${guard.dimensionColumn}」的 WHERE 或 GROUP BY 条件。`,
+        rootCause: `已生效指标混放护栏要求查询「${guard.valueColumn}」聚合时强制按${dimsDesc}过滤或分组。理由：${guard.rationale}`,
+        suggestion: `下游查询必须携带${dimsDesc}的 WHERE 或 GROUP BY 条件。`,
+        metricMixSpec: {
+          valueColumn: guard.valueColumn,
+          dimensions: allGuardDims,
+        },
       };
       const verified = await ws.verifyDraft(draft);
       verified.routingGate = "hold_for_human";
@@ -1483,6 +1780,21 @@ export async function runDeterministicProbes(
       const verified = await ws.verifyDraft(draft);
       verified.sourceRoles = [`plugin:${options.plugin.name}`];
       findings.push(verified);
+    }
+  }
+
+  // 13b. Cross-table reference discovery and conservative probes (strictly hold_for_human)
+  if (ws.getReferenceProfiles().length > 0) {
+    const relations =
+      ws.profile.crossTableRelations &&
+      ws.profile.crossTableRelations.length === ws.getReferenceProfiles().length
+        ? ws.profile.crossTableRelations
+        : await discoverCrossTableRelations(ws);
+    const xtabFindings = await runCrossTableProbes(ws, relations);
+    for (const xf of xtabFindings) {
+      xf.routingGate = "hold_for_human";
+      xf.sourceRoles = ["non-ai"];
+      findings.push(xf);
     }
   }
 

@@ -419,17 +419,24 @@ describe("Single-agent scan: B1/M2/M6/M7/N8 security, privacy policies, endpoint
       assert.equal(ws.profile.primaryKey, "合同编号");
 
       // M6: mismatched options.endpoint without custom agentRunner must Fail-Closed
-      await assert.rejects(
-        () =>
-          runAgentScan(
-            { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
-            {
-              modelId: "deepseek-chat",
-              endpoint: "https://api.deepseek.com/v1",
-            },
-          ),
-        (err: unknown) => err instanceof ContractError && err.code === "OUTBOUND_BLOCKED",
-      );
+      const prevBaseUrl = process.env.DATACLINIC_BASE_URL;
+      process.env.DATACLINIC_BASE_URL = "http://127.0.0.1:11434/v1";
+      try {
+        await assert.rejects(
+          () =>
+            runAgentScan(
+              { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
+              {
+                modelId: "deepseek-chat",
+                endpoint: "https://api.deepseek.com/v1",
+              },
+            ),
+          (err: unknown) => err instanceof ContractError && err.code === "OUTBOUND_BLOCKED",
+        );
+      } finally {
+        if (prevBaseUrl === undefined) delete process.env.DATACLINIC_BASE_URL;
+        else process.env.DATACLINIC_BASE_URL = prevBaseUrl;
+      }
 
       // Disallowed overseas model is blocked before touching runner
       let runnerCalled = false;
@@ -439,6 +446,7 @@ describe("Single-agent scan: B1/M2/M6/M7/N8 security, privacy policies, endpoint
             { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
             {
               modelId: "openai/gpt-4o",
+              endpoint: "https://api.deepseek.com/v1",
               agentRunner: async () => {
                 runnerCalled = true;
                 throw new Error("should not run");

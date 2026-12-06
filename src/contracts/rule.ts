@@ -9,6 +9,6 @@ export const ClinicRuleSchema=Type.Union([
  Type.Object({...base,type:Type.Literal('numeric_guard'),column:nonEmpty,min:Type.Optional(Type.Number()),max:Type.Optional(Type.Number()),disallowZero:Type.Optional(Type.Boolean()),disallowSciNotation:Type.Optional(Type.Boolean()),action:Type.Enum(['quarantine','hold_for_human'])},{additionalProperties:false}),
  Type.Object({...base,type:Type.Literal('column_privacy_policy'),column:nonEmpty,decision:PrivacyDecision},{additionalProperties:false}),
  Type.Object({...base,type:Type.Literal('conflict_routing_policy'),findingPattern:nonEmpty,route:Type.Enum(['quarantine','hold_for_human','deduplicate_exact','skip'])},{additionalProperties:false}),
- Type.Object({...base,type:Type.Literal('metric_mix_guard'),valueColumn:nonEmpty,dimensionColumn:nonEmpty,requireFilterOnAggregate:Type.Boolean()},{additionalProperties:false}),
+ Type.Object({...base,type:Type.Literal('metric_mix_guard'),valueColumn:nonEmpty,dimensionColumn:nonEmpty,dimensionColumns:Type.Optional(Type.Array(nonEmpty,{minItems:1})),requireFilterOnAggregate:Type.Boolean()},{additionalProperties:false}),
 ]);
 export type ClinicRule=Static<typeof ClinicRuleSchema>;

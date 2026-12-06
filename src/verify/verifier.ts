@@ -18,6 +18,149 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 export type VerifyErrorCode = "CHAIN_BROKEN" | "CONSERVATION_VIOLATED";
 
+type TransformedPiiKind =
+  | "PHONE"
+  | "EMAIL"
+  | "ID_CARD"
+  | "BANK_CARD"
+  | "NAME"
+  | "ADDRESS"
+  | "ACCOUNT";
+
+export interface VerifiedTransformedColumn {
+  column: string;
+  decision: "pseudonymize" | "mask_partial";
+  kind: TransformedPiiKind;
+  key_scope?: "ephemeral" | "external_key";
+  key_fingerprint?: string;
+}
+
+const TRANSFORMED_PII_KINDS = new Set<string>([
+  "PHONE",
+  "EMAIL",
+  "ID_CARD",
+  "BANK_CARD",
+  "NAME",
+  "ADDRESS",
+  "ACCOUNT",
+]);
+const MASK_PARTIAL_KINDS = new Set<string>(["PHONE", "ID_CARD", "BANK_CARD", "EMAIL"]);
+const TRANSFORMED_ALLOWED_KEYS = new Set([
+  "column",
+  "decision",
+  "kind",
+  "key_scope",
+  "key_fingerprint",
+]);
+const KEY_FINGERPRINT_RE = /^[a-f0-9]{12}$/;
+const PSEUDONYM_EXACT_RE =
+  /^\{\{(PHONE|EMAIL|ID_CARD|BANK_CARD|NAME|ADDRESS|ACCOUNT)_[a-z2-7]{8}\}\}$/;
+const PHONE_MASKED_RE =
+  /^(?:1(?:3\d|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8\d|9[0-35-9])\*{4}\d{4}|0(?:10|2\d|[3-9]\d{2})-\*{3,4}\d{4})$/;
+const ID_CARD_MASKED_RE = /^[1-9]\d{5}\*{12}$/;
+const BANK_CARD_MASKED_RE = /^\d{6}\*{6,9}\d{4}$/;
+const EMAIL_MASKED_RE = /^[A-Za-z0-9_.+%-]\*\*\*@[a-z0-9.-]+\.[a-z]{2,}$/;
+
+function isValidTransformedCell(
+  value: string,
+  decision: "pseudonymize" | "mask_partial",
+  kind: TransformedPiiKind,
+): boolean {
+  if (decision === "pseudonymize") {
+    const match = PSEUDONYM_EXACT_RE.exec(value);
+    return Boolean(match && match[1] === kind);
+  }
+  if (value === "[MASKED]") return true;
+  switch (kind) {
+    case "PHONE":
+      return PHONE_MASKED_RE.test(value);
+    case "ID_CARD":
+      return ID_CARD_MASKED_RE.test(value);
+    case "BANK_CARD":
+      return BANK_CARD_MASKED_RE.test(value);
+    case "EMAIL":
+      return EMAIL_MASKED_RE.test(value);
+    case "NAME":
+    case "ADDRESS":
+    case "ACCOUNT":
+      return false;
+  }
+}
+
+function parseTransformedSensitiveColumns(
+  raw: unknown,
+  label: string,
+): VerifiedTransformedColumn[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    fail("CHAIN_BROKEN", `${label} must be a non-empty array when present`);
+  }
+  const seenLower = new Set<string>();
+  const out: VerifiedTransformedColumn[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = requireObject(raw[i], `${label}[${i}]`);
+    for (const key of Object.keys(item)) {
+      if (!TRANSFORMED_ALLOWED_KEYS.has(key)) {
+        fail("CHAIN_BROKEN", `${label}[${i}] contains unexpected key '${key}'`);
+      }
+    }
+    const column = requireString(item.column, `${label}[${i}].column`);
+    if (!column.trim()) {
+      fail("CHAIN_BROKEN", `${label}[${i}].column must be non-empty`);
+    }
+    const lower = column.toLowerCase();
+    if (seenLower.has(lower)) {
+      fail("CHAIN_BROKEN", `${label} contains duplicate column '${column}'`);
+    }
+    seenLower.add(lower);
+
+    const decisionRaw = requireString(item.decision, `${label}[${i}].decision`);
+    if (decisionRaw !== "pseudonymize" && decisionRaw !== "mask_partial") {
+      fail("CHAIN_BROKEN", `${label}[${i}].decision '${decisionRaw}' is invalid`);
+    }
+    const kindRaw = requireString(item.kind, `${label}[${i}].kind`);
+    if (!TRANSFORMED_PII_KINDS.has(kindRaw)) {
+      fail("CHAIN_BROKEN", `${label}[${i}].kind '${kindRaw}' is invalid`);
+    }
+    const kind = kindRaw as TransformedPiiKind;
+
+    if (decisionRaw === "pseudonymize") {
+      const keyScopeRaw = requireString(item.key_scope, `${label}[${i}].key_scope`);
+      if (keyScopeRaw !== "ephemeral" && keyScopeRaw !== "external_key") {
+        fail("CHAIN_BROKEN", `${label}[${i}].key_scope '${keyScopeRaw}' is invalid`);
+      }
+      let keyFingerprint: string | undefined;
+      if (keyScopeRaw === "external_key") {
+        keyFingerprint = requireString(item.key_fingerprint, `${label}[${i}].key_fingerprint`);
+        if (!KEY_FINGERPRINT_RE.test(keyFingerprint)) {
+          fail("CHAIN_BROKEN", `${label}[${i}].key_fingerprint must be 12 hex characters`);
+        }
+      } else if (item.key_fingerprint !== undefined) {
+        fail("CHAIN_BROKEN", `${label}[${i}] ephemeral scope must not include key_fingerprint`);
+      }
+      out.push({
+        column,
+        decision: decisionRaw,
+        kind,
+        key_scope: keyScopeRaw,
+        ...(keyFingerprint ? { key_fingerprint: keyFingerprint } : {}),
+      });
+    } else {
+      if (!MASK_PARTIAL_KINDS.has(kind)) {
+        fail("CHAIN_BROKEN", `${label}[${i}] mask_partial cannot target kind '${kind}'`);
+      }
+      if (item.key_scope !== undefined || item.key_fingerprint !== undefined) {
+        fail("CHAIN_BROKEN", `${label}[${i}] mask_partial must not declare key_scope or key_fingerprint`);
+      }
+      out.push({
+        column,
+        decision: decisionRaw,
+        kind,
+      });
+    }
+  }
+  return out;
+}
+
 export class VerifyError extends Error {
   constructor(
     readonly code: VerifyErrorCode,
@@ -427,6 +570,7 @@ interface CompileAuthority {
   quarantinedRowCount: number;
   deduplicatedRows: number;
   excludedSensitiveColumns: string[];
+  transformedSensitiveColumns?: VerifiedTransformedColumn[];
   droppedRedundantColumns: string[];
   appliedRepairOps: number;
   privacyMode: string;
@@ -462,6 +606,7 @@ export interface VerifyGateReport {
   };
   contentHashes: ContentHashes;
   strippedSensitiveColumns: string[];
+  transformedSensitiveColumns?: VerifiedTransformedColumn[];
   strippedRedundantColumns: string[];
   receipt?: {
     checked: true;
@@ -537,6 +682,13 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
     detail.excludedSensitiveColumns,
     "COMPILE_VIEW excludedSensitiveColumns",
   );
+  const transformedSensitiveColumns =
+    detail.transformedSensitiveColumns === undefined
+      ? undefined
+      : parseTransformedSensitiveColumns(
+          detail.transformedSensitiveColumns,
+          "COMPILE_VIEW transformedSensitiveColumns",
+        );
   const droppedRedundantColumns = requireStringArray(
     detail.droppedRedundantColumns,
     "COMPILE_VIEW droppedRedundantColumns",
@@ -641,6 +793,7 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
     quarantinedRowCount,
     deduplicatedRows,
     excludedSensitiveColumns,
+    ...(transformedSensitiveColumns ? { transformedSensitiveColumns } : {}),
     droppedRedundantColumns,
     appliedRepairOps,
     privacyMode,
@@ -681,6 +834,11 @@ function assertMetadataMatches(
   expect("quarantined_conflict_rows", authority.quarantinedRowCount);
   expect("deduplicated_rows", authority.deduplicatedRows);
   expect("excluded_sensitive_columns", authority.excludedSensitiveColumns);
+  if (authority.transformedSensitiveColumns) {
+    expect("transformed_sensitive_columns", authority.transformedSensitiveColumns);
+  } else if (meta.transformed_sensitive_columns !== undefined) {
+    fail("CHAIN_BROKEN", "_gate_metadata.meta_json has unexpected transformed_sensitive_columns");
+  }
   expect("dropped_redundant_columns", authority.droppedRedundantColumns);
   expect("applied_repair_ops", authority.appliedRepairOps);
   expect("privacy_mode", authority.privacyMode);
@@ -717,6 +875,11 @@ function assertReceipt(
   expect("chain_head_hash", computedHead);
   expect("audit_entry_count", auditEntryCount);
   expect("excluded_sensitive_columns", authority.excludedSensitiveColumns);
+  if (authority.transformedSensitiveColumns) {
+    expect("transformed_sensitive_columns", authority.transformedSensitiveColumns);
+  } else if (receipt.transformed_sensitive_columns !== undefined) {
+    fail("CHAIN_BROKEN", "gate_receipt.json has unexpected transformed_sensitive_columns");
+  }
   expect("dropped_redundant_columns", authority.droppedRedundantColumns);
   expect("applied_repair_ops", authority.appliedRepairOps);
   expect("privacy_mode", authority.privacyMode);
@@ -933,6 +1096,22 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       authority.excludedSensitiveColumns,
       "REDACTION_GATE excludedSensitiveColumns",
     );
+    if (authority.transformedSensitiveColumns) {
+      const redactionTransformed = parseTransformedSensitiveColumns(
+        redactionDetail.transformedSensitiveColumns,
+        "REDACTION_GATE transformedSensitiveColumns",
+      );
+      if (
+        canonicalJson(redactionTransformed) !== canonicalJson(authority.transformedSensitiveColumns)
+      ) {
+        fail(
+          "CHAIN_BROKEN",
+          "REDACTION_GATE transformedSensitiveColumns does not match COMPILE_VIEW authority",
+        );
+      }
+    } else if (redactionDetail.transformedSensitiveColumns !== undefined) {
+      fail("CHAIN_BROKEN", "REDACTION_GATE has unexpected transformedSensitiveColumns");
+    }
     if (requireString(redactionDetail.privacyMode, "REDACTION_GATE privacyMode") !== authority.privacyMode) {
       fail("CHAIN_BROKEN", "REDACTION_GATE privacyMode does not match COMPILE_VIEW authority");
     }
@@ -1155,6 +1334,61 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     checks.push("clean_verified_view definition and physical column exclusion");
     checks.push("quarantine_summary_view definition and column schema");
 
+    if (authority.transformedSensitiveColumns) {
+      const excludedAndDroppedLower = new Set(
+        [...authority.excludedSensitiveColumns, ...authority.droppedRedundantColumns].map((c) =>
+          c.toLowerCase(),
+        ),
+      );
+      const cleanColumnExact = new Set(cleanColumnNames);
+      for (const tCol of authority.transformedSensitiveColumns) {
+        const lower = tCol.column.toLowerCase();
+        if (lower === "_row_id" || lower === "_source_sha256" || excludedAndDroppedLower.has(lower)) {
+          fail(
+            "CHAIN_BROKEN",
+            `transformed_sensitive_columns entry '${tCol.column}' overlaps excluded/system columns`,
+          );
+        }
+        if (!cleanColumnExact.has(tCol.column)) {
+          fail(
+            "CHAIN_BROKEN",
+            `clean_verified_view is missing declared transformed column '${tCol.column}'`,
+          );
+        }
+      }
+      const selectAliases = authority.transformedSensitiveColumns
+        .map((t, idx) => `${quoteIdent(t.column)} AS c${idx}`)
+        .join(", ");
+      const grammarStream = await conn.stream(
+        `SELECT ${selectAliases} FROM clean_verified_view ORDER BY _row_id ASC;`,
+      );
+      let rowIdx = 0;
+      try {
+        for await (const batch of grammarStream.yieldRowObjectJson()) {
+          for (const row of batch) {
+            rowIdx += 1;
+            const rec = row as Record<string, unknown>;
+            for (let idx = 0; idx < authority.transformedSensitiveColumns.length; idx += 1) {
+              const tCol = authority.transformedSensitiveColumns[idx];
+              const cell = rec[`c${idx}`];
+              if (cell === null || cell === undefined) continue;
+              const str = String(cell);
+              if (str === "") continue;
+              if (!isValidTransformedCell(str, tCol.decision, tCol.kind)) {
+                fail(
+                  "CHAIN_BROKEN",
+                  `clean_verified_view column '${tCol.column}' violates declared '${tCol.decision}' (${tCol.kind}) output grammar at row ${rowIdx}`,
+                );
+              }
+            }
+          }
+        }
+      } finally {
+        grammarStream.closeSync();
+      }
+      checks.push("transformed_sensitive_columns grammar verification");
+    }
+
     // 5. If a receipt is supplied, compare every field against the audited truth.
     let receiptReport: VerifyGateReport["receipt"];
     if (options.receiptPath) {
@@ -1187,6 +1421,9 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       },
       contentHashes: authority.contentHashes,
       strippedSensitiveColumns: authority.excludedSensitiveColumns,
+      ...(authority.transformedSensitiveColumns
+        ? { transformedSensitiveColumns: authority.transformedSensitiveColumns }
+        : {}),
       strippedRedundantColumns: authority.droppedRedundantColumns,
       ...(receiptReport ? { receipt: receiptReport } : {}),
       checks,

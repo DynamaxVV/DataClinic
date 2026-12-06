@@ -2800,7 +2800,11 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(readyMcpBody.data.format, "ready");
       const serverEntry = Object.values(readyMcpBody.data.snippet.mcpServers)[0];
       assert.ok(serverEntry, "ready MCP snippet must contain a server entry");
-      assert.match(serverEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      assert.ok(
+        (serverEntry.command === process.execPath &&
+          /[\\/]dist[\\/]src[\\/]cli\.js$/.test(serverEntry.args[0] ?? "")) ||
+          /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/.test(serverEntry.command),
+      );
       assert.equal(serverEntry.args[serverEntry.args.length - 1], path.join(runsDir, uploadedRunId, "verified_gate.duckdb"));
 
       // Live-switch distillMode via POST /api/session/settings and confirm GET /api/state reflects it
@@ -2877,7 +2881,13 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         mcpServers: Record<string, { command: string; args: string[] }>;
       };
       const onDiskEntry = Object.values(onDiskMcp.mcpServers)[0];
-      assert.match(onDiskEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      const usesDistCli =
+        onDiskEntry.command === process.execPath &&
+        /[\\/]dist[\\/]src[\\/]cli\.js$/.test(onDiskEntry.args[0] ?? "");
+      assert.ok(
+        usesDistCli || /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/.test(onDiskEntry.command),
+        `Unexpected MCP snippet command: ${onDiskEntry.command} ${JSON.stringify(onDiskEntry.args)}`,
+      );
       assert.equal(onDiskEntry.args[onDiskEntry.args.length - 1], path.join(runsDir, pathRunId, "verified_gate.duckdb"));
 
       // GET /api/runs lists both recent runs with zero host absolute paths
@@ -3076,7 +3086,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const stateB = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
         sessionId: string;
         sourceSha256: string;
-        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+        cases: Array<{ caseId: string; status: string; caseVersion: string; canApprove?: boolean }>;
       };
       const pendingB = stateB.cases.find((c) => c.status === "AWAITING_HUMAN");
       assert.ok(pendingB);
@@ -3090,7 +3100,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
           method: "POST",
           headers: { ...headers, "X-Studio-Session-Id": stateB.sessionId },
           body: JSON.stringify({
-            to: "APPROVED",
+            to: pendingB.canApprove === false ? "QUARANTINED" : "APPROVED",
             sourceSha256: stateB.sourceSha256,
             caseVersion: pendingB.caseVersion,
           }),
@@ -3602,7 +3612,12 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         data: { snippet: { mcpServers: Record<string, { command: string; args: string[] }> } };
       };
       const entry = Object.values(mcpCfg.data.snippet.mcpServers)[0];
-      assert.ok(entry && entry.command.endsWith(path.join("node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx")));
+      assert.ok(
+        entry &&
+          ((entry.command === process.execPath &&
+            /[\\/]dist[\\/]src[\\/]cli\.js$/.test(entry.args[0] ?? "")) ||
+            entry.command.endsWith(path.join("node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx"))),
+      );
 
       // Spawn the exact ready-to-paste MCP command from os.tmpdir() (different CWD!) and query clean_verified_view
       const transport = new StdioClientTransport({
@@ -3740,22 +3755,23 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const stUp = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
         sessionId: string;
         sourceSha256: string;
-        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+        cases: Array<{ caseId: string; status: string; caseVersion: string; canApprove?: boolean }>;
       };
       const upCase = stUp.cases.find((c) => c.status === "AWAITING_HUMAN");
       assert.ok(upCase);
+      const targetStatus = upCase.canApprove === false ? "QUARANTINED" : "APPROVED";
       const decUp = await fetch(`${studio.url}/api/cases/${encodeURIComponent(upCase.caseId)}/decide`, {
         method: "POST",
         headers: { ...headers, "X-Studio-Session-Id": stUp.sessionId },
         body: JSON.stringify({
-          to: "APPROVED",
+          to: targetStatus,
           sourceSha256: stUp.sourceSha256,
           caseVersion: upCase.caseVersion,
         }),
       });
       assert.equal(decUp.status, 200);
 
-      // Re-open the SAME upload runId via mode:"upload" -> MUST restore existing APPROVED status, NOT wipe it!
+      // Re-open the SAME upload runId via mode:"upload" -> MUST restore existing decision status, NOT wipe it!
       const openUpAgain = await fetch(`${studio.url}/api/session/open`, {
         method: "POST",
         headers,
@@ -3767,7 +3783,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       };
       assert.equal(
         stUpAfterReopen.cases.find((c) => c.caseId === upCase.caseId)?.status,
-        "APPROVED",
+        targetStatus,
         "re-opening an initialized upload run must preserve earlier human decisions",
       );
 

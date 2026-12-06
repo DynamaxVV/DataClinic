@@ -37,6 +37,9 @@ export const DEFAULT_SENTINEL_TOKENS = [
   ...AMBIGUOUS_SENTINEL_TOKENS,
 ];
 
+export const CDC_TECHNICAL_COL_RE =
+  /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i;
+
 let dryRunSpCounter = 0;
 
 export interface CellDiffSample {
@@ -845,7 +848,27 @@ export function previewRepairOpsWithSavepoint(
           return;
         }
         if (op.op === "DropRedundantColumns") {
-          for (const c of op.columns) droppedSet.add(c);
+          for (const c of op.columns) {
+            if (!CDC_TECHNICAL_COL_RE.test(c)) {
+              const colId = quoteIdent(c);
+              const { changedPredicate: sentinelPred } = buildNormalizeSqlExpr(
+                colId,
+                "sentinel_to_null",
+              );
+              const trimmedExpr = `TRIM(REPLACE(REPLACE(REPLACE(REPLACE(CAST(${colId} AS TEXT), CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))`;
+              const nonRedundant = sandbox
+                .prepare(
+                  `SELECT ${colId} AS sample_val FROM dataset WHERE ${colId} IS NOT NULL AND ${trimmedExpr} <> '' AND NOT (${sentinelPred}) LIMIT 1`,
+                )
+                .get() as { sample_val?: unknown } | undefined;
+              if (nonRedundant !== undefined) {
+                throw new Error(
+                  `DropRedundantColumns refused: column '${c}' contains non-empty business data (e.g. ${JSON.stringify(String(nonRedundant.sample_val).slice(0, 60))}); only empty, all-sentinel, or technical CDC columns may be dropped.`,
+                );
+              }
+            }
+            droppedSet.add(c);
+          }
           opPreviews.push({
             opIndex,
             op,

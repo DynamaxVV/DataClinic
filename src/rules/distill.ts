@@ -236,29 +236,63 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
 
   if (isMetricMixIntent) {
     let dimensionColumn: string | undefined;
+    let dimensionColumns: string[] | undefined;
     let valueColumn: string | undefined;
 
     if (input.finding?.columns && input.finding.columns.length >= 2) {
-      dimensionColumn = input.finding.columns[0];
       valueColumn = input.finding.columns[1];
+      const findingDims = [input.finding.columns[0], ...input.finding.columns.slice(2)].filter(
+        (c) => c !== valueColumn,
+      );
+      const maskedRationale = rationale.replaceAll(valueColumn, " ");
+      const mentionedDims = findMentionedColumns(input.profile, maskedRationale)
+        .filter((c) => c !== valueColumn)
+        .sort((a, b) => maskedRationale.indexOf(a) - maskedRationale.indexOf(b));
+      const dims = [...new Set(mentionedDims.length > 0 ? mentionedDims : findingDims)];
+      dimensionColumn = dims[0];
+      if (dims.length > 1) dimensionColumns = dims;
     } else {
-      const dimCand =
-        mentionedCols.find((c) => /(?:指标|项目|统计项|类型|维度|口径|metric|indicator)/i.test(c)) ??
-        input.profile.columns.find((c) =>
-          /(?:指标|项目|统计项|类型|维度|口径|metric|indicator)/i.test(c.name),
-        )?.name;
+      const valueColRe = /(?:指标值|统计值|数值|^值$|金额|数量|value|val|num|amount|measure)/i;
+      const dimColRe =
+        /(?:计量单位|统计单位|单位名称|指标|项目|统计项|统计口径|口径|属性|分组项|分组|类型|报表|维度|metric|indicator|unit)/i;
+      const numericMention = mentionedCols.find((c) => {
+        const col = input.profile.columns.find((p) => p.name === c);
+        return (
+          col !== undefined &&
+          (col.inferredType === "int" || col.inferredType === "float" || valueColRe.test(c))
+        );
+      });
+      const dimCandFallback =
+        mentionedCols.find((c) => dimColRe.test(c)) ??
+        input.profile.columns.find((c) => dimColRe.test(c.name))?.name;
       const valCand =
-        mentionedCols.find((c) => c !== dimCand) ??
+        numericMention ??
+        mentionedCols.find((c) => c !== dimCandFallback) ??
         input.profile.columns.find(
           (c) =>
-            c.name !== dimCand &&
+            c.name !== dimCandFallback &&
             c.name !== input.profile.primaryKey &&
             (c.inferredType === "int" ||
               c.inferredType === "float" ||
               /(?:值|数值|金额|数量|value|amount)/i.test(c.name)),
         )?.name;
-      dimensionColumn = dimCand;
+
       valueColumn = valCand;
+      const maskedRationale = valueColumn ? rationale.replaceAll(valueColumn, " ") : rationale;
+      const mentionedDims = findMentionedColumns(input.profile, maskedRationale)
+        .filter((c) => c !== valueColumn)
+        .sort((a, b) => maskedRationale.indexOf(a) - maskedRationale.indexOf(b));
+      const dims = [
+        ...new Set(
+          mentionedDims.length > 0
+            ? mentionedDims
+            : dimCandFallback && dimCandFallback !== valueColumn
+              ? [dimCandFallback]
+              : [],
+        ),
+      ];
+      dimensionColumn = dims[0];
+      if (dims.length > 1) dimensionColumns = dims;
     }
 
     if (!dimensionColumn || !valueColumn || dimensionColumn === valueColumn) {
@@ -273,6 +307,7 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
       type: "metric_mix_guard",
       valueColumn,
       dimensionColumn,
+      ...(dimensionColumns ? { dimensionColumns } : {}),
       requireFilterOnAggregate: requireFilter,
       rationale,
       sourceCaseId,
@@ -281,12 +316,12 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
 
   // 2. column_privacy_policy
   const isPrivacyIntent =
-    /(?:假名|假名化|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|不要放开|不得放开|禁止放开|不能放开|放开.*原值|允许展示|允许公开|允许暴露|禁止暴露|不得暴露|不要暴露|强制排除|allow_expose|force_exclude)/i.test(
+    /(?:假名|假名化|hmac|pseudonym|掩码|部分脱敏|部分掩码|局部脱敏|保留号段|保留区划|保留域名|mask_partial|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|不要放开|不得放开|禁止放开|不能放开|放开.*原值|允许展示|允许公开|允许暴露|禁止暴露|不得暴露|不要暴露|强制排除|allow_expose|force_exclude)/i.test(
       rationale,
     );
   if (isPrivacyIntent) {
     const col = resolveTargetColumn(input, (c) =>
-      /(?:姓名|联系人|电话|手机|身份证|邮箱|地址|phone|email|name)/i.test(c.name),
+      /(?:姓名|联系人|电话|手机|身份证|银行卡|邮箱|地址|phone|email|name|id_?card|bank)/i.test(c.name),
     );
     if (!col) {
       throw new ContractError(
@@ -299,8 +334,16 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
     const allowExposeRe =
       /(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|非敏感|无需脱敏|不脱敏|不需要脱敏|allow_expose)/i;
     let decision: PrivacyDecision = "force_exclude";
-    if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
+    if (/(?:force_exclude|强制排除|强制屏蔽|强制剥离|不要假名|不要部分脱敏)/i.test(rationale)) {
+      decision = "force_exclude";
+    } else if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
       decision = "pseudonymize";
+    } else if (
+      /(?:部分脱敏|部分掩码|局部脱敏|掩码保留|保留前.*后|保留号段|保留区划|保留域名|mask_partial)/i.test(
+        rationale,
+      )
+    ) {
+      decision = "mask_partial";
     } else if (denyExposeRe.test(rationale)) {
       decision = "force_exclude";
     } else if (allowExposeRe.test(rationale)) {
@@ -537,11 +580,11 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
     };
   }
 
-  const endpoint = input.endpoint ?? resolveBaseUrl();
-  const apiKey = input.apiKey ?? resolveApiKey();
-  const modelId = input.modelId ?? process.env.DATACLINIC_MODEL ?? "deepseek-chat";
+  const endpoint = input.endpoint?.trim() || resolveBaseUrl();
+  const apiKey = input.apiKey?.trim() || resolveApiKey();
+  const modelId = input.modelId?.trim() || process.env.DATACLINIC_MODEL || "deepseek-chat";
   // Enforce domestic/local endpoint & model allowlist before constructing or sending any request
-  assertCompliantLlmConfig(endpoint, modelId);
+  assertCompliantLlmConfig(endpoint, modelId, mode);
 
   const redacted = redactProfileForPrompt(input.profile);
   const sensitiveColumns = [...redacted.sensitiveColumns];
@@ -609,11 +652,11 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
     "   - excludeTokens: tokens to EXEMPT from pseudo-null detection and KEEP as valid values (do NOT convert to NULL; use when rationale says 保留原值 / 不是缺失 / 合法业务值 / 不要转为空).",
     "   - includeTokens: extra tokens to ADD to pseudo-null detection and TREAT AS MISSING / NULL (use ONLY when rationale says 当作缺失 / 视为伪空 / 转为空).",
     '2. numeric_guard: { "type": "numeric_guard", "column": "<colName>", "min"?: <number>, "max"?: <number>, "disallowZero"?: <bool>, "disallowSciNotation"?: <bool>, "action": "quarantine" | "hold_for_human", "rationale": "<string>" }',
-    '3. column_privacy_policy: { "type": "column_privacy_policy", "column": "<colName>", "decision": "force_exclude" | "pseudonymize" | "allow_expose", "rationale": "<string>" }',
-    "   - force_exclude: always strip/mask column; pseudonymize: deterministic HMAC pseudonym; allow_expose: exempt non-PII column.",
+    '3. column_privacy_policy: { "type": "column_privacy_policy", "column": "<colName>", "decision": "force_exclude" | "pseudonymize" | "mask_partial" | "allow_expose", "rationale": "<string>" }',
+    "   - force_exclude: always strip/mask column; pseudonymize: deterministic HMAC pseudonym; mask_partial: preserve structured prefix/suffix mask (phone/ID/bank_card/email); allow_expose: exempt non-PII column.",
     "   - IMPORTANT: Whenever rationale says a column is NOT PII / NOT a phone or ID card / should be exempted from redaction or exposed (e.g. 豁免脱敏 / 允许暴露 / 不要隐藏 / 不是电话 / 不是身份证), ALWAYS output `column_privacy_policy` with `decision: \"allow_expose\"` — NEVER `sentinel_override` or `conflict_routing_policy`.",
     '4. conflict_routing_policy: { "type": "conflict_routing_policy", "findingPattern": "<findingIdOrPrefix>", "route": "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip", "rationale": "<string>" }',
-    '5. metric_mix_guard: { "type": "metric_mix_guard", "valueColumn": "<colName>", "dimensionColumn": "<colName>", "requireFilterOnAggregate": <bool>, "rationale": "<string>" }',
+    '5. metric_mix_guard: { "type": "metric_mix_guard", "valueColumn": "<colName>", "dimensionColumn": "<colName>", "dimensionColumns"?: ["<colName>", ...], "requireFilterOnAggregate": <bool>, "rationale": "<string>" }',
     "Rules:",
     "- Use exact column names from table_schema_summary / target_finding.",
     "- NEVER emit SQL statements, WHERE clauses, snake_case aliases, or any extra keys not listed above.",
@@ -711,6 +754,14 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
         "SCHEMA_INVALID",
         `Distilled metric_mix_guard references unknown dimensionColumn '${rule.dimensionColumn}'`,
       );
+    }
+    for (const dim of rule.dimensionColumns ?? []) {
+      if (!validColumns.has(dim)) {
+        throw new ContractError(
+          "SCHEMA_INVALID",
+          `Distilled metric_mix_guard references unknown dimensionColumn '${dim}'`,
+        );
+      }
     }
   }
   return {

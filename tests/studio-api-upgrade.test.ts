@@ -2820,4 +2820,550 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("Precision workbench & Cross-Period Offline Recheck end-to-end: clinic_minimal_demo.csv full columnSummaries, raw-vs-clean preview, Stage-2 evidence, active-table NER, AST 5-gate probe, purificationManifest, and 14-row false-positive elimination on clinic_minimal_next_month.csv", async () => {
+    const dir = makeTempDir("dataclinic-precision-cross-period-");
+    const runsDir = path.join(dir, "runs");
+    const demoCsvPath = path.resolve("examples/sample-data/clinic_minimal_demo.csv");
+    const nextMonthCsvPath = path.resolve("examples/sample-data/clinic_minimal_next_month.csv");
+    const nextMonthShaBefore = sha256File(nextMonthCsvPath);
+
+    let studio: StudioServerHandle | undefined;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0 });
+      const baseHeaders = {
+        "X-Studio-Token": studio.sessionToken,
+        "Content-Type": "application/json",
+      };
+
+      const openRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ mode: "path", path: demoCsvPath, strategy: "non-ai" }),
+      });
+      assert.equal(openRes.status, 200);
+      const openData = ((await openRes.json()) as { data: { sessionId: string; runId: string } }).data;
+      const sessHeaders = { ...baseHeaders, "X-Studio-Session-Id": openData.sessionId };
+
+      // 1. /api/state: full 9-col columnSummaries, tablePreview, deliveryReadiness, and trajectory
+      const stateRes = await fetch(`${studio.url}/api/state`, { headers: sessHeaders });
+      assert.equal(stateRes.status, 200);
+      const stateRaw = await stateRes.text();
+      const st = JSON.parse(stateRaw) as {
+        sourceSha256: string;
+        healthIndex: StudioHealthSummary;
+        tableLevelCaseIds?: string[];
+        columnSummaries?: Array<{
+          name: string;
+          privacyDisposition: string;
+          isSensitive: boolean;
+          privacyReasons: string[];
+          directCaseIds: string[];
+        }>;
+        tablePreview?: {
+          columns: string[];
+          excludedColumns: string[];
+          freeTextColumns: string[];
+          rawRedactedRows: Array<Record<string, unknown>>;
+          cleanColumns: string[];
+          cleanPreviewRows: Array<Record<string, unknown>>;
+        };
+        deliveryReadiness?: {
+          gateAvailable: boolean;
+          excludedColumns: string[];
+          quarantinedRows: number;
+          escapeFormulasDefault: boolean;
+        };
+        cases: StudioCaseSummary[];
+      };
+
+      assert.ok(st.healthIndex.potentialAfterAllResolved, "must compute potentialAfterAllResolved trajectory");
+      assert.ok(Array.isArray(st.tableLevelCaseIds), "must separate tableLevelCaseIds from per-column counts");
+      assert.ok(st.columnSummaries && st.columnSummaries.length === 9, `expected all 9 columns in matrix, got ${st.columnSummaries?.length}`);
+
+      const orderCol = st.columnSummaries.find((c) => c.name === "订单号")!;
+      assert.equal(orderCol.privacyDisposition, "safe");
+      assert.equal(orderCol.isSensitive, false);
+      assert.ok(orderCol.privacyReasons.some((r) => r.includes("白名单") || r.includes("安全放行")));
+
+      const phoneCol = st.columnSummaries.find((c) => c.name === "联系电话")!;
+      assert.equal(phoneCol.privacyDisposition, "excluded");
+
+      const handlerCol = st.columnSummaries.find((c) => c.name === "经办人")!;
+      assert.equal(handlerCol.privacyDisposition, "excluded");
+
+      const remarkCol = st.columnSummaries.find((c) => c.name === "备注")!;
+      assert.equal(remarkCol.privacyDisposition, "excluded");
+      assert.ok(remarkCol.privacyReasons.some((r) => r.includes("值规则") || r.includes("EXCLUDE") || r.includes("列规则")));
+
+      const limitCol = st.columnSummaries.find((c) => c.name === "限行说明")!;
+      assert.equal(limitCol.privacyDisposition, "free_text_ner");
+
+      assert.ok(st.tablePreview && st.tablePreview.rawRedactedRows.length === 8 && st.tablePreview.cleanPreviewRows.length <= 8);
+      assert.equal(st.tablePreview.rawRedactedRows[0]?.["订单号"], "13800138001", "P2-2: 订单号 must stay intact rather than <PHONE>");
+      assert.equal(st.tablePreview.rawRedactedRows[0]?.["联系电话"], "[物理剥离]", "P2-2: excluded col must not double-scrub to {{NAME_...}}");
+      assert.equal(st.tablePreview.rawRedactedRows[0]?.["经办人"], "[物理剥离]");
+      assert.equal(st.tablePreview.rawRedactedRows[0]?.["备注"], "[物理剥离]");
+      const previewStr = JSON.stringify(st.tablePreview);
+      for (const rawPii of ["13900001001", "13900001002", "13900009999", "示例甲"]) {
+        assert.equal(previewStr.includes(rawPii), false, `tablePreview must never leak raw PII: ${rawPii}`);
+      }
+      assert.ok(st.deliveryReadiness && typeof st.deliveryReadiness.escapeFormulasDefault === "boolean");
+
+      // P1-1: unit-mix quarantine-only case exposes canApprove=false & canQuarantine=true and rejects APPROVED
+      const unitCase = st.cases.find((c) => (c.findingId ?? "").includes("unit-mix"));
+      assert.ok(unitCase, "expected unit-mix finding on 指标值");
+      assert.equal((unitCase as StudioCaseSummary & { canApprove?: boolean }).canApprove, false);
+      assert.equal((unitCase as StudioCaseSummary & { canQuarantine?: boolean }).canQuarantine, true);
+      const illegalApproveRes = await fetch(`${studio.url}/api/cases/${encodeURIComponent(unitCase.caseId)}/decide`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({
+          to: "APPROVED",
+          sourceSha256: st.sourceSha256,
+          caseVersion: unitCase.caseVersion,
+        }),
+      });
+      assert.equal(illegalApproveRes.status, 400);
+      const illegalApproveBody = (await illegalApproveRes.json()) as { error?: { code?: string } };
+      assert.equal(illegalApproveBody.error?.code, "ILLEGAL_TRANSITION");
+
+      // 2. /api/cases/:caseId/evidence: Stage-2 engineering fields + compact quarantine trialDiffs
+      const sentCase = st.cases.find((c) => c.findingId === "nonai-sentinel-限行说明");
+      assert.ok(sentCase, "expected sentinel finding on 限行说明");
+      const sentEvRes = await fetch(`${studio.url}/api/cases/${encodeURIComponent(sentCase.caseId)}/evidence`, {
+        headers: sessHeaders,
+      });
+      assert.equal(sentEvRes.status, 200);
+      const sentEv = ((await sentEvRes.json()) as {
+        data: {
+          view: {
+            rootCause?: string;
+            suggestion?: string;
+            selectorSql?: string;
+            recommendedOps?: Array<{ op: string; summary: string }>;
+            conservationImpact?: { approve: { cleanDelta: number }; quarantine: { cleanDelta: number; quarantinedDelta: number } };
+          };
+        };
+      }).data.view;
+      assert.ok(sentEv.rootCause && sentEv.suggestion && sentEv.selectorSql);
+      assert.ok(Array.isArray(sentEv.recommendedOps) && sentEv.recommendedOps.length > 0);
+      assert.ok(sentEv.conservationImpact);
+
+      const quarCase = st.cases.find((c) => c.status === "QUARANTINED");
+      if (quarCase) {
+        const quarEvRes = await fetch(`${studio.url}/api/cases/${encodeURIComponent(quarCase.caseId)}/evidence`, {
+          headers: sessHeaders,
+        });
+        assert.equal(quarEvRes.status, 200);
+        const quarEv = ((await quarEvRes.json()) as {
+          data: { view: { trialDiffs?: Array<{ before: string; after: string }>; conflictSamples?: Array<Record<string, unknown>> } };
+        }).data.view;
+        for (const d of quarEv.trialDiffs ?? []) {
+          assert.equal(String(d.before).startsWith("{"), false, "quarantine trialDiffs.before should be compact cell snapshot, not raw JSON prose");
+          assert.equal(String(d.before).includes("1390000"), false, "quarantine trialDiffs must not expose raw phone");
+        }
+        for (const sample of quarEv.conflictSamples ?? []) {
+          if (typeof sample["订单号"] === "string") {
+            assert.notEqual(sample["订单号"], "<PHONE>", "P2-2: conflictSamples must keep 订单号 intact");
+          }
+        }
+      }
+
+      // 3. /api/privacy/ner-sandbox with { useActiveTableSample: true }
+      const nerRes = await fetch(`${studio.url}/api/privacy/ner-sandbox`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ useActiveTableSample: true }),
+      });
+      assert.equal(nerRes.status, 200);
+      const nerData = ((await nerRes.json()) as {
+        data: StudioNerSandboxResult & { sourceColumn?: string; detectorCounts?: Record<string, number> };
+      }).data;
+      assert.ok(nerData.sourceColumn, "active-table NER sample must report sourceColumn");
+      assert.ok(nerData.detectorCounts, "must return detectorCounts");
+      assert.ok(typeof nerData.redactedText === "string" && nerData.redactedText.length > 0);
+      assert.equal(nerData.redactedText.includes("13900009999"), false, "active-table NER output must mask raw phone 13900009999");
+
+      // 4. Compile Gate -> /api/probe-query AST 5-gate + human diagnostics + suggestedSafeSql (raw block & P2-1 metric-mix GROUP BY)
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(compileRes.status, 200);
+
+      const blockedProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ sql: "SELECT * FROM raw_immutable_snapshot LIMIT 5" }),
+      });
+      assert.equal(blockedProbe.status, 400);
+      const blockedBody = (await blockedProbe.json()) as {
+        ok: boolean;
+        astGates?: Array<{ id: string; status: string }>;
+        error: { humanReason?: string; bareTableRisk?: string; suggestedSafeSql?: string };
+      };
+      assert.equal(blockedBody.ok, false);
+      assert.equal(blockedBody.astGates?.length, 5);
+      assert.ok(blockedBody.astGates?.some((g) => g.status === "blocked"));
+      assert.ok(blockedBody.error.humanReason && blockedBody.error.bareTableRisk && blockedBody.error.suggestedSafeSql);
+
+      const safeProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ sql: blockedBody.error.suggestedSafeSql }),
+      });
+      assert.equal(safeProbe.status, 200);
+      const safeBody = (await safeProbe.json()) as {
+        ok: boolean;
+        astGates?: Array<{ id: string; status: string }>;
+      };
+      assert.equal(safeBody.ok, true);
+      assert.ok(safeBody.astGates?.every((g) => g.status === "pass"));
+
+      // P2-1: nested detail.detail metric-mix rejection emits real GROUP BY suggestedSafeSql
+      const mixProbe = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ sql: 'SELECT SUM(TRY_CAST("指标值" AS DOUBLE)) FROM clean_verified_view' }),
+      });
+      assert.equal(mixProbe.status, 400);
+      const mixBody = (await mixProbe.json()) as {
+        ok: boolean;
+        error: { suggestedSafeSql?: string };
+      };
+      assert.equal(mixBody.ok, false);
+      assert.ok(mixBody.error.suggestedSafeSql?.includes("GROUP BY"), `Expected GROUP BY suggestion, got: ${mixBody.error.suggestedSafeSql}`);
+      assert.ok(mixBody.error.suggestedSafeSql?.includes("指标名称"));
+      const mixRetry = await fetch(`${studio.url}/api/probe-query`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ sql: mixBody.error.suggestedSafeSql }),
+      });
+      assert.equal(mixRetry.status, 200);
+      const mixRetryBody = (await mixRetry.json()) as { ok: boolean };
+      assert.equal(mixRetryBody.ok, true);
+
+      // 5. Reject 限行说明 sentinel -> distill -> backtest -> canary -> enforced (P1-2 immediate reconcile) -> Cross-Period Offline Recheck
+      const distillRes = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({
+          caseId: sentCase.caseId,
+          reason: "列 限行说明 中的「无」不是伪空值，保留原值，不要转为空",
+          rejectFirst: true,
+          autoBacktest: false,
+          sourceSha256: st.sourceSha256,
+          caseVersion: sentCase.caseVersion,
+        }),
+      });
+      assert.equal(distillRes.status, 200);
+      const distilled = ((await distillRes.json()) as {
+        data: { ruleId: string; caseVersion: string };
+      }).data;
+
+      const btRes = await fetch(`${studio.url}/api/rules/${encodeURIComponent(distilled.ruleId)}/backtest`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: "{}",
+      });
+      const btText = await btRes.text();
+      assert.equal(btRes.status, 200, btText);
+
+      const canaryRes = await fetch(`${studio.url}/api/rules/${encodeURIComponent(distilled.ruleId)}/commit`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({
+          caseId: sentCase.caseId,
+          sourceSha256: st.sourceSha256,
+          caseVersion: distilled.caseVersion,
+          stage: "canary",
+        }),
+      });
+      const canaryText = await canaryRes.text();
+      assert.equal(canaryRes.status, 200, canaryText);
+      const canaryVer = (JSON.parse(canaryText) as { data: { caseVersion: string } }).data.caseVersion;
+
+      const enforceRes = await fetch(`${studio.url}/api/rules/${encodeURIComponent(distilled.ruleId)}/commit`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({
+          caseId: sentCase.caseId,
+          sourceSha256: st.sourceSha256,
+          caseVersion: canaryVer,
+          stage: "enforced",
+          confirmCapability: true,
+        }),
+      });
+      const enforceText = await enforceRes.text();
+      assert.equal(enforceRes.status, 200, enforceText);
+
+      // P1-2: /api/state immediately reflects reconciled & persisted sentinel case after rule promotion
+      const postEnforceStateRes = await fetch(`${studio.url}/api/state`, { headers: sessHeaders });
+      assert.equal(postEnforceStateRes.status, 200);
+      const postEnforceState = (await postEnforceStateRes.json()) as { cases: StudioCaseSummary[] };
+      const reconciledSent = postEnforceState.cases.find(
+        (c) => c.findingId === "nonai-sentinel-限行说明" && c.status === "AWAITING_HUMAN",
+      );
+      assert.ok(reconciledSent, "reconciled sentinel case must remain present for remaining 暂无信息 rows");
+      assert.ok(reconciledSent.caseId.includes("-reopened-"), `Expected reopened caseId, got: ${reconciledSent.caseId}`);
+      assert.ok(
+        typeof reconciledSent.affectedCount === "number" &&
+          typeof sentCase.affectedCount === "number" &&
+          reconciledSent.affectedCount < sentCase.affectedCount,
+        `Expected reconciled affectedCount < ${sentCase.affectedCount}, got ${reconciledSent.affectedCount}`,
+      );
+
+      const recheckRes = await fetch(`${studio.url}/api/batch-recheck`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ targetPath: nextMonthCsvPath }),
+      });
+      assert.equal(recheckRes.status, 200);
+      const recheckData = ((await recheckRes.json()) as {
+        data: StudioBatchRecheckResult & {
+          crossPeriod?: {
+            targetFile: string;
+            rowCount: number;
+            eliminatedFalsePositiveRows: number;
+            outboundBytes: number;
+            tokensUsed: number;
+          };
+        };
+      }).data;
+      assert.ok(recheckData.crossPeriod, "must return crossPeriod summary");
+      assert.equal(recheckData.crossPeriod.targetFile, "clinic_minimal_next_month.csv");
+      assert.equal(recheckData.crossPeriod.rowCount, 20);
+      assert.equal(recheckData.crossPeriod.eliminatedFalsePositiveRows, 14);
+      assert.equal(recheckData.crossPeriod.outboundBytes, 0);
+      assert.equal(recheckData.crossPeriod.tokensUsed, 0);
+      assert.equal(sha256File(nextMonthCsvPath), nextMonthShaBefore, "target CSV must remain untouched byte-for-byte");
+
+      // 6. Recompile fresh gate after rule promotion -> /api/export-delivery + /api/replay (P2-4 evidence & P2-5 live meteringSummary)
+      const recompileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(recompileRes.status, 200);
+
+      const expRes = await fetch(`${studio.url}/api/export-delivery`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ format: "all" }),
+      });
+      assert.equal(expRes.status, 200);
+      const expData = ((await expRes.json()) as {
+        data: StudioDeliveryExportResult & {
+          purificationManifest?: {
+            excludedColumns: string[];
+            quarantinedRowCount: number;
+            freeTextNerStatus: string;
+            escapeFormulas: boolean;
+            staticBoundaryNote: string;
+          };
+        };
+      }).data;
+      assert.ok(expData.purificationManifest, "export-delivery must return purificationManifest");
+      assert.ok(Array.isArray(expData.purificationManifest.excludedColumns));
+      assert.equal(typeof expData.purificationManifest.quarantinedRowCount, "number");
+      assert.equal(typeof expData.purificationManifest.escapeFormulas, "boolean");
+      assert.ok(expData.purificationManifest.freeTextNerStatus.length > 0);
+      assert.ok(expData.purificationManifest.staticBoundaryNote.length > 0);
+
+      const replayRes = await fetch(`${studio.url}/api/export-replay`, { headers: sessHeaders });
+      assert.equal(replayRes.status, 200);
+      const replayHtml = await replayRes.text();
+      const jsonMatch = replayHtml.match(/<script id="dataclinic-replay-data" type="application\/json"[^>]*>([\s\S]*?)<\/script>/);
+      assert.ok(jsonMatch, "Replay HTML must embed #dataclinic-replay-data JSON");
+      const replayJson = JSON.parse(jsonMatch[1]) as {
+        cases: Array<{ evidence?: unknown[] }>;
+        meteringSummary?: { total_calls?: number };
+      };
+      assert.ok(replayJson.cases.some((c) => Array.isArray(c.evidence) && c.evidence.length > 0), "P2-4: Replay cases must embed redacted evidence");
+      const replayCaseJson = JSON.stringify(replayJson.cases);
+      assert.equal(replayCaseJson.includes("13900001001"), false);
+      assert.equal(replayCaseJson.includes("示例甲"), false);
+      assert.ok(
+        replayJson.meteringSummary && typeof replayJson.meteringSummary.total_calls === "number" && replayJson.meteringSummary.total_calls >= 1,
+        `P2-5: expected live meteringSummary.total_calls >= 1 from gate_metering.sqlite, got ${JSON.stringify(replayJson.meteringSummary)}`,
+      );
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports GET/POST /api/settings/llm and /test, enforces local-llm compliance, masks keys, and gates single-agent scan", async () => {
+    const dir = makeTempDir("studio-llm-settings-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "sample.csv");
+    fs.writeFileSync(csvPath, "id,amount,status\n1,100,ok\n2,200,暂无信息\n", "utf8");
+
+    let probeCalls: Array<{ endpoint: string; apiKey: string; modelId: string; mode: string }> = [];
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({
+        runsDir,
+        llmConnectivityProbe: async (input) => {
+          probeCalls.push(input);
+          return {
+            reachable: true,
+            status: 200,
+            latencyMs: 12,
+            discoveredModels: [input.modelId, "deepseek-reasoner"],
+            message: "HTTP 200",
+          };
+        },
+      });
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+      };
+
+      // 1. Initial GET /api/settings/llm & /api/state expose sanitized llmConfig with presets
+      const initRes = await fetch(`${studio.url}/api/settings/llm`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      assert.equal(initRes.status, 200);
+      const initJson = (await initRes.json()) as {
+        ok: boolean;
+        data: { mode: string; hasApiKey: boolean; apiKeyMasked: string; presets: Array<{ id: string }> };
+      };
+      assert.equal(initJson.ok, true);
+      assert.equal(initJson.data.mode, "offline");
+      assert.equal(initJson.data.hasApiKey, false);
+      assert.equal(initJson.data.apiKeyMasked, "");
+      assert.ok(initJson.data.presets.length >= 4);
+
+      // 2. Connectivity test in offline mode MUST fail closed before probing
+      const offlineTestRes = await fetch(`${studio.url}/api/settings/llm/test`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "offline" }),
+      });
+      assert.equal(offlineTestRes.status, 422);
+      assert.equal(probeCalls.length, 0);
+
+      // 3. local-llm with public endpoint MUST reject both /api/settings/llm and /test
+      const badLocalSave = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "local-llm",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+        }),
+      });
+      assert.equal(badLocalSave.status, 422);
+      const badLocalJson = (await badLocalSave.json()) as { error?: { code?: string; message?: string } };
+      assert.equal(badLocalJson.error?.code, "OUTBOUND_BLOCKED");
+
+      const badLocalTest = await fetch(`${studio.url}/api/settings/llm/test`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "local-llm",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+        }),
+      });
+      assert.equal(badLocalTest.status, 422);
+      assert.equal(probeCalls.length, 0);
+
+      // 4. Saving compliant redacted domestic endpoint + secret key masks key cleanly and never echoes plaintext
+      const secretKey = "sk-studio-secret-9876";
+      const saveRes = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "redacted",
+          defaultPrivacyMode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          apiKey: secretKey,
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saveText = await saveRes.text();
+      assert.equal(saveText.includes(secretKey), false, "Plaintext API key must never be echoed in response");
+      const saveJson = JSON.parse(saveText) as {
+        ok: boolean;
+        data: { mode: string; defaultPrivacyMode: string; endpoint: string; modelId: string; hasApiKey: boolean; apiKeyMasked: string };
+      };
+      assert.equal(saveJson.data.mode, "redacted");
+      assert.equal(saveJson.data.defaultPrivacyMode, "redacted");
+      assert.equal(saveJson.data.endpoint, "https://api.deepseek.com/v1");
+      assert.equal(saveJson.data.modelId, "deepseek-chat");
+      assert.equal(saveJson.data.hasApiKey, true);
+      assert.equal(saveJson.data.apiKeyMasked, "sk-***9876");
+
+      const stateText = await (await fetch(`${studio.url}/api/state`)).text();
+      assert.equal(stateText.includes(secretKey), false, "Plaintext API key must never appear in /api/state");
+
+      // 5. Saving with blank apiKey preserves stored secret, and /test sends it to probe cleanly
+      const blankSaveRes = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ apiKey: "", modelId: "deepseek-reasoner" }),
+      });
+      assert.equal(blankSaveRes.status, 200);
+      const blankJson = (await blankSaveRes.json()) as {
+        data: { hasApiKey: boolean; apiKeyMasked: string; modelId: string };
+      };
+      assert.equal(blankJson.data.hasApiKey, true);
+      assert.equal(blankJson.data.apiKeyMasked, "sk-***9876");
+      assert.equal(blankJson.data.modelId, "deepseek-reasoner");
+
+      const testOkRes = await fetch(`${studio.url}/api/settings/llm/test`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(testOkRes.status, 200);
+      const testOkText = await testOkRes.text();
+      assert.equal(testOkText.includes(secretKey), false);
+      const testOkJson = JSON.parse(testOkText) as { data: { reachable: boolean; discoveredModels?: string[] } };
+      assert.equal(testOkJson.data.reachable, true);
+      assert.equal(probeCalls.length, 1);
+      assert.equal(probeCalls[0]?.apiKey, secretKey);
+      assert.equal(probeCalls[0]?.endpoint, "https://api.deepseek.com/v1");
+
+      // 6. Attempting single-agent session open under local-llm with public endpoint configured MUST fail closed
+      const badOpenRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "path",
+          path: csvPath,
+          privacyMode: "local-llm",
+          strategy: "single",
+        }),
+      });
+      assert.equal(badOpenRes.status, 422);
+      const badOpenJson = (await badOpenRes.json()) as { error?: { code?: string } };
+      assert.equal(badOpenJson.error?.code, "OUTBOUND_BLOCKED");
+
+      // 7. Clearing key wipes apiKeyMasked cleanly; resetting endpoint restores default
+      const clearRes = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ clearApiKey: true, resetEndpoint: true, mode: "offline" }),
+      });
+      assert.equal(clearRes.status, 200);
+      const clearJson = (await clearRes.json()) as {
+        data: { hasApiKey: boolean; endpointSource: string; mode: string };
+      };
+      assert.equal(clearJson.data.endpointSource, "env-or-default");
+      assert.equal(clearJson.data.mode, "offline");
+      if (!process.env.DATACLINIC_API_KEY?.trim()) {
+        assert.equal(clearJson.data.hasApiKey, false);
+      }
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

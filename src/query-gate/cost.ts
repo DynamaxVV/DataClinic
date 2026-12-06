@@ -31,6 +31,14 @@ export async function lockQueryConnection(conn:DuckDBConnection,check:()=>void=(
   check();
   await conn.run("SET max_temp_directory_size = '0B'");
   check();
+  await conn.run('SET autoinstall_known_extensions = false');
+  check();
+  await conn.run('SET autoload_known_extensions = false');
+  check();
+  await conn.run('SET allow_community_extensions = false');
+  check();
+  await conn.run('SET allow_unsigned_extensions = false');
+  check();
   await conn.run('SET enable_external_access = false');
   check();
   await conn.run('SET lock_configuration = true');

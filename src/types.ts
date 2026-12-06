@@ -1,4 +1,5 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
+import type { PiiKind } from "./contracts/privacy.js";
 
 export type IssueKind =
   | "schema_slice"
@@ -22,6 +23,20 @@ export type Selector =
   | { type: "sql"; query: string }
   | { type: "ids"; rowIds: (string | number)[] };
 
+export interface NonAdditiveGuardSpec {
+  dimension: string;
+  values: string[];
+  equivalentValues?: Record<string, string[]>;
+  forbiddenAggregates?: string[];
+  reason?: string;
+}
+
+export interface MetricMixSemanticSpec {
+  valueColumn: string;
+  dimensions: Array<string | string[]>;
+  nonAdditive?: NonAdditiveGuardSpec[];
+}
+
 export interface FindingDraft {
   id: string;
   kind: IssueKind;
@@ -34,6 +49,7 @@ export interface FindingDraft {
   suggestion: string;
   externalRef?: { source: string; detail: string };
   counterExamples?: (string | number)[];
+  metricMixSpec?: MetricMixSemanticSpec;
 }
 
 export interface BaselineDelta {
@@ -83,6 +99,38 @@ export interface TableSourceInspection {
   defaultSheet?: string;
 }
 
+export interface ReferenceTableProfile {
+  alias: string;
+  sourcePath: string;
+  sourceFile: string;
+  sourceHash: string;
+  sheetName?: string;
+  rowCount: number;
+  columns: ColumnStats[];
+  sampleRows: Record<string, unknown>[];
+}
+
+export interface CrossTableJoinKey {
+  primaryColumn: string;
+  refColumn: string;
+  overlapCount: number;
+  primaryCoverage: number;
+  refCoverage: number;
+  nameScore: number;
+}
+
+export interface CrossTableRelation {
+  refAlias: string;
+  refFile: string;
+  relationKind:
+    | "homogeneous_shard"
+    | "foreign_key_candidate"
+    | "shared_entity_key"
+    | "domain_companion";
+  schemaOverlapRatio: number;
+  joinKeys: CrossTableJoinKey[];
+}
+
 export interface TableProfile {
   tableName: string;
   sourcePath: string;
@@ -97,6 +145,15 @@ export interface TableProfile {
   columns: ColumnStats[];
   sampleRows: Record<string, unknown>[];
   attachedTables?: string[];
+  referenceTables?: Array<{
+    alias: string;
+    sourceFile: string;
+    sourceHash: string;
+    sheetName?: string;
+    rowCount: number;
+    columnNames: string[];
+  }>;
+  crossTableRelations?: CrossTableRelation[];
 }
 
 export interface QueryResult {
@@ -111,9 +168,14 @@ export interface Workspace {
   readonly sqlitePath: string;
   query(sql: string, maxRows?: number): Promise<QueryResult>;
   queryIds(sql: string): Promise<(string | number)[]>;
-  mountReferenceTable(tableName: string, filePath: string): Promise<void>;
+  mountReferenceTable(
+    tableName: string,
+    filePath: string,
+    options?: { sheet?: string | number },
+  ): Promise<void>;
   attachDatabase(alias: string, dbPath: string): Promise<void>;
   getAttachedTables(): string[];
+  getReferenceProfiles(): ReferenceTableProfile[];
   verifyDraft(draft: FindingDraft): Promise<VerifiedFinding>;
   fetchRowsByIds(ids: (string | number)[], limit?: number): Promise<Record<string, unknown>[]>;
   createBaseTools(
@@ -356,6 +418,14 @@ export interface GateDecisionManifest {
   cases: GateCaseFile[];
 }
 
+export interface TransformedSensitiveColumnMeta {
+  column: string;
+  decision: "pseudonymize" | "mask_partial";
+  kind: PiiKind;
+  key_scope?: "ephemeral" | "external_key";
+  key_fingerprint?: string;
+}
+
 export interface DataGateMeta {
   gate_version: string;
   source_sha256: string;
@@ -368,8 +438,13 @@ export interface DataGateMeta {
   quarantined_conflict_rows: number;
   malformed_syntax_rows: number;
   excluded_sensitive_columns: string[];
+  transformed_sensitive_columns?: TransformedSensitiveColumnMeta[];
+  allowed_exposed_columns?: string[];
+  auto_free_text_columns?: string[];
   dropped_redundant_columns: string[];
   applied_repair_ops: number;
+  pending_review_case_count?: number;
+  pending_pk_conflict_findings?: string[];
   privacy_mode: PrivacyMode;
   read_only_enforced: boolean;
   max_rows_cap: number;
@@ -381,6 +456,11 @@ export interface MeteringReceipt {
   call_id: string;
   tool_name: string;
   dataset_version: string;
+  dataset_id?: string;
+  caller_id?: string;
+  billable?: boolean;
+  charge_units?: number;
+  payment_ref?: string;
   rows_scanned: number;
   rows_returned: number;
   estimated_tokens: number;

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PrivacyMode } from "../types.js";
+import type { PrivacyMode, TransformedSensitiveColumnMeta } from "../types.js";
 
 export interface GateRowConservation {
   raw: number;
@@ -32,6 +32,7 @@ export interface GateReceipt {
   audit_entry_count: number;
   row_conservation: GateRowConservation;
   excluded_sensitive_columns: string[];
+  transformed_sensitive_columns?: TransformedSensitiveColumnMeta[];
   dropped_redundant_columns: string[];
   applied_repair_ops: number;
   privacy_mode: PrivacyMode;
@@ -52,6 +53,7 @@ export interface BuildGateReceiptParams {
   quarantinedRows: number;
   deduplicatedRows: number;
   excludedSensitiveColumns: string[];
+  transformedSensitiveColumns?: TransformedSensitiveColumnMeta[];
   droppedRedundantColumns: string[];
   appliedRepairOps: number;
   privacyMode: PrivacyMode;
@@ -83,6 +85,13 @@ export function buildGateReceipt(params: BuildGateReceiptParams): GateReceipt {
       balanced,
     },
     excluded_sensitive_columns: [...params.excludedSensitiveColumns],
+    ...(params.transformedSensitiveColumns?.length
+      ? {
+          transformed_sensitive_columns: params.transformedSensitiveColumns.map((col) => ({
+            ...col,
+          })),
+        }
+      : {}),
     dropped_redundant_columns: [...params.droppedRedundantColumns],
     applied_repair_ops: params.appliedRepairOps,
     privacy_mode: params.privacyMode,

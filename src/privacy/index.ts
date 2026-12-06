@@ -78,13 +78,22 @@ export class PrivacyChain {
 
   constructor(private readonly backend?: LocalNerBackend) {}
 
+  getNerBackend(): LocalNerBackend | undefined {
+    return this.backend;
+  }
+
   /**
    * Seed KnownValues from deterministic detectors (columnRules + valueRules) WITHOUT triggering
    * `known.detect()`, so batch Pass-1 seeding runs in O(M) and compiles the Aho-Corasick trie once.
    */
   async seed(text: string, column = '', _freeText = false): Promise<void> {
     for (const s of columnRules(text, column)) {
-      this.known.add(text.slice(s.start, s.end), s.kind);
+      const slice = text.slice(s.start, s.end);
+      if (s.kind === 'NAME' && (Buffer.byteLength(slice, 'utf8') >= 6 || slice.length >= 4)) {
+        this.known.addExplicit(slice, 'NAME');
+      } else {
+        this.known.add(slice, s.kind);
+      }
     }
     for (const s of valueRules(text, column)) {
       this.known.add(text.slice(s.start, s.end), s.kind);
@@ -108,11 +117,13 @@ export class PrivacyChain {
 }
 
 export * from './detectors/column-rules.js';
+export * from './detectors/free-text.js';
 export * from './detectors/value-rules.js';
 export * from './detectors/known-values.js';
 export * from './detectors/ner.js';
 export * from './merge.js';
 export * from './pseudonym.js';
+export * from './transforms.js';
 export * from './outbound.js';
 export * from './ner/manifest.js';
 export * from './ner/runtime.js';

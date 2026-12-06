@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { Type } from "typebox";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
@@ -10,11 +9,10 @@ import {
   readCachedSnapshot,
   resolveCacheRoot,
 } from "../cache.js";
+import { ContractError } from "../contracts/envelope.js";
 import {
   buildSqliteSnapshotAsync,
-  parseCsvLineFields,
   quoteIdent,
-  stripNullBytes,
 } from "./csv-loader.js";
 import { readRegularFile } from "./formats.js";
 import {
@@ -30,6 +28,7 @@ import type {
   DiagnosticPlugin,
   FindingDraft,
   QueryResult,
+  ReferenceTableProfile,
   TableProfile,
   VerifiedFinding,
   Workspace,
@@ -66,7 +65,8 @@ class SqliteWorkerPool {
   }
 
   private spawnWorker(): ManagedWorker {
-    const workerUrl = new URL("./sqlite-worker.ts", import.meta.url);
+    const workerFile = import.meta.url.endsWith(".ts") ? "./sqlite-worker.ts" : "./sqlite-worker.js";
+    const workerUrl = new URL(workerFile, import.meta.url);
     const worker = new Worker(workerUrl, {
       workerData: {
         snapshotPath: this.snapshotPath,
@@ -203,53 +203,69 @@ class SqliteWorkerPool {
   }
 }
 
-function buildReferenceDbFromCsv(tableName: string, csvPath: string, refsDir: string): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)) {
-    throw new Error(`Invalid reference table name: ${tableName}`);
+const RESERVED_REF_ALIASES = new Set(["dataset", "snap", "main", "temp", "_malformed_rows"]);
+const SAFE_REF_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/;
+const MAX_REFERENCE_TABLES = 10;
+
+async function buildReferenceSnapshot(
+  alias: string,
+  filePath: string,
+  refsDir: string,
+  sheet?: string | number,
+): Promise<{ dbPath: string; refProfile: ReferenceTableProfile }> {
+  if (!SAFE_REF_ALIAS_RE.test(alias) || RESERVED_REF_ALIASES.has(alias.toLowerCase())) {
+    throw new ContractError(
+      "SCHEMA_INVALID",
+      `Invalid reference table alias '${alias}': must match ^[A-Za-z_][A-Za-z0-9_]{0,47}$ and not be reserved.`,
+    );
   }
-  const absCsv = path.resolve(csvPath);
-  const stat = fs.statSync(absCsv);
+  const absFile = path.resolve(filePath);
+  const rawBuffer = readRegularFile(absFile);
+  const sourceHash = createHash("sha256").update(rawBuffer).digest("hex");
   const key = createHash("sha256")
-    .update(`${tableName}:${absCsv}:${stat.size}:${stat.mtimeMs}`)
+    .update(`${alias}:${absFile}:${sourceHash}:${sheet ?? ""}:ref-v2`)
     .digest("hex")
     .slice(0, 16);
   fs.mkdirSync(refsDir, { recursive: true });
-  const targetDb = path.join(refsDir, `${tableName}-${key}.sqlite`);
-  if (fs.existsSync(targetDb)) return targetDb;
+  const targetDb = path.join(refsDir, `${alias}-${key}.sqlite`);
+  const targetProfPath = path.join(refsDir, `${alias}-${key}.profile.json`);
 
-  const raw = stripNullBytes(fs.readFileSync(absCsv, "utf8").replace(/^\uFEFF/, ""));
-  const lines = raw.split(/\r\n|\n|\r/).filter((l) => l.length > 0);
-  if (lines.length === 0) throw new Error(`Reference CSV is empty: ${csvPath}`);
-  const headers = parseCsvLineFields(lines[0]).fields.map((h, i) =>
-    h.trim() || `col_${i + 1}`,
-  );
-  const tmpDb = `${targetDb}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    const db = new DatabaseSync(tmpDb);
-    const colsSql = headers.map((h) => `${quoteIdent(h)} TEXT`).join(", ");
-    db.exec(`CREATE TABLE ${quoteIdent(tableName)} (${colsSql});`);
-    const placeholders = headers.map(() => "?").join(", ");
-    const ins = db.prepare(
-      `INSERT INTO ${quoteIdent(tableName)} (${headers.map(quoteIdent).join(", ")}) VALUES (${placeholders})`,
-    );
-    db.exec("BEGIN;");
-    for (let i = 1; i < lines.length; i += 1) {
-      const parsed = parseCsvLineFields(lines[i]);
-      if (parsed.fields.length === headers.length) {
-        ins.run(...parsed.fields);
+  let prof: TableProfile | null = null;
+  if (fs.existsSync(targetDb) && fs.existsSync(targetProfPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(targetProfPath, "utf8")) as TableProfile;
+      if (parsed && parsed.sourceHash === sourceHash && parsed.tableName === alias) {
+        prof = parsed;
       }
+    } catch {
+      prof = null;
     }
-    db.exec("COMMIT;");
-    db.exec(
-      `CREATE INDEX IF NOT EXISTS idx_ref_first ON ${quoteIdent(tableName)} (${quoteIdent(headers[0])});`,
-    );
-    db.close();
-    fs.renameSync(tmpDb, targetDb);
-    return targetDb;
-  } catch (err) {
-    if (fs.existsSync(tmpDb)) fs.rmSync(tmpDb, { force: true });
-    throw err;
   }
+
+  if (!prof) {
+    prof = await buildSqliteSnapshotAsync({
+      sourcePath: absFile,
+      sqlitePath: targetDb,
+      profilePath: targetProfPath,
+      sheet,
+      tableName: alias,
+      rawBuffer,
+    });
+  }
+
+  return {
+    dbPath: targetDb,
+    refProfile: {
+      alias,
+      sourcePath: absFile,
+      sourceFile: path.basename(absFile),
+      sourceHash: prof.sourceHash,
+      ...(prof.sheetName !== undefined ? { sheetName: prof.sheetName } : {}),
+      rowCount: prof.rowCount,
+      columns: prof.columns,
+      sampleRows: prof.sampleRows,
+    },
+  };
 }
 
 export interface CreateWorkspaceOptions {
@@ -295,6 +311,7 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
     options.queryTimeoutMs ?? 5000,
   );
   const attachedTables = new Set<string>();
+  const referenceProfiles: ReferenceTableProfile[] = [];
   const columnNames = profile.columns.map((c) => c.name);
 
   const ws: Workspace = {
@@ -324,12 +341,41 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
       });
     },
 
-    async mountReferenceTable(tableName: string, filePath: string): Promise<void> {
+    async mountReferenceTable(
+      tableName: string,
+      filePath: string,
+      mountOptions?: { sheet?: string | number },
+    ): Promise<void> {
+      const existingIdx = referenceProfiles.findIndex((r) => r.alias === tableName);
+      if (existingIdx === -1 && referenceProfiles.length >= MAX_REFERENCE_TABLES) {
+        throw new ContractError(
+          "SCHEMA_INVALID",
+          `Maximum of ${MAX_REFERENCE_TABLES} mounted reference tables exceeded`,
+        );
+      }
       const refsDir = path.join(cacheRoot, "refs");
-      const refDbPath = buildReferenceDbFromCsv(tableName, filePath, refsDir);
-      await pool.attach(tableName, refDbPath);
+      const { dbPath, refProfile } = await buildReferenceSnapshot(
+        tableName,
+        filePath,
+        refsDir,
+        mountOptions?.sheet,
+      );
+      await pool.attach(tableName, dbPath);
       attachedTables.add(tableName);
       profile.attachedTables = [...attachedTables];
+      if (existingIdx >= 0) {
+        referenceProfiles[existingIdx] = refProfile;
+      } else {
+        referenceProfiles.push(refProfile);
+      }
+      profile.referenceTables = referenceProfiles.map((r) => ({
+        alias: r.alias,
+        sourceFile: r.sourceFile,
+        sourceHash: r.sourceHash,
+        ...(r.sheetName !== undefined ? { sheetName: r.sheetName } : {}),
+        rowCount: r.rowCount,
+        columnNames: r.columns.map((c) => c.name),
+      }));
     },
 
     async attachDatabase(alias: string, dbPath: string): Promise<void> {
@@ -350,6 +396,14 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
 
     getAttachedTables(): string[] {
       return [...attachedTables];
+    },
+
+    getReferenceProfiles(): ReferenceTableProfile[] {
+      return referenceProfiles.map((r) => ({
+        ...r,
+        columns: [...r.columns],
+        sampleRows: [...r.sampleRows],
+      }));
     },
 
     async fetchRowsByIds(ids: (string | number)[], limit = 5): Promise<Record<string, unknown>[]> {

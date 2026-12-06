@@ -137,10 +137,13 @@ const SQL_RESERVED_ALIAS = new Set([
   "WINDOW",
 ]);
 
-function collectDatasetAliases(sqlNoLiterals: string): Set<string> {
-  const aliases = new Set<string>(["dataset"]);
-  const aliasRe =
-    /(?:\bFROM|\bJOIN|,)\s+(?:"?dataset"?)(?:\s+(?:AS\s+)?("?[A-Za-z_][A-Za-z0-9_]*"?))?/gi;
+function collectTableAliases(sqlNoLiterals: string, tableName: string): Set<string> {
+  const escaped = tableName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const aliases = new Set<string>([tableName.toLowerCase()]);
+  const aliasRe = new RegExp(
+    `(?:\\bFROM|\\bJOIN|,)\\s+(?:(?:"?${escaped}"?\\.)?"?${escaped}"?)(?:\\s+(?:AS\\s+)?("?[A-Za-z_][A-Za-z0-9_]*"?))?`,
+    "gi",
+  );
   for (const m of sqlNoLiterals.matchAll(aliasRe)) {
     const raw = m[1]?.replaceAll('"', "");
     if (raw && !SQL_RESERVED_ALIAS.has(raw.toUpperCase())) {
@@ -172,9 +175,22 @@ function assertSafeQueryPlan(sql: string): void {
   if (init.rowCount <= 2000) return;
   const sqlNoQuotes = stripSqlLiteralsAndComments(sql, false);
   const datasetRefs = (sqlNoQuotes.match(/\bdataset\b/gi) ?? []).length;
-  if (datasetRefs < 2) return;
+  const hasAttachedCrossRef =
+    datasetRefs >= 1 &&
+    attachedList.some((item) => {
+      const esc = item.alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`\\b${esc}\\b`, "i").test(sqlNoQuotes);
+    });
+  if (datasetRefs < 2 && !hasAttachedCrossRef) return;
 
-  const aliases = collectDatasetAliases(sqlNoQuotes);
+  const aliases = collectTableAliases(sqlNoQuotes, "dataset");
+  const refAliases = new Set<string>();
+  for (const item of attachedList) {
+    for (const a of collectTableAliases(sqlNoQuotes, item.alias)) {
+      refAliases.add(a);
+    }
+  }
+
   const eqp = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as {
     id: number;
     parent: number;
@@ -200,6 +216,25 @@ function assertSafeQueryPlan(sql: string): void {
       throw new Error(
         "Query rejected: unindexed self-join / Cartesian scan over large `dataset` table detected. Use GROUP BY, equality keys, or indexed conditions instead.",
       );
+    }
+  }
+
+  if (hasAttachedCrossRef) {
+    const crossByParent = new Map<number, { hasDataset: boolean; hasRef: boolean }>();
+    for (const n of nodes) {
+      const m = n.detail.match(/^SCAN\s+(?:TABLE\s+)?("?[A-Za-z_][A-Za-z0-9_]*"?)(?:\s|$)/i);
+      if (!m) continue;
+      const ident = m[1].replaceAll('"', "").toLowerCase();
+      if (ident === "subquery" || ident === "constant") continue;
+      const entry = crossByParent.get(n.parent) ?? { hasDataset: false, hasRef: false };
+      if (aliases.has(ident)) entry.hasDataset = true;
+      else if (refAliases.has(ident)) entry.hasRef = true;
+      crossByParent.set(n.parent, entry);
+      if (entry.hasDataset && entry.hasRef) {
+        throw new Error(
+          "Query rejected: unindexed Cartesian cross-join between `dataset` and reference table detected. Use equality JOIN keys or CTE aggregation instead.",
+        );
+      }
     }
   }
 }

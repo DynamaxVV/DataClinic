@@ -7,6 +7,7 @@ import type {
   HumanCaseDecisionInput,
   PrivacyMode,
   RepairOp,
+  Selector,
   TableProfile,
   VerifiedFinding,
 } from "./types.js";
@@ -18,6 +19,7 @@ import {
 } from "./dsl.js";
 import { canonicalJson, type Case } from "./contracts/case.js";
 import { ContractError } from "./contracts/envelope.js";
+import type { PrivacyDecision } from "./contracts/privacy.js";
 import type { ClinicRule } from "./contracts/rule.js";
 import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
 import { appendRegressionLocked } from "./rules/store.js";
@@ -509,6 +511,15 @@ export function buildGateCaseFiles(
           : candidateOptions.length === 1
             ? "B"
             : "C";
+      const useMaterializedIds =
+        f.selector.type === "sql" &&
+        f.matchedIds.length > 0 &&
+        (f.id.startsWith("nonai-xtab-") ||
+          /\bref_[A-Za-z0-9_]+\b/i.test(f.selector.query) ||
+          /^\s*WITH\b/i.test(f.selector.query));
+      const quarantineSelector: Selector = useMaterializedIds
+        ? { type: "ids", rowIds: f.matchedIds }
+        : f.selector;
       candidateOptions.push({
         key: qKey,
         label: `物理隔离该 ${f.affectedCount} 行冲突/存疑记录至 quarantine_conflicts（严禁臆测覆盖真值）`,
@@ -517,7 +528,7 @@ export function buildGateCaseFiles(
             op: "QuarantineRows",
             findingId: f.id,
             conflictKind: f.kind,
-            selector: f.selector,
+            selector: quarantineSelector,
             reason: `${f.title}（无外部权威真值源，按 Data Gate 铁律隔离待核）`,
           },
         ],
@@ -1203,7 +1214,7 @@ export function appendHumanGoldenRegression(
     }
 
     // 3. Privacy decision (`privacyDecision`) — negation-aware: deny cues take precedence over allow cues
-    let privacyDecision: "force_exclude" | "pseudonymize" | "allow_expose" | undefined;
+    let privacyDecision: PrivacyDecision | undefined;
     const denyExposeRe =
       /(?:不要放开|不得放开|禁止放开|不能放开|不可放开|不允许放开|禁止暴露|不得暴露|不要暴露|不能暴露|不允许暴露|禁止展示|不得展示|禁止公开|不得公开|不可公开|强制排除|必须脱敏|force_exclude)/i;
     const allowExposeRe =
@@ -1211,12 +1222,20 @@ export function appendHumanGoldenRegression(
     if (
       c.columns.length > 0 &&
       (denyExposeRe.test(rationale) ||
-        /(?:假名|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|允许暴露|allow_expose)/i.test(
+        /(?:假名|hmac|pseudonym|掩码|部分脱敏|部分掩码|局部脱敏|保留号段|保留区划|保留域名|mask_partial|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|允许暴露|allow_expose)/i.test(
           rationale,
         ))
     ) {
-      if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
+      if (/(?:force_exclude|强制排除|强制屏蔽|强制剥离|不要假名|不要部分脱敏)/i.test(rationale)) {
+        privacyDecision = "force_exclude";
+      } else if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
         privacyDecision = "pseudonymize";
+      } else if (
+        /(?:部分脱敏|部分掩码|局部脱敏|掩码保留|保留前.*后|保留号段|保留区划|保留域名|mask_partial)/i.test(
+          rationale,
+        )
+      ) {
+        privacyDecision = "mask_partial";
       } else if (denyExposeRe.test(rationale)) {
         privacyDecision = "force_exclude";
       } else if (allowExposeRe.test(rationale)) {

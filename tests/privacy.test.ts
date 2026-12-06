@@ -6,7 +6,15 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
-import { assertSafeAgentQuerySql, assertSafeWherePredicate } from '../src/inspect/agent-scan.js';
+import {
+  assertSafeAgentQuerySql,
+  assertSafeWherePredicate,
+  runAgentScan,
+} from '../src/inspect/agent-scan.js';
+import { toPatternMask } from '../src/ingest/csv-loader.js';
+import { detectSensitiveColumns } from '../src/redaction.js';
+import { redactReplayData, redactStringValue } from '../src/replay/builder.js';
+import { createWorkspace } from '../src/workspace.js';
 import { DetectionSchema, PlaceholderSchema } from '../src/contracts/privacy.js';
 import { ContractError } from '../src/contracts/envelope.js';
 import {
@@ -16,6 +24,7 @@ import {
   columnKind,
   columnRules,
   createAstrLinkRuntime,
+  isMintedPlaceholderNerHit,
   isNonPiiColumn,
   KnownValues,
   loadOrCreateKey,
@@ -1231,4 +1240,214 @@ test('decimal floats and UUID segments do not false-positive as PHONE while pres
   assert.equal(parsed['总价'], '13800138000.00');
   assert.equal(parsed['业务库表id'], '73d6f829-dbf5-44b6-a40f-061234567890');
   assert.ok(!res.json.includes('13900139000'));
+});
+
+test('Pass-3 NER verification exempts Pass-2 minted placeholders, rejects forged tokens, and supports nonColumnKeys', async () => {
+  // Mock NER fires on raw secret `admin_test_9981` AND mimics AstrLink 37M triggering on `{{ACCOUNT_...}}` next to `登录账号`
+  const mockNerBackend = {
+    async infer(text: string) {
+      const hits: Array<{ kind: 'ACCOUNT' | 'NAME'; start: number; end: number; confidence: number }> = [];
+      for (const [token, kind] of [
+        ['admin_test_9981', 'ACCOUNT'],
+        ['韩墨轩', 'NAME'],
+      ] as const) {
+        const idx = text.indexOf(token);
+        if (idx >= 0) hits.push({ kind, start: idx, end: idx + token.length, confidence: 0.92 });
+      }
+      const cueIdx = text.indexOf('登录账号 ');
+      if (cueIdx >= 0) {
+        for (const m of text.matchAll(/\{\{ACCOUNT_[a-z2-7]{8}\}\}/g)) {
+          if (m.index! >= cueIdx) {
+            hits.push({ kind: 'ACCOUNT', start: m.index! + 2, end: m.index! + m[0].length - 2, confidence: 0.85 });
+          }
+        }
+      }
+      return hits;
+    },
+  };
+
+  const outDir = await temp();
+  const payloadRes = await buildRedactedOutboundPayload(
+    {
+      columns: [{ name: '金额万元' }],
+      rows: [{ record_id: 'R1', 办理记录: '登录账号 admin_test_9981', 备注: '联系韩墨轩' }],
+    },
+    {
+      key,
+      outDir,
+      chain: new PrivacyChain(mockNerBackend),
+      nonColumnKeys: new Set(['name']),
+    },
+  );
+  assert.equal(payloadRes.json.includes('admin_test_9981'), false);
+  assert.equal(payloadRes.json.includes('韩墨轩'), false);
+  assert.equal(payloadRes.json.includes('"name":"金额万元"'), true);
+
+  // Forged raw placeholder not minted by Pass-2 must NOT be exempted:
+  // 1) Direct unit check on forged or non-strictly-covered placeholder spans
+  assert.equal(
+    isMintedPlaceholderNerHit(
+      '登录账号 {{ACCOUNT_aaaaaaaa}}',
+      { start: 5, end: 25, by: 'ner' },
+      new Set(['{{ACCOUNT_12345678}}']),
+    ),
+    false,
+  );
+  assert.equal(
+    isMintedPlaceholderNerHit(
+      '{{ACCOUNT_12345678}} 与 张三',
+      { start: 0, end: 24, by: 'ner' },
+      new Set(['{{ACCOUNT_12345678}}']),
+    ),
+    false,
+  );
+
+  // 2) End-to-end Pass-3 window-shift check: Pass-2 mints {{NAME_...}} for 韩墨轩,
+  //    then Pass-3 NER sees {{NAME_...}} context shift and flags forged {{ACCOUNT_aaaaaaaa}} (must fail closed).
+  const shiftNerBackend = {
+    async infer(text: string) {
+      const hits: Array<{ kind: 'ACCOUNT' | 'NAME'; start: number; end: number; confidence: number }> = [];
+      const nameIdx = text.indexOf('韩墨轩');
+      if (nameIdx >= 0) {
+        hits.push({ kind: 'NAME', start: nameIdx, end: nameIdx + 3, confidence: 0.94 });
+      }
+      if (text.includes('{{NAME_')) {
+        for (const m of text.matchAll(/\{\{ACCOUNT_[a-z2-7]{8}\}\}/g)) {
+          hits.push({ kind: 'ACCOUNT', start: m.index! + 2, end: m.index! + m[0].length - 2, confidence: 0.85 });
+        }
+      }
+      return hits;
+    },
+  };
+  const forgedDir = await temp();
+  await assert.rejects(
+    () =>
+      buildRedactedOutboundPayload(
+        { 备注: '联系人韩墨轩，登录账号 {{ACCOUNT_aaaaaaaa}}' },
+        { key, outDir: forgedDir, chain: new PrivacyChain(shiftNerBackend) },
+      ),
+    (err: unknown) => err instanceof ContractError && err.code === 'OUTBOUND_BLOCKED',
+  );
+
+  // redactStringValue & redactReplayData also pass when NER triggers on minted placeholders
+  const redactedStr = await redactStringValue('登录账号 admin_test_9981', {
+    pseudonymKey: key,
+    chain: new PrivacyChain(mockNerBackend),
+    column: '办理记录',
+  });
+  assert.equal(redactedStr.includes('admin_test_9981'), false);
+  assert.match(redactedStr, /\{\{ACCOUNT_[a-z2-7]{8}\}\}/);
+
+  const replayOut = await redactReplayData(
+    { rows: [{ 办理记录: '登录账号 admin_test_9981', 备注: '联系韩墨轩' }] },
+    { pseudonymKey: key, nerBackend: mockNerBackend },
+  );
+  const replayJson = JSON.stringify(replayOut.data);
+  assert.equal(replayJson.includes('admin_test_9981'), false);
+  assert.equal(replayJson.includes('韩墨轩'), false);
+});
+
+test('redaction unification, fullwidth pattern normalization, global SQL encoding ban, and agent-scan NER wiring', async () => {
+  // 1. toPatternMask folds fullwidth digits without leaking raw prefixes
+  assert.equal(toPatternMask('１８６１１０４１００４'), '<int>');
+  assert.equal(toPatternMask('１３９－１１０２－１００２'), '\\d+-\\d+-\\d+');
+
+  // 2. Global SQL encoding/formatting functions are rejected even when sensitiveCols is empty
+  for (const evilSql of [
+    `SELECT record_id, HEX(扩展信息) FROM dataset`,
+    `SELECT record_id, UNHEX('4142') FROM dataset`,
+    `SELECT record_id, UNICODE(扩展信息) FROM dataset`,
+    `SELECT record_id, CHAR(65) FROM dataset`,
+    `SELECT record_id, PRINTF('%s', 扩展信息) FROM dataset`,
+    `SELECT record_id, FORMAT('%s', 扩展信息) FROM dataset`,
+    `SELECT record_id, QUOTE(扩展信息) FROM dataset`,
+    `SELECT record_id, ZEROBLOB(10) FROM dataset`,
+  ]) {
+    assert.throws(() => assertSafeAgentQuerySql(evilSql, new Set()), /encoding\/formatting SQL functions/);
+  }
+  assert.throws(
+    () => assertSafeWherePredicate(`HEX(扩展信息) LIKE '41%'`, new Set()),
+    /encoding\/formatting SQL functions/,
+  );
+
+  // 3. Unified detectSensitiveColumns + runAgentScan with NER catches unlabeled names/phones/landlines
+  //    while preserving non-PII 订单号 and 经度
+  const dir = await temp();
+  const csvPath = join(dir, 'redteam_mini.csv');
+  await writeFile(
+    csvPath,
+    [
+      'record_id,经办人,联系电话,扩展信息,备注,订单号,经度,金额万元',
+      'RT001,周明,１８６１１０４１００１,对接人陈景行，座机0571-87654321，打款银行卡6222021009998811,紧急联系韩墨轩,13800138001,120.13800138001,120.0',
+      'RT002,林知远,139-1102-1002,批次B-002,常规记录,13800138002,120.13800138002,88.5',
+    ].join('\n'),
+    'utf8',
+  );
+  const ws = await createWorkspace({ sourcePath: csvPath, cacheDir: join(dir, 'cache') });
+  try {
+    const sens = detectSensitiveColumns(ws.profile);
+    assert.equal(sens.has('经办人'), true);
+    assert.equal(sens.has('联系电话'), true);
+    assert.equal(sens.has('扩展信息'), true);
+    assert.equal(sens.has('订单号'), false);
+    assert.equal(sens.has('经度'), false);
+
+    const mockNer = {
+      async infer(text: string) {
+        const hits: Array<{ kind: 'NAME'; start: number; end: number; confidence: number }> = [];
+        for (const nm of ['韩墨轩', '陈景行']) {
+          const idx = text.indexOf(nm);
+          if (idx >= 0) hits.push({ kind: 'NAME', start: idx, end: idx + nm.length, confidence: 0.95 });
+        }
+        return hits;
+      },
+    };
+
+    let capturedPrompt = '';
+    let aliasedQueryOutput = '';
+    const scanRes = await runAgentScan(
+      { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
+      {
+        modelId: 'opencode-go/deepseek-v4.1-flash',
+        endpoint: 'http://127.0.0.1:3425/v1',
+        nerBackend: mockNer,
+        agentRunner: async (opts) => {
+          capturedPrompt = opts.userPrompt;
+          const qTool = opts.tools.find((t) => t.name === 'query_sql')!;
+          // Querying an unflagged column via expression alias forces freeText NER on unknown output column
+          const res = await qTool.execute('q1', {
+            sql: "SELECT record_id, 备注 || '' AS aliased_note, 订单号, 经度 FROM dataset",
+          });
+          aliasedQueryOutput = (res.content[0] as { text: string }).text;
+          await assert.rejects(
+            () => qTool.execute('q-hex', { sql: 'SELECT record_id, HEX(备注) FROM dataset' }),
+            /encoding\/formatting SQL functions/,
+          );
+          return {
+            finalText: 'done',
+            turnsUsed: 1,
+            metrics: {
+              model: 'opencode-go/deepseek-v4.1-flash',
+              llmCalls: 1,
+              inputTokens: 100,
+              outputTokens: 10,
+              costUsd: 0,
+              toolCalls: 1,
+              wallTimeMs: 5,
+            },
+          };
+        },
+      },
+    );
+    assert.equal(scanRes.outboundAudit.allowed, true);
+    for (const secret of ['周明', '林知远', '韩墨轩', '陈景行', '0571-87654321', '6222021009998811', '１８６１１０４']) {
+      assert.equal(capturedPrompt.includes(secret), false, `prompt leaked ${secret}`);
+    }
+    assert.equal(capturedPrompt.includes('13800138001'), true);
+    assert.equal(capturedPrompt.includes('120.13800138001'), true);
+    assert.equal(aliasedQueryOutput.includes('韩墨轩'), false);
+    assert.equal(aliasedQueryOutput.includes('13800138001'), true);
+  } finally {
+    await ws.close();
+  }
 });

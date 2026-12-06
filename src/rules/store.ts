@@ -343,10 +343,20 @@ function findActiveRuleConflict(
         if (
           other.type === "metric_mix_guard" &&
           other.valueColumn.trim() === candidate.valueColumn.trim() &&
-          other.dimensionColumn.trim() === candidate.dimensionColumn.trim() &&
           other.requireFilterOnAggregate !== candidate.requireFilterOnAggregate
         ) {
-          return `Conflicting active metric_mix_guard on '${candidate.valueColumn}'/'${candidate.dimensionColumn}' with active rule '${other.id}'`;
+          const candDims = new Set([
+            candidate.dimensionColumn.trim(),
+            ...(candidate.dimensionColumns ?? []).map((d) => d.trim()),
+          ]);
+          const otherDims = [
+            other.dimensionColumn.trim(),
+            ...(other.dimensionColumns ?? []).map((d) => d.trim()),
+          ];
+          const overlapping = otherDims.find((d) => candDims.has(d));
+          if (overlapping) {
+            return `Conflicting active metric_mix_guard on '${candidate.valueColumn}'/'${overlapping}' with active rule '${other.id}'`;
+          }
         }
         break;
       }

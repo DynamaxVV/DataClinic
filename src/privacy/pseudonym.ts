@@ -4,6 +4,7 @@ import { link, open, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { PiiKind, PrivacyDecision } from '../contracts/privacy.js';
 import { ContractError } from '../contracts/envelope.js';
+import { maskPartialColumn } from './transforms.js';
 
 async function readVerifiedKey(path: string): Promise<Buffer> {
   const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -97,6 +98,7 @@ export function applyColumnDecision(
 ): (string | null)[] | undefined {
   if (decision === 'force_exclude') return undefined;
   if (decision === 'pseudonymize') return pseudonymizeColumn(values, kind, key);
+  if (decision === 'mask_partial') return maskPartialColumn(values, kind);
   if (decision !== 'allow_expose' || !authorizeExpose) {
     throw new ContractError('CAPABILITY_REQUIRED', 'Human capability required');
   }

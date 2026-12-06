@@ -1,9 +1,10 @@
 import fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { ContractError } from "../contracts/envelope.js";
+import type { PiiKind } from "../contracts/privacy.js";
 import { quoteIdent } from "../csv-loader.js";
 import {
   compileRepairedColumnProjections,
@@ -12,23 +13,56 @@ import {
   type CellDiffSample,
   type RepairDryRunResult,
 } from "../dsl.js";
-import { columnKind, columnRules, isPrivacySentinel } from "../privacy/detectors/column-rules.js";
+import {
+  columnKind,
+  columnRules,
+  freeTextColumn,
+  isNonPiiColumn,
+  isPrivacySentinel,
+  nonPiiSuffix,
+  validBankCard,
+} from "../privacy/detectors/column-rules.js";
+import {
+  detectAutoFreeTextColumns,
+  detectValueDrivenShortPiiColumns,
+  hasOpaqueShortCjkNameCandidates,
+} from "../privacy/detectors/free-text.js";
 import { valueRules } from "../privacy/detectors/value-rules.js";
 import { KnownValues } from "../privacy/detectors/known-values.js";
+import { loadOrCreateKey } from "../privacy/pseudonym.js";
+import {
+  computePseudonymKeyFingerprint,
+  createColumnPseudonymizer,
+  inferStructuredPiiKindFromValues,
+  isMaskPartialKind,
+  isValidTransformedValue,
+  maskPartialValue,
+} from "../privacy/transforms.js";
+import {
+  createLocalAstrLinkNer,
+  resolveAstrLinkModelDir,
+  type LocalNerBackend,
+} from "../privacy/ner/runtime.js";
 import {
   queryActiveCdcRiskRowIdsFromSqlite,
   type ProbePolicyOverlays,
 } from "../inspect/probes.js";
-import { loadSemanticConfig } from "../query-gate/semantic.js";
+import {
+  loadSemanticConfig,
+  type DimensionSpec,
+  type NonAdditiveRule,
+} from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
 import { collectApprovedRepairOps } from "../state-machine.js";
 import type {
   DataGateMeta,
   DataHealthIndex,
   GateCaseFile,
+  MetricMixSemanticSpec,
   PrivacyMode,
   RepairOp,
   TableProfile,
+  TransformedSensitiveColumnMeta,
   VerifiedFinding,
 } from "../types.js";
 import {
@@ -62,6 +96,12 @@ export interface CompileDuckDbGateParams {
   checkerName?: string;
   policyOverlays?: ProbePolicyOverlays;
   findings?: readonly VerifiedFinding[];
+  /** Optional local NER backend used for opaque short-PII column discovery. */
+  nerBackend?: LocalNerBackend;
+  /** Optional external 32+ byte HMAC key buffer for deterministic cross-table pseudonym linkage. */
+  pseudonymKey?: Buffer;
+  /** Optional path to a 0600 32-byte key file (created if absent) for cross-table pseudonym linkage. */
+  pseudonymKeyPath?: string;
 }
 
 function mergeUnionSpans(
@@ -432,11 +472,38 @@ function sensitiveColumnsAndKnown(
   for (const [column, values] of candidates) {
     if (columnKind(column) || values.some((value) =>
       columnRules(value, column).length || valueRules(value, column).length || known.detect(value, column).length)) sensitive.add(column);
+    if (
+      !sensitive.has(column) &&
+      column !== profile.primaryKey &&
+      !freeTextColumn.test(column) &&
+      !isNonPiiColumn(column) &&
+      !nonPiiSuffix.test(column)
+    ) {
+      const uniqueClean = [
+        ...new Set(values.map((v) => v.trim()).filter((v) => v && !isPrivacySentinel(v))),
+      ].slice(0, 24);
+      if (uniqueClean.length >= 3) {
+        const cardHits = uniqueClean.filter((v) => validBankCard(v)).length;
+        if (cardHits >= 3 && cardHits / uniqueClean.length >= 0.6) {
+          sensitive.add(column);
+          for (const v of uniqueClean) {
+            if (validBankCard(v)) known.add(v, "BANK_CARD");
+          }
+        }
+      }
+    }
     const policy = overlays?.columnPrivacy[column];
     const decision = policy?.decision;
     if (decision === "allow_expose" && policy?.stage === "enforced") sensitive.delete(column);
-    // Pseudonymization is unavailable in this view: exclude the column fail-closed.
-    if (decision === "force_exclude" || decision === "pseudonymize") sensitive.add(column);
+    // Keep non-enforced or transformed PII columns tracked as sensitive during snapshot seeding
+    // so raw values are still captured in shortPiiSet/known for free-text & quarantine scrubbing.
+    if (
+      decision === "force_exclude" ||
+      decision === "pseudonymize" ||
+      decision === "mask_partial"
+    ) {
+      sensitive.add(column);
+    }
     if (sensitive.has(column)) {
       for (const value of values) addShortPiiValue(shortPiiSet, value);
     }
@@ -450,27 +517,119 @@ interface PreparedSemanticGuard {
   shouldDelete: boolean;
 }
 
+function addDimensionSpec(dimensions: DimensionSpec[], spec: DimensionSpec): void {
+  const incoming = (Array.isArray(spec) ? spec : [spec]).map((s) => s.trim()).filter(Boolean);
+  if (incoming.length === 0) return;
+  const incomingLower = new Set(incoming.map((s) => s.toLowerCase()));
+
+  for (let i = 0; i < dimensions.length; i += 1) {
+    const existing = dimensions[i];
+    const existingList = Array.isArray(existing) ? existing : [existing];
+    const existingLower = new Set(existingList.map((s) => s.toLowerCase()));
+    const overlaps = incoming.some((s) => existingLower.has(s.toLowerCase()));
+    if (!overlaps) continue;
+    if (Array.isArray(spec)) {
+      const merged = [...existingList];
+      for (const item of incoming) {
+        if (!existingLower.has(item.toLowerCase())) {
+          merged.push(item);
+          existingLower.add(item.toLowerCase());
+        }
+      }
+      dimensions[i] = merged.length === 1 ? merged[0] : merged;
+    } else if (existingLower.size === 1 && !incomingLower.has(existingList[0].toLowerCase())) {
+      dimensions[i] = existingList[0];
+    }
+    return;
+  }
+  dimensions.push(Array.isArray(spec) ? (incoming.length === 1 ? incoming[0] : incoming) : incoming[0]);
+}
+
+function mergeNonAdditiveRules(
+  target: NonAdditiveRule[],
+  incoming: readonly NonAdditiveRule[],
+): void {
+  for (const r of incoming) {
+    const dimLower = r.dimension.trim().toLowerCase();
+    const existing = target.find((item) => item.dimension.trim().toLowerCase() === dimLower);
+    if (!existing) {
+      target.push({
+        dimension: r.dimension,
+        values: [...new Set(r.values)],
+        ...(r.equivalentValues
+          ? {
+              equivalentValues: Object.fromEntries(
+                Object.entries(r.equivalentValues).map(([k, vals]) => [k, [...new Set(vals)]]),
+              ),
+            }
+          : {}),
+        ...(r.forbiddenAggregates ? { forbiddenAggregates: [...new Set(r.forbiddenAggregates)] } : {}),
+        ...(r.reason ? { reason: r.reason } : {}),
+      });
+      continue;
+    }
+    const mergedVals = new Set(existing.values);
+    for (const v of r.values) mergedVals.add(v);
+    existing.values = [...mergedVals];
+    if (r.equivalentValues) {
+      existing.equivalentValues ??= {};
+      for (const [k, vals] of Object.entries(r.equivalentValues)) {
+        existing.equivalentValues[k] = [...new Set([...(existing.equivalentValues[k] ?? []), ...vals])];
+      }
+    }
+    if (r.forbiddenAggregates) {
+      existing.forbiddenAggregates = [
+        ...new Set([...(existing.forbiddenAggregates ?? []), ...r.forbiddenAggregates]),
+      ];
+    }
+    if (!existing.reason && r.reason) existing.reason = r.reason;
+  }
+}
+
 function prepareSemanticGuards(
   duckdbPath: string,
   findings: readonly VerifiedFinding[],
   overlays?: ProbePolicyOverlays,
 ): PreparedSemanticGuard {
-  const pairs = [
-    ...findings.filter((f) => f.id.startsWith("nonai-metric-mix-") && f.columns.length >= 2)
-      .map((f) => ({dimension: f.columns[0], value: f.columns[1]})),
-    ...(overlays?.metricMixGuards ?? []).filter((g) => g.requireFilterOnAggregate)
-      .map((g) => ({dimension: g.dimensionColumn, value: g.valueColumn})),
-  ];
+  const specs: MetricMixSemanticSpec[] = [];
+  for (const f of findings) {
+    if (!f.id.startsWith("nonai-metric-mix-") && !f.id.startsWith("rule-metric-mix-")) continue;
+    if (f.metricMixSpec) {
+      specs.push(f.metricMixSpec);
+    } else if (f.columns.length >= 2) {
+      specs.push({
+        valueColumn: f.columns[1],
+        dimensions: [f.columns[0], ...f.columns.slice(2)],
+      });
+    }
+  }
+  for (const g of overlays?.metricMixGuards ?? []) {
+    if (!g.requireFilterOnAggregate) continue;
+    specs.push({
+      valueColumn: g.valueColumn,
+      dimensions: [g.dimensionColumn, ...(g.dimensionColumns ?? [])],
+    });
+  }
+
   const file = path.join(path.dirname(duckdbPath), "clinic.semantic.yaml");
-  const previous = fs.existsSync(file) ? loadSemanticConfig(file) : {metrics: {}, templates: {}};
+  const previous = fs.existsSync(file) ? loadSemanticConfig(file) : { metrics: {}, templates: {} };
   // `dc_auto_` is reserved for compiler-managed guards; preserve all hand-authored metrics.
-  const metrics: typeof previous.metrics = Object.fromEntries(Object.entries(previous.metrics).filter(([key, metric]) =>
-    metric.filters !== undefined || !key.startsWith('dc_auto_')));
-  for (const pair of pairs) {
-    const base = `dc_auto_${createHash('sha256').update(pair.value).digest('hex')}`;
+  const metrics: typeof previous.metrics = Object.fromEntries(
+    Object.entries(previous.metrics).filter(
+      ([key, metric]) => metric.filters !== undefined || !key.startsWith("dc_auto_"),
+    ),
+  );
+  for (const spec of specs) {
+    const base = `dc_auto_${createHash("sha256").update(spec.valueColumn).digest("hex")}`;
     const key = metrics[base]?.filters ? `${base}_guard` : base;
-    const metric = metrics[key] ??= {column: pair.value, dimensions: []};
-    if (!metric.dimensions.includes(pair.dimension)) metric.dimensions.push(pair.dimension);
+    const metric = (metrics[key] ??= { column: spec.valueColumn, dimensions: [] });
+    for (const dimSpec of spec.dimensions) {
+      addDimensionSpec(metric.dimensions, dimSpec);
+    }
+    if (spec.nonAdditive && spec.nonAdditive.length > 0) {
+      metric.nonAdditive ??= [];
+      mergeNonAdditiveRules(metric.nonAdditive, spec.nonAdditive);
+    }
   }
   if (!Object.keys(metrics).length && !Object.keys(previous.templates).length) {
     return { file, shouldDelete: true };
@@ -479,7 +638,7 @@ function prepareSemanticGuards(
   const tmpFile = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
     // JSON is a supported YAML subset and safely preserves arbitrary Unicode names.
-    fs.writeFileSync(tmpFile, JSON.stringify({metrics, templates: previous.templates}, null, 2) + "\n");
+    fs.writeFileSync(tmpFile, JSON.stringify({ metrics, templates: previous.templates }, null, 2) + "\n");
     loadSemanticConfig(tmpFile);
     return { file, tmpFile, shouldDelete: false };
   } catch (err) {
@@ -646,6 +805,62 @@ export async function compileVerifiedDuckDbGate(
       detectedSensitive.add(col);
     }
   }
+  const allowedExposedCandidates = profile.columns
+    .map((c) => c.name)
+    .filter((name) => {
+      const policy = params.policyOverlays?.columnPrivacy[name];
+      return policy?.decision === "allow_expose" && policy.stage === "enforced";
+    });
+  let ownedCompilerNer: LocalNerBackend | undefined;
+  let activeCompilerNer = params.nerBackend;
+  let shortPiiDiscovered = new Map<string, "NAME" | "ACCOUNT">();
+  try {
+    if (!activeCompilerNer && hasOpaqueShortCjkNameCandidates(profile, allowedExposedCandidates)) {
+      const modelDir = resolveAstrLinkModelDir();
+      if (modelDir) {
+        ownedCompilerNer = await createLocalAstrLinkNer({ modelDir, mode: "offline" }).catch(
+          () => undefined,
+        );
+        activeCompilerNer = ownedCompilerNer;
+      }
+    }
+    shortPiiDiscovered = await detectValueDrivenShortPiiColumns(
+      profile.columns.map((c) => c.name),
+      profile.sampleRows,
+      {
+        profile,
+        nerBackend: activeCompilerNer,
+        allowedExposedColumns: allowedExposedCandidates,
+      },
+    );
+    for (const [col, kind] of shortPiiDiscovered) {
+      if (col === "_row_id" || col === profile.primaryKey) continue;
+      detectedSensitive.add(col);
+      const colStats = profile.columns.find((c) => c.name === col);
+      if (colStats) {
+        for (const tv of colStats.topValues) {
+          addShortPiiValue(shortPiiSet, tv.value);
+          known.addExplicit(tv.value, kind);
+        }
+        for (const pb of colStats.patternSketch) {
+          for (const ex of pb.examples) {
+            addShortPiiValue(shortPiiSet, ex);
+            known.addExplicit(ex, kind);
+          }
+        }
+      }
+      for (const r of profile.sampleRows) {
+        const val = r[col];
+        if (val !== null && val !== undefined) {
+          const txt = String(val);
+          addShortPiiValue(shortPiiSet, txt);
+          known.addExplicit(txt, kind);
+        }
+      }
+    }
+  } finally {
+    await ownedCompilerNer?.close?.().catch(() => {});
+  }
   const shortPiiSourceCols = new Set<string>(
     profile.columns
       .map((c) => c.name)
@@ -686,6 +901,25 @@ export async function compileVerifiedDuckDbGate(
 
   const absDuckPath = path.resolve(duckdbPath);
   fs.mkdirSync(path.dirname(absDuckPath), { recursive: true });
+
+  // Validate and load external pseudonym key (if provided) BEFORE touching gate temp files
+  // so missing/symlink/wrong-mode keys fail fast cleanly.
+  let externalPseudonymKey: Buffer | undefined;
+  if (params.pseudonymKey !== undefined) {
+    if (params.pseudonymKey.length < 32) {
+      throw new ContractError(
+        "SCHEMA_INVALID",
+        "Pseudonym key must contain at least 32 bytes",
+      );
+    }
+    externalPseudonymKey = Buffer.from(params.pseudonymKey);
+  } else if (params.pseudonymKeyPath) {
+    const resolvedKeyPath = path.resolve(params.pseudonymKeyPath);
+    fs.mkdirSync(path.dirname(resolvedKeyPath), { recursive: true });
+    externalPseudonymKey = await loadOrCreateKey(resolvedKeyPath);
+  }
+  let ephemeralPseudonymKey: Buffer | undefined;
+
   // Prepare and validate semantic guards BEFORE touching or committing the target gate.
   const preparedSemantic = prepareSemanticGuards(
     absDuckPath,
@@ -790,7 +1024,14 @@ export async function compileVerifiedDuckDbGate(
       for (const col of shortPiiSourceCols) {
         const val = rec[col];
         if (val === null || val === undefined) continue;
-        addShortPiiValue(shortPiiSet, String(val));
+        const text = String(val);
+        addShortPiiValue(shortPiiSet, text);
+        if (!columnKind(col)) {
+          const trimmed = text.trim();
+          if (trimmed && validBankCard(trimmed)) {
+            known.add(trimmed, "BANK_CARD");
+          }
+        }
       }
       for (const col of columnKindCols) {
         const val = rec[col];
@@ -875,15 +1116,118 @@ export async function compileVerifiedDuckDbGate(
     // Build indexed short-PII matcher once across all tracked sensitive values (no row cap)
     const shortPiiValues = createShortPiiMatcher(shortPiiSet);
 
-    // Finalize physical column exclusions after full-table deterministic value scan completes
-    const excludedSensitiveCols = colNames.filter((name) => detectedSensitive.has(name));
+    // Resolve enforced feature-preserving column transforms (`pseudonymize` / `mask_partial`).
+    // Explicit `--sensitive-cols`, narrative free-text columns, dropped columns, non-enforced stages
+    // (draft/backtested/canary), and unsupported kinds for `mask_partial` ALWAYS stay excluded fail-closed.
+    const extraSensitiveSet = new Set(extraSensitiveColumns);
+    const droppedColCandidateSet = new Set(
+      dryRun.droppedColumns.filter((name) => name !== profile.primaryKey),
+    );
+    const transformedSensitiveCols: TransformedSensitiveColumnMeta[] = [];
+    let activePseudonymKey: Buffer | undefined;
+    let activeKeyScope: "ephemeral" | "external_key" | undefined;
+    let activeKeyFingerprint: string | undefined;
+
+    for (const colName of colNames) {
+      if (colName === "_row_id") continue;
+      if (extraSensitiveSet.has(colName)) continue;
+      if (droppedColCandidateSet.has(colName)) continue;
+      if (freeTextColumn.test(colName)) continue;
+
+      const policy = params.policyOverlays?.columnPrivacy[colName];
+      if (!policy || policy.stage !== "enforced") continue;
+      if (policy.decision !== "pseudonymize" && policy.decision !== "mask_partial") continue;
+
+      let kind: PiiKind | undefined =
+        columnKind(colName) ?? shortPiiDiscovered.get(colName);
+      if (!kind) {
+        const qCol = quoteIdent(colName);
+        const sampleReader = await conn.runAndReadAll(
+          `SELECT CAST(${qCol} AS VARCHAR) AS v FROM raw_immutable_snapshot ` +
+            `WHERE ${qCol} IS NOT NULL AND TRIM(CAST(${qCol} AS VARCHAR)) <> '' LIMIT 50;`,
+        );
+        const sampleVals = (sampleReader.getRowsJson() as unknown[][])
+          .map((r) => (r[0] === null || r[0] === undefined ? "" : String(r[0])))
+          .filter(Boolean);
+        sampleReader.closeSync();
+        kind = inferStructuredPiiKindFromValues(sampleVals);
+      }
+      if (!kind && policy.decision === "pseudonymize") {
+        kind = "ACCOUNT";
+      }
+      if (!kind) continue;
+
+      if (policy.decision === "mask_partial" && !isMaskPartialKind(kind)) {
+        detectedSensitive.add(colName);
+        continue;
+      }
+
+      if (policy.decision === "pseudonymize") {
+        if (!activePseudonymKey) {
+          if (externalPseudonymKey) {
+            activePseudonymKey = externalPseudonymKey;
+            activeKeyScope = "external_key";
+            activeKeyFingerprint = computePseudonymKeyFingerprint(externalPseudonymKey);
+          } else {
+            ephemeralPseudonymKey = randomBytes(32);
+            activePseudonymKey = ephemeralPseudonymKey;
+            activeKeyScope = "ephemeral";
+          }
+        }
+        transformedSensitiveCols.push({
+          column: colName,
+          decision: "pseudonymize",
+          kind,
+          key_scope: activeKeyScope,
+          ...(activeKeyFingerprint ? { key_fingerprint: activeKeyFingerprint } : {}),
+        });
+      } else {
+        transformedSensitiveCols.push({
+          column: colName,
+          decision: "mask_partial",
+          kind,
+        });
+      }
+    }
+
+    const transformedColSet = new Set(transformedSensitiveCols.map((c) => c.column));
+    const transformedLowerSet = new Set(transformedSensitiveCols.map((c) => c.column.toLowerCase()));
+
+    // Finalize physical column exclusions after resolving enforced transforms
+    const excludedSensitiveCols = colNames.filter(
+      (name) => detectedSensitive.has(name) && !transformedColSet.has(name),
+    );
+    const allSensitiveColSet = new Set([...excludedSensitiveCols, ...transformedColSet]);
+    const excludedLowerSet = new Set(excludedSensitiveCols.map((c) => c.toLowerCase()));
+    const allowedExposedCols = colNames.filter((name) => {
+      if (
+        name === "_row_id" ||
+        excludedLowerSet.has(name.toLowerCase()) ||
+        transformedLowerSet.has(name.toLowerCase())
+      ) {
+        return false;
+      }
+      const policy = params.policyOverlays?.columnPrivacy[name];
+      return policy?.decision === "allow_expose" && policy.stage === "enforced";
+    });
     const droppedRedundantCols = colNames.filter(
       (name) =>
         dryRun.droppedColumns.includes(name) &&
         name !== profile.primaryKey &&
-        !excludedSensitiveCols.includes(name),
+        !excludedSensitiveCols.includes(name) &&
+        !transformedColSet.has(name),
     );
     const allExcludedColumns = ["_source_sha256", ...excludedSensitiveCols, ...droppedRedundantCols];
+    const allExcludedLowerSet = new Set(allExcludedColumns.map((c) => c.toLowerCase()));
+    const autoFreeTextCols = [
+      ...detectAutoFreeTextColumns(profile, {
+        allowedExposedColumns: [...allowedExposedCols, ...transformedColSet],
+      }),
+    ].filter(
+      (c) =>
+        !allExcludedLowerSet.has(c.toLowerCase()) &&
+        !transformedLowerSet.has(c.toLowerCase()),
+    );
 
     // 2. Create & populate `quarantine_conflicts` + PII-safe `quarantine_summary_view`
     await conn.run(`
@@ -906,7 +1250,7 @@ export async function compileVerifiedDuckDbGate(
     };
 
     for (const q of dryRun.quarantineEntries) {
-      const safePkVal = detectedSensitive.has(profile.primaryKey)
+      const safePkVal = allSensitiveColSet.has(profile.primaryKey)
         ? String(q.rowId)
         : redactAuditText(q.primaryKeyValue, profile.primaryKey, known, shortPiiValues);
       const safeReason = redactAuditText(q.reason, "", known, shortPiiValues);
@@ -949,6 +1293,92 @@ export async function compileVerifiedDuckDbGate(
         ${stageSelectList}
       FROM raw_immutable_snapshot;
     `);
+
+    // 3a. Materialize enforced feature-preserving column transforms inside `_repaired_stage_table`
+    // (`raw_immutable_snapshot` stays 100% immutable raw backup, and `cleanViewSql` stays free of keys).
+    if (transformedSensitiveCols.length > 0) {
+      const colTransformers = transformedSensitiveCols.map((entry) => {
+        if (entry.decision === "pseudonymize") {
+          if (!activePseudonymKey) {
+            throw new ContractError("OUTBOUND_BLOCKED", "Missing pseudonym key during compilation");
+          }
+          return {
+            entry,
+            transform: createColumnPseudonymizer(entry.kind, activePseudonymKey),
+          };
+        }
+        const maskKind = entry.kind;
+        if (!isMaskPartialKind(maskKind)) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            `mask_partial does not support PII kind '${maskKind}' on column '${entry.column}'`,
+          );
+        }
+        return {
+          entry,
+          transform: (raw: string | null | undefined) => maskPartialValue(raw, maskKind),
+        };
+      });
+
+      const tColSelect = transformedSensitiveCols.map((c) => quoteIdent(c.column)).join(", ");
+      const setClause = colTransformers
+        .map(({ entry }, idx) => `${quoteIdent(entry.column)} = CAST(v.c${idx} AS VARCHAR)`)
+        .join(", ");
+      const vColDefs = ["_row_id", ...colTransformers.map((_, idx) => `c${idx}`)].join(", ");
+
+      let lastRowId: bigint | undefined;
+      for (;;) {
+        const whereClause =
+          lastRowId === undefined ? "" : `WHERE _row_id > ${lastRowId.toString()} `;
+        const pageReader = await conn.runAndReadAll(
+          `SELECT _row_id, ${tColSelect} FROM _repaired_stage_table ` +
+            `${whereClause}ORDER BY _row_id ASC LIMIT 5000;`,
+        );
+        const pageRows = pageReader.getRowsJson() as unknown[][];
+        pageReader.closeSync();
+        if (pageRows.length === 0) break;
+
+        let updateTuples: string[] = [];
+        const flushUpdateBatch = async (): Promise<void> => {
+          if (updateTuples.length === 0) return;
+          await conn.run(
+            `UPDATE _repaired_stage_table SET ${setClause} ` +
+              `FROM (VALUES ${updateTuples.join(", ")}) AS v(${vColDefs}) ` +
+              `WHERE _repaired_stage_table._row_id = CAST(v._row_id AS BIGINT);`,
+          );
+          updateTuples = [];
+        };
+
+        for (const rowArr of pageRows) {
+          const rowId = BigInt(String(rowArr[0]));
+          lastRowId = rowId;
+          const nextLiterals: string[] = [];
+          for (let idx = 0; idx < colTransformers.length; idx += 1) {
+            const rawCell = rowArr[idx + 1];
+            const rawStr = rawCell === null || rawCell === undefined ? null : String(rawCell);
+            const { entry, transform } = colTransformers[idx];
+            const nextVal = transform(rawStr);
+            if (
+              nextVal !== null &&
+              nextVal !== "" &&
+              !isValidTransformedValue(nextVal, entry.decision, entry.kind)
+            ) {
+              throw new ContractError(
+                "OUTBOUND_BLOCKED",
+                `Transformed cell in column '${entry.column}' failed output grammar check`,
+              );
+            }
+            nextLiterals.push(duckCellLiteral(nextVal));
+          }
+          updateTuples.push(`(${rowId.toString()}, ${nextLiterals.join(", ")})`);
+          if (updateTuples.length >= 250) {
+            await flushUpdateBatch();
+          }
+        }
+        await flushUpdateBatch();
+        if (pageRows.length < 5000) break;
+      }
+    }
 
     await conn.run("CREATE TABLE _deduplicated_rows (_row_id BIGINT PRIMARY KEY);");
     for (let i = 0; i < dryRun.deduplicatedRowIds.length; i += 500) {
@@ -1171,18 +1601,20 @@ export async function compileVerifiedDuckDbGate(
         detail: {
           privacyMode,
           excludedSensitiveColumns: excludedSensitiveCols,
+          ...(transformedSensitiveCols.length > 0
+            ? { transformedSensitiveColumns: transformedSensitiveCols }
+            : {}),
           ...(outboundPayloadHash ? { outboundPayloadSha256: outboundPayloadHash } : {}),
         },
       },
     ];
 
-    const excludedSensitiveSet = new Set(excludedSensitiveCols);
     const sanitizedOpPreviews = dryRun.opPreviews.map((preview) => {
       const parentCase = cases.find((c) => c.findingId === preview.op.findingId);
       const sanitized = sanitizeAuditOpAndDiffs(
         preview.op,
         preview.cellDiffSamples,
-        excludedSensitiveSet,
+        allSensitiveColSet,
         profile.primaryKey,
         known,
         shortPiiValues,
@@ -1238,6 +1670,9 @@ export async function compileVerifiedDuckDbGate(
         quarantinedRowCount: dryRun.quarantinedRowCount,
         deduplicatedRows,
         excludedSensitiveColumns: excludedSensitiveCols,
+        ...(transformedSensitiveCols.length > 0
+          ? { transformedSensitiveColumns: transformedSensitiveCols }
+          : {}),
         droppedRedundantColumns: droppedRedundantCols,
         appliedRepairOps: approvedOps.length,
         privacyMode,
@@ -1292,6 +1727,11 @@ export async function compileVerifiedDuckDbGate(
       );
     }
 
+    const pendingCases = cases.filter((c) => c.status === "pending_review");
+    const pendingPkConflictFindings = pendingCases
+      .filter((c) => c.findingId.startsWith("nonai-dup-pk-"))
+      .map((c) => c.findingId);
+
     const meta: DataGateMeta & GateChainMeta = {
       gate_version: GATE_VERSION,
       source_sha256: profile.sourceHash,
@@ -1304,8 +1744,17 @@ export async function compileVerifiedDuckDbGate(
       quarantined_conflict_rows: dryRun.quarantinedRowCount,
       malformed_syntax_rows: profile.malformedRowCount,
       excluded_sensitive_columns: excludedSensitiveCols,
+      ...(transformedSensitiveCols.length > 0
+        ? { transformed_sensitive_columns: transformedSensitiveCols }
+        : {}),
+      ...(allowedExposedCols.length > 0 ? { allowed_exposed_columns: allowedExposedCols } : {}),
+      ...(autoFreeTextCols.length > 0 ? { auto_free_text_columns: autoFreeTextCols } : {}),
       dropped_redundant_columns: droppedRedundantCols,
       applied_repair_ops: approvedOps.length,
+      ...(pendingCases.length > 0 ? { pending_review_case_count: pendingCases.length } : {}),
+      ...(pendingPkConflictFindings.length > 0
+        ? { pending_pk_conflict_findings: pendingPkConflictFindings }
+        : {}),
       privacy_mode: privacyMode,
       read_only_enforced: true,
       max_rows_cap: DEFAULT_MAX_MCP_ROWS,
@@ -1365,6 +1814,9 @@ export async function compileVerifiedDuckDbGate(
       quarantinedRows: dryRun.quarantinedRowCount,
       deduplicatedRows,
       excludedSensitiveColumns: excludedSensitiveCols,
+      ...(transformedSensitiveCols.length > 0
+        ? { transformedSensitiveColumns: transformedSensitiveCols }
+        : {}),
       droppedRedundantColumns: droppedRedundantCols,
       appliedRepairOps: approvedOps.length,
       privacyMode,
@@ -1488,6 +1940,8 @@ export async function compileVerifiedDuckDbGate(
     }
     throw err;
   } finally {
+    ephemeralPseudonymKey?.fill(0);
+    externalPseudonymKey?.fill(0);
     closeHandles();
     cleanupTmpFiles();
   }

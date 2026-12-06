@@ -6,7 +6,9 @@ import { resolveCacheRoot } from "../src/cache.js";
 import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../src/health-index.js";
 import { runDeterministicProbes } from "../src/inspect/probes.js";
+import { runAgentScan } from "../src/inspect/agent-scan.js";
 import { assertCompliantLlmConfig, createMagpieModel } from "../src/llm.js";
+import { distillRule } from "../src/rules/distill.js";
 import { createRuleDraft } from "../src/rules/schema.js";
 import { buildGateCaseFiles } from "../src/state-machine.js";
 import { formatProfileForPrompt } from "../src/strategies/shared.js";
@@ -179,7 +181,7 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       /Disallowed LLM endpoint/,
     );
     assert.throws(
-      () => createMagpieModel("antigravity/gemini-3.8-flash"),
+      () => createMagpieModel("antigravity/gemini-3.8-flash", { baseUrl: "https://api.deepseek.com/v1" }),
       /Disallowed overseas\/proxy model/,
     );
   });
@@ -490,6 +492,7 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       systemPrompt: "test",
       userPrompt: "loop forever",
       modelId: "deepseek-chat",
+      endpoint: "http://127.0.0.1:11434/v1",
       tools: [dummyTool],
       maxTurns: 1,
       maxToolCallsPerTurn: 2,
@@ -506,6 +509,7 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
           systemPrompt: "test",
           userPrompt: "hang",
           modelId: "deepseek-chat",
+          endpoint: "http://127.0.0.1:11434/v1",
           tools: [],
           maxTurns: 2,
           wallClockTimeoutMs: 80,
@@ -548,6 +552,7 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
           systemPrompt: "test",
           userPrompt: "call hanging tool",
           modelId: "deepseek-chat",
+          endpoint: "http://127.0.0.1:11434/v1",
           tools: [hangingTool],
           maxTurns: 2,
           wallClockTimeoutMs: 120,
@@ -675,5 +680,307 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       `post-governance estimate (${postGov.after_governance_estimate.score}) must exceed raw score (${postGov.data_health_index})`,
     );
     assert.equal(postGov.after_governance_estimate.grade, "A");
+  });
+
+  it("enforces local-llm loopback-only policy, blocks offline LLM calls, and forwards explicit endpoint and apiKey", async () => {
+    assert.throws(
+      () => assertCompliantLlmConfig("https://api.deepseek.com/v1", "deepseek-chat", "local-llm"),
+      /local-llm/i,
+    );
+    assert.throws(
+      () => assertCompliantLlmConfig("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "local-llm"),
+      /local-llm/i,
+    );
+    assert.throws(
+      () => assertCompliantLlmConfig("http://127.0.0.1:11434/v1", "qwen2.5:14b", "offline"),
+      /offline/i,
+    );
+    assert.doesNotThrow(() =>
+      assertCompliantLlmConfig("http://127.0.0.1:11434/v1", "qwen2.5:14b", "local-llm"),
+    );
+    assert.doesNotThrow(() =>
+      assertCompliantLlmConfig("http://10.20.1.8:8000/v1", "Qwen/Qwen2.5-14B-Instruct", "local-llm"),
+    );
+
+    const model = createMagpieModel("qwen2.5:14b", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      privacyMode: "local-llm",
+    });
+    assert.equal(model.baseUrl, "http://127.0.0.1:11434/v1");
+    assert.throws(
+      () =>
+        createMagpieModel("deepseek-chat", {
+          baseUrl: "https://api.deepseek.com/v1",
+          privacyMode: "local-llm",
+        }),
+      /local-llm/i,
+    );
+
+    const csvPath = path.join(testRoot, "local-llm-forward.csv");
+    fs.writeFileSync(csvPath, "id,amount,note\n1,100,ok\n2,200,ok\n", "utf8");
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "c-local-llm"),
+      preferredPk: "id",
+    });
+    try {
+      let runnerInvoked = false;
+      await assert.rejects(
+        () =>
+          runAgentScan(
+            { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 1 } },
+            {
+              modelId: "deepseek-chat",
+              endpoint: "https://api.deepseek.com/v1",
+              privacyMode: "local-llm",
+              agentRunner: async () => {
+                runnerInvoked = true;
+                throw new Error("should not run");
+              },
+            },
+          ),
+        /local-llm/i,
+      );
+      assert.equal(runnerInvoked, false);
+
+      let seenOpts: { endpoint?: string; apiKey?: string; privacyMode?: string } | undefined;
+      await runAgentScan(
+        { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 1 } },
+        {
+          modelId: "qwen2.5:14b",
+          endpoint: "http://127.0.0.1:11434/v1",
+          apiKey: "local-runtime-key",
+          privacyMode: "local-llm",
+          agentRunner: async (opts) => {
+            seenOpts = {
+              endpoint: opts.endpoint,
+              apiKey: opts.apiKey,
+              privacyMode: opts.privacyMode,
+            };
+            return {
+              finalText: "done",
+              metrics: { model: opts.modelId, llmCalls: 1, inputTokens: 10, outputTokens: 5, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+              terminatedByLimit: false,
+              turnsUsed: 1,
+            };
+          },
+        },
+      );
+      assert.deepEqual(seenOpts, {
+        endpoint: "http://127.0.0.1:11434/v1",
+        apiKey: "local-runtime-key",
+        privacyMode: "local-llm",
+      });
+
+      await assert.rejects(
+        () =>
+          distillRule({
+            profile: ws.profile,
+            rationale: "0 是合法缺失标记",
+            columnHint: "amount",
+            mode: "local-llm",
+            modelId: "deepseek-chat",
+            endpoint: "https://api.deepseek.com/v1",
+          }),
+        /local-llm/i,
+      );
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("preserves unsafe 64-bit JSONL integers without precision loss or false deduplication", async () => {
+    const jsonlPath = path.join(testRoot, "bigint-ids.jsonl");
+    fs.writeFileSync(
+      jsonlPath,
+      [
+        '{"order_id":9007199254740993,"amount":100}',
+        '{"order_id":9007199254740992,"amount":100}',
+      ].join("\n"),
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: jsonlPath,
+      cacheDir: path.join(testRoot, "c-jsonl-bigint"),
+    });
+    try {
+      const res = await ws.query('SELECT "order_id" FROM dataset ORDER BY _row_id ASC', 10);
+      assert.deepEqual(
+        res.rows.map((r) => r.order_id),
+        ["9007199254740993", "9007199254740992"],
+      );
+      const probes = await runDeterministicProbes(ws);
+      assert.equal(
+        probes.findings.some((f) => f.id === "nonai-exact-dup-rows"),
+        false,
+        "distinct 64-bit JSONL integers must not collapse into exact duplicate rows",
+      );
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("refuses DropRedundantColumns on non-empty business columns during SAVEPOINT dry-run", async () => {
+    const { previewRepairOpsWithSavepoint } = await import("../src/dsl.js");
+    const csvPath = path.join(testRoot, "drop-guard.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,qty,empty_note,sentinel_note,cdc_op_time",
+        "1,10,,暂无信息,2026-01-01",
+        "2,20,,未知,2026-01-02",
+      ].join("\n"),
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "c-drop-guard"),
+    });
+    try {
+      const badDry = previewRepairOpsWithSavepoint(ws.sqlitePath, ws.profile, [
+        {
+          op: "DropRedundantColumns",
+          findingId: "custom-drop-qty",
+          columns: ["qty"],
+          reason: "malicious custom drop of business metric",
+        },
+      ]);
+      assert.equal(badDry.ok, false);
+      assert.match(badDry.error ?? "", /DropRedundantColumns refused/i);
+
+      const okDry = previewRepairOpsWithSavepoint(ws.sqlitePath, ws.profile, [
+        {
+          op: "DropRedundantColumns",
+          findingId: "drop-legit",
+          columns: ["empty_note", "sentinel_note", "cdc_op_time"],
+          reason: "legitimate empty/sentinel/cdc drop",
+        },
+      ]);
+      assert.equal(okDry.ok, true, okDry.error);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("blocks exportDeliveryPack on tampered DuckDB gates via independent verifyGate", async () => {
+    const { DuckDBInstance } = await import("@duckdb/node-api");
+    const { exportDeliveryPack } = await import("../src/export/delivery-pack.js");
+    const csvPath = path.join(testRoot, "deliver-verify.csv");
+    fs.writeFileSync(csvPath, "id,amount\nA1,100\nA2,200\n", "utf8");
+    const runDir = path.join(testRoot, "deliver-verify-run");
+    fs.mkdirSync(runDir, { recursive: true });
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "c-deliver-verify"),
+    });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings);
+      const duckdbPath = path.join(runDir, "verified_gate.duckdb");
+      const receiptPath = path.join(runDir, "gate_receipt.json");
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+        cases,
+        findings: probes.findings,
+        policyOverlays: probes.policyOverlays,
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+
+      // Baseline verified export succeeds
+      const okOut = path.join(runDir, "ok-delivery");
+      const okRes = await exportDeliveryPack({ runDir, out: okOut, format: "csv" });
+      assert.ok(okRes.csvPath && fs.existsSync(okRes.csvPath));
+
+      // Tamper a cell in raw_immutable_snapshot directly
+      const rw = await DuckDBInstance.create(duckdbPath);
+      const rwConn = await rw.connect();
+      await rwConn.run("UPDATE raw_immutable_snapshot SET amount = '999999' WHERE id = 'A1';");
+      rwConn.closeSync();
+      rw.closeSync();
+
+      const tamperedOut = path.join(runDir, "tampered-delivery");
+      await assert.rejects(
+        () => exportDeliveryPack({ runDir, out: tamperedOut, format: "both" }),
+        /CHAIN_BROKEN|CONSERVATION_VIOLATED/,
+      );
+      assert.equal(fs.existsSync(tamperedOut), false);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("redacts MCP free-text values even when aliased to AUDIT_META_COLS names", async () => {
+    const { GateReadOnlyEngine } = await import("../src/mcp/read-only-server.js");
+    const csvPath = path.join(testRoot, "mcp-alias-pii.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,备注",
+        "1,紧急事项请找张伟明现场核实",
+        "2,常规记录无特殊事项",
+      ].join("\n"),
+      "utf8",
+    );
+    const runDir = path.join(testRoot, "mcp-alias-run");
+    fs.mkdirSync(runDir, { recursive: true });
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "c-mcp-alias"),
+    });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings);
+      const duckdbPath = path.join(runDir, "verified_gate.duckdb");
+      const receiptPath = path.join(runDir, "gate_receipt.json");
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+        cases,
+        findings: probes.findings,
+        policyOverlays: probes.policyOverlays,
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+
+      const engine = await GateReadOnlyEngine.open({
+        duckdbPath,
+        receiptPath,
+        meteringPath: path.join(runDir, "metering.sqlite"),
+        nerBackend: {
+          infer: async (text: string) => {
+            const idx = text.indexOf("张伟明");
+            return idx >= 0
+              ? [{ kind: "NAME", start: idx, end: idx + 3, confidence: 0.99 }]
+              : [];
+          },
+        },
+      });
+      try {
+        const res = await engine.queryVerifiedSql(
+          'SELECT "备注" AS stage, "备注" AS actor, "备注" AS _row_id FROM clean_verified_view ORDER BY id ASC',
+          10,
+        );
+        assert.equal(res.rows.length, 2);
+        const serialized = JSON.stringify(res.rows);
+        assert.equal(
+          serialized.includes("张伟明"),
+          false,
+          `Plaintext PII leaked via AUDIT_META_COLS alias: ${serialized}`,
+        );
+        assert.match(serialized, /\{\{NAME_[a-z2-7]{8}\}\}/);
+      } finally {
+        engine.close();
+      }
+    } finally {
+      await ws.close();
+    }
   });
 });

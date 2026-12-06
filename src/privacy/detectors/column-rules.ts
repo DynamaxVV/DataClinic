@@ -1,13 +1,14 @@
 import type { Detection, PiiKind } from '../../contracts/privacy.js';
 
-export const nonPiiColumn = /订单|证书|编号|流水|金额|数量|哈希|hash|order|amount|certificate/i;
+export const nonPiiColumn =
+  /订单|证书|编号|流水|金额|数量|哈希|运单|快递|物流单|商品编码|货号|hash|order|amount|certificate|tracking|waybill|express|courier|sku|spu|barcode|isbn/i;
 
 export const freeTextColumn =
   /备注|说明|详情|描述|办理记录|标题|正文|摘要|附言|留言|内容|理由|原因|意见|反馈|note|comment|desc|detail|title|body|summary|content|text|msg|message|memo|remark|reason|rationale|feedback|opinion/i;
 
 const nonPiiScalarShapeRe = /^[A-Za-z0-9_.:/+-]+$/;
 
-const nonPiiSuffix =
+export const nonPiiSuffix =
   /(?:类型|类别|状态|数量|数目|总数|人数|次数|方式|标准|时间|日期|金额|率|数|量|(?:_|-)type|(?:_|-)status|(?:_|-)count|(?:_|-)rate|(?:_|-)date|(?:_|-)time|(?:_|-)amount)$/i;
 
 export const PLACEHOLDER_EXACT_RE =
@@ -18,18 +19,20 @@ export const PLACEHOLDER_GLOBAL_RE =
 
 const cnMobileCore = /^1(?:3\d|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8\d|9[0-35-9])\d{8}$/;
 
-export const landlineRe = /^0(?:10|2\d|[3-9]\d{2})[-－]?\d{7,8}$/;
+export const landlineRe = /^(?:\(0(?:10|2\d|[3-9]\d{2})\)|0(?:10|2\d|[3-9]\d{2}))[-－ ]?\d{7,8}$/;
 
 const privacySentinelRe =
   /^(?:无|无记录|无数据|无信息|无内容|暂无|暂无记录|暂无数据|暂无信息|暂无内容|未知|不详|未填|未填写|未提供|未采集|未录入|未公示|未公开|未申报|空|空值|缺省|缺失|不适用|不涉及|null|none|nil|nan|n\/a|na|unknown|empty|undefined|[-—–_./\\·•\s]+)$/i;
 
 const maskedValueRe = /^(?:\*+|[^*\s]{1,4}\*+[^*\s]{0,4}|.*\*{3,}.*)$/;
 
-/** Strict 1:1 UTF-16 length-preserving normalization for fullwidth digits, hyphens, plus, space, and X. */
+/** Strict 1:1 UTF-16 length-preserving normalization for fullwidth digits, parens, hyphens, plus, space, and X. */
 export function normalizeFullwidthPii(s: string): string {
-  return s.replace(/[\uFF10-\uFF19\uFF0D\uFF0B\u3000\uFF38\uFF58]/g, (ch) => {
+  return s.replace(/[\uFF10-\uFF19\uFF08\uFF09\uFF0D\uFF0B\u3000\uFF38\uFF58]/g, (ch) => {
     const code = ch.charCodeAt(0);
     if (code >= 0xff10 && code <= 0xff19) return String.fromCharCode(code - 0xff10 + 0x30);
+    if (code === 0xff08) return '(';
+    if (code === 0xff09) return ')';
     if (code === 0xff0d) return '-';
     if (code === 0xff0b) return '+';
     if (code === 0x3000) return ' ';
@@ -114,17 +117,31 @@ export function columnKind(column: string): PiiKind | undefined {
   }
   if (/邮箱|e-?mail/i.test(c)) return 'EMAIL';
   if (
-    /姓名|联系人|负责人|法定代表人|法人代表|经办人|监护人|首席代表(?:名称)?|^主任$|主任姓名|(?:操作|创建|审核|审批|填报|录入|登记|受理|办理|举报|投诉|申请|签发)人(?:姓名|名称|\([^)]*\)|（[^）]*）)?|contact_?person|^(?:user_?|contact_?|full_?)?name$|^(?:xm|lxr|fddbr|frdb)$/i.test(
+    /姓名|联系人|负责人|法定代表人|法人代表|经办人|监护人|首席代表(?:名称)?|^主任$|主任姓名|收件人|收货人|寄件人|发货人|买受人|出卖人|当事人|被执行人|被处罚人|申请人|投诉人|举报人|患者姓名|病人姓名|学生姓名|家长姓名|员工姓名|职工姓名|户主|持卡人|收款人|付款人|领款人|(?:操作|创建|审核|审批|填报|录入|登记|受理|办理|举报|投诉|申请|签发)人(?:姓名|名称|\([^)]*\)|（[^）]*）)?|consignee|recipient|receiver|sender|shipper|payee|payer|beneficiary|claimant|applicant|guardian|holder|contact_?person|(?:owner|buyer|seller|customer|client|patient|employee|staff|student)_?name|^(?:user_?|contact_?|full_?)?name$|^(?:xm|lxr|fddbr|frdb)$/i.test(
       c,
     )
   ) {
     return 'NAME';
   }
-  if (/住址|联系地址|详细地址|居住地址|户籍地址|(?:家庭|个人|户籍)住所|^住所$|address|^(?:jtzz|hjdz|xzz)$/i.test(c)) return 'ADDRESS';
-  if (/护照|passport/i.test(c)) return 'ACCOUNT';
+  if (
+    /住址|联系地址|详细地址|居住地址|户籍地址|收货地址|收件地址|寄送地址|配送地址|通信地址|通讯地址|现居地|家庭地址|(?:家庭|个人|户籍)住所|^住所$|^地址(?:$|和|及|与|栏|详情|信息|明细)|(?:ship|shipping|delivery|recv|receive|home|mailing|postal|live|res|resident)_?addr(?:ess)?|^(?:home|live|res|resident|user|cust)_?loc(?:ation)?$|address|^(?:jtzz|hjdz|xzz|jtdz|txdz|lxdz|jzdz|shdz)$/i.test(
+      c,
+    )
+  ) {
+    return 'ADDRESS';
+  }
+  if (/护照|passport|医保卡号?|社保卡号?|就诊卡号?|健康卡号?|诊疗卡号?|^(?:ybkh|sbkh|jzkh|jzk)$/i.test(c)) {
+    return 'ACCOUNT';
+  }
   if (nonPiiColumn.test(c)) return;
   if (/(?<![a-z])bank(?![a-z])/i.test(c)) return 'BANK_CARD';
-  if (/账号|account/i.test(c)) return 'ACCOUNT';
+  if (
+    /账号|昵称|网名|用户名|登录名|微信号|微信|支付宝|会员号|买家账号|卖家账号|account|(?<![a-z])acct(?![a-z])|(?:buyer|seller|user)_?nick|nick_?name|nickname|(?<![a-z])handle(?![a-z])|username|user_?name|login_?(?:name|id|acct)|wechat|wx_?id|openid|alipay/i.test(
+      c,
+    )
+  ) {
+    return 'ACCOUNT';
+  }
 }
 
 export function isNonPiiColumn(column: string): boolean {

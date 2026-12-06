@@ -29,13 +29,24 @@ import { createWorkspace } from "../../ingest/workspace.js";
 import { isDeterministicProbeFinding, type AgentScanResult } from "../../inspect/agent-scan.js";
 import {
   PROBE_SENTINEL_TOKENS,
+  buildPlainDecimalWhere,
+  buildSciNotationWhere,
   runDeterministicProbes,
   type ProbePolicyOverlays,
 } from "../../inspect/probes.js";
+import { discoverCrossTableRelations } from "../../inspect/cross-table.js";
 import {
   buildReadyMcpConfigSnippet,
   buildSanitizedMcpConfigSnippet,
 } from "../../mcp/config-snippet.js";
+import {
+  DEFAULT_GATEWAY_SEAM_SETTINGS,
+  sanitizeGatewaySeamSettings,
+  validateAndSanitizeGatewaySeamSettings,
+  type GatewaySeamSettingsInput,
+  type GatewaySeamState,
+} from "../../mcp/billing.js";
+import { GateMeteringLedger } from "../../mcp/metering.js";
 import { GateReadOnlyEngine } from "../../mcp/read-only-server.js";
 import { mergeFindings } from "../../merger.js";
 import { detectSensitiveColumns, scrubInlinePii } from "../../redaction.js";
@@ -66,18 +77,24 @@ import {
   type RuleStage,
 } from "../../contracts/index.js";
 import { DataClinicEngine } from "../../engine.js";
+import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../../llm.js";
 import {
   PrivacyChain,
   columnKind,
   columnRules,
   createLocalAstrLinkNer,
+  detectAutoFreeTextColumns,
+  freeTextColumn,
+  isNonPiiColumn,
   mergeSpans,
   pseudonym,
   pseudonymWithDigest,
   resolveAstrLinkModelDir,
+  summarizePrivacyAudit,
   valueRules,
   type LocalNerBackend,
   type LocalNerRuntime,
+  type PrivacyAuditSummary,
 } from "../../privacy/index.js";
 import { searchRunbooks } from "../../prove/runbooks.js";
 import {
@@ -96,13 +113,16 @@ import {
   type GoldenRegressionInput,
 } from "../../rules/index.js";
 import type {
+  BaselineDelta,
   ColumnStats,
   DiagnosticPlugin,
   DiagnosticReport,
+  EvidenceTier,
   GateCaseFile,
   IssueKind,
   RepairOp,
   RunMetrics,
+  Severity,
   TableProfile,
   VerifiedFinding,
   Workspace,
@@ -136,6 +156,7 @@ export interface StudioHealthSummary {
   subMetrics?: StudioHealthSubMetrics;
   dimensions?: StudioHealthDimension[];
   afterEstimate?: StudioHealthAfterEstimate;
+  potentialAfterAllResolved?: { score: number; grade: string; lift: number };
   complianceNotice?: string;
 }
 
@@ -150,6 +171,7 @@ export interface StudioTrialDiffItem {
   column?: string;
   before?: unknown;
   after?: unknown;
+  reason?: string;
 }
 
 export interface StudioTamperDrillStep {
@@ -165,6 +187,8 @@ export interface StudioTamperDrillResult {
   originalHeadHash: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+  tamperTarget?: { table: string; column: string; rowId: number | null };
+  beforeContentHashes?: Record<string, string>;
   steps: StudioTamperDrillStep[];
 }
 
@@ -186,12 +210,16 @@ export interface StudioNerSandboxStats {
 
 export interface StudioNerSandboxResult {
   maskedText: string;
+  redactedText?: string;
   entities: StudioNerSandboxEntity[];
   stats: StudioNerSandboxStats;
   engine: "onnx-local" | "regex-fallback";
   nerLoaded: boolean;
   warnings: string[];
   latencyMs: number;
+  sourceColumn?: string;
+  sourceRowId?: number;
+  detectorCounts?: Record<string, number>;
 }
 
 export interface StudioBatchRecheckItem {
@@ -211,9 +239,25 @@ export interface StudioBatchRecheckSummary {
   failed: number;
 }
 
+export interface StudioCrossPeriodRecheck {
+  targetFile: string;
+  rowCount: number;
+  activeRulesCount: number;
+  beforeFindingCount: number;
+  afterFindingCount: number;
+  beforeAffectedRows: number;
+  afterAffectedRows: number;
+  eliminatedFalsePositiveRows: number;
+  eliminatedFindings: Array<{ findingId: string; title: string; beforeRows: number; afterRows: number }>;
+  elapsedMs: number;
+  outboundBytes: number;
+  tokensUsed: number;
+}
+
 export interface StudioBatchRecheckResult {
   items: StudioBatchRecheckItem[];
   summary: StudioBatchRecheckSummary;
+  crossPeriod?: StudioCrossPeriodRecheck;
 }
 
 export type StudioDeliveryExportFormat = "xlsx" | "csv" | "both" | "replay" | "all";
@@ -225,6 +269,16 @@ export interface StudioDeliveryFileItem {
   downloadUrl: string;
 }
 
+export interface StudioPurificationManifest {
+  excludedColumns: string[];
+  allowedExposedColumns: string[];
+  freeTextNerApplied: boolean;
+  freeTextNerStatus: string;
+  quarantinedRowCount: number;
+  escapeFormulas: boolean;
+  staticBoundaryNote: string;
+}
+
 export interface StudioDeliveryExportResult {
   files: StudioDeliveryFileItem[];
   conservation: Replay["conservation"];
@@ -232,6 +286,52 @@ export interface StudioDeliveryExportResult {
   healthBefore: { score: number; grade: string } | null;
   healthAfter: { score: number; grade: string } | null;
   privacyWarnings: string[];
+  purificationManifest?: StudioPurificationManifest;
+}
+
+export interface StudioColumnMatrixItem {
+  name: string;
+  inferredType: ColumnStats["inferredType"];
+  nullCount: number;
+  emptyCount: number;
+  missingPct: number;
+  distinctCount: number;
+  uniqueRatio: number;
+  isSensitive: boolean;
+  privacyDisposition: "excluded" | "allowed_exposed" | "free_text_ner" | "safe";
+  privacyReasons: string[];
+  directCaseIds: string[];
+  pendingCaseCount: number;
+  resolvedCaseCount: number;
+  topValues: Array<{ value: string; count: number }>;
+  patternSketch: Array<{ pattern: string; count: number; ratio: number; examples: string[] }>;
+  samplePreview: Array<{ rowId: number; value: string; redacted: boolean }>;
+}
+
+export interface StudioTablePreview {
+  columns: string[];
+  excludedColumns: string[];
+  freeTextColumns: string[];
+  rawRedactedRows: Array<Record<string, unknown>>;
+  cleanColumns: string[];
+  cleanPreviewRows: Array<Record<string, unknown>>;
+}
+
+export interface StudioDeliveryReadiness {
+  gateAvailable: boolean;
+  gateMatchesCurrentManifest: boolean;
+  excludedColumns: string[];
+  allowedExposedColumns: string[];
+  quarantinedRows: number;
+  nerAvailable: boolean;
+  nerEngine: "onnx-local" | "regex-fallback";
+  escapeFormulasDefault: boolean;
+}
+
+export interface StudioAstGateStep {
+  id: "parse" | "allowlist" | "semantic" | "execution" | "output";
+  label: string;
+  status: "pass" | "blocked" | "skipped";
 }
 
 export interface StudioDemoDatasetPreset {
@@ -277,9 +377,14 @@ export interface StudioEvent {
 export interface StudioCaseSummary extends Omit<Case, "evidence"> {
   caseVersion: string;
   allowedTransitions: readonly CaseStatus[];
+  canApprove: boolean;
+  canQuarantine: boolean;
   title: string;
   affectedCount?: number;
   columns: string[];
+  evidenceTier?: EvidenceTier;
+  issueKind?: IssueKind;
+  severity?: Severity;
   evidenceCount: number;
   columnProfile?: ColumnStats;
   trialDiffs: StudioTrialDiffItem[];
@@ -338,6 +443,7 @@ export interface StudioOutboundFileSummary {
   zeroRawRowsAsserted: boolean;
   redactedColumns: string[];
   redactedColumnsCount: number;
+  auditSummary?: PrivacyAuditSummary;
   previewJson: string | null;
   truncated: boolean;
   error?: string;
@@ -363,12 +469,28 @@ export interface StudioProbePreset {
 export interface StudioCaseView extends Case {
   caseVersion: string;
   allowedTransitions: readonly CaseStatus[];
+  canApprove: boolean;
+  canQuarantine: boolean;
   title: string;
   affectedCount?: number;
   columns: string[];
+  evidenceTier?: EvidenceTier;
+  issueKind?: IssueKind;
+  severity?: Severity;
+  rootCause?: string;
+  suggestion?: string;
+  selectorSql?: string;
+  recommendedOps?: Array<{ op: string; summary: string; params: Record<string, unknown> }>;
+  conservationImpact?: {
+    approve: { cleanDelta: number; quarantinedDelta: number; deduplicatedDelta: number };
+    quarantine: { cleanDelta: number; quarantinedDelta: number; deduplicatedDelta: number };
+  };
+  conflictDiffColumns?: string[];
+  counterExampleRows?: Record<string, unknown>[];
+  baselineDelta?: BaselineDelta;
   columnProfile?: ColumnStats;
   columnSummary?: StudioColumnSummary;
-  trialDiffs?: Array<{ rowId?: string | number; column?: string; before?: unknown; after?: unknown }>;
+  trialDiffs?: StudioTrialDiffItem[];
   conflictSamples?: Record<string, unknown>[];
   runbookExcerpts?: Array<{ file: string; line: number; text: string; score?: number }>;
 }
@@ -423,6 +545,23 @@ export interface StudioServerOptions {
   /** Distillation mode (defaults to 'offline'). */
   distillMode?: "offline" | "redacted" | "local-llm";
   modelId?: string;
+  /** Optional external/local LLM OpenAI-compatible base URL override (validated by assertCompliantLlmConfig). */
+  llmEndpoint?: string;
+  /** Optional external/local LLM API key override (held in memory, never returned in plaintext). */
+  llmApiKey?: string;
+  /** Optional connectivity probe override for `/api/settings/llm/test`. */
+  llmConnectivityProbe?: (input: {
+    endpoint: string;
+    apiKey: string;
+    modelId: string;
+    mode: PrivacyMode;
+  }) => Promise<{
+    reachable: boolean;
+    status?: number;
+    latencyMs: number;
+    discoveredModels?: string[];
+    message?: string;
+  }>;
   outDir?: string;
   outboundPayloadHash?: string;
   privacyMode?: PrivacyMode;
@@ -914,12 +1053,20 @@ function buildStudioRegressionInput(params: {
       /(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|不脱敏|allow_expose)/i;
     if (
       denyExposeRe.test(rationale) ||
-      /(?:假名|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|允许暴露|allow_expose)/i.test(
+      /(?:假名|hmac|pseudonym|掩码|部分脱敏|部分掩码|局部脱敏|保留号段|保留区划|保留域名|mask_partial|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|允许暴露|allow_expose)/i.test(
         rationale,
       )
     ) {
-      if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
+      if (/(?:force_exclude|强制排除|强制屏蔽|强制剥离|不要假名|不要部分脱敏)/i.test(rationale)) {
+        privacyDecision = "force_exclude";
+      } else if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
         privacyDecision = "pseudonymize";
+      } else if (
+        /(?:部分脱敏|部分掩码|局部脱敏|掩码保留|保留前.*后|保留号段|保留区划|保留域名|mask_partial)/i.test(
+          rationale,
+        )
+      ) {
+        privacyDecision = "mask_partial";
       } else if (denyExposeRe.test(rationale)) {
         privacyDecision = "force_exclude";
       } else if (allowExposeRe.test(rationale)) {
@@ -1333,34 +1480,6 @@ function sqlStringLiteral(val: string): string {
   return `'${val.replaceAll("'", "''")}'`;
 }
 
-function buildPlainDecimalWhere(expr: string): string {
-  const t = `TRIM(CAST(${expr} AS TEXT))`;
-  return (
-    `${expr} IS NOT NULL AND ${t} <> '' ` +
-    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
-    `AND ${t} GLOB '*[0-9]*' ` +
-    `AND ${t} NOT GLOB '*[^0-9.+-]*' ` +
-    `AND ${t} NOT GLOB '*.*.*' ` +
-    `AND substr(${t}, 2) NOT GLOB '*[+-]*'`
-  );
-}
-
-function buildSciNotationWhere(expr: string): string {
-  const t = `LOWER(TRIM(CAST(${expr} AS TEXT)))`;
-  return (
-    `${expr} IS NOT NULL AND TRIM(CAST(${expr} AS TEXT)) <> '' ` +
-    `AND (${t} GLOB '[0-9]*' OR ${t} GLOB '+[0-9]*' OR ${t} GLOB '-[0-9]*' OR ${t} GLOB '.[0-9]*' OR ${t} GLOB '+.[0-9]*' OR ${t} GLOB '-.[0-9]*') ` +
-    `AND (${t} GLOB '*[0-9]e[0-9]*' OR ${t} GLOB '*[0-9]e+[0-9]*' OR ${t} GLOB '*[0-9]e-[0-9]*') ` +
-    `AND ${t} GLOB '*[0-9]' ` +
-    `AND ${t} NOT GLOB '*[^0-9.+e-]*' ` +
-    `AND ${t} NOT GLOB '*e*e*' ` +
-    `AND substr(${t}, 1, instr(${t}, 'e') - 1) NOT GLOB '*.*.*' ` +
-    `AND substr(${t}, 2, CASE WHEN instr(${t}, 'e') > 2 THEN instr(${t}, 'e') - 2 ELSE 0 END) NOT GLOB '*[+-]*' ` +
-    `AND substr(${t}, instr(${t}, 'e') + 1) NOT GLOB '*.*' ` +
-    `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*'`
-  );
-}
-
 function buildStrictNumericWhere(expr: string): string {
   return `(typeof(${expr}) IN ('integer', 'real') OR (${buildPlainDecimalWhere(expr)}) OR (${buildSciNotationWhere(expr)}))`;
 }
@@ -1462,6 +1581,62 @@ function resolveChartSensitiveColumns(params: {
   }
 
   return sensitive;
+}
+
+function computeCaseActionFlags(params: {
+  targetCase: Case;
+  profile?: TableProfile;
+  finding?: VerifiedFinding;
+  activeRules?: readonly ClinicRule[];
+}): { canApprove: boolean; canQuarantine: boolean } {
+  const { targetCase, profile, finding, activeRules } = params;
+  const liveOptions =
+    profile && finding
+      ? buildGateCaseFiles(profile, [finding], { rules: activeRules })[0]?.options
+      : undefined;
+  const rawOptions = Array.isArray(liveOptions)
+    ? liveOptions
+    : Array.isArray(targetCase.uiHints?.options)
+      ? (targetCase.uiHints.options as Array<{ key?: string; ops?: Array<{ op?: string }> }>)
+      : undefined;
+
+  const hasQuarantineOption =
+    Array.isArray(rawOptions) &&
+    rawOptions.some(
+      (option) =>
+        option &&
+        typeof option === "object" &&
+        Array.isArray(option.ops) &&
+        option.ops.some((op) => op?.op === "QuarantineRows"),
+    );
+  const hasNonQuarantineOption =
+    Array.isArray(rawOptions) &&
+    rawOptions.some(
+      (option) =>
+        option &&
+        typeof option === "object" &&
+        option.key !== "SKIP" &&
+        Array.isArray(option.ops) &&
+        option.ops.length > 0 &&
+        !option.ops.some((op) => op?.op === "QuarantineRows"),
+    );
+
+  const affected =
+    typeof targetCase.uiHints?.affectedCount === "number"
+      ? targetCase.uiHints.affectedCount
+      : finding?.affectedCount;
+
+  const canQuarantine =
+    !(Array.isArray(rawOptions) && !hasQuarantineOption) &&
+    !(profile && typeof affected === "number" && affected >= profile.rowCount);
+  const canApprove = !(
+    Array.isArray(rawOptions) &&
+    rawOptions.length > 0 &&
+    hasQuarantineOption &&
+    !hasNonQuarantineOption
+  );
+
+  return { canApprove, canQuarantine };
 }
 
 function buildSelectorMatchPredicate(
@@ -2316,6 +2491,41 @@ async function inspectOutboundFiles(
         ? `${scrubbed.slice(0, OUTBOUND_PREVIEW_MAX_CHARS)}\n... (已截断，总长 ${bytes.toLocaleString("en-US")} bytes)`
         : scrubbed;
 
+      let auditSummary: PrivacyAuditSummary | undefined;
+      if (filename === "outbound_payload.json") {
+        const auditPath = path.resolve(resolvedOutDir, "outbound_audit.json");
+        if (path.dirname(auditPath) === resolvedOutDir) {
+          let auditFd: number | undefined;
+          try {
+            auditFd = fs.openSync(auditPath, openFlags);
+            const auditStat = fs.fstatSync(auditFd);
+            if (auditStat.isFile() && auditStat.size <= OUTBOUND_MAX_FILE_BYTES) {
+              const rawAudit = JSON.parse(fs.readFileSync(auditFd, "utf8")) as unknown;
+              if (Array.isArray(rawAudit)) {
+                const validItems = rawAudit.filter(
+                  (x): x is { kind: string; by: "column-rules" | "value-rules" | "known-values" | "ner" } =>
+                    Boolean(x) &&
+                    typeof x === "object" &&
+                    typeof (x as { kind?: unknown }).kind === "string" &&
+                    typeof (x as { by?: unknown }).by === "string",
+                );
+                auditSummary = summarizePrivacyAudit(validItems);
+              }
+            }
+          } catch {
+            auditSummary = undefined;
+          } finally {
+            if (auditFd !== undefined) {
+              try {
+                fs.closeSync(auditFd);
+              } catch {
+                // Ignore close failure
+              }
+            }
+          }
+        }
+      }
+
       files.push({
         exists: true,
         valid: true,
@@ -2327,6 +2537,7 @@ async function inspectOutboundFiles(
         zeroRawRowsAsserted,
         redactedColumns,
         redactedColumnsCount: redactedColumns.length,
+        ...(auditSummary ? { auditSummary } : {}),
         previewJson,
         truncated,
       });
@@ -2386,6 +2597,51 @@ function mapGateVerifyChecks(
   return { checks, allChecksPassed: false };
 }
 
+const STUDIO_LLM_PRESETS = [
+  {
+    id: "ollama-local",
+    label: "Ollama 本地 (127.0.0.1:11434)",
+    endpoint: "http://127.0.0.1:11434/v1",
+    modelId: "qwen2.5:14b",
+    recommendedMode: "local-llm" as const,
+  },
+  {
+    id: "vllm-local",
+    label: "vLLM / LM Studio 本地 (127.0.0.1:8000)",
+    endpoint: "http://127.0.0.1:8000/v1",
+    modelId: "Qwen/Qwen2.5-14B-Instruct",
+    recommendedMode: "local-llm" as const,
+  },
+  {
+    id: "local-openai-compat",
+    label: "自定义本地 OpenAI 兼容网关 (127.0.0.1:8080)",
+    endpoint: "http://127.0.0.1:8080/v1",
+    modelId: "deepseek-chat",
+    recommendedMode: "local-llm" as const,
+  },
+  {
+    id: "deepseek-api",
+    label: "DeepSeek 国内直连 (api.deepseek.com)",
+    endpoint: "https://api.deepseek.com/v1",
+    modelId: "deepseek-chat",
+    recommendedMode: "redacted" as const,
+  },
+  {
+    id: "qwen-dashscope",
+    label: "阿里云百炼 DashScope",
+    endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    modelId: "qwen-plus",
+    recommendedMode: "redacted" as const,
+  },
+] as const;
+
+function maskLlmSecretKey(rawKey?: string): string {
+  const trimmed = rawKey?.trim() ?? "";
+  if (!trimmed) return "";
+  if (trimmed.length <= 6) return "****";
+  return `${trimmed.slice(0, 3)}***${trimmed.slice(-4)}`;
+}
+
 class PayloadTooLargeError extends Error {
   constructor(message: string) {
     super(message);
@@ -2394,7 +2650,7 @@ class PayloadTooLargeError extends Error {
 }
 
 const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-const DEFAULT_STUDIO_MODEL_ID = "opencode-go/deepseek-v4.1-flash";
+const DEFAULT_STUDIO_MODEL_ID = "deepseek-chat";
 
 function isValidPrivacyMode(val: unknown): val is PrivacyMode {
   return val === "offline" || val === "redacted" || val === "local-llm";
@@ -2577,6 +2833,106 @@ function createExclusiveRunDir(
     }
   }
   throw new ContractError("SCHEMA_INVALID", "Failed to allocate unique run directory");
+}
+
+async function mountStudioReferenceTables(ws: Workspace, refPaths: readonly string[]): Promise<void> {
+  if (refPaths.length === 0) return;
+  if (refPaths.length > 10) {
+    throw new ContractError(
+      "SCHEMA_INVALID",
+      `At most 10 reference tables can be attached (received ${refPaths.length}).`,
+    );
+  }
+  const seen = new Set<string>();
+  let idx = 1;
+  for (const rawPath of refPaths) {
+    const absPath = path.resolve(rawPath);
+    if (seen.has(absPath)) continue;
+    seen.add(absPath);
+    await ws.mountReferenceTable(`ref_${idx}`, absPath);
+    idx += 1;
+  }
+  if (idx > 1) {
+    await discoverCrossTableRelations(ws);
+  }
+}
+
+function collectExistingRefFilesFromRun(runsDir: string, runDir: string, recordedRefs?: unknown): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(recordedRefs)) {
+    for (const item of recordedRefs) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      const abs = path.resolve(item);
+      if (isLexicallyInside(runsDir, abs)) {
+        const check = assertNoSymlinkPathInside(runsDir, abs);
+        if (check.exists && check.isFile && isSupportedTableExtension(abs)) {
+          candidates.push(abs);
+        }
+      } else {
+        try {
+          const st = fs.lstatSync(abs);
+          if (!st.isSymbolicLink() && st.isFile() && isSupportedTableExtension(abs)) {
+            candidates.push(abs);
+          }
+        } catch {
+          // Skip missing external reference file on reload
+        }
+      }
+    }
+    if (candidates.length > 0) return candidates.slice(0, 10);
+  }
+
+  const refsDir = path.join(runDir, "refs");
+  const refsCheck = assertNoSymlinkPathInside(runsDir, refsDir);
+  if (!refsCheck.exists) return [];
+  try {
+    const entries = fs.readdirSync(refsDir).sort();
+    for (const name of entries) {
+      if (name.startsWith(".")) continue;
+      const full = path.join(refsDir, name);
+      const st = fs.lstatSync(full);
+      if (!st.isSymbolicLink() && st.isFile() && isSupportedTableExtension(full)) {
+        candidates.push(full);
+      }
+      if (candidates.length >= 10) break;
+    }
+  } catch {
+    return [];
+  }
+  return candidates;
+}
+
+function sanitizeStudioReferencesForState(profile?: TableProfile): {
+  referenceTables: Array<{
+    alias: string;
+    sourceFile: string;
+    sourceHash: string;
+    rowCount: number;
+    columnCount: number;
+  }>;
+  crossTableRelations: Array<{
+    refAlias: string;
+    refFile: string;
+    relationKind: NonNullable<TableProfile["crossTableRelations"]>[number]["relationKind"];
+    schemaOverlapRatio: number;
+    joinKeys: NonNullable<TableProfile["crossTableRelations"]>[number]["joinKeys"];
+  }>;
+} {
+  const referenceTables = (profile?.referenceTables ?? []).map((ref) => ({
+    alias: ref.alias,
+    sourceFile: path.basename(ref.sourceFile),
+    sourceHash: ref.sourceHash,
+    rowCount: ref.rowCount,
+    columnCount: ref.columnNames.length,
+  }));
+  const crossTableRelations = (profile?.crossTableRelations ?? []).map((rel) => ({
+    refAlias: rel.refAlias,
+    refFile: path.basename(rel.refFile),
+    relationKind: rel.relationKind,
+    schemaOverlapRatio: rel.schemaOverlapRatio,
+    joinKeys: rel.joinKeys.slice(0, 5),
+  }));
+  return { referenceTables, crossTableRelations };
 }
 
 function resolveSafeRunDir(runsDir: string, rawRunId: unknown): { runId: string; runDir: string } {
@@ -3101,10 +3457,202 @@ function collectSafeTableFilesUnderDir(
   return results;
 }
 
+function computeConflictDiffColumns(
+  samples: readonly Record<string, unknown>[] | undefined,
+  excludedCols: ReadonlySet<string>,
+): string[] {
+  if (!samples || samples.length < 2) return [];
+  const allKeys = Object.keys(samples[0]).filter(
+    (k) => k !== "_row_id" && !excludedCols.has(k),
+  );
+  const diffCols: string[] = [];
+  for (const key of allKeys) {
+    const vals = new Set(samples.map((r) => JSON.stringify(r[key] ?? null)));
+    if (vals.size > 1) diffCols.push(key);
+  }
+  return diffCols;
+}
+
+function formatRepairOpSummary(op: RepairOp): { op: string; summary: string; params: Record<string, unknown> } {
+  switch (op.op) {
+    case "DropRedundantColumns":
+      return {
+        op: op.op,
+        summary: `剔除冗余列 [${op.columns.join(", ")}]`,
+        params: { columns: op.columns, reason: op.reason },
+      };
+    case "NormalizeColumnFormat":
+      return {
+        op: op.op,
+        summary: `格式归一 ${op.column} (${op.rule})`,
+        params: {
+          column: op.column,
+          rule: op.rule,
+          ...(op.sentinelValues ? { sentinelValues: op.sentinelValues } : {}),
+        },
+      };
+    case "MapDictionaryValue":
+      return {
+        op: op.op,
+        summary: `字典映射 ${op.column} (${Object.keys(op.mapping).length} 项)`,
+        params: { column: op.column, mappingSize: Object.keys(op.mapping).length },
+      };
+    case "DeduplicateExactRows":
+      return {
+        op: op.op,
+        summary: `全业务列精确去重 (${op.columns.length} 列)`,
+        params: { columns: op.columns },
+      };
+    case "QuarantineRows":
+      return {
+        op: op.op,
+        summary: `隔离冲突行 (${op.conflictKind})`,
+        params: { conflictKind: op.conflictKind, selectorType: op.selector.type },
+      };
+  }
+}
+
+function buildAstGatePipeline(ok: boolean, stage?: string): StudioAstGateStep[] {
+  const gates: Array<{ id: StudioAstGateStep["id"]; label: string }> = [
+    { id: "parse", label: "① 单语句解析" },
+    { id: "allowlist", label: "② AST 视图/函数白名单" },
+    { id: "semantic", label: "③ 语义混指标护栏" },
+    { id: "execution", label: "④ 只读沙箱与剥离列" },
+    { id: "output", label: "⑤ 回包脱敏与 50 行限流" },
+  ];
+  if (ok) {
+    return gates.map((g) => ({ ...g, status: "pass" }));
+  }
+  const s = (stage ?? "").toLowerCase();
+  const blockedId: StudioAstGateStep["id"] =
+    s === "input" || s === "parse" || s === "statements"
+      ? "parse"
+      : s === "allowlist"
+        ? "allowlist"
+        : s === "semantic"
+          ? "semantic"
+          : s === "cost" || s === "output"
+            ? "output"
+            : "execution";
+  let seenBlocked = false;
+  return gates.map((g) => {
+    if (g.id === blockedId) {
+      seenBlocked = true;
+      return { ...g, status: "blocked" };
+    }
+    return { ...g, status: seenBlocked ? "skipped" : "pass" };
+  });
+}
+
+function buildProbeHumanDiagnostics(params: {
+  sql: string;
+  code: string;
+  stage: string;
+  message: string;
+  detail?: Record<string, unknown>;
+  excludedColumns: readonly string[];
+  availableColumns?: readonly string[];
+}): { humanReason: string; bareTableRisk?: string; suggestedSafeSql?: string } {
+  const { sql, stage, message, detail, excludedColumns, availableColumns } = params;
+  const s = stage.toLowerCase();
+
+  if (s === "semantic") {
+    const innerDetail =
+      detail && typeof detail.detail === "object" && detail.detail !== null
+        ? (detail.detail as Record<string, unknown>)
+        : detail;
+    const col =
+      typeof innerDetail?.column === "string"
+        ? innerDetail.column
+        : typeof detail?.column === "string"
+          ? detail.column
+          : "";
+    const rawDim =
+      typeof innerDetail?.dimension === "string"
+        ? innerDetail.dimension
+        : typeof detail?.dimension === "string"
+          ? detail.dimension
+          : "";
+    const matchedDim = rawDim
+      ? (availableColumns?.find((c) => c.toLowerCase() === rawDim.toLowerCase()) ??
+        (availableColumns ? "" : rawDim))
+      : "";
+    const safeSql = matchedDim
+      ? `SELECT ${quoteIdent(matchedDim)}, COUNT(*) AS row_count FROM clean_verified_view GROUP BY ${quoteIdent(matchedDim)}`
+      : `SELECT COUNT(*) AS clean_rows FROM clean_verified_view`;
+    return {
+      humanReason: matchedDim
+        ? `命中语义护栏：数值列「${col || "指标值"}」混放不同量纲，必须按维度「${matchedDim}」过滤或 GROUP BY 后才允许聚合`
+        : "命中语义护栏：混指标列禁止无维度分组直接聚合",
+      bareTableRisk:
+        "若跳过闸门把原表直接喂给 AI 执行 SUM/AVG，SQL 0 报错但会把万元、百分比等不同量纲强行混加，导致统计结果成倍失真。",
+      suggestedSafeSql: safeSql,
+    };
+  }
+
+  if (s === "allowlist") {
+    if (/raw_immutable_snapshot/i.test(sql) || /access denied to relation/i.test(message)) {
+      return {
+        humanReason: "AST 视图白名单拦截：禁止下游 AI 直查原始快照表 raw_immutable_snapshot，仅允许访问洁净视图 clean_verified_view",
+        bareTableRisk: "直接暴露原始未治理表会导致未脱敏敏感字段和冲突脏行进入下游模型上下文。",
+        suggestedSafeSql: "SELECT COUNT(*) AS clean_rows FROM clean_verified_view",
+      };
+    }
+    if (/unsupported ast node/i.test(message) || /\b(drop|delete|update|insert|alter|create|copy|attach)\b/i.test(sql)) {
+      return {
+        humanReason: "AST 语法白名单拦截：只读闸门仅放行单条 SELECT 查询，DDL/DML 写入与表篡改命令全部硬阻断",
+      };
+    }
+    if (/free-text column/i.test(message)) {
+      return {
+        humanReason: "AST 自由文本护栏拦截：禁止对自由文本列使用切片（SUBSTR/LEFT）或模式探测（LIKE）防逐字符猜库",
+      };
+    }
+    if (/table function is forbidden|function is not approved/i.test(message)) {
+      return {
+        humanReason: "AST 函数白名单拦截：禁用元数据探测及外部文件函数（如 duckdb_tables / read_csv）防宿主越权读取",
+      };
+    }
+    return {
+      humanReason: "AST 查询白名单拦截：查询包含未授权表、节点或函数",
+    };
+  }
+
+  if (s === "parse" || s === "statements" || s === "input") {
+    return {
+      humanReason: "语句解析与注入防护拦截：仅允许合法的单条只读 SELECT 语句",
+    };
+  }
+
+  if (s === "cost" || s === "output") {
+    return {
+      humanReason: "计算资源与出数护栏拦截：查询超时或结果超出安全字节/行数上限",
+    };
+  }
+
+  const matchedSens = excludedColumns.find((col) => sql.includes(col));
+  if (matchedSens) {
+    return {
+      humanReason: `敏感列物理剥离拦截：字段「${matchedSens}」已在 compile 阶段通过 SELECT * EXCLUDE 物理移除出 clean_verified_view，下游 AI 无法读取`,
+      bareTableRisk: "若直查原始表，敏感姓名/手机号/备注将以明文泄露进外部模型会话。",
+      suggestedSafeSql: "SELECT COUNT(*) AS clean_rows FROM clean_verified_view",
+    };
+  }
+  return {
+    humanReason: `只读沙箱执行拦截：${message || "目标列或视图不可访问"}`,
+  };
+}
+
 function discoverDemoDatasets(repoRoot?: string): StudioDemoDatasetPreset[] {
   const effectiveRoot = repoRoot ? path.resolve(repoRoot) : process.cwd();
   const examplesDir = path.join(effectiveRoot, "examples");
   const datasets = collectSafeTableFilesUnderDir(examplesDir, "examples", 6, 3);
+  datasets.sort((a, b) => {
+    const aPrimary = a.fileName === "clinic_minimal_demo.csv" ? 0 : a.fileName === "clinic_minimal_next_month.csv" ? 1 : 2;
+    const bPrimary = b.fileName === "clinic_minimal_demo.csv" ? 0 : b.fileName === "clinic_minimal_next_month.csv" ? 1 : 2;
+    if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+    return a.fileName.localeCompare(b.fileName);
+  });
   const seen = new Set(datasets.map((d) => path.resolve(d.path)));
 
   const compDirRaw = process.env.DATACLINIC_COMPETITION_DATA_DIR?.trim();
@@ -3228,6 +3776,15 @@ interface ActiveSession {
   lastDeliveryPackManifestSig: string | null;
   deliveryPackWasExported: boolean;
   conservationPreviewCache: { sig: string; value: Replay["conservation"] } | null;
+  columnMatrixCache?: {
+    sig: string;
+    columnSummaries: StudioColumnMatrixItem[];
+    tableLevelCaseIds: string[];
+  };
+  tablePreviewCache?: {
+    sig: string;
+    preview: StudioTablePreview;
+  };
   lastCompiledOpsByCaseId: Map<string, string>;
   lastCompiledOpsByFindingId: Map<string, string>;
   prefetchedDistill?: { caseId: string; reason: string; rule: ClinicRule };
@@ -3373,7 +3930,47 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           allFindings,
           projectedCases,
         );
-        return formatUpgradedHealthSummary(computed);
+        const summary = formatUpgradedHealthSummary(computed);
+        const hasPending = rawCases.some(
+          (c) => c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED" || c.status === "DETECTED" || c.status === "TRIALED",
+        );
+        if (hasPending) {
+          const allResolvedCases = rawCases.map((c) => {
+            if (c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED" || c.status === "DETECTED" || c.status === "TRIALED") {
+              const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
+              const isQuar =
+                finding?.kind === "entity_topology" ||
+                finding?.kind === "constraint_ref" ||
+                (c.findingId ?? "").startsWith("nonai-dup-pk-") ||
+                (c.findingId ?? "").startsWith("nonai-sci-notation-") ||
+                (c.findingId ?? "").startsWith("nonai-zero-sentinel-") ||
+                (c.findingId ?? "").startsWith("nonai-time-inversion-");
+              return { ...c, status: (isQuar ? "QUARANTINED" : "APPROVED") as CaseStatus };
+            }
+            return c;
+          });
+          const potentialProjected = projectStudioCasesToGateForHealth(
+            session.profile,
+            allFindings,
+            allResolvedCases,
+            activeRules,
+          );
+          const potentialComputed = computePostGovernanceHealthIndex(
+            session.profile,
+            allFindings,
+            potentialProjected,
+          );
+          const pScore = potentialComputed.after_governance_estimate?.score ?? potentialComputed.data_health_index;
+          const pGrade = potentialComputed.after_governance_estimate?.grade ?? potentialComputed.grade;
+          summary.potentialAfterAllResolved = {
+            score: pScore,
+            grade: pGrade,
+            lift: Number((pScore - summary.score).toFixed(1)),
+          };
+        } else if (summary.afterEstimate) {
+          summary.potentialAfterAllResolved = { ...summary.afterEstimate };
+        }
+        return summary;
       } catch {
         // Fall through to normalized fallback if synthetic session profile is partial
       }
@@ -3384,8 +3981,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     return null;
   };
 
+  let defaultPrivacyMode: PrivacyMode = options.privacyMode ?? "offline";
   let defaultDistillMode: "offline" | "redacted" | "local-llm" = options.distillMode ?? "offline";
   let defaultModelId = options.modelId ?? DEFAULT_STUDIO_MODEL_ID;
+  let llmEndpointOverride: string | undefined = options.llmEndpoint?.trim() || undefined;
+  let llmApiKeyOverride: string | undefined = options.llmApiKey?.trim() || undefined;
+  let gatewaySeamState: GatewaySeamState = { ...DEFAULT_GATEWAY_SEAM_SETTINGS };
 
   // Inert fallback stores & launcher engine used only before a session is opened
   const fallbackCaseStore = new CaseStore(path.join(runsDir, ".no-active-session-manifest.json"));
@@ -3399,6 +4000,45 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   // so switching S1 (even single-agent) -> S2 -> S1 restores S1's exact review context without blindly
   // reusing unrelated historical runs of a different strategy.
   const workbookSheetRuns = new Map<string, Map<string, { runId: string; strategy: "non-ai" | "single" }>>();
+
+  const getEffectiveLlmEndpoint = (): string => llmEndpointOverride || resolveBaseUrl();
+  const getEffectiveLlmApiKey = (): string | undefined =>
+    llmApiKeyOverride?.trim() || process.env.DATACLINIC_API_KEY?.trim() || undefined;
+
+  const buildSanitizedLlmSettings = () => {
+    const effectiveEndpoint = getEffectiveLlmEndpoint();
+    const effectiveMode = activeSession?.distillMode ?? defaultDistillMode;
+    const effectiveModel = activeSession?.modelId ?? defaultModelId;
+    const configuredKey = llmApiKeyOverride?.trim() ?? "";
+    const envKey = process.env.DATACLINIC_API_KEY?.trim() ?? "";
+    const activeKey = configuredKey || envKey;
+    const apiKeySource = configuredKey ? ("studio" as const) : envKey ? ("env" as const) : ("none" as const);
+    let complianceValid = true;
+    let complianceError: string | null = null;
+    if (effectiveMode !== "offline") {
+      try {
+        assertCompliantLlmConfig(effectiveEndpoint, effectiveModel, effectiveMode);
+      } catch (err) {
+        complianceValid = false;
+        complianceError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return {
+      mode: effectiveMode,
+      distillMode: effectiveMode,
+      defaultPrivacyMode,
+      privacyMode: activeSession?.privacyMode ?? defaultPrivacyMode,
+      modelId: effectiveModel,
+      endpoint: effectiveEndpoint,
+      endpointSource: llmEndpointOverride ? ("studio" as const) : ("env-or-default" as const),
+      hasApiKey: Boolean(activeKey),
+      apiKeyMasked: maskLlmSecretKey(activeKey),
+      apiKeySource,
+      complianceValid,
+      complianceError,
+      presets: STUDIO_LLM_PRESETS,
+    };
+  };
 
   const requireSession = (): ActiveSession => {
     if (!activeSession) {
@@ -3610,13 +4250,71 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       }
     }
 
+    const evidenceTier = finding?.tier ?? (typeof c.uiHints?.tier === "string" ? (c.uiHints.tier as EvidenceTier) : "deterministic");
+    const issueKind = finding?.kind ?? (typeof c.uiHints?.kind === "string" ? (c.uiHints.kind as IssueKind) : undefined);
+    const severity = finding?.severity ?? (typeof c.uiHints?.severity === "string" ? (c.uiHints.severity as Severity) : undefined);
+    const rootCause = finding?.rootCause ?? (typeof c.uiHints?.rootCause === "string" ? c.uiHints.rootCause : undefined);
+    const suggestion = finding?.suggestion ?? (typeof c.uiHints?.suggestion === "string" ? c.uiHints.suggestion : undefined);
+    const selectorSql = finding?.selector?.type === "sql" ? finding.selector.query : undefined;
+    const counterExampleRows = finding?.counterExampleRows?.length
+      ? finding.counterExampleRows.slice(0, 6)
+      : undefined;
+    const baselineDelta = finding?.baselineDelta;
+
+    const { ops: effectiveOps } = resolveEffectiveOpsForCase(
+      c,
+      finding,
+      primaryCol ?? "",
+      false,
+    );
+    const recommendedOps = effectiveOps.map(formatRepairOpSummary);
+    const affected = affectedCount ?? 0;
+    const isExactDup = (c.findingId ?? "").startsWith("nonai-exact-dup-rows");
+    const excessMatch = title.match(/多余\s*(\d+)\s*行/);
+    const dedupDelta = isExactDup && excessMatch ? Number.parseInt(excessMatch[1], 10) : 0;
+    const isFormatFix = effectiveOps.some(
+      (op) => op.op === "NormalizeColumnFormat" || op.op === "MapDictionaryValue" || op.op === "DropRedundantColumns",
+    );
+    const isQuarantineRecommended = effectiveOps.some((op) => op.op === "QuarantineRows");
+    const conservationImpact = {
+      approve: isExactDup
+        ? { cleanDelta: -dedupDelta, quarantinedDelta: 0, deduplicatedDelta: dedupDelta }
+        : isFormatFix || !isQuarantineRecommended
+          ? { cleanDelta: 0, quarantinedDelta: 0, deduplicatedDelta: 0 }
+          : { cleanDelta: -affected, quarantinedDelta: affected, deduplicatedDelta: 0 },
+      quarantine: {
+        cleanDelta: -affected,
+        quarantinedDelta: affected,
+        deduplicatedDelta: 0,
+      },
+    };
+
+    const { canApprove, canQuarantine } = computeCaseActionFlags({
+      targetCase: c,
+      profile: session.profile,
+      finding,
+      activeRules: session.ruleStore.getActiveRules({ includeCanary: session.includeCanary }),
+    });
+
     return {
       ...c,
       caseVersion: caseVersion(c),
       allowedTransitions: ALLOWED_TRANSITIONS[c.status],
+      canApprove,
+      canQuarantine,
       title,
       affectedCount,
       columns,
+      evidenceTier,
+      ...(issueKind ? { issueKind } : {}),
+      ...(severity ? { severity } : {}),
+      ...(rootCause ? { rootCause } : {}),
+      ...(suggestion ? { suggestion } : {}),
+      ...(selectorSql ? { selectorSql } : {}),
+      recommendedOps,
+      conservationImpact,
+      ...(counterExampleRows ? { counterExampleRows } : {}),
+      ...(baselineDelta ? { baselineDelta } : {}),
       ...(columnProfile ? { columnProfile } : {}),
       ...(trialDiffs ? { trialDiffs } : {}),
       ...(conflictSamples ? { conflictSamples } : {}),
@@ -3719,14 +4417,56 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               if (collected.length >= 5) break;
             }
             if (collected.length === 0 && dryRun.quarantineEntries.length > 0) {
+              const conflictCols = computeConflictDiffColumns(detail.conflictSamples, sensitiveCols);
+              const focusCols = [
+                ...(primaryCol && !sensitiveCols.has(primaryCol) ? [primaryCol] : []),
+                ...conflictCols,
+              ].filter((col, i, arr) => arr.indexOf(col) === i);
+              const sampleByRowId = new Map<string, Record<string, unknown>>();
+              for (const row of detail.conflictSamples ?? []) {
+                if (row._row_id !== undefined && row._row_id !== null) {
+                  sampleByRowId.set(String(row._row_id), row);
+                }
+              }
+              const queriedByRowId = new Map<string, Record<string, unknown>>();
+              if (session.ws && dryRun.quarantineEntries.some((q) => !sampleByRowId.has(String(q.rowId)))) {
+                try {
+                  const rowIds = dryRun.quarantineEntries.slice(0, 5).map((q) => q.rowId);
+                  const qRes = await session.ws.query(
+                    `SELECT * FROM dataset WHERE _row_id IN (${rowIds.map((id) => Number(id)).filter(Number.isFinite).join(",") || "-1"})`,
+                    5,
+                  );
+                  for (const r of qRes.rows as Array<Record<string, unknown>>) {
+                    if (r._row_id !== undefined && r._row_id !== null) {
+                      queriedByRowId.set(String(r._row_id), r);
+                    }
+                  }
+                } catch {
+                  // Ignore lookup fallback failure
+                }
+              }
               for (const q of dryRun.quarantineEntries.slice(0, 5)) {
                 const useInternal = pkSensitive || !q.primaryKeyValue;
+                const rowObj = sampleByRowId.get(String(q.rowId)) ?? queriedByRowId.get(String(q.rowId));
+                let beforeSnap = "";
+                if (rowObj) {
+                  const candidateCols = focusCols.length > 0
+                    ? focusCols
+                    : Object.keys(rowObj).filter((k) => k !== "_row_id" && !sensitiveCols.has(k)).slice(0, 3);
+                  const parts: string[] = [];
+                  for (const k of candidateCols.slice(0, 3)) {
+                    const v = rowObj[k];
+                    if (v !== undefined) parts.push(`${k}=${v === null ? "NULL" : String(v)}`);
+                  }
+                  beforeSnap = parts.join(" · ");
+                }
                 collected.push({
                   rowId: useInternal ? q.rowId : q.primaryKeyValue,
                   isInternalRowId: useInternal,
-                  column: primaryCol || q.conflictKind,
-                  before: q.reason,
+                  column: conflictCols[0] || primaryCol || q.conflictKind,
+                  before: beforeSnap || `[${q.conflictKind}]`,
                   after: "[QUARANTINED]",
+                  reason: q.reason,
                 });
               }
             }
@@ -3826,11 +4566,16 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       }
       const safeBefore = isSensCol ? "[REDACTED]" : await scrubVal(item.before, colName);
       const safeAfter = isSensCol ? "[REDACTED]" : await scrubVal(item.after, colName);
+      const safeReason =
+        typeof item.reason === "string" && item.reason.trim()
+          ? String(await scrubVal(item.reason, ""))
+          : undefined;
       preRedacted.push({
         ...(safeRowId !== undefined ? { rowId: safeRowId } : {}),
         ...(colName ? { column: colName } : {}),
         ...(item.before !== undefined ? { before: safeBefore } : {}),
         ...(item.after !== undefined ? { after: safeAfter } : {}),
+        ...(safeReason ? { reason: safeReason } : {}),
       });
     }
 
@@ -4000,9 +4745,14 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       ...(safeFields.data.uiHints !== undefined ? { uiHints: safeFields.data.uiHints } : {}),
       caseVersion: rest.caseVersion,
       allowedTransitions: rest.allowedTransitions,
+      canApprove: rest.canApprove,
+      canQuarantine: rest.canQuarantine,
       title: safeFields.data.title,
       ...(rest.affectedCount !== undefined ? { affectedCount: rest.affectedCount } : {}),
       columns: rest.columns,
+      ...(rest.evidenceTier ? { evidenceTier: rest.evidenceTier } : {}),
+      ...(rest.issueKind ? { issueKind: rest.issueKind } : {}),
+      ...(rest.severity ? { severity: rest.severity } : {}),
       evidenceCount: Array.isArray(rawEvidence) ? rawEvidence.length : 0,
       ...(safeColumnProfile ? { columnProfile: safeColumnProfile } : {}),
       trialDiffs: safeTrialDiffs,
@@ -4024,6 +4774,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   const invalidateDeliveryPack = (session: ActiveSession): void => {
     session.lastDeliveryPackManifestSig = null;
     session.conservationPreviewCache = null;
+    session.columnMatrixCache = undefined;
+    session.tablePreviewCache = undefined;
     if (!session.outDir) return;
     const deliveryDir = path.join(session.outDir, "delivery-pack");
     try {
@@ -4040,6 +4792,181 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     } catch {
       // Ignore symlink or IO errors during best-effort delivery-pack invalidation
     }
+  };
+
+  const reconcileAndPersistSessionCases = async (session: ActiveSession): Promise<boolean> => {
+    if (!session.ws || !session.profile) return false;
+    const currentCases = session.caseStore.read();
+    const rules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
+    const probes = await runDeterministicProbes(session.ws, {
+      plugin: session.plugin,
+      rules,
+      includeCanary: session.includeCanary,
+    });
+    const probeIds = new Set(probes.findings.map((f) => f.id));
+    const findings = [
+      ...probes.findings,
+      ...[...session.findingsById.values()].filter(
+        (f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id),
+      ),
+    ];
+    const baseline = buildGateCaseFiles(session.profile, findings, { rules });
+    const { newCases, reconciledStudioCases } = reconcileStudioCases(currentCases, baseline, {
+      activeRules: rules,
+    });
+    const changed =
+      newCases.length > 0 || JSON.stringify(reconciledStudioCases) !== JSON.stringify(currentCases);
+    if (!changed) return false;
+    writeManifest(session.manifestPath, reconciledStudioCases);
+    session.findingsById.clear();
+    for (const f of findings) session.findingsById.set(f.id, f);
+    session.trialDiffsCache.clear();
+    invalidateDeliveryPack(session);
+    const refreshedHealth = buildLiveHealthSummary(session, reconciledStudioCases);
+    if (refreshedHealth) {
+      session.latestHealthIndex = refreshedHealth;
+    }
+    return true;
+  };
+
+  const readLiveMeteringSummary = (session: ActiveSession): Record<string, number> => {
+    const out: Record<string, number> = { ...session.meteringSummary };
+    if (!session.outDir) return out;
+    const meteringPath = path.join(session.outDir, "gate_metering.sqlite");
+    try {
+      const check = assertNoSymlinkPathInside(session.outDir, meteringPath);
+      if (!check.exists || !check.isFile) return out;
+      const ledger = new GateMeteringLedger(meteringPath);
+      try {
+        const s = ledger.getSummary(10);
+        if (s.totalCalls > 0) {
+          out.total_calls = s.totalCalls;
+          out.ok_calls = s.okCalls;
+          out.rejected_calls = s.rejectedCalls;
+          out.rows_scanned = s.totalRowsScanned;
+          out.rows_returned = s.totalRowsReturned;
+          out.estimated_tokens = s.totalEstimatedTokens;
+          out.estimated_raw_tokens_saved = s.totalEstimatedRawTokensSaved;
+        }
+      } finally {
+        ledger.close();
+      }
+    } catch {
+      // Keep cached session meteringSummary if ledger is unreadable
+    }
+    return out;
+  };
+
+  const enrichCasesForReplay = async (
+    session: ActiveSession,
+    rawCases: readonly Case[],
+    nerBackend?: LocalNerBackend,
+  ): Promise<Case[]> => {
+    const rules = session.ruleStore.read().rules;
+    const sensitiveColsSet = session.profile
+      ? resolveChartSensitiveColumns({
+          profile: session.profile,
+          excludedColumns: session.latestExcludedColumns,
+          extraSensitiveColumns: session.extraSensitiveColumns,
+          rules,
+          includeCanary: session.includeCanary,
+        })
+      : new Set<string>([...session.latestExcludedColumns, ...(session.extraSensitiveColumns ?? [])]);
+    const allowedExposeSet = new Set<string>(
+      rules
+        .filter(
+          (r): r is Extract<ClinicRule, { type: "column_privacy_policy" }> =>
+            r.enabled &&
+            r.type === "column_privacy_policy" &&
+            r.decision === "allow_expose" &&
+            r.stage === "enforced" &&
+            !session.latestExcludedColumns.includes(r.column),
+        )
+        .map((r) => r.column),
+    );
+    const freeColsSet = session.profile
+      ? new Set<string>(
+          session.profile.columns
+            .map((col) => col.name)
+            .filter(
+              (n) =>
+                !sensitiveColsSet.has(n) &&
+                !allowedExposeSet.has(n) &&
+                (freeTextColumn.test(n) ||
+                  detectAutoFreeTextColumns(session.profile!, { allowedExposedColumns: allowedExposeSet }).has(n)),
+            ),
+        )
+      : new Set<string>();
+    const chain = new PrivacyChain(nerBackend);
+    if (session.profile) {
+      for (const col of session.profile.columns) {
+        if (!sensitiveColsSet.has(col.name)) continue;
+        for (const tv of col.topValues.slice(0, 12)) {
+          if (tv.value) await chain.seed(tv.value, col.name);
+        }
+      }
+    }
+
+    const out: Case[] = [];
+    for (const c of rawCases) {
+      if (Array.isArray(c.evidence) && c.evidence.length > 0) {
+        out.push(c);
+        continue;
+      }
+      const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
+      const detail = enrichCaseDetail(session, c);
+      const safeDiffs = await deriveRedactedTrialDiffs(session, c, detail);
+      let derived: Array<Record<string, unknown>> = [];
+      if (safeDiffs.length > 0) {
+        derived = safeDiffs.slice(0, 5).map((d) => ({
+          ...(d.rowId !== undefined ? { rowId: d.rowId } : {}),
+          column: d.column,
+          before: d.before ?? null,
+          after: d.after ?? null,
+          ...(d.reason ? { reason: d.reason } : {}),
+        }));
+      } else {
+        const rawSamples = finding?.sampleRows?.length
+          ? finding.sampleRows.slice(0, 4)
+          : Array.isArray(c.uiHints?.conflictSamples)
+            ? (c.uiHints.conflictSamples as Record<string, unknown>[]).slice(0, 4)
+            : [];
+        for (const row of rawSamples) {
+          const item: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) {
+            if (v === undefined) continue;
+            if (k !== "_row_id" && sensitiveColsSet.has(k)) {
+              item[k] = "[REDACTED]";
+            } else if (k === "_row_id" || allowedExposeSet.has(k) || (isNonPiiColumn(k) && !sensitiveColsSet.has(k))) {
+              item[k] = v;
+            } else if (typeof v === "string") {
+              item[k] = await scrubTextWithPrivacyChain(
+                scrubInlinePii(v, k),
+                chain,
+                summaryPseudonymKey,
+                k,
+                freeColsSet.has(k),
+              );
+            } else {
+              item[k] = v;
+            }
+          }
+          derived.push(item);
+        }
+      }
+      if (derived.length === 0) {
+        derived = [
+          {
+            findingId: c.findingId ?? c.caseId,
+            title: detail.title,
+            columns: detail.columns,
+            affectedCount: detail.affectedCount ?? 0,
+          },
+        ];
+      }
+      out.push({ ...c, evidence: derived });
+    }
+    return out;
   };
 
   const computeConservation = (session: ActiveSession, cases: readonly Case[]): Replay["conservation"] => {
@@ -4146,6 +5073,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 rulesSha256: computeRulesetSha256(staged.rules),
                 outboundPayloadHash: staged.outboundPayloadHash,
                 extraSensitiveColumns: staged.extraSensitiveColumns,
+                nerBackend: options.nerBackend ?? ownedNerRuntime,
               });
               const finalDuckdbPath = path.join(staged.outDir, "verified_gate.duckdb");
               const mcpConfigPath = path.join(staged.outDir, "mcp_config.snippet.json");
@@ -4276,6 +5204,21 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               ...extraPendingFromGate,
             ]);
             if (pendingCaseIds.length > 0 && cmd.allowPending !== true) {
+              if (
+                newCases.length > 0 ||
+                JSON.stringify(reconciledStudioCases) !== JSON.stringify(currentCases)
+              ) {
+                writeManifest(session.manifestPath, reconciledStudioCases);
+                session.findingsById.clear();
+                for (const finding of findings) session.findingsById.set(finding.id, finding);
+                session.trialDiffsCache.clear();
+                invalidateDeliveryPack(session);
+                const refreshedHealth = buildLiveHealthSummary(session, reconciledStudioCases);
+                if (refreshedHealth) {
+                  session.latestHealthIndex = refreshedHealth;
+                }
+                broadcast("case_updated", { reason: "compile_reconcile" });
+              }
               throw new ContractError(
                 "ILLEGAL_TRANSITION",
                 `尚有 ${pendingCaseIds.length} 项待审案卷未裁决，默认阻止编译（请先完成裁决或显式传入 allowPending: true）`,
@@ -4321,6 +5264,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               rulesSha256: computeRulesetSha256(rules),
               outboundPayloadHash,
               extraSensitiveColumns: session.extraSensitiveColumns,
+              nerBackend: options.nerBackend ?? ownedNerRuntime,
             });
             if (
               computeActualSourceSha256(session) !== actualHash ||
@@ -4438,6 +5382,22 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               throw new ContractError("ILLEGAL_TRANSITION", "This case has no quarantine option");
             }
           }
+          if (current && cmd.to === "APPROVED") {
+            const currentFinding = current.findingId ? session.findingsById.get(current.findingId) : undefined;
+            const currentRules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
+            const { canApprove } = computeCaseActionFlags({
+              targetCase: current,
+              profile: session.profile,
+              finding: currentFinding,
+              activeRules: currentRules,
+            });
+            if (!canApprove) {
+              throw new ContractError(
+                "ILLEGAL_TRANSITION",
+                `Case ${current.caseId} only supports quarantine or rejection (no non-quarantine repair option); cannot mark APPROVED`,
+              );
+            }
+          }
           const updated = session.caseStore.transition(cmd.caseId, cmd.to, {
             actualSourceSha256,
             expectedSourceSha256: cmd.sourceSha256,
@@ -4535,6 +5495,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   columnHint,
                   mode: distillMode,
                   modelId: session.modelId,
+                  endpoint: getEffectiveLlmEndpoint(),
+                  apiKey: getEffectiveLlmApiKey(),
                   outboundPayloadPath: session.outDir
                     ? path.join(session.outDir, "distill_outbound_payload.json")
                     : undefined,
@@ -4921,6 +5883,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           sourceFormat?: string | null;
           sheetName?: string | null;
           availableSheets?: string[];
+          referenceSources?: string[];
         })
       | undefined;
     if (fs.existsSync(reportPath)) {
@@ -4930,6 +5893,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         sourceFormat?: string | null;
         sheetName?: string | null;
         availableSheets?: string[];
+        referenceSources?: string[];
       };
     }
 
@@ -5059,6 +6023,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           "SOURCE_HASH_DRIFT",
           `Loaded sheet '${loadedWs.profile.sheetName}' does not match expected sheet '${expectedSheet}'`,
         );
+      }
+      const existingRefs = collectExistingRefFilesFromRun(runsDir, runDir, report?.referenceSources);
+      if (existingRefs.length > 0) {
+        await mountStudioReferenceTables(loadedWs, existingRefs);
       }
     }
 
@@ -5221,6 +6189,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     sheet?: string | number;
     effectiveSheetName?: string | null;
     availableSheetsHint?: string[];
+    referencePaths?: string[];
     privacyMode: PrivacyMode;
     strategy: "non-ai" | "single";
     modelId: string;
@@ -5229,11 +6198,13 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     includeCanary: boolean;
   }) => {
     const absSource = path.resolve(params.sourcePath);
+    const resolvedRefPaths = (params.referencePaths ?? []).map((p) => path.resolve(p));
     const ws = await createWorkspace({
       sourcePath: absSource,
       sheet: params.sheet,
     });
     try {
+      await mountStudioReferenceTables(ws, resolvedRefPaths);
       fs.mkdirSync(params.outDir, { recursive: true });
       const ruleStoreTarget =
         params.rulesPath && fs.existsSync(params.rulesPath) ? path.resolve(params.rulesPath) : params.outDir;
@@ -5254,9 +6225,18 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       };
 
       if (params.strategy === "single") {
+        const { backend: scanNerBackend } =
+          params.privacyMode === "redacted"
+            ? await getOrLoadNerBackend()
+            : { backend: undefined };
         const singleStrat = createSingleAgentStrategy(params.modelId, undefined, undefined, {
           rules: activeRules,
           includeCanary: params.includeCanary,
+          nerBackend: scanNerBackend,
+          endpoint: getEffectiveLlmEndpoint(),
+          apiKey: getEffectiveLlmApiKey(),
+          privacyMode: params.privacyMode,
+          allowEndpointOverride: Boolean(llmEndpointOverride),
           outboundPayloadPath: path.join(params.outDir, "outbound_payload.json"),
         });
         const baseTools = ws.createBaseTools(() => {}, {
@@ -5316,6 +6296,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         sourceFormat: ws.profile.sourceFormat ?? null,
         sheetName: resolvedSheetName,
         availableSheets: resolvedAvailableSheets,
+        ...(resolvedRefPaths.length > 0 ? { referenceSources: resolvedRefPaths } : {}),
         privacyMode: params.privacyMode,
         ...(outboundPayloadHash ? { outboundPayloadHash } : {}),
         healthIndex,
@@ -5472,6 +6453,322 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     }
   };
 
+  const buildColumnSummariesAndPreview = async (
+    session: ActiveSession,
+    rawCases: readonly Case[],
+    gateAvailable: boolean,
+  ): Promise<{
+    columnSummaries: StudioColumnMatrixItem[];
+    tableLevelCaseIds: string[];
+    tablePreview: StudioTablePreview | null;
+  }> => {
+    const profile = session.profile;
+    if (!profile) {
+      return { columnSummaries: [], tableLevelCaseIds: [], tablePreview: null };
+    }
+    const rulesFile = session.ruleStore.read();
+    const { backend: nerBackend, nerLoaded } = await getOrLoadNerBackend();
+    const sig = `${currentManifestSig(session)}|excl:${session.latestExcludedColumns.join(",")}|gate:${gateAvailable ? "1" : "0"}|compiled:${session.lastCompiledManifestSig ?? ""}|ner:${nerLoaded ? "1" : "0"}`;
+
+    const isPendingStatus = (st: CaseStatus): boolean =>
+      st === "AWAITING_HUMAN" || st === "DETECTED" || st === "TRIALED" || st === "RULE_DRAFTED";
+
+    let columnSummaries: StudioColumnMatrixItem[];
+    let tableLevelCaseIds: string[];
+    const sensitiveCols = resolveChartSensitiveColumns({
+      profile,
+      excludedColumns: session.latestExcludedColumns,
+      extraSensitiveColumns: session.extraSensitiveColumns,
+      rules: rulesFile.rules,
+      includeCanary: session.includeCanary,
+    });
+    const allowedExposeCols = new Set<string>();
+    for (const r of rulesFile.rules) {
+      if (r.enabled && r.type === "column_privacy_policy" && r.decision === "allow_expose" && r.stage === "enforced") {
+        if (!session.latestExcludedColumns.includes(r.column)) {
+          allowedExposeCols.add(r.column);
+        }
+      }
+    }
+    const autoFreeText = detectAutoFreeTextColumns(profile, {
+      allowedExposedColumns: allowedExposeCols,
+    });
+    const freeTextCols = new Set<string>(
+      profile.columns
+        .map((c) => c.name)
+        .filter((name) => !sensitiveCols.has(name) && !allowedExposeCols.has(name) && (freeTextColumn.test(name) || autoFreeText.has(name))),
+    );
+
+    const buildPrivacySeedChain = async (): Promise<PrivacyChain> => {
+      const chain = new PrivacyChain(nerBackend);
+      for (const col of profile.columns) {
+        if (!sensitiveCols.has(col.name)) continue;
+        for (const tv of col.topValues.slice(0, 12)) {
+          if (tv.value) await chain.seed(tv.value, col.name);
+        }
+      }
+      for (const row of profile.sampleRows.slice(0, 12)) {
+        for (const colName of sensitiveCols) {
+          const v = row[colName];
+          if (v !== null && v !== undefined && String(v).trim()) {
+            await chain.seed(String(v), colName);
+          }
+        }
+      }
+      return chain;
+    };
+
+    const scrubCellValue = async (
+      chain: PrivacyChain,
+      val: unknown,
+      colName: string,
+      treatSensitiveAsExcluded: boolean,
+    ): Promise<unknown> => {
+      if (val === null || val === undefined) return val;
+      if (treatSensitiveAsExcluded && sensitiveCols.has(colName)) return "[物理剥离]";
+      if (allowedExposeCols.has(colName) || (isNonPiiColumn(colName) && !sensitiveCols.has(colName))) {
+        return val;
+      }
+      const isFree = freeTextCols.has(colName);
+      if (typeof val === "boolean") return val;
+      if (typeof val === "number") {
+        const numText = String(val);
+        if (
+          columnRules(numText, colName).length > 0 ||
+          valueRules(numText, colName).length > 0 ||
+          (await chain.detect(numText, colName, isFree, Boolean(nerBackend && isFree))).length > 0
+        ) {
+          return scrubTextWithPrivacyChain(scrubInlinePii(numText, colName), chain, summaryPseudonymKey, colName, isFree);
+        }
+        return val;
+      }
+      const text = typeof val === "string" ? val : JSON.stringify(val);
+      return scrubTextWithPrivacyChain(scrubInlinePii(text, colName), chain, summaryPseudonymKey, colName, isFree);
+    };
+
+    if (session.columnMatrixCache && session.columnMatrixCache.sig === sig) {
+      columnSummaries = session.columnMatrixCache.columnSummaries;
+      tableLevelCaseIds = session.columnMatrixCache.tableLevelCaseIds;
+    } else {
+      const bizColsCount = profile.columns.filter((c) => c.name !== "_row_id").length;
+      const tableIds: string[] = [];
+      const colCasesMap = new Map<string, Case[]>();
+
+      for (const c of rawCases) {
+        const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
+        const rawCols = finding?.columns?.length
+          ? finding.columns
+          : Array.isArray(c.uiHints?.columns)
+            ? c.uiHints.columns.filter((x): x is string => typeof x === "string")
+            : [];
+        const uniqueCols = [...new Set(rawCols.filter((x) => x !== "_row_id"))];
+        const isTableLevel =
+          c.findingId === "nonai-exact-dup-rows" ||
+          (uniqueCols.length > 3 && uniqueCols.length >= Math.max(4, bizColsCount - 1));
+        if (isTableLevel || uniqueCols.length === 0) {
+          tableIds.push(c.caseId);
+        } else {
+          for (const colName of uniqueCols) {
+            const list = colCasesMap.get(colName) ?? [];
+            list.push(c);
+            colCasesMap.set(colName, list);
+          }
+        }
+      }
+      tableLevelCaseIds = tableIds;
+
+      const chain = await buildPrivacySeedChain();
+      const totalRows = Math.max(1, profile.rowCount || 0);
+      const colItems: StudioColumnMatrixItem[] = [];
+
+      for (const col of profile.columns) {
+        if (col.name === "_row_id") continue;
+        const isSens = sensitiveCols.has(col.name);
+        const isAllowedExpose = allowedExposeCols.has(col.name);
+        const isFreeText = freeTextCols.has(col.name);
+        const privacyDisposition: StudioColumnMatrixItem["privacyDisposition"] = isSens
+          ? "excluded"
+          : isAllowedExpose
+            ? "allowed_exposed"
+            : isFreeText
+              ? "free_text_ner"
+              : "safe";
+
+        const reasons: string[] = [];
+        const kindHit = columnKind(col.name);
+        if (isSens) {
+          if (kindHit) reasons.push(`列规则命中 (${kindHit})`);
+          else if (session.latestExcludedColumns.includes(col.name)) reasons.push("编译期校验/规则物理剥离 (EXCLUDE)");
+          else reasons.push("值规则校验位/混合敏感命中");
+        } else if (isAllowedExpose) {
+          reasons.push("已通过规则 allow_expose 人工批准放行");
+        } else if (isFreeText) {
+          reasons.push(freeTextColumn.test(col.name) ? "自由文本列：出域/导出经 4 层隐私链 + 37M NER 净化" : "自动识别自由文本列：经 37M NER + 已知值净化");
+        } else if (isNonPiiColumn(col.name)) {
+          reasons.push("非敏业务编号/属性白名单放行");
+        } else {
+          reasons.push("四层隐私链未检出 PII，安全放行");
+        }
+
+        const masked = await maskColumnProfile(session, col);
+        const linked = colCasesMap.get(col.name) ?? [];
+        const samplePreview: StudioColumnMatrixItem["samplePreview"] = [];
+        for (let idx = 0; idx < Math.min(4, profile.sampleRows.length); idx += 1) {
+          const row = profile.sampleRows[idx];
+          const rawCell = row?.[col.name];
+          const safeCell = await scrubCellValue(chain, rawCell, col.name, true);
+          const displayVal = safeCell === null || safeCell === undefined ? "NULL" : String(safeCell);
+          const rawStr = rawCell === null || rawCell === undefined ? "NULL" : String(rawCell);
+          samplePreview.push({
+            rowId: typeof row?._row_id === "number" ? row._row_id : idx + 1,
+            value: displayVal,
+            redacted: isSens || displayVal !== rawStr,
+          });
+        }
+
+        const missingPct = Number((((col.nullCount + col.emptyCount) / totalRows) * 100).toFixed(1));
+        colItems.push({
+          name: col.name,
+          inferredType: col.inferredType,
+          nullCount: col.nullCount,
+          emptyCount: col.emptyCount,
+          missingPct,
+          distinctCount: col.distinctCount,
+          uniqueRatio: Number((col.uniqueRatio * 100).toFixed(1)),
+          isSensitive: isSens,
+          privacyDisposition,
+          privacyReasons: reasons,
+          directCaseIds: linked.map((c) => c.caseId),
+          pendingCaseCount: linked.filter((c) => isPendingStatus(c.status)).length,
+          resolvedCaseCount: linked.filter((c) => !isPendingStatus(c.status)).length,
+          topValues: masked.topValues.slice(0, 5),
+          patternSketch: masked.patternSketch.slice(0, 5),
+          samplePreview,
+        });
+      }
+
+      const dispOrder: Record<StudioColumnMatrixItem["privacyDisposition"], number> = {
+        excluded: 0,
+        free_text_ner: 1,
+        safe: 2,
+        allowed_exposed: 3,
+      };
+      colItems.sort((a, b) => {
+        if (b.pendingCaseCount !== a.pendingCaseCount) return b.pendingCaseCount - a.pendingCaseCount;
+        const da = dispOrder[a.privacyDisposition];
+        const db = dispOrder[b.privacyDisposition];
+        if (da !== db) return da - db;
+        return b.resolvedCaseCount - a.resolvedCaseCount;
+      });
+      columnSummaries = colItems;
+      session.columnMatrixCache = { sig, columnSummaries, tableLevelCaseIds };
+    }
+
+    let tablePreview: StudioTablePreview | null = null;
+    if (session.tablePreviewCache && session.tablePreviewCache.sig === sig) {
+      tablePreview = session.tablePreviewCache.preview;
+    } else {
+      const chain = await buildPrivacySeedChain();
+      const cols = profile.columns.map((c) => c.name).filter((n) => n !== "_row_id");
+      const exclSet = new Set<string>(session.latestExcludedColumns);
+      for (const s of sensitiveCols) exclSet.add(s);
+      for (const a of allowedExposeCols) {
+        if (!session.latestExcludedColumns.includes(a)) exclSet.delete(a);
+      }
+
+      let rawSourceSampleRows: Array<Record<string, unknown>> = profile.sampleRows.slice(0, 8);
+      if (session.ws && rawSourceSampleRows.length < 8) {
+        try {
+          const rawQ = await session.ws.query("SELECT * FROM dataset LIMIT 8", 8);
+          if (rawQ.rows.length > 0) {
+            rawSourceSampleRows = rawQ.rows as Array<Record<string, unknown>>;
+          }
+        } catch {
+          // Keep profile.sampleRows fallback
+        }
+      }
+
+      const rawNonExcludedRows: Array<Record<string, unknown>> = [];
+      for (const row of rawSourceSampleRows.slice(0, 8)) {
+        const outRow: Record<string, unknown> = {};
+        if (row._row_id !== undefined) outRow._row_id = row._row_id;
+        for (const colName of cols) {
+          if (exclSet.has(colName)) continue;
+          outRow[colName] = await scrubCellValue(chain, row[colName], colName, false);
+        }
+        rawNonExcludedRows.push(outRow);
+      }
+
+      const cleanColumns = cols.filter((c) => !exclSet.has(c));
+      let cleanPreviewRows: Array<Record<string, unknown>> = [];
+      const duckdbPath = session.outDir ? path.join(session.outDir, "verified_gate.duckdb") : undefined;
+      if (gateAvailable && duckdbPath && fs.existsSync(duckdbPath)) {
+        let gateEngine: GateReadOnlyEngine | undefined;
+        try {
+          gateEngine = await GateReadOnlyEngine.open({ duckdbPath, nerBackend });
+          const cleanRes = await gateEngine.queryVerifiedSql("SELECT * FROM clean_verified_view LIMIT 8", 8);
+          cleanPreviewRows = cleanRes.rows.map((r) => {
+            const copy: Record<string, unknown> = {};
+            for (const c of cleanRes.columns) {
+              if (c !== "_row_id" && c !== "_source_sha256") copy[c] = r[c];
+            }
+            return copy;
+          });
+        } catch {
+          cleanPreviewRows = [];
+        } finally {
+          if (gateEngine) {
+            try {
+              await gateEngine.close();
+            } catch {
+              // Ignore close failure
+            }
+          }
+        }
+      }
+      if (cleanPreviewRows.length === 0) {
+        cleanPreviewRows = rawNonExcludedRows.map((row) => {
+          const out: Record<string, unknown> = {};
+          for (const c of cleanColumns) out[c] = row[c];
+          return out;
+        });
+      }
+
+      const finalPreview = await redactReplayData(
+        {
+          rawRedactedRows: rawNonExcludedRows,
+          cleanPreviewRows,
+        },
+        {
+          pseudonymKey: summaryPseudonymKey,
+          nerBackend,
+          freeTextColumns: freeTextCols,
+        },
+      );
+
+      const rawRedactedRows = finalPreview.data.rawRedactedRows.map((safeRow) => {
+        const assembled: Record<string, unknown> = {};
+        if (safeRow._row_id !== undefined) assembled._row_id = safeRow._row_id;
+        for (const colName of cols) {
+          assembled[colName] = exclSet.has(colName) ? "[物理剥离]" : safeRow[colName];
+        }
+        return assembled;
+      });
+
+      tablePreview = {
+        columns: cols,
+        excludedColumns: [...exclSet],
+        freeTextColumns: [...freeTextCols],
+        rawRedactedRows,
+        cleanColumns,
+        cleanPreviewRows: finalPreview.data.cleanPreviewRows,
+      };
+      session.tablePreviewCache = { sig, preview: tablePreview };
+    }
+
+    return { columnSummaries, tableLevelCaseIds, tablePreview };
+  };
+
   const buildStudioState = async () => {
     const activeEngine = activeSession?.engine ?? launcherEngine;
     const chainCheck = verifyAuditChain({
@@ -5489,12 +6786,16 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         sourceFormat: null,
         sheetName: null,
         availableSheets: [] as string[],
+        referenceTables: [],
+        crossTableRelations: [],
         distillMode: defaultDistillMode,
         modelId: defaultModelId,
         sourceSha256: "0".repeat(64),
         sourceDrift: false,
-        privacyMode: options.privacyMode ?? "offline",
+        privacyMode: defaultPrivacyMode,
         includeCanary: options.includeCanary ?? false,
+        llmConfig: buildSanitizedLlmSettings(),
+        gatewayConfig: sanitizeGatewaySeamSettings(gatewaySeamState),
         gateAvailable: false,
         mcpSnippet: buildSanitizedMcpConfigSnippet("dataset"),
         probePresets: [] as StudioProbePreset[],
@@ -5509,6 +6810,19 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         rulesSha256: computeRulesetSha256([]),
         backtests: {} as Record<string, BacktestReport>,
         excludedColumns: [] as string[],
+        columnSummaries: [] as StudioColumnMatrixItem[],
+        tableLevelCaseIds: [] as string[],
+        tablePreview: null as StudioTablePreview | null,
+        deliveryReadiness: {
+          gateAvailable: false,
+          gateMatchesCurrentManifest: false,
+          excludedColumns: [],
+          allowedExposedColumns: [],
+          quarantinedRows: 0,
+          nerAvailable: nerStatus.available,
+          nerEngine: nerStatus.engine,
+          escapeFormulasDefault: true,
+        } satisfies StudioDeliveryReadiness,
         meteringSummary: {} as Record<string, number>,
         auditSummary: {
           entryCount: chainCheck.entryCount,
@@ -5556,7 +6870,21 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       session.latestHealthIndex = liveHealth;
     }
     const pendingCaseIds = getPendingCaseIds(rawCases);
+    const conservation = computeConservation(session, rawCases);
+    const { columnSummaries, tableLevelCaseIds, tablePreview } =
+      await buildColumnSummariesAndPreview(session, rawCases, gateAvailable);
+    const allowedExposedColumns = rulesFile.rules
+      .filter(
+        (r): r is Extract<ClinicRule, { type: "column_privacy_policy" }> =>
+          r.enabled &&
+          r.type === "column_privacy_policy" &&
+          r.decision === "allow_expose" &&
+          r.stage === "enforced",
+      )
+      .map((r) => r.column)
+      .filter((col) => !session.latestExcludedColumns.includes(col));
 
+    const refState = sanitizeStudioReferencesForState(session.profile);
     return {
       hasSession: true,
       sessionId: session.sessionId,
@@ -5565,12 +6893,16 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       sourceFormat: session.sourceFormat,
       sheetName: session.sheetName,
       availableSheets: [...session.availableSheets],
+      referenceTables: refState.referenceTables,
+      crossTableRelations: refState.crossTableRelations,
       distillMode: session.distillMode,
       modelId: session.modelId,
       sourceSha256: liveSourceSha256,
       sourceDrift,
       privacyMode: session.privacyMode,
       includeCanary: session.includeCanary,
+      llmConfig: buildSanitizedLlmSettings(),
+      gatewayConfig: sanitizeGatewaySeamSettings(gatewaySeamState),
       gateAvailable,
       mcpSnippet: buildSanitizedMcpConfigSnippet(session.sourceDisplayName),
       probePresets: buildProbePresets(session.outDir, allFindings),
@@ -5579,13 +6911,26 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       pendingCaseIds,
       datasetKey: session.datasetKey ?? null,
       nerStatus,
-      conservation: computeConservation(session, rawCases),
+      conservation,
       cases,
       rules: rulesFile.rules,
       rulesSha256: rulesFile.rules_sha256,
       backtests,
       excludedColumns: [...session.latestExcludedColumns],
-      meteringSummary: { ...session.meteringSummary },
+      columnSummaries,
+      tableLevelCaseIds,
+      tablePreview,
+      deliveryReadiness: {
+        gateAvailable,
+        gateMatchesCurrentManifest: isGateCompiledForCurrentManifest(session),
+        excludedColumns: [...session.latestExcludedColumns],
+        allowedExposedColumns,
+        quarantinedRows: conservation.quarantined,
+        nerAvailable: nerStatus.available,
+        nerEngine: nerStatus.engine,
+        escapeFormulasDefault: true,
+      } satisfies StudioDeliveryReadiness,
+      meteringSummary: readLiveMeteringSummary(session),
       auditSummary: {
         entryCount: chainCheck.entryCount,
         headHash: chainCheck.headHash,
@@ -5688,6 +7033,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
         let safeFilename: string;
         let fileBytes: Buffer;
+        let uploadRole: "primary" | "reference" = "primary";
+        let rawRunId: unknown;
 
         if (contentType.startsWith("application/json")) {
           const jsonLimit = Math.ceil(maxUploadBytes * 1.4) + 16_384;
@@ -5702,6 +7049,13 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           } catch {
             throw new ContractError("SCHEMA_INVALID", "Malformed JSON upload body");
           }
+          if (parsed.role !== undefined) {
+            if (parsed.role !== "primary" && parsed.role !== "reference") {
+              throw new ContractError("SCHEMA_INVALID", "role must be 'primary' or 'reference'");
+            }
+            uploadRole = parsed.role;
+          }
+          rawRunId = parsed.runId;
           safeFilename = sanitizeUploadedFilename(
             typeof parsed.filename === "string" ? parsed.filename : undefined,
           );
@@ -5713,6 +7067,15 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             throw new PayloadTooLargeError(`Upload exceeds maximum allowed size (${maxUploadBytes} bytes)`);
           }
         } else {
+          const rawRoleHeader = req.headers["x-upload-role"];
+          const roleVal = (Array.isArray(rawRoleHeader) ? rawRoleHeader[0] : rawRoleHeader)?.trim().toLowerCase();
+          if (roleVal && roleVal !== "primary" && roleVal !== "reference") {
+            throw new ContractError("SCHEMA_INVALID", "X-Upload-Role must be 'primary' or 'reference'");
+          }
+          if (roleVal === "reference") uploadRole = "reference";
+          const rawRunIdHeader = req.headers["x-run-id"];
+          rawRunId = Array.isArray(rawRunIdHeader) ? rawRunIdHeader[0] : rawRunIdHeader;
+
           const rawHeader = req.headers["x-filename"];
           const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
           safeFilename = sanitizeUploadedFilename(headerVal);
@@ -5721,6 +7084,59 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         if (fileBytes.length === 0) {
           throw new ContractError("SCHEMA_INVALID", "Uploaded file is empty");
+        }
+
+        if (uploadRole === "reference") {
+          const refUploadResult = await withSessionLock(async () => {
+            const { runId, runDir } = resolveSafeRunDir(runsDir, rawRunId);
+            const refsDir = path.join(runDir, "refs");
+            if (!fs.existsSync(refsDir)) {
+              fs.mkdirSync(refsDir, { mode: 0o700 });
+            }
+            assertNoSymlinkInside(runsDir, refsDir);
+            const existingRefs = fs
+              .readdirSync(refsDir)
+              .filter((name) => {
+                if (name.startsWith(".")) return false;
+                try {
+                  const st = fs.lstatSync(path.join(refsDir, name));
+                  return !st.isSymbolicLink() && st.isFile();
+                } catch {
+                  return false;
+                }
+              });
+            if (existingRefs.length >= 10) {
+              throw new ContractError("SCHEMA_INVALID", "At most 10 reference tables can be uploaded per run");
+            }
+            let storedName = safeFilename;
+            let suffix = existingRefs.length + 1;
+            while (fs.existsSync(path.join(refsDir, storedName))) {
+              storedName = `r${suffix}_${safeFilename}`;
+              suffix += 1;
+            }
+            const savedPath = path.join(refsDir, storedName);
+            writeFileAtomic(savedPath, fileBytes);
+            assertNoSymlinkInside(runsDir, savedPath);
+            try {
+              const inspection = await inspectTableSource(savedPath);
+              return {
+                runId,
+                role: "reference" as const,
+                refFilename: storedName,
+                filename: safeFilename,
+                format: inspection.format,
+                sheets: inspection.sheets,
+                defaultSheet: inspection.defaultSheet ?? inspection.sheets[0] ?? null,
+                sizeBytes: fileBytes.length,
+              };
+            } catch (err) {
+              fs.rmSync(savedPath, { force: true });
+              const msg = scrubLocalPaths(err instanceof Error ? err.message : String(err), runsDir);
+              throw new ContractError("SCHEMA_INVALID", `Source inspection failed: ${msg}`);
+            }
+          });
+          sendJson(res, 200, { ok: true, data: refUploadResult });
+          return;
         }
 
         const uploadResult = await withSessionLock(async () => {
@@ -5835,6 +7251,16 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           });
           return;
         }
+        if ((mode === "upload" || mode === "path") && strategy === "single") {
+          try {
+            assertCompliantLlmConfig(getEffectiveLlmEndpoint(), modelId, privacyMode);
+          } catch (err) {
+            throw new ContractError(
+              "OUTBOUND_BLOCKED",
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
 
         const openData = await withSessionLock(async () => {
           if (mode === "run") {
@@ -5845,6 +7271,23 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               modelId,
               includeCanary,
             });
+          }
+
+          const resolvedReferencePaths: string[] = [];
+          if (body.referencePaths !== undefined) {
+            if (!Array.isArray(body.referencePaths)) {
+              throw new ContractError("SCHEMA_INVALID", "referencePaths must be an array");
+            }
+            for (const rawRefPath of body.referencePaths) {
+              const { absPath } = validateLocalSourcePath(runsDir, rawRefPath);
+              if (!isSupportedTableExtension(absPath)) {
+                throw new ContractError(
+                  "SCHEMA_INVALID",
+                  `Unsupported reference file extension. Supported: ${SUPPORTED_TABLE_EXTENSIONS.join(", ")}`,
+                );
+              }
+              resolvedReferencePaths.push(absPath);
+            }
           }
 
           let runId: string;
@@ -5859,6 +7302,30 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             runId = resolved.runId;
             outDir = resolved.runDir;
             sourcePath = findUploadedSourceFile(runsDir, outDir);
+            if (body.referenceFiles !== undefined) {
+              if (!Array.isArray(body.referenceFiles)) {
+                throw new ContractError("SCHEMA_INVALID", "referenceFiles must be an array");
+              }
+              const refsDir = path.join(outDir, "refs");
+              assertNoSymlinkPathInside(runsDir, refsDir);
+              for (const rawRefFile of body.referenceFiles) {
+                if (typeof rawRefFile !== "string" || !rawRefFile.trim()) {
+                  throw new ContractError("SCHEMA_INVALID", "referenceFiles entries must be non-empty strings");
+                }
+                const safeRefName = sanitizeUploadedFilename(rawRefFile);
+                const refFilePath = path.join(refsDir, safeRefName);
+                const check = assertNoSymlinkPathInside(runsDir, refFilePath);
+                if (!check.exists || !check.isFile || !isSupportedTableExtension(refFilePath)) {
+                  throw new ContractError("SCHEMA_INVALID", `Uploaded reference file not found: ${safeRefName}`);
+                }
+                resolvedReferencePaths.push(refFilePath);
+              }
+            } else {
+              resolvedReferencePaths.push(...collectExistingRefFilesFromRun(runsDir, outDir));
+            }
+            if (resolvedReferencePaths.length > 10) {
+              throw new ContractError("SCHEMA_INVALID", "At most 10 reference tables can be attached");
+            }
             const insp = await inspectTableSource(sourcePath);
             inspectedSheets = insp.sheets;
             if (sheet !== undefined) {
@@ -5886,6 +7353,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               let existingPrivacyMode: PrivacyMode = "offline";
               let existingStrategy: "non-ai" | "single" | null = null;
               let existingSourceHash: string | null = null;
+              let existingRefsNormalized: string[] = [];
               if (fs.existsSync(existingReportPath)) {
                 assertNoSymlinkInside(runsDir, existingReportPath);
                 try {
@@ -5894,16 +7362,24 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     strategyId?: string;
                     privacyMode?: PrivacyMode;
                     sourceHash?: string;
+                    referenceSources?: string[];
                     profile?: { sheetName?: string; sourceHash?: string };
                   };
                   existingSheet = rep.sheetName ?? rep.profile?.sheetName ?? null;
                   existingStrategy = normalizeScanStrategy(rep.strategyId);
                   existingSourceHash = rep.profile?.sourceHash ?? rep.sourceHash ?? null;
+                  existingRefsNormalized = Array.isArray(rep.referenceSources)
+                    ? rep.referenceSources.map((p) => path.resolve(p))
+                    : [];
                   if (rep.privacyMode) existingPrivacyMode = rep.privacyMode;
                 } catch {
                   // Fall through to safe sibling allocation if report is unreadable
                 }
               }
+              const reqRefsNormalized = resolvedReferencePaths.map((p) => path.resolve(p));
+              const sameRefs =
+                existingRefsNormalized.length === reqRefsNormalized.length &&
+                existingRefsNormalized.every((p, idx) => p === reqRefsNormalized[idx]);
               const sameSheet =
                 resolvedSheetName === null ||
                 existingSheet === null ||
@@ -5913,7 +7389,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 existingStrategy === strategy &&
                 privacyMode === existingPrivacyMode;
               const sameSourceHash = existingSourceHash !== null && existingSourceHash === liveUploadHash;
-              if (sameSheet && sameScanConfig && sameSourceHash) {
+              if (sameSheet && sameScanConfig && sameSourceHash && sameRefs) {
                 return openExistingRunIntoSession({
                   runId,
                   requestedSheet: resolvedSheetName ?? undefined,
@@ -5922,14 +7398,17 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   includeCanary,
                 });
               }
-              // Different sheet, scan config, or modified upload bytes: reuse matching sibling or allocate an isolated sibling run dir.
-              const matchedRunId = findExistingRunForSheet(
-                runsDir,
-                sourcePath,
-                liveUploadHash,
-                resolvedSheetName,
-                { strategy, privacyMode },
-              );
+              // Different sheet, scan config, refs, or modified upload bytes: reuse matching sibling or allocate an isolated sibling run dir.
+              const matchedRunId =
+                reqRefsNormalized.length === 0
+                  ? findExistingRunForSheet(
+                      runsDir,
+                      sourcePath,
+                      liveUploadHash,
+                      resolvedSheetName,
+                      { strategy, privacyMode },
+                    )
+                  : undefined;
               if (matchedRunId) {
                 return openExistingRunIntoSession({
                   runId: matchedRunId,
@@ -5945,6 +7424,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               createdByThisCall = created.createdByThisCall;
             }
           } else {
+            if (resolvedReferencePaths.length > 10) {
+              throw new ContractError("SCHEMA_INVALID", "At most 10 reference tables can be attached");
+            }
             const { absPath } = validateLocalSourcePath(runsDir, body.path);
             if (!isSupportedTableExtension(absPath)) {
               throw new ContractError(
@@ -6004,6 +7486,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               sheet,
               effectiveSheetName: resolvedSheetName,
               availableSheetsHint: inspectedSheets,
+              referencePaths: resolvedReferencePaths,
               privacyMode,
               strategy,
               modelId,
@@ -6183,6 +7666,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     effectiveSheetName: targetSheetName,
                     availableSheetsHint:
                       insp.sheets.length > 0 ? insp.sheets : [...session.availableSheets],
+                    referencePaths: session.ws?.getReferenceProfiles().map((r) => r.sourcePath),
                     privacyMode: session.privacyMode,
                     strategy: "non-ai",
                     modelId: session.modelId,
@@ -6230,6 +7714,312 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         });
 
         sendJson(res, 200, { ok: true, data: settingsData });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/settings/llm") {
+        const llmSettings = await withSessionLock(async () => {
+          if (activeSession) {
+            assertRequestedSessionMatch(activeSession, req);
+          }
+          return buildSanitizedLlmSettings();
+        });
+        sendJson(res, 200, { ok: true, data: llmSettings });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/settings/llm") {
+        const body = await readJsonBody(req);
+        let requestedMode: PrivacyMode | undefined;
+        if (body.mode !== undefined && body.distillMode !== undefined && body.mode !== body.distillMode) {
+          throw new ContractError("SCHEMA_INVALID", "Conflicting mode and distillMode");
+        }
+        const rawMode = body.distillMode !== undefined ? body.distillMode : body.mode;
+        if (rawMode !== undefined) {
+          if (!isValidPrivacyMode(rawMode)) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              "Invalid mode. Expected one of: offline, redacted, local-llm",
+            );
+          }
+          requestedMode = rawMode;
+        }
+        let nextDefaultPrivacyMode: PrivacyMode | undefined;
+        const rawScanPrivacy =
+          body.defaultPrivacyMode !== undefined ? body.defaultPrivacyMode : body.privacyMode;
+        if (rawScanPrivacy !== undefined) {
+          if (!isValidPrivacyMode(rawScanPrivacy)) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              "Invalid defaultPrivacyMode. Expected one of: offline, redacted, local-llm",
+            );
+          }
+          nextDefaultPrivacyMode = rawScanPrivacy;
+        }
+        let nextModelId: string | undefined;
+        if (body.modelId !== undefined) {
+          if (typeof body.modelId !== "string" || !body.modelId.trim() || body.modelId.length > 128) {
+            throw new ContractError("SCHEMA_INVALID", "Invalid modelId");
+          }
+          nextModelId = body.modelId.trim();
+        }
+        let nextEndpointOverride: string | undefined;
+        let hasEndpointChange = false;
+        if (body.resetEndpoint === true) {
+          hasEndpointChange = true;
+          nextEndpointOverride = undefined;
+        } else if (body.endpoint !== undefined) {
+          if (typeof body.endpoint !== "string" || body.endpoint.length > 512) {
+            throw new ContractError("SCHEMA_INVALID", "Invalid endpoint");
+          }
+          hasEndpointChange = true;
+          nextEndpointOverride = body.endpoint.trim() || undefined;
+        }
+        let nextApiKeyOverride: string | undefined;
+        let hasApiKeyChange = false;
+        if (body.clearApiKey === true) {
+          hasApiKeyChange = true;
+          nextApiKeyOverride = undefined;
+        } else if (body.apiKey !== undefined) {
+          if (typeof body.apiKey !== "string" || body.apiKey.length > 512) {
+            throw new ContractError("SCHEMA_INVALID", "Invalid apiKey");
+          }
+          const trimmedKey = body.apiKey.trim();
+          if (trimmedKey) {
+            hasApiKeyChange = true;
+            nextApiKeyOverride = trimmedKey;
+          }
+        }
+
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        const updatedLlmSettings = await withSessionLock(async () => {
+          if (expectedSessionId !== null || activeSession !== null) {
+            const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+            assertRequestedSessionMatch(session, req, body);
+          }
+          const targetMode = requestedMode ?? activeSession?.distillMode ?? defaultDistillMode;
+          const targetModel = nextModelId ?? activeSession?.modelId ?? defaultModelId;
+          const candidateOverride = hasEndpointChange ? nextEndpointOverride : llmEndpointOverride;
+          const targetEndpoint = candidateOverride || resolveBaseUrl();
+          if (targetMode !== "offline") {
+            try {
+              assertCompliantLlmConfig(targetEndpoint, targetModel, targetMode);
+            } catch (err) {
+              throw new ContractError(
+                "OUTBOUND_BLOCKED",
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+          } else if ((hasEndpointChange && Boolean(candidateOverride)) || nextModelId !== undefined) {
+            try {
+              assertCompliantLlmConfig(targetEndpoint, targetModel, "redacted");
+            } catch (err) {
+              throw new ContractError(
+                "OUTBOUND_BLOCKED",
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+          }
+
+          if (requestedMode !== undefined) {
+            defaultDistillMode = requestedMode;
+            if (activeSession) {
+              activeSession.distillMode = requestedMode;
+              invalidateDeliveryPack(activeSession);
+            }
+          }
+          if (nextDefaultPrivacyMode !== undefined) {
+            defaultPrivacyMode = nextDefaultPrivacyMode;
+          }
+          if (nextModelId !== undefined) {
+            defaultModelId = nextModelId;
+            if (activeSession) {
+              activeSession.modelId = nextModelId;
+              invalidateDeliveryPack(activeSession);
+            }
+          }
+          if (hasEndpointChange) {
+            llmEndpointOverride = nextEndpointOverride;
+          }
+          if (hasApiKeyChange) {
+            llmApiKeyOverride = nextApiKeyOverride;
+          }
+          const view = buildSanitizedLlmSettings();
+          broadcast("session_changed", {
+            reason: "llm_settings_updated",
+            sessionId: activeSession?.sessionId ?? null,
+          });
+          return view;
+        });
+
+        sendJson(res, 200, { ok: true, data: updatedLlmSettings });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/settings/llm/test") {
+        const body = await readJsonBody(req);
+        let probeMode: PrivacyMode | undefined;
+        const rawProbeMode = body.mode !== undefined ? body.mode : body.distillMode;
+        if (rawProbeMode !== undefined) {
+          if (!isValidPrivacyMode(rawProbeMode)) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              "Invalid mode. Expected one of: offline, redacted, local-llm",
+            );
+          }
+          probeMode = rawProbeMode;
+        }
+        if (body.endpoint !== undefined && (typeof body.endpoint !== "string" || body.endpoint.length > 512)) {
+          throw new ContractError("SCHEMA_INVALID", "Invalid endpoint");
+        }
+        if (body.modelId !== undefined && (typeof body.modelId !== "string" || body.modelId.length > 128)) {
+          throw new ContractError("SCHEMA_INVALID", "Invalid modelId");
+        }
+        if (body.apiKey !== undefined && (typeof body.apiKey !== "string" || body.apiKey.length > 512)) {
+          throw new ContractError("SCHEMA_INVALID", "Invalid apiKey");
+        }
+
+        const probeParams = await withSessionLock(async () => {
+          if (activeSession) {
+            assertRequestedSessionMatch(activeSession, req, body);
+          }
+          const mode = probeMode ?? activeSession?.distillMode ?? defaultDistillMode;
+          const endpoint =
+            typeof body.endpoint === "string" && body.endpoint.trim()
+              ? body.endpoint.trim()
+              : getEffectiveLlmEndpoint();
+          const modelId =
+            typeof body.modelId === "string" && body.modelId.trim()
+              ? body.modelId.trim()
+              : activeSession?.modelId ?? defaultModelId;
+          const apiKey =
+            typeof body.apiKey === "string" && body.apiKey.trim()
+              ? body.apiKey.trim()
+              : getEffectiveLlmApiKey() ?? resolveApiKey();
+          return { mode, endpoint, modelId, apiKey };
+        });
+
+        if (probeParams.mode === "offline") {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            "LLM connectivity test is forbidden in 'offline' mode. Switch to 'redacted' or 'local-llm' first.",
+          );
+        }
+        try {
+          assertCompliantLlmConfig(probeParams.endpoint, probeParams.modelId, probeParams.mode);
+        } catch (err) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+
+        const startedAt = Date.now();
+        let probeResult: {
+          reachable: boolean;
+          status?: number;
+          latencyMs: number;
+          discoveredModels?: string[];
+          message?: string;
+        };
+        if (options.llmConnectivityProbe) {
+          probeResult = await options.llmConnectivityProbe(probeParams);
+        } else {
+          const modelsUrl = `${probeParams.endpoint.replace(/\/+$/, "")}/models`;
+          try {
+            const upstreamRes = await fetch(modelsUrl, {
+              method: "GET",
+              headers: {
+                Accept: "application/json",
+                ...(probeParams.apiKey ? { Authorization: `Bearer ${probeParams.apiKey}` } : {}),
+              },
+              redirect: "error",
+              signal: AbortSignal.timeout(5_000),
+            });
+            const latencyMs = Date.now() - startedAt;
+            let discoveredModels: string[] = [];
+            try {
+              const payload = (await upstreamRes.json()) as {
+                data?: Array<{ id?: unknown }>;
+                models?: Array<{ id?: unknown; name?: unknown }>;
+              };
+              const list = Array.isArray(payload.data)
+                ? payload.data.map((m) => (typeof m?.id === "string" ? m.id : ""))
+                : Array.isArray(payload.models)
+                  ? payload.models.map((m) =>
+                      typeof m?.id === "string" ? m.id : typeof m?.name === "string" ? m.name : "",
+                    )
+                  : [];
+              discoveredModels = list.filter(Boolean).slice(0, 12);
+            } catch {
+              discoveredModels = [];
+            }
+            probeResult = {
+              reachable: upstreamRes.ok,
+              status: upstreamRes.status,
+              latencyMs,
+              discoveredModels,
+              message: upstreamRes.ok
+                ? `HTTP ${upstreamRes.status} (${discoveredModels.length} models discovered)`
+                : `HTTP ${upstreamRes.status}`,
+            };
+          } catch (err) {
+            const latencyMs = Date.now() - startedAt;
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const safeMsg = probeParams.apiKey ? rawMsg.replaceAll(probeParams.apiKey, "[REDACTED]") : rawMsg;
+            probeResult = {
+              reachable: false,
+              latencyMs,
+              message: safeMsg,
+            };
+          }
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          data: {
+            ...probeResult,
+            endpoint: probeParams.endpoint,
+            modelId: probeParams.modelId,
+            mode: probeParams.mode,
+          },
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/settings/gateway") {
+        const gwSettings = await withSessionLock(async () => {
+          if (activeSession) {
+            assertRequestedSessionMatch(activeSession, req);
+          }
+          return sanitizeGatewaySeamSettings(gatewaySeamState);
+        });
+        sendJson(res, 200, { ok: true, data: gwSettings });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/settings/gateway") {
+        const body = await readJsonBody(req);
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        const savedGw = await withSessionLock(async () => {
+          if (expectedSessionId !== null || activeSession !== null) {
+            const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+            assertRequestedSessionMatch(session, req, body);
+          }
+          const { nextState, sanitized } = validateAndSanitizeGatewaySeamSettings(
+            gatewaySeamState,
+            body as GatewaySeamSettingsInput,
+          );
+          gatewaySeamState = nextState;
+          broadcast("session_changed", {
+            reason: "gateway_settings_updated",
+            sessionId: activeSession?.sessionId ?? null,
+          });
+          return sanitized;
+        });
+        sendJson(res, 200, { ok: true, data: savedGw });
         return;
       }
 
@@ -6318,6 +8108,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           );
           if (compileEnv.ok) {
             session.lastCompiledManifestSig = currentManifestSig(session);
+            session.columnMatrixCache = undefined;
+            session.tablePreviewCache = undefined;
           }
           return compileEnv;
         });
@@ -6553,7 +8345,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
             let gateEngine: GateReadOnlyEngine | undefined;
             try {
-              gateEngine = await GateReadOnlyEngine.open({ duckdbPath });
+              const { backend: nerBackend } = await getOrLoadNerBackend();
+              gateEngine = await GateReadOnlyEngine.open({ duckdbPath, nerBackend });
               const result = await gateEngine.queryVerifiedSql(sql, 10);
               return {
                 status: 200,
@@ -6564,6 +8357,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                   returned_rows: result.returned_rows,
                   truncated: result.truncated,
                   metering_receipt: result.metering_receipt,
+                  astGates: buildAstGatePipeline(true),
                   data_gate_meta: {
                     clean_row_count: result.data_gate_meta.clean_row_count,
                     quarantined_conflict_rows: result.data_gate_meta.quarantined_conflict_rows,
@@ -6575,15 +8369,33 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               const code = err instanceof ContractError ? err.code : "QUERY_REJECTED";
               const detail =
                 err instanceof ContractError && err.detail && typeof err.detail === "object"
-                  ? (err.detail as { stage?: string })
+                  ? (err.detail as Record<string, unknown> & { stage?: string })
                   : undefined;
               const stage = typeof detail?.stage === "string" ? detail.stage : "query";
               const message = scrubLocalPaths(err instanceof Error ? err.message : String(err), outDir);
+              const astGates = buildAstGatePipeline(false, stage);
+              const diag = buildProbeHumanDiagnostics({
+                sql,
+                code,
+                stage,
+                message,
+                detail,
+                excludedColumns: activeSession?.latestExcludedColumns ?? [],
+                availableColumns: activeSession?.profile?.columns.map((c) => c.name),
+              });
               return {
                 status: 400,
                 body: {
                   ok: false,
-                  error: { code, stage, message },
+                  astGates,
+                  error: {
+                    code,
+                    stage,
+                    message,
+                    humanReason: diag.humanReason,
+                    ...(diag.bareTableRisk ? { bareTableRisk: diag.bareTableRisk } : {}),
+                    ...(diag.suggestedSafeSql ? { suggestedSafeSql: diag.suggestedSafeSql } : {}),
+                  },
                 },
               };
             } finally {
@@ -6621,6 +8433,135 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           if (enriched.columnProfile) {
             enriched.columnProfile = await maskColumnProfile(session, enriched.columnProfile);
           }
+          const { backend: evNerBackend } = await getOrLoadNerBackend();
+          const activeRulesList = session.ruleStore.read().rules;
+          const sensitiveColsSet = session.profile
+            ? resolveChartSensitiveColumns({
+                profile: session.profile,
+                excludedColumns: session.latestExcludedColumns,
+                extraSensitiveColumns: session.extraSensitiveColumns,
+                rules: activeRulesList,
+                includeCanary: session.includeCanary,
+              })
+            : new Set<string>([...session.latestExcludedColumns, ...(session.extraSensitiveColumns ?? [])]);
+          const allowedExposeColsSet = new Set<string>(
+            activeRulesList
+              .filter(
+                (r): r is Extract<ClinicRule, { type: "column_privacy_policy" }> =>
+                  r.enabled &&
+                  r.type === "column_privacy_policy" &&
+                  r.decision === "allow_expose" &&
+                  r.stage === "enforced" &&
+                  !session.latestExcludedColumns.includes(r.column),
+              )
+              .map((r) => r.column),
+          );
+          const freeTextColsSet = session.profile
+            ? new Set<string>(
+                session.profile.columns
+                  .map((col) => col.name)
+                  .filter(
+                    (n) =>
+                      !sensitiveColsSet.has(n) &&
+                      !allowedExposeColsSet.has(n) &&
+                      (freeTextColumn.test(n) ||
+                        detectAutoFreeTextColumns(session.profile!, {
+                          allowedExposedColumns: allowedExposeColsSet,
+                        }).has(n)),
+                  ),
+              )
+            : new Set<string>();
+
+          const scrubRowList = async (
+            rows: readonly Record<string, unknown>[] | undefined,
+          ): Promise<Record<string, unknown>[] | undefined> => {
+            if (!rows || rows.length === 0) return undefined;
+            const chain = new PrivacyChain(evNerBackend);
+            if (session.profile) {
+              for (const col of session.profile.columns) {
+                if (!sensitiveColsSet.has(col.name)) continue;
+                for (const tv of col.topValues.slice(0, 12)) {
+                  if (tv.value) await chain.seed(tv.value, col.name);
+                }
+              }
+              for (const row of session.profile.sampleRows.slice(0, 12)) {
+                for (const colName of sensitiveColsSet) {
+                  const val = row[colName];
+                  if (val !== null && val !== undefined && String(val).trim()) {
+                    await chain.seed(String(val), colName);
+                  }
+                }
+              }
+            }
+            const preRows: Record<string, unknown>[] = [];
+            const rowKeyOrders: string[][] = [];
+            for (const row of rows) {
+              const out: Record<string, unknown> = {};
+              const keys = Object.keys(row);
+              rowKeyOrders.push(keys);
+              for (const [k, v] of Object.entries(row)) {
+                if (k !== "_row_id" && sensitiveColsSet.has(k)) {
+                  continue;
+                } else if (
+                  k === "_row_id" ||
+                  allowedExposeColsSet.has(k) ||
+                  (isNonPiiColumn(k) && !sensitiveColsSet.has(k))
+                ) {
+                  out[k] = v;
+                } else if (typeof v === "string") {
+                  out[k] = await scrubTextWithPrivacyChain(
+                    scrubInlinePii(v, k),
+                    chain,
+                    summaryPseudonymKey,
+                    k,
+                    freeTextColsSet.has(k),
+                  );
+                } else {
+                  out[k] = v;
+                }
+              }
+              preRows.push(out);
+            }
+            const safe = await redactReplayData(
+              { rows: preRows },
+              {
+                pseudonymKey: summaryPseudonymKey,
+                nerBackend: evNerBackend,
+                freeTextColumns: freeTextColsSet,
+              },
+            );
+            return safe.data.rows.map((safeRow, idx) => {
+              const assembled: Record<string, unknown> = {};
+              for (const k of rowKeyOrders[idx] ?? Object.keys(safeRow)) {
+                assembled[k] = k !== "_row_id" && sensitiveColsSet.has(k) ? "[REDACTED]" : safeRow[k];
+              }
+              return assembled;
+            });
+          };
+
+          if (enriched.conflictSamples) {
+            enriched.conflictSamples = await scrubRowList(enriched.conflictSamples);
+            enriched.conflictDiffColumns = computeConflictDiffColumns(
+              enriched.conflictSamples,
+              sensitiveColsSet,
+            );
+          }
+          if (enriched.counterExampleRows) {
+            enriched.counterExampleRows = await scrubRowList(enriched.counterExampleRows);
+          }
+          if (enriched.rootCause || enriched.suggestion) {
+            const safeProse = await redactReplayData(
+              {
+                rootCause: enriched.rootCause ?? "",
+                suggestion: enriched.suggestion ?? "",
+              },
+              { pseudonymKey: summaryPseudonymKey, nerBackend: evNerBackend },
+            );
+            if (enriched.rootCause) enriched.rootCause = safeProse.data.rootCause;
+            if (enriched.suggestion) enriched.suggestion = safeProse.data.suggestion;
+          }
+          enriched.trialDiffs = await deriveRedactedTrialDiffs(session, targetCase, enriched);
+
           const explicitCol =
             typeof targetCase.uiHints?.column === "string" && targetCase.uiHints.column.trim()
               ? targetCase.uiHints.column.trim()
@@ -6642,7 +8583,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               (targetCase.findingId ? session.lastCompiledOpsByFindingId.get(targetCase.findingId) : undefined) ??
               session.lastCompiledOpsByCaseId.get(targetCase.caseId),
             pseudonymKey: summaryPseudonymKey,
-            nerBackend: options.nerBackend,
+            nerBackend: options.nerBackend ?? evNerBackend,
           });
           if (columnSummary) {
             enriched.columnSummary = columnSummary;
@@ -6885,6 +8826,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     columnHint,
                     mode: session.distillMode,
                     modelId: session.modelId,
+                    endpoint: getEffectiveLlmEndpoint(),
+                    apiKey: getEffectiveLlmApiKey(),
                     outboundPayloadPath: session.outDir
                       ? path.join(session.outDir, "distill_outbound_payload.json")
                       : undefined,
@@ -7141,6 +9084,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             };
           }
 
+          if (env.data.stage === "enforced" || (env.data.stage === "canary" && session.includeCanary)) {
+            await reconcileAndPersistSessionCases(session);
+          }
+
           const updatedCase = session.caseStore.read().find((item) => item.caseId === caseId);
           broadcast("rule_committed", {
             ruleId,
@@ -7228,6 +9175,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               body: scrubErrorEnvelope(env, session.outDir, runsDir, repoRoot),
             };
           }
+
+          await reconcileAndPersistSessionCases(session);
 
           const updatedRule = session.ruleStore.getRule(ruleId) ?? null;
           const file = session.ruleStore.read();
@@ -7318,6 +9267,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
             // Step 2: inject data tamper ONLY inside temp copy (live gate files & temp receipt remain untouched)
             let tamperDetail = "未能在隔离副本中找到可篡改的目标单元格";
+            let tamperTarget: { table: string; column: string; rowId: number | null } | undefined;
             let mutated = false;
             const instance = await DuckDBInstance.create(tmpDbPath);
             try {
@@ -7358,6 +9308,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     await conn.run(
                       `UPDATE ${tableName} SET ${colIdent} = CASE WHEN ${colIdent} = '__TAMPERED__' THEN '__TAMPERED_2__' ELSE '__TAMPERED__' END WHERE _row_id = ${targetRowId};`,
                     );
+                    tamperTarget = { table: tableName, column: targetCol.column_name, rowId: targetRowId };
                     tamperDetail = `已在隔离副本中篡改 ${tableName} 列「${targetCol.column_name}」首行记录（原件未改动）`;
                     return true;
                   }
@@ -7371,6 +9322,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     await conn.run(
                       `UPDATE ${tableName} SET ${colIdent} = COALESCE(${colIdent}, 0) + 1 WHERE _row_id = ${targetRowId};`,
                     );
+                    tamperTarget = { table: tableName, column: targetCol.column_name, rowId: targetRowId };
                     tamperDetail = `已在隔离副本中篡改 ${tableName} 数值列「${targetCol.column_name}」首行记录（原件未改动）`;
                     return true;
                   }
@@ -7378,6 +9330,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     await conn.run(
                       `UPDATE ${tableName} SET ${colIdent} = NOT COALESCE(${colIdent}, false) WHERE _row_id = ${targetRowId};`,
                     );
+                    tamperTarget = { table: tableName, column: targetCol.column_name, rowId: targetRowId };
                     tamperDetail = `已在隔离副本中翻转 ${tableName} 布尔列「${targetCol.column_name}」首行记录（原件未改动）`;
                     return true;
                   }
@@ -7408,6 +9361,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                     "UPDATE audit_lineage_log SET affected_rows = affected_rows + 1 WHERE seq = (SELECT MAX(seq) FROM audit_lineage_log);",
                   );
                   mutated = true;
+                  tamperTarget = { table: "audit_lineage_log", column: "affected_rows", rowId: null };
                   tamperDetail = "已在隔离副本中篡改 audit_lineage_log 尾节点受影响行数（原件未改动）";
                 }
               } finally {
@@ -7447,6 +9401,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               originalHeadHash,
               errorCode,
               errorMessage,
+              ...(tamperTarget ? { tamperTarget } : {}),
+              beforeContentHashes: {
+                raw_immutable_snapshot: beforeRes.report.contentHashes.raw_immutable_snapshot,
+                clean_verified_view: beforeRes.report.contentHashes.clean_verified_view,
+                quarantine_conflicts: beforeRes.report.contentHashes.quarantine_conflicts,
+              },
               steps,
             };
             return { ok: true, data: result };
@@ -7462,7 +9422,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const expectedEpoch = sessionEpoch;
         const expectedSessionId = activeSession?.sessionId ?? null;
         const body = await readJsonBody(req);
-        if (typeof body.text !== "string" || body.text.trim().length === 0 || body.text.length > 8192) {
+        const useActiveTableSample = body.useActiveTableSample === true;
+        if (!useActiveTableSample && (typeof body.text !== "string" || body.text.trim().length === 0 || body.text.length > 8192)) {
           throw new ContractError(
             "SCHEMA_INVALID",
             "text must be a non-empty string with length <= 8192 characters",
@@ -7478,7 +9439,6 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             .filter(Boolean)
             .slice(0, 64);
         }
-        const text = body.text;
         const sandboxResp = await withSessionLock(async () => {
           let boundSession: ActiveSession | null = null;
           if (expectedSessionId !== null) {
@@ -7510,8 +9470,117 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             }
           }
 
+          if (useActiveTableSample && (!boundSession || !boundSession.profile)) {
+            throw new ContractError("SCHEMA_INVALID", "Active session table profile is required for real-table sample testing");
+          }
+
           const startedAt = Date.now();
           const { backend, engine, nerLoaded } = await getOrLoadNerBackend();
+
+          let text = typeof body.text === "string" ? body.text : "";
+          let sourceColumn: string | undefined;
+          let sourceRowId: number | undefined;
+          let targetColName = "";
+          let targetFreeText = true;
+
+          if (useActiveTableSample && boundSession?.profile) {
+            const prof = boundSession.profile;
+            const rules = boundSession.ruleStore.read().rules;
+            const allowedExposeSet = rules
+              .filter(
+                (r): r is Extract<ClinicRule, { type: "column_privacy_policy" }> =>
+                  r.enabled &&
+                  r.type === "column_privacy_policy" &&
+                  r.decision === "allow_expose" &&
+                  r.stage === "enforced",
+              )
+              .map((r) => r.column);
+            const autoFree = detectAutoFreeTextColumns(prof, {
+              allowedExposedColumns: allowedExposeSet,
+            });
+            const allSens = resolveChartSensitiveColumns({
+              profile: prof,
+              excludedColumns: boundSession.latestExcludedColumns,
+              extraSensitiveColumns: boundSession.extraSensitiveColumns,
+              rules,
+              includeCanary: boundSession.includeCanary,
+            });
+            if (sensitiveCols.length === 0) {
+              sensitiveCols = [...allSens];
+            }
+
+            const probeChain = new PrivacyChain(backend);
+            for (const row of prof.sampleRows.slice(0, 16)) {
+              for (const sc of sensitiveCols) {
+                const v = row[sc];
+                if (v !== null && v !== undefined && String(v).trim()) {
+                  await probeChain.seed(String(v), sc);
+                }
+              }
+            }
+
+            const candidateCols = prof.columns
+              .map((c) => c.name)
+              .filter((n) => n !== "_row_id");
+            const freeCols = candidateCols.filter(
+              (n) => freeTextColumn.test(n) || autoFree.has(n),
+            );
+            const orderedCols = [
+              ...freeCols.filter((n) => !allSens.has(n)),
+              ...freeCols.filter((n) => allSens.has(n)),
+              ...candidateCols.filter((n) => !freeCols.includes(n) && allSens.has(n)),
+              ...candidateCols.filter((n) => !freeCols.includes(n) && !allSens.has(n)),
+            ];
+
+            let bestHit: { text: string; col: string; rowId: number; isFree: boolean; hits: number } | undefined;
+            let firstNonEmpty: { text: string; col: string; rowId: number; isFree: boolean } | undefined;
+
+            const sampleSourceRows: Array<Record<string, unknown>> = [...prof.sampleRows];
+            if (boundSession.ws && sampleSourceRows.length < 30) {
+              try {
+                const extraQ = await boundSession.ws.query("SELECT * FROM dataset LIMIT 30", 30);
+                for (const r of extraQ.rows as Array<Record<string, unknown>>) {
+                  if (!sampleSourceRows.some((x) => x._row_id === r._row_id)) {
+                    sampleSourceRows.push(r);
+                  }
+                }
+              } catch {
+                // Keep profile.sampleRows fallback
+              }
+            }
+
+            for (const colName of orderedCols) {
+              const isFree = freeCols.includes(colName);
+              for (let idx = 0; idx < sampleSourceRows.length; idx += 1) {
+                const row = sampleSourceRows[idx];
+                const rawCell = row?.[colName];
+                if (rawCell === null || rawCell === undefined) continue;
+                const cellStr = String(rawCell).trim();
+                if (!cellStr) continue;
+                const rowId = typeof row._row_id === "number" ? row._row_id : idx + 1;
+                if (!firstNonEmpty) {
+                  firstNonEmpty = { text: cellStr, col: colName, rowId, isFree };
+                }
+                const dets = await probeChain.detect(cellStr, colName, isFree, Boolean(backend && isFree));
+                if (dets.length > 0 && (!bestHit || dets.length > bestHit.hits)) {
+                  bestHit = { text: cellStr, col: colName, rowId, isFree, hits: dets.length };
+                  if (isFree) break;
+                }
+              }
+              if (bestHit && freeCols.includes(bestHit.col)) break;
+            }
+
+            const chosen = bestHit ?? firstNonEmpty;
+            if (!chosen) {
+              throw new ContractError("SCHEMA_INVALID", "Active table has no non-empty cell for privacy scan");
+            }
+            text = chosen.text.slice(0, 8192);
+            sourceColumn = chosen.col;
+            sourceRowId = chosen.rowId;
+            targetColName = chosen.col;
+            targetFreeText = chosen.isFree;
+          }
+
           const seedChainFromProfile = async (targetChain: PrivacyChain): Promise<void> => {
             if (sensitiveCols.length === 0 || !boundSession?.profile) return;
             const sensSet = new Set(sensitiveCols);
@@ -7546,7 +9615,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           };
           let spans: SandboxSpan[];
           try {
-            spans = await chain.detect(text, "", true, true);
+            spans = await chain.detect(text, targetColName, targetFreeText, true);
           } catch {
             if (!options.nerBackend) {
               lazyNerFailed = true;
@@ -7554,7 +9623,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               effectiveNerLoaded = false;
               const fallbackChain = new PrivacyChain(undefined);
               await seedChainFromProfile(fallbackChain);
-              spans = await fallbackChain.detect(text, "", true, true);
+              spans = await fallbackChain.detect(text, targetColName, targetFreeText, true);
             } else {
               throw new ContractError("OUTBOUND_BLOCKED", "Local NER backend inference failed");
             }
@@ -7617,18 +9686,30 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             maskedText += text.slice(cursor);
           }
 
+            const resultMaskedText =
+              useActiveTableSample &&
+              targetColName &&
+              sensitiveCols.includes(targetColName) &&
+              entities.length === 0
+                ? "[REDACTED]"
+                : maskedText;
+
           const result: StudioNerSandboxResult = {
-            maskedText,
+            maskedText: resultMaskedText,
+            redactedText: resultMaskedText,
             entities,
             stats: {
               totalSpans: entities.length,
               byKind,
               byDetector,
             },
+            detectorCounts: { ...byDetector },
             engine: effectiveEngine,
             nerLoaded: effectiveNerLoaded,
             warnings,
             latencyMs: Math.max(0, Date.now() - startedAt),
+            ...(sourceColumn ? { sourceColumn } : {}),
+            ...(sourceRowId !== undefined ? { sourceRowId } : {}),
           };
           return { ok: true, data: result };
         });
@@ -7641,15 +9722,120 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         const expectedSessionId = activeSession?.sessionId ?? null;
         requireSession();
         const body = await readJsonBody(req);
+        const rawTargetPath = typeof body.targetPath === "string" && body.targetPath.trim() ? body.targetPath.trim() : undefined;
         const batchResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
           assertRequestedSessionMatch(session, req, body, { requireIdentityWhenSwitched: true });
+          const activeRules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
+
+          if (rawTargetPath) {
+            const { absPath: targetAbs } = validateLocalSourcePath(runsDir, rawTargetPath);
+            if (!isSupportedTableExtension(targetAbs)) {
+              throw new ContractError(
+                "SCHEMA_INVALID",
+                `Unsupported file extension. Supported: ${SUPPORTED_TABLE_EXTENSIONS.join(", ")}`,
+              );
+            }
+            const t0 = Date.now();
+            let tempWs: Workspace | undefined;
+            try {
+              tempWs = await createWorkspace({ sourcePath: targetAbs });
+              const baseline = await runDeterministicProbes(tempWs, {
+                rules: [],
+                includeCanary: false,
+              });
+              const applied = await runDeterministicProbes(tempWs, {
+                rules: activeRules,
+                includeCanary: session.includeCanary,
+              });
+              const elapsedMs = Math.max(1, Date.now() - t0);
+              const beforeHealth = computeDataHealthIndex(tempWs.profile, baseline.findings);
+              const afterHealth = computeDataHealthIndex(tempWs.profile, applied.findings);
+
+              const sumAffected = (fsList: readonly VerifiedFinding[]): number =>
+                fsList.reduce((acc, f) => acc + (typeof f.affectedCount === "number" ? f.affectedCount : 0), 0);
+              const beforeAffectedRows = sumAffected(baseline.findings);
+              const afterAffectedRows = sumAffected(applied.findings);
+
+              const afterById = new Map(applied.findings.map((f) => [f.id, f]));
+              const eliminatedFindings: StudioCrossPeriodRecheck["eliminatedFindings"] = [];
+              for (const bf of baseline.findings) {
+                const af = afterById.get(bf.id);
+                const afterRows = af?.affectedCount ?? 0;
+                if (afterRows < bf.affectedCount) {
+                  eliminatedFindings.push({
+                    findingId: bf.id,
+                    title: bf.title,
+                    beforeRows: bf.affectedCount,
+                    afterRows,
+                  });
+                }
+              }
+
+              const crossPeriod: StudioCrossPeriodRecheck = {
+                targetFile: path.basename(targetAbs),
+                rowCount: tempWs.profile.rowCount,
+                activeRulesCount: activeRules.length,
+                beforeFindingCount: baseline.findings.length,
+                afterFindingCount: applied.findings.length,
+                beforeAffectedRows,
+                afterAffectedRows,
+                eliminatedFalsePositiveRows: Math.max(0, beforeAffectedRows - afterAffectedRows),
+                eliminatedFindings,
+                elapsedMs,
+                outboundBytes: 0,
+                tokensUsed: 0,
+              };
+
+              const items: StudioBatchRecheckItem[] = [
+                {
+                  label: `${path.basename(targetAbs)} (无规则基线)`,
+                  sheetName: tempWs.profile.sheetName ?? null,
+                  rowCount: tempWs.profile.rowCount,
+                  healthScore: beforeHealth.data_health_index,
+                  grade: beforeHealth.grade,
+                  findingCount: baseline.findings.length,
+                  status: beforeHealth.grade === "A" ? "pass" : beforeHealth.data_health_index >= 60 ? "warn" : "fail",
+                },
+                {
+                  label: `${path.basename(targetAbs)} (应用 ${activeRules.length} 条规则后)`,
+                  sheetName: tempWs.profile.sheetName ?? null,
+                  rowCount: tempWs.profile.rowCount,
+                  healthScore: afterHealth.data_health_index,
+                  grade: afterHealth.grade,
+                  findingCount: applied.findings.length,
+                  status:
+                    afterHealth.grade === "A" || (applied.findings.length === 0 && afterHealth.data_health_index >= 75)
+                      ? "pass"
+                      : afterHealth.data_health_index >= 60
+                        ? "warn"
+                        : "fail",
+                },
+              ];
+              const summary: StudioBatchRecheckSummary = {
+                total: items.length,
+                passed: items.filter((i) => i.status === "pass").length,
+                warned: items.filter((i) => i.status === "warn").length,
+                failed: items.filter((i) => i.status === "fail").length,
+              };
+              const result: StudioBatchRecheckResult = { items, summary, crossPeriod };
+              return { ok: true, data: result };
+            } finally {
+              if (tempWs) {
+                try {
+                  await tempWs.close();
+                } catch {
+                  // Ignore workspace close errors
+                }
+              }
+            }
+          }
+
           if (!session.sourcePath) {
             throw new ContractError("SCHEMA_INVALID", "Active session has no sourcePath for batch recheck");
           }
           const { absPath: activeSourceAbs } = validateLocalSourcePath(runsDir, session.sourcePath);
           const insp = await inspectTableSource(activeSourceAbs);
-          const activeRules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
 
           interface BatchTarget {
             label: string;
@@ -7914,13 +10100,14 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           const liveHealth = buildLiveHealthSummary(session, rawCases);
           let replaySha256: string | null = null;
           if (wantReplay) {
+            const replayCases = await enrichCasesForReplay(session, rawCases, nerBackend);
             const replayResult = await buildReplayPayload(
               {
-                cases: rawCases,
+                cases: replayCases,
                 auditEntries: session.engine.auditEntries,
                 conservation: computeConservation(session, rawCases),
                 excludedColumns: session.latestExcludedColumns,
-                meteringSummary: session.meteringSummary,
+                meteringSummary: readLiveMeteringSummary(session),
               },
               {
                 pseudonymKey: summaryPseudonymKey,
@@ -7979,6 +10166,34 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               ? { score: liveHealth.afterEstimate.score, grade: liveHealth.afterEstimate.grade }
               : healthBefore;
 
+          const allowedExposedColumns = session.ruleStore
+            .read()
+            .rules.filter(
+              (r): r is Extract<ClinicRule, { type: "column_privacy_policy" }> =>
+                r.enabled &&
+                r.type === "column_privacy_policy" &&
+                r.decision === "allow_expose" &&
+                r.stage === "enforced",
+            )
+            .map((r) => r.column)
+            .filter((col) => !session.latestExcludedColumns.includes(col));
+
+          const purificationManifest: StudioPurificationManifest = {
+            excludedColumns: packRes
+              ? [...packRes.excludedSensitiveColumns]
+              : [...session.latestExcludedColumns],
+            allowedExposedColumns,
+            freeTextNerApplied: packRes ? packRes.freeTextNerApplied : Boolean(nerBackend),
+            freeTextNerStatus: packRes
+              ? packRes.freeTextNerStatus
+              : nerBackend
+                ? "ONNX 本地模型就绪"
+                : "规则与已知值兜底",
+            quarantinedRowCount: conservation.quarantined,
+            escapeFormulas,
+            staticBoundaryNote: "静态表格脱离查询期护栏，已于出厂前完成敏感列剥离、自由文本脱敏与公式转义。",
+          };
+
           const result: StudioDeliveryExportResult = {
             files,
             conservation,
@@ -7986,6 +10201,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             healthBefore,
             healthAfter,
             privacyWarnings,
+            purificationManifest,
           };
           return { ok: true, data: result };
         });
@@ -8245,16 +10461,18 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             requireIdentityWhenSwitched: true,
           });
           const rawCases = session.caseStore.read();
+          const { backend: nerBackend } = await getOrLoadNerBackend();
+          const replayCases = await enrichCasesForReplay(session, rawCases, nerBackend);
           const replayResult = await buildReplayPayload(
             {
-              cases: rawCases,
+              cases: replayCases,
               auditEntries: session.engine.auditEntries,
               conservation: computeConservation(session, rawCases),
               excludedColumns: session.latestExcludedColumns,
-              meteringSummary: session.meteringSummary,
+              meteringSummary: readLiveMeteringSummary(session),
             },
             {
-              nerBackend: options.nerBackend,
+              nerBackend,
               requireNer: options.requireNerOnReplay,
             },
           );

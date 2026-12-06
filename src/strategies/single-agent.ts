@@ -15,7 +15,7 @@ export function createSingleAgentStrategy(
     const col = ctx.ws.profile.columns.find((item) => item.name === pk);
     const override = options?.rules?.filter((r) => isRuleActive(r, {includeCanary: options.includeCanary}) && !(r.type === 'column_privacy_policy' && r.decision === 'allow_expose' && r.stage !== 'enforced')).findLast((r) => r.type === 'column_privacy_policy' && r.column === pk);
     const values = col ? [...col.topValues.map((v) => v.value), ...ctx.ws.profile.sampleRows.map((r) => String(r[pk] ?? ''))] : [];
-    const forced = override?.type === 'column_privacy_policy' && (override.decision === 'force_exclude' || override.decision === 'pseudonymize');
+    const forced = override?.type === 'column_privacy_policy' && (override.decision === 'force_exclude' || override.decision === 'pseudonymize' || override.decision === 'mask_partial');
     if (col && (forced || columnKind(pk) || values.some((v) => valueRules(v, pk).length)) && !(override?.type === 'column_privacy_policy' && override.decision === 'allow_expose')) {
       throw new Error('Sensitive primary key cannot be exposed to the diagnostic agent; select a non-sensitive primary key or use offline mode');
     }

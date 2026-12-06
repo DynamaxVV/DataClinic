@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { resolveCacheRoot } from "../src/cache.js";
+import { ContractError } from "../src/contracts/index.js";
 import {
   previewRepairOpsWithSavepoint,
   validateRepairOpSchema,
@@ -2532,6 +2534,77 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       }
     } finally {
       await wsZero.close();
+    }
+  });
+
+  it("blocks CAST/TRY_CAST on free-text columns and redacts numeric PII leaked via raw free-text values", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-mcp-s3-"));
+    const csvPath = path.join(dir, "s3.csv");
+    const outDir = path.join(dir, "out");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,部门,amount,备注",
+        "1,工程部,100,正常工单",
+        "2,工程部,200,联系电话 13812345678",
+        "3,运营部,300,无异常",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(dir, "cache"),
+      preferredPk: "id",
+    });
+    const dbPath = path.join(outDir, "verified_gate.duckdb");
+    const receiptPath = path.join(outDir, "gate_receipt.json");
+    let engine: GateReadOnlyEngine | undefined;
+    try {
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, []),
+        cases: [],
+        findings: [],
+        privacyMode: "offline",
+        duckdbPath: dbPath,
+        receiptPath,
+      });
+      engine = await GateReadOnlyEngine.open({
+        duckdbPath: dbPath,
+        receiptPath,
+      });
+      for (const unsafeSql of [
+        'SELECT CAST("备注" AS BIGINT) FROM clean_verified_view LIMIT 5',
+        'SELECT TRY_CAST("备注" AS DOUBLE) FROM clean_verified_view LIMIT 5',
+        'SELECT "备注" + 0 FROM clean_verified_view LIMIT 5',
+        'SELECT abs("备注") FROM clean_verified_view LIMIT 5',
+      ]) {
+        await assert.rejects(
+          () => engine!.queryVerifiedSql(unsafeSql),
+          (e: unknown) => e instanceof ContractError && e.code === "QUERY_REJECTED",
+          unsafeSql,
+        );
+      }
+
+      // Numeric aggregates must preserve real numbers, while numeric phone PII inside free-text contexts is redacted
+      const countRes = await engine.queryVerifiedSql("SELECT COUNT(*) AS cnt FROM clean_verified_view");
+      assert.equal(Number(countRes.rows[0]?.cnt), 3);
+
+      const internal = engine as unknown as {
+        getRedactionState: () => Promise<unknown>;
+        redactMcpValue: (val: unknown, col: string, isFreeText: boolean, state: unknown, depth?: number) => Promise<unknown>;
+      };
+      const redState = await internal.getRedactionState();
+      const maskedNumericPhone = await internal.redactMcpValue(13812345678, "备注", true, redState, 0);
+      assert.equal(typeof maskedNumericPhone, "string");
+      assert.match(String(maskedNumericPhone), /^\{\{PHONE_[a-z2-7]+\}\}$/);
+      const preservedNumericOrderCount = await internal.redactMcpValue(42, "cnt", true, redState, 0);
+      assert.equal(preservedNumericOrderCount, 42);
+    } finally {
+      await engine?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

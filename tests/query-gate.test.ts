@@ -344,3 +344,81 @@ test('hardening: quoted aggregate bypass, VARCHAR metric TRY_CAST, OOM limits, 5
     } finally {lConn.closeSync();lInst.closeSync();}
   }
 });
+
+test('multi-dimension equivalence groups and nonAdditive rules block unsafe SUM/window SUM and allow safe grain queries',async()=>{
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'semantic-equiv-'));
+  const semanticPath=path.join(dir,'clinic.semantic.yaml');
+  const inst=await DuckDBInstance.create(':memory:');
+  const conn=await inst.connect();
+  try {
+    fs.writeFileSync(semanticPath,JSON.stringify({
+      metrics:{
+        stat_val:{
+          column:'数值',
+          dimensions:[['计量单位名称','计量单位代码'],['属性','属性代码']],
+          nonAdditive:[
+            {dimension:'计量单位名称',values:['%','元/平方米'],equivalentValues:{'计量单位代码':['U02','U03']}},
+            {dimension:'属性',values:['同比增长率(%)'],equivalentValues:{'属性代码':['A02']}},
+          ],
+        },
+      },
+      templates:{},
+    }));
+    const semantic=loadSemanticConfig(semanticPath);
+    await conn.run('CREATE TABLE clean_verified_view("计量单位名称" VARCHAR,"计量单位代码" VARCHAR,"属性" VARCHAR,"属性代码" VARCHAR,"数值" DOUBLE)');
+    await conn.run("INSERT INTO clean_verified_view VALUES ('亿元','U01','绝对值','A01',120),('亿元','U01','绝对值','A01',80),('%','U02','同比增长率(%)','A02',5.5),('元/平方米','U03','平均价格','A03',21000)");
+    await lockQueryConnection(conn);
+
+    // 1. Missing an orthogonal dimension rejects AVG/SUM
+    await assert.rejects(
+      ()=>runQueryGate(conn,'SELECT "计量单位名称", AVG("数值") FROM clean_verified_view GROUP BY "计量单位名称"',{semantic}),
+      (e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage?:string})?.stage==='semantic',
+    );
+
+    // 2. Grouping/filtering across BOTH equivalence groups with AVG passes (using code columns OR name columns)
+    const avgByCodes=await runQueryGate(conn,'SELECT "计量单位代码", "属性代码", AVG("数值") AS avg_v FROM clean_verified_view GROUP BY "计量单位代码", "属性代码" ORDER BY "计量单位代码"',{semantic});
+    assert.equal(avgByCodes.rows.length,3);
+
+    // 3. Unfiltered SUM, IN including non-additive '%', OR code-column 'U02'/'U03'/'A02', OR NOT IN missing exclusion, OR window SUM are rejected
+    for(const unsafeSql of [
+      'SELECT "计量单位名称", "属性", SUM("数值") FROM clean_verified_view GROUP BY "计量单位名称", "属性"',
+      'SELECT "计量单位代码", "属性代码", SUM("数值") FROM clean_verified_view GROUP BY "计量单位代码", "属性代码"',
+      'SELECT SUM("数值") FROM clean_verified_view WHERE "计量单位名称" = \'%\' AND "属性" = \'绝对值\'',
+      'SELECT SUM("数值") FROM clean_verified_view WHERE "计量单位代码" IN (\'U01\', \'U02\') AND "属性代码" = \'A01\'',
+      'SELECT SUM("数值") FROM clean_verified_view WHERE "计量单位代码" <> \'U02\' AND "属性" = \'绝对值\'',
+      'SELECT SUM("数值") FROM clean_verified_view WHERE "计量单位名称" NOT IN (\'%\') AND "属性" = \'绝对值\'',
+      'SELECT "计量单位代码", "属性代码", SUM("数值") OVER (PARTITION BY "计量单位代码", "属性代码") FROM clean_verified_view WHERE "计量单位代码" IN (\'U01\', \'U03\') AND "属性代码" = \'A01\'',
+    ]) {
+      await assert.rejects(
+        ()=>runQueryGate(conn,unsafeSql,{semantic}),
+        (e:unknown)=>rejected(e) && /non-additive|metric_mix_guard/i.test((e as Error).message),
+        unsafeSql,
+      );
+    }
+
+    // 4. Positive additive filter (both name AND code columns, equality / IN / GROUP BY + NOT IN / <>) allows SUM and window SUM
+    for(const safeSql of [
+      'SELECT SUM("数值") AS total_v FROM clean_verified_view WHERE "计量单位名称" = \'亿元\' AND "属性" = \'绝对值\'',
+      'SELECT "计量单位代码", "属性代码", SUM("数值") AS total_v FROM clean_verified_view WHERE "计量单位代码" IN (\'U01\') AND "属性代码" <> \'A02\' GROUP BY "计量单位代码", "属性代码"',
+      'SELECT "计量单位名称", "属性", SUM("数值") AS total_v FROM clean_verified_view WHERE "计量单位名称" NOT IN (\'%\', \'元/平方米\') AND "属性" NOT IN (\'同比增长率(%)\') GROUP BY "计量单位名称", "属性"',
+      'SELECT SUM("数值") OVER () AS total_w FROM clean_verified_view WHERE "计量单位代码" = \'U01\' AND "属性代码" = \'A01\'',
+    ]) {
+      const ok=await runQueryGate(conn,safeSql,{semantic});
+      assert.ok(ok.rows.length>=1,safeSql);
+    }
+
+    // 5. Structured query `{ metric, filters }` blocks non-additive filter values and allows safe filter values
+    await assert.rejects(
+      ()=>runQueryGate(conn,{metric:'stat_val',filters:{'计量单位代码':'U02','属性代码':'A02'}},{semantic}),
+      (e:unknown)=>rejected(e) && /non-additive/i.test((e as Error).message),
+    );
+    const structuredOk=await runQueryGate(conn,{metric:'stat_val',filters:{'计量单位代码':'U01','属性代码':'A01'}},{semantic});
+    assert.equal(structuredOk.rows[0]?.value,200);
+  } finally {
+    conn.closeSync();
+    inst.closeSync();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});

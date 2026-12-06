@@ -1,43 +1,36 @@
+import {
+  PLATFORM_HANDLE_VALUE_RE,
+  columnKind,
+  freeTextColumn,
+  isNonPiiColumn,
+  isPrivacySentinel,
+  nonPiiSuffix,
+  validBankCard,
+  valueRules,
+} from "./privacy/index.js";
 import type { ColumnStats, TableProfile } from "./types.js";
 
-const PII_COL_NAME_RE =
-  /(?:姓名|联系人|法定代表人|法人代表|负责人|电话|手机|座机|传真|身份证|证件号|护照|银行卡|银行账号|住址|详细地址|联系地址|邮箱|e-?mail|mobile|phone|tel|id_?card)/i;
-
 const NON_PII_COL_SUFFIX_RE = /(?:数|量|率|类型|类别|状态|方式|标准|时间|日期)$/;
-const STRICT_PII_COL_RE = /(?:手机号|电话号|身份证号|证件号|银行卡号|邮箱|email)/i;
-
-const MOBILE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
-const ID_CARD_RE =
-  /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g;
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PARTIAL_MASK_VALUE_RE = /^[A-Za-z0-9\u4e00-\u9fff]{1,4}\*{2,}[A-Za-z0-9\u4e00-\u9fff]{0,4}$/;
 
-function isStrongPiiValue(val: string): boolean {
-  const s = val.trim();
-  if (!s) return false;
-  MOBILE_RE.lastIndex = 0;
-  ID_CARD_RE.lastIndex = 0;
-  EMAIL_RE.lastIndex = 0;
-  return (
-    MOBILE_RE.test(s) ||
-    ID_CARD_RE.test(s) ||
-    EMAIL_RE.test(s) ||
-    PARTIAL_MASK_VALUE_RE.test(s)
-  );
-}
-
 /**
- * Scrub inline mobile numbers, 18-digit ID card numbers, and emails from arbitrary text.
+ * Scrub inline PII spans (mobile/landline phone, Mod-11 ID card, Luhn bank card, email)
+ * using the unified `src/privacy/` value-rules detector with optional column context.
  */
-export function scrubInlinePii(text: string): string {
-  return text
-    .replace(ID_CARD_RE, "<ID_CARD>")
-    .replace(MOBILE_RE, "<PHONE>")
-    .replace(EMAIL_RE, "<EMAIL>");
+export function scrubInlinePii(text: string, column = ""): string {
+  const spans = valueRules(text, column);
+  if (spans.length === 0) return text;
+  let out = text;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const s = spans[i];
+    out = out.slice(0, s.start) + `<${s.kind}>` + out.slice(s.end);
+  }
+  return out;
 }
 
 /**
- * Identify columns likely containing PII or masked sensitive identifiers from schema and samples.
+ * Identify columns likely containing PII or masked sensitive identifiers from schema and samples
+ * using the unified `src/privacy/` columnKind + valueRules detectors.
  */
 export function detectSensitiveColumns(
   profile: TableProfile,
@@ -50,8 +43,8 @@ export function detectSensitiveColumns(
     if (col.name === profile.primaryKey) continue;
 
     const nameMatches =
-      STRICT_PII_COL_RE.test(col.name) ||
-      (PII_COL_NAME_RE.test(col.name) && !NON_PII_COL_SUFFIX_RE.test(col.name));
+      Boolean(columnKind(col.name)) ||
+      (/(?:传真|fax)/i.test(col.name) && !NON_PII_COL_SUFFIX_RE.test(col.name));
     if (nameMatches) {
       sensitive.add(col.name);
       continue;
@@ -64,11 +57,42 @@ export function detectSensitiveColumns(
       const v = row[col.name];
       if (typeof v === "string" && v.trim() !== "") {
         candidates.push(v);
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        candidates.push(String(v));
       }
     }
 
-    if (candidates.some(isStrongPiiValue)) {
+    const colIsNonPii = isNonPiiColumn(col.name);
+    const colIsFreeText = freeTextColumn.test(col.name);
+    if (
+      !colIsFreeText &&
+      candidates.some(
+        (v) =>
+          valueRules(v, col.name).length > 0 ||
+          (!colIsNonPii && PARTIAL_MASK_VALUE_RE.test(v.trim())),
+      )
+    ) {
       sensitive.add(col.name);
+      continue;
+    }
+
+    if (
+      !colIsFreeText &&
+      !colIsNonPii &&
+      !nonPiiSuffix.test(col.name) &&
+      (profile.rowCount < 20 || col.distinctCount > 5)
+    ) {
+      const uniqueClean = [...new Set(candidates.map((v) => v.trim()).filter((v) => v && !isPrivacySentinel(v)))].slice(0, 24);
+      if (uniqueClean.length >= 3) {
+        const handleHits = uniqueClean.filter((v) => PLATFORM_HANDLE_VALUE_RE.test(v)).length;
+        const cardHits = uniqueClean.filter((v) => validBankCard(v)).length;
+        if (
+          (handleHits >= 3 && handleHits / uniqueClean.length >= 0.6) ||
+          (cardHits >= 3 && cardHits / uniqueClean.length >= 0.6)
+        ) {
+          sensitive.add(col.name);
+        }
+      }
     }
   }
 
@@ -184,7 +208,14 @@ export function redactRows(
         out[key] = "[REDACTED]";
         continue;
       }
-      out[key] = typeof val === "string" ? scrubInlinePii(val) : val;
+      if (typeof val === "string") {
+        out[key] = scrubInlinePii(val, key);
+      } else if (typeof val === "number" && Number.isFinite(val)) {
+        const str = String(val);
+        out[key] = valueRules(str, key).length > 0 ? scrubInlinePii(str, key) : val;
+      } else {
+        out[key] = val;
+      }
     }
     return out;
   });
@@ -220,14 +251,14 @@ export function redactProfileForPrompt(profile: TableProfile): {
       topValues: isSensitive
         ? []
         : c.topValues.slice(0, 6).map((tv) => ({
-            value: scrubInlinePii(tv.value),
+            value: scrubInlinePii(tv.value, c.name),
             count: tv.count,
           })),
       patterns: c.patternSketch.slice(0, 5).map((pb) => ({
         pattern: pb.pattern,
         count: pb.count,
         ratio: pb.ratio,
-        examples: isSensitive ? [] : pb.examples.map(scrubInlinePii),
+        examples: isSensitive ? [] : pb.examples.map((ex) => scrubInlinePii(ex, c.name)),
       })),
     };
   });
@@ -450,79 +481,148 @@ function isSafeNullityCaseBlock(block: string): boolean {
   return true;
 }
 
-/** Strip balanced `COUNT(...)` and `LENGTH(...)` calls only when their argument is a safe column/wildcard wrapper. */
-export function stripSafeAggregateWrappers(projection: string): string {
-  let out = "";
+const FORBIDDEN_ALIAS_KEYWORDS = new Set([
+  "OVER",
+  "FILTER",
+  "COLLATE",
+  "AND",
+  "OR",
+  "IS",
+  "IN",
+  "LIKE",
+  "GLOB",
+  "REGEXP",
+  "MATCH",
+  "BETWEEN",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "END",
+  "FROM",
+  "WHERE",
+  "GROUP",
+  "HAVING",
+  "ORDER",
+  "LIMIT",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "NOT",
+  "NULL",
+  "ASC",
+  "DESC",
+]);
+
+function skipQuotedOrStringSpan(sql: string, i: number): number {
+  const ch = sql[i];
+  const endChar = ch === "[" ? "]" : ch;
+  let k = i + 1;
+  while (k < sql.length) {
+    if (sql[k] === endChar && endChar !== "]" && sql[k + 1] === endChar) {
+      k += 2;
+    } else if (sql[k] === endChar) {
+      return k + 1;
+    } else {
+      k += 1;
+    }
+  }
+  return sql.length;
+}
+
+export function splitTopLevelProjectionItems(projection: string): string[] {
+  const items: string[] = [];
+  let depth = 0;
+  let start = 0;
   let i = 0;
   while (i < projection.length) {
     const ch = projection[i];
-    // Skip quoted identifiers verbatim
-    if (ch === '"' || ch === "`" || ch === "[") {
-      const endChar = ch === "[" ? "]" : ch;
-      out += ch;
-      i += 1;
-      while (i < projection.length) {
-        if (projection[i] === endChar && endChar !== "]" && projection[i + 1] === endChar) {
-          out += endChar + endChar;
-          i += 2;
-        } else if (projection[i] === endChar) {
-          out += endChar;
-          i += 1;
-          break;
-        } else {
-          out += projection[i];
-          i += 1;
-        }
-      }
+    if (ch === '"' || ch === "`" || ch === "[" || ch === "'") {
+      i = skipQuotedOrStringSpan(projection, i);
       continue;
     }
-
-    const prev = i > 0 ? projection[i - 1] : "";
-    const fnMatch =
-      (!prev || !/[\w\u4e00-\u9fff]/.test(prev))
-        ? /^(COUNT|LENGTH)\s*\(/i.exec(projection.slice(i))
-        : null;
-    if (fnMatch) {
-      let j = i + fnMatch[0].length;
-      let depth = 1;
-      while (j < projection.length && depth > 0) {
-        const c = projection[j];
-        if (c === '"' || c === "`" || c === "[") {
-          const endChar = c === "[" ? "]" : c;
-          j += 1;
-          while (j < projection.length) {
-            if (projection[j] === endChar && endChar !== "]" && projection[j + 1] === endChar) {
-              j += 2;
-            } else if (projection[j] === endChar) {
-              j += 1;
-              break;
-            } else {
-              j += 1;
-            }
-          }
-          continue;
-        }
-        if (c === "(") depth += 1;
-        else if (c === ")") depth -= 1;
-        j += 1;
-      }
-      const inner = projection.slice(i + fnMatch[0].length, j - 1);
-      if (depth === 0 && isSafeAggregateInner(fnMatch[1], inner)) {
-        out += " ";
-        i = j;
-        continue;
-      }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      items.push(projection.slice(start, i));
+      start = i + 1;
     }
-
-    out += ch;
     i += 1;
   }
+  items.push(projection.slice(start));
+  return items;
+}
 
-  // Only strip a CASE WHEN ... END block if it is non-nested, EVERY WHEN predicate is strictly
-  // `<col> IS [NOT] NULL` (joined only by AND/OR/parens), and EVERY THEN/ELSE branch is a scalar literal.
-  return out.replace(/\bCASE\s+WHEN[\s\S]*?\bEND\b/gi, (block) =>
+const STRICT_ALIAS_AFTER_PAREN_RE = new RegExp(
+  `^(?:AS\\s+(${SIMPLE_IDENT_PART})|(${SIMPLE_IDENT_PART}))$`,
+  "i",
+);
+
+function isValidProjectionSuffixAlias(suffix: string): boolean {
+  const s = suffix.trim();
+  if (!s) return true;
+  const m = STRICT_ALIAS_AFTER_PAREN_RE.exec(s);
+  if (!m) return false;
+  if (m[1]) return true; // Explicit `AS <ident>`
+  const bare = m[2];
+  if (bare.startsWith('"') || bare.startsWith("`") || bare.startsWith("[")) return true;
+  return !FORBIDDEN_ALIAS_KEYWORDS.has(bare.toUpperCase());
+}
+
+/**
+ * Strip ONLY pure nullity `CASE WHEN ... END` blocks and standalone top-level projection items
+ * of the exact form `COUNT(<safe>) [AS alias]` (or `LENGTH(<safe>) [AS alias]` when `allowLength=true`).
+ * Nested/wrapped expressions (`IIF(LENGTH(col)>2,...)`, `SUM(LENGTH(col))`, `COUNT(col) OVER (...)`,
+ * `LENGTH(col) + 1`) are left verbatim so sensitive columns remain detectable and get blocked.
+ */
+export function stripSafeAggregateWrappers(
+  projection: string,
+  options: { allowLength?: boolean } = {},
+): string {
+  const allowLength = options.allowLength ?? true;
+
+  // Step A: strip ONLY pure IS [NOT] NULL CASE blocks first so e.g. SUM(CASE WHEN c IS NULL THEN 1 ELSE 0 END) works.
+  const withoutSafeCases = projection.replace(/\bCASE\s+WHEN[\s\S]*?\bEND\b/gi, (block) =>
     isSafeNullityCaseBlock(block) ? " " : block,
   );
+
+  // Step B: preserve leading SELECT DISTINCT / ALL modifier before splitting comma items.
+  const modMatch = /^\s*(DISTINCT|ALL)\b([\s\S]*)$/i.exec(withoutSafeCases);
+  const modifierPrefix = modMatch ? `${modMatch[1]} ` : "";
+  const itemsSource = modMatch ? modMatch[2] : withoutSafeCases;
+  const rawItems = splitTopLevelProjectionItems(itemsSource);
+
+  // Step C: inspect each standalone top-level projection item individually.
+  const cleanedItems = rawItems.map((rawItem) => {
+    const trimmed = rawItem.trim();
+    if (!trimmed) return rawItem;
+    const fnMatch = /^(COUNT|LENGTH)\s*\(/i.exec(trimmed);
+    if (!fnMatch) return rawItem;
+    const fnName = fnMatch[1].toUpperCase();
+    if (fnName === "LENGTH" && !allowLength) return rawItem;
+
+    const openParen = fnMatch[0].length - 1;
+    let j = openParen + 1;
+    let depth = 1;
+    while (j < trimmed.length && depth > 0) {
+      const c = trimmed[j];
+      if (c === '"' || c === "`" || c === "[" || c === "'") {
+        j = skipQuotedOrStringSpan(trimmed, j);
+        continue;
+      }
+      if (c === "(") depth += 1;
+      else if (c === ")") depth -= 1;
+      j += 1;
+    }
+    if (depth !== 0) return rawItem;
+
+    const inner = trimmed.slice(openParen + 1, j - 1);
+    const suffix = trimmed.slice(j);
+    if (!isSafeAggregateInner(fnName, inner)) return rawItem;
+    if (!isValidProjectionSuffixAlias(suffix)) return rawItem;
+    return " ";
+  });
+
+  return `${modifierPrefix}${cleanedItems.join(", ")}`;
 }
 
 /**
@@ -650,13 +750,13 @@ export function findProjectedSensitiveColumns(
     .replace(/'(?:''|[^'])*'/g, "''");
 
   const hits = new Set<string>();
-  for (const { projection: rawProj } of extractSelectProjections(stripped)) {
+  for (const { projection: rawProj, depth } of extractSelectProjections(stripped)) {
     const trimmed = rawProj.trim();
     if (BARE_STAR_PROJECTION_RE.test(trimmed)) {
       continue;
     }
 
-    const projection = stripSafeAggregateWrappers(trimmed);
+    const projection = stripSafeAggregateWrappers(trimmed, { allowLength: depth === 0 });
     for (const col of sensitiveCols) {
       if (sqlMentionsColumnInsensitive(projection, col)) {
         hits.add(col);

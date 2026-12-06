@@ -3,6 +3,7 @@ import { Value } from "typebox/value";
 import { canonicalJson, isJsonInput } from "../contracts/case.js";
 import { ContractError } from "../contracts/envelope.js";
 import { ClinicRuleSchema, type ClinicRule, type RuleStage } from "../contracts/rule.js";
+import type { PrivacyDecision } from "../contracts/privacy.js";
 
 export const RULE_TYPES = [
   "sentinel_override",
@@ -153,6 +154,26 @@ export function validateClinicRule(input: unknown): ClinicRule {
           "metric_mix_guard valueColumn and dimensionColumn must be distinct",
         );
       }
+      if (rule.dimensionColumns !== undefined) {
+        const seenDims = new Set<string>();
+        for (const dim of rule.dimensionColumns) {
+          assertSafeIdentifier(dim, "dimensionColumns");
+          const trimmed = dim.trim();
+          if (trimmed === rule.valueColumn.trim()) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              "metric_mix_guard valueColumn and dimensionColumns must be distinct",
+            );
+          }
+          if (seenDims.has(trimmed)) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              `metric_mix_guard dimensionColumns contains duplicate '${trimmed}'`,
+            );
+          }
+          seenDims.add(trimmed);
+        }
+      }
       break;
     }
   }
@@ -200,14 +221,18 @@ export function ruleFingerprint(rule: ClinicRule): string {
         route: rule.route,
       };
       break;
-    case "metric_mix_guard":
+    case "metric_mix_guard": {
+      const extraDims = (rule.dimensionColumns ?? []).map((d) => d.trim());
+      const allDims = [...new Set([rule.dimensionColumn.trim(), ...extraDims])].sort();
       core = {
         type: rule.type,
         valueColumn: rule.valueColumn.trim(),
         dimensionColumn: rule.dimensionColumn.trim(),
+        ...(extraDims.length > 0 ? { dimensionColumns: allDims } : {}),
         requireFilterOnAggregate: rule.requireFilterOnAggregate,
       };
       break;
+    }
   }
   return `sha256:${createHash("sha256").update(canonicalJson(core)).digest("hex")}`;
 }
@@ -247,7 +272,7 @@ export type RuleDraftInput =
   | (RuleBaseDefaults & {
       type: "column_privacy_policy";
       column: string;
-      decision: "force_exclude" | "pseudonymize" | "allow_expose";
+      decision: PrivacyDecision;
     })
   | (RuleBaseDefaults & {
       type: "conflict_routing_policy";
@@ -258,6 +283,7 @@ export type RuleDraftInput =
       type: "metric_mix_guard";
       valueColumn: string;
       dimensionColumn: string;
+      dimensionColumns?: string[];
       requireFilterOnAggregate: boolean;
     });
 
@@ -319,15 +345,20 @@ export function createRuleDraft(input: RuleDraftInput): ClinicRule {
         route: input.route,
       };
       break;
-    case "metric_mix_guard":
+    case "metric_mix_guard": {
+      const cleanedDims = input.dimensionColumns
+        ? [...new Set(input.dimensionColumns.map((d) => d.trim()).filter(Boolean))]
+        : [];
       body = {
         ...base,
         type: "metric_mix_guard",
         valueColumn: input.valueColumn.trim(),
         dimensionColumn: input.dimensionColumn.trim(),
+        ...(cleanedDims.length > 0 ? { dimensionColumns: cleanedDims } : {}),
         requireFilterOnAggregate: input.requireFilterOnAggregate,
       };
       break;
+    }
   }
 
   const provisionalId =

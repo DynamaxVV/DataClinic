@@ -9,9 +9,12 @@ import {
   PrivacyChain,
   columnKind,
   columnRules,
+  detectAutoFreeTextColumnsFromRows,
+  detectValueDrivenShortPiiColumns,
   freeTextColumn,
   isMaskedValue,
   isPrivacySentinel,
+  isValidTransformedValue,
   pseudonymWithDigest,
   valueRules,
   type LocalNerBackend,
@@ -19,7 +22,13 @@ import {
 import { detectSensitiveColumns } from "../redaction.js";
 import { redactRowsForDisplay, redactStringValue } from "../replay/builder.js";
 import { RuleStore } from "../rules/store.js";
-import type { DataGateMeta, DiagnosticReport, TableProfile } from "../types.js";
+import { verifyGate } from "../verify/verifier.js";
+import type {
+  DataGateMeta,
+  DiagnosticReport,
+  TableProfile,
+  TransformedSensitiveColumnMeta,
+} from "../types.js";
 import { buildXlsxBuffer, escapeFormulaCell, type XlsxSheetInput } from "./xlsx-writer.js";
 
 export type DeliveryExportFormat = "xlsx" | "csv" | "both";
@@ -63,6 +72,8 @@ export interface DeliveryPackOptions {
   pseudonymKey?: Buffer;
   /** Optional local NER backend for free-text quarantine redaction. */
   nerBackend?: LocalNerBackend;
+  /** Internal opt-out for minimal unit fixtures without full audit chains (default false). */
+  skipVerify?: boolean;
 }
 
 export interface DeliveryPackResult {
@@ -74,6 +85,7 @@ export interface DeliveryPackResult {
   quarantinedRowCount: number;
   deduplicatedRowCount: number;
   excludedSensitiveColumns: string[];
+  transformedSensitiveColumns?: TransformedSensitiveColumnMeta[];
   activeRulesCount: number;
   beforeHealthScore: number;
   beforeHealthGrade: string;
@@ -406,6 +418,13 @@ export async function exportDeliveryPack(
   if (!fs.existsSync(duckdbPath)) {
     throw new Error(`Compiled gate database not found: ${duckdbPath}`);
   }
+  if (options.skipVerify !== true) {
+    const receiptPath = path.join(runDir, "gate_receipt.json");
+    await verifyGate({
+      duckdbPath,
+      receiptPath: fs.existsSync(receiptPath) ? receiptPath : undefined,
+    });
+  }
 
   let outDir: string;
   let explicitXlsxPath: string | undefined;
@@ -496,6 +515,11 @@ export async function exportDeliveryPack(
 
       const seedColSet = new Set<string>();
       const excludedLowerTmp = new Set((meta.excluded_sensitive_columns ?? []).map((c) => c.toLowerCase()));
+      const transformedLowerTmp = new Set(
+        (meta.transformed_sensitive_columns ?? [])
+          .map((t) => t.column.toLowerCase())
+          .filter((lower) => !excludedLowerTmp.has(lower)),
+      );
       const profileSensTmp = report?.profile
         ? new Set([...detectSensitiveColumns(report.profile)].map((c) => c.toLowerCase()))
         : new Set<string>();
@@ -504,6 +528,7 @@ export async function exportDeliveryPack(
         const lower = col.toLowerCase();
         if (
           excludedLowerTmp.has(lower) ||
+          transformedLowerTmp.has(lower) ||
           Boolean(columnKind(col)) ||
           profileSensTmp.has(lower) ||
           (meta.primary_key && lower === meta.primary_key.toLowerCase() && Boolean(columnKind(meta.primary_key)))
@@ -596,6 +621,21 @@ export async function exportDeliveryPack(
 
   const excludedSensitiveCols = [...(meta.excluded_sensitive_columns ?? [])];
   const excludedLower = new Set(excludedSensitiveCols.map((c) => c.toLowerCase()));
+  const allowedExposedLower = new Set(
+    (meta.allowed_exposed_columns ?? [])
+      .map((c) => c.toLowerCase())
+      .filter((c) => !excludedLower.has(c)),
+  );
+  const transformedSensitiveCols = [...(meta.transformed_sensitive_columns ?? [])].filter(
+    (t) => !excludedLower.has(t.column.toLowerCase()),
+  );
+  const transformedMap = new Map<string, TransformedSensitiveColumnMeta>(
+    transformedSensitiveCols.map((t) => [t.column.toLowerCase(), t]),
+  );
+  const skipAutoDetectLower = new Set<string>([
+    ...allowedExposedLower,
+    ...transformedMap.keys(),
+  ]);
   const pseudonymKey = options.pseudonymKey ?? randomBytes(32);
   const sharedChain = new PrivacyChain(options.nerBackend);
 
@@ -681,7 +721,8 @@ export async function exportDeliveryPack(
     // For explicitly excluded sensitive columns (e.g. `--sensitive-cols patient_alias`),
     // register every non-sentinel trimmed value (>= 2 UTF-16 chars, including ASCII aliases like `AliceSmith` and 2-char CJK names like `张三`)
     // via addExplicit so they are also caught when repeated in free-text columns.
-    if (excludedLower.has(col.toLowerCase())) {
+    const transformedMetaForSeed = transformedMap.get(col.toLowerCase());
+    if (excludedLower.has(col.toLowerCase()) || transformedMetaForSeed) {
       const trimmed = text.trim();
       if (
         trimmed.length >= 2 &&
@@ -689,7 +730,10 @@ export async function exportDeliveryPack(
         !isPrivacySentinel(trimmed) &&
         !isMaskedValue(trimmed)
       ) {
-        sharedChain.known.addExplicit(trimmed, columnKind(col) ?? "NAME");
+        sharedChain.known.addExplicit(
+          trimmed,
+          transformedMetaForSeed?.kind ?? columnKind(col) ?? "NAME",
+        );
       }
     }
   };
@@ -737,11 +781,50 @@ export async function exportDeliveryPack(
   for (const col of detectSensitiveColumns(effectiveProfile as TableProfile, rawCleanRows)) {
     profileSensitiveLower.add(col.toLowerCase());
   }
+  const valueDrivenShortPii = await detectValueDrivenShortPiiColumns(
+    visibleCleanHeaders,
+    rawCleanRows.slice(0, 60),
+    {
+      profile: {
+        columns: effectiveProfile.columns,
+        primaryKey: effectiveProfile.primaryKey,
+        rowCount: meta.clean_row_count ?? rawCleanRows.length,
+      },
+      nerBackend: options.nerBackend,
+      allowedExposedColumns: skipAutoDetectLower,
+    },
+  );
+  for (const [col, kind] of valueDrivenShortPii) {
+    if (skipAutoDetectLower.has(col.toLowerCase())) continue;
+    profileSensitiveLower.add(col.toLowerCase());
+    for (const row of rawCleanRows) {
+      const raw = row[col];
+      if (raw !== null && raw !== undefined) {
+        sharedChain.known.addExplicit(String(raw), kind);
+      }
+    }
+  }
   for (const col of effectiveProfile.columns) {
     if (columnKind(col.name)) profileSensitiveLower.add(col.name.toLowerCase());
   }
   if (effectiveProfile.primaryKey && columnKind(effectiveProfile.primaryKey)) {
     profileSensitiveLower.add(effectiveProfile.primaryKey.toLowerCase());
+  }
+
+  const visibleCleanHeaderSet = new Set(visibleCleanHeaders);
+  const autoFreeTextCols = detectAutoFreeTextColumnsFromRows(
+    visibleCleanHeaders,
+    rawCleanRows.slice(0, 60),
+    {
+      profile: { columns: effectiveProfile.columns, rowCount: meta.clean_row_count ?? rawCleanRows.length },
+      allowedExposedColumns: skipAutoDetectLower,
+    },
+  );
+  for (const col of meta.auto_free_text_columns ?? []) {
+    if (skipAutoDetectLower.has(col.toLowerCase())) continue;
+    if (visibleCleanHeaderSet.has(col)) {
+      autoFreeTextCols.add(col);
+    }
   }
 
   const redactCleanCell = async (
@@ -756,6 +839,15 @@ export async function exportDeliveryPack(
     const kind = columnKind(origCol);
     if (excludedLower.has(lower)) {
       return "[REDACTED]";
+    }
+    const transformedMeta = transformedMap.get(lower);
+    if (transformedMeta) {
+      return isValidTransformedValue(rawStr, transformedMeta.decision, transformedMeta.kind)
+        ? rawStr
+        : "[REDACTED]";
+    }
+    if (allowedExposedLower.has(lower)) {
+      return typeof val === "number" ? val : rawStr;
     }
     if (kind) {
       const trimmed = rawStr.trim();
@@ -774,7 +866,7 @@ export async function exportDeliveryPack(
       pseudonymKey,
       chain: sharedChain,
       column: origCol,
-      freeText: freeTextColumn.test(origCol),
+      freeText: freeTextColumn.test(origCol) || autoFreeTextCols.has(origCol),
       fingerprints,
     });
     return typeof val === "number" && redacted === rawStr ? val : redacted;
@@ -819,12 +911,19 @@ export async function exportDeliveryPack(
       pseudonymKey,
       chain: sharedChain,
       nerBackend: options.nerBackend,
-      extraSensitiveColumns: excludedSensitiveCols,
+      extraSensitiveColumns: [
+        ...excludedSensitiveCols,
+        ...transformedSensitiveCols.map((t) => t.column),
+      ],
+      allowedExposedColumns: [...allowedExposedLower],
+      freeTextColumns: autoFreeTextCols,
     },
   );
   const pkIsSensitive =
     Boolean(meta.primary_key) &&
-    (Boolean(columnKind(meta.primary_key)) || excludedLower.has(meta.primary_key.toLowerCase()));
+    (Boolean(columnKind(meta.primary_key)) ||
+      excludedLower.has(meta.primary_key.toLowerCase()) ||
+      transformedMap.has(meta.primary_key.toLowerCase()));
   const redactPkVal = async (pkVal: string): Promise<string> => {
     if (!pkVal) return "";
     if (pkIsSensitive) {
@@ -936,6 +1035,27 @@ export async function exportDeliveryPack(
           fingerprints,
         })
       : "无";
+  const safeTransformedCols =
+    transformedSensitiveCols.length > 0
+      ? await redactStringValue(
+          transformedSensitiveCols
+            .map((t) =>
+              `${t.column} (${t.decision}:${t.kind}${
+                t.key_scope
+                  ? `, key=${t.key_scope}${t.key_fingerprint ? `:${t.key_fingerprint}` : ""}`
+                  : ""
+              })`,
+            )
+            .join("; "),
+          {
+            pseudonymKey,
+            chain: sharedChain,
+            column: "transformedCols",
+            freeText: true,
+            fingerprints,
+          },
+        )
+      : undefined;
 
   const receiptHeaders = ["核验项目", "验收结果", "说明"];
   const receiptMatrix: Array<[string, string | number, string]> = [
@@ -945,6 +1065,13 @@ export async function exportDeliveryPack(
     ["原始总行数 (raw)", meta.raw_row_count, "导入快照的有效结构化记录总数"],
     ["洁净供数行数 (clean)", meta.clean_row_count, "洁净数据_已脱敏 工作表实际交付行数"],
     ["隔离冲突行数 (quarantined)", meta.quarantined_conflict_rows, "隔离冲突核查表 物理隔离行数"],
+    [
+      "待人工复核冲突案卷",
+      meta.pending_review_case_count ?? 0,
+      meta.pending_pk_conflict_findings?.length
+        ? `存在未自动隔离的主键冲突 [${meta.pending_pk_conflict_findings.join(", ")}]（须人工复核裁决，0 隔离不代表 0 冲突）`
+        : "全部冲突均已裁决或无未决主键冲突",
+    ],
     ["精确去重行数 (deduplicated)", deduplicatedRowCount, "全业务列精确去重剔除的冗余副本行数"],
     ["语法坏行数 (malformed)", meta.malformed_syntax_rows, "导入阶段旁路隔离的语法损坏行"],
     [
@@ -967,6 +1094,15 @@ export async function exportDeliveryPack(
       safeExcludedCols,
       "已从 clean_verified_view 与交付表中物理移除",
     ],
+    ...(safeTransformedCols
+      ? [
+          [
+            "特征保留脱敏列",
+            safeTransformedCols,
+            "经 enforced 规则在编译期确定性转换（假名化/部分掩码），原始明文不出闸",
+          ] as [string, string, string],
+        ]
+      : []),
     [
       "剥离冗余/技术列",
       safeDroppedCols,
@@ -1023,6 +1159,9 @@ export async function exportDeliveryPack(
     quarantinedRowCount: meta.quarantined_conflict_rows,
     deduplicatedRowCount,
     excludedSensitiveColumns: excludedSensitiveCols,
+    ...(transformedSensitiveCols.length > 0
+      ? { transformedSensitiveColumns: transformedSensitiveCols }
+      : {}),
     activeRulesCount,
     beforeHealthScore: meta.data_health_index,
     beforeHealthGrade: meta.health_grade,

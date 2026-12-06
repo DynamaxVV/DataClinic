@@ -92,9 +92,9 @@ function landlineContextOK(t: string, s: number, e: number, colKind?: PiiKind): 
   if (!contextOK(t, s, e, colKind)) return false;
   if (colKind === 'PHONE') return true;
   const val = t.slice(s, e);
-  // Hyphenated landlines carry structural cues; bare 0-prefixed 10-12 digit numbers in neutral
-  // columns (e.g. print serials or device IDs) require an explicit phone/tel prefix.
-  if (val.includes('-') || val.includes('－')) return true;
+  // Hyphenated or parenthesized landlines carry structural cues; bare 0-prefixed 10-12 digit numbers
+  // in neutral columns (e.g. print serials or device IDs) require an explicit phone/tel prefix.
+  if (val.includes('-') || val.includes('－') || val.startsWith('(')) return true;
   const before = t.slice(Math.max(0, s - 32), s);
   return explicitPiiPrefix.test(before);
 }
@@ -161,13 +161,23 @@ export const defaultValueRules: ValueRule[] = [
   },
   {
     kind: 'PHONE',
-    re: /0(?:10|2\d|[3-9]\d{2})[-－]?\d{7,8}/g,
+    re: /(?:\(0(?:10|2\d|[3-9]\d{2})\)|0(?:10|2\d|[3-9]\d{2}))[-－ ]?\d{7,8}/g,
     markers: ['0'],
-    back: 0,
-    ahead: 13,
+    back: 2,
+    ahead: 16,
     bound: true,
     skipNonPiiColumn: true,
     at: landlineContextOK,
+  },
+  {
+    kind: 'ACCOUNT',
+    re: /(?:(?:tb|tmall|jd|pdd|dy|douyin|wx|wechat|qq|alipay)_(?=[A-Za-z0-9_-]*\d)|(?:cr|credit|[a-z]{2,6})_acct_)[A-Za-z0-9][A-Za-z0-9_-]{1,24}/gi,
+    markers: ['tb_', 'tmall_', 'jd_', 'pdd_', 'dy_', 'douyin_', 'wx_', 'wechat_', 'qq_', 'alipay_', '_acct_'],
+    back: 12,
+    ahead: 40,
+    bound: true,
+    skipNonPiiColumn: true,
+    at: (t, s) => !isUrlPath(t, s),
   },
 ];
 

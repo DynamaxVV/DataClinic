@@ -5,11 +5,11 @@ import type { AssistantMessage, Model } from "@mariozechner/pi-ai";
 import type { RoleMetrics, TraceWriter } from "./types.js";
 
 export function resolveBaseUrl(): string {
-  return process.env.DATACLINIC_BASE_URL || "http://127.0.0.1:3425/v1";
+  return process.env.DATACLINIC_BASE_URL?.trim() || "";
 }
 
 export function resolveApiKey(): string {
-  return process.env.DATACLINIC_API_KEY || "magpie";
+  return process.env.DATACLINIC_API_KEY?.trim() || "";
 }
 
 export function isQuotaExhaustedError(text: string | undefined): boolean {
@@ -92,7 +92,21 @@ function isLoopbackOrPrivateHost(hostname: string): boolean {
 /**
  * Enforce local/domestic endpoint and model compliance before constructing an LLM client.
  */
-export function assertCompliantLlmConfig(baseUrl: string, modelId: string): void {
+export function assertCompliantLlmConfig(
+  baseUrl: string,
+  modelId: string,
+  privacyMode?: "offline" | "redacted" | "local-llm",
+): void {
+  if (privacyMode === "offline") {
+    throw new Error(
+      "LLM endpoint usage is forbidden in 'offline' mode.",
+    );
+  }
+  if (!baseUrl || !baseUrl.trim()) {
+    throw new Error(
+      "LLM endpoint is not configured: set DATACLINIC_BASE_URL (or configure it in Studio Settings), e.g. http://127.0.0.1:11434/v1 or https://api.deepseek.com/v1.",
+    );
+  }
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
@@ -109,6 +123,11 @@ export function assertCompliantLlmConfig(baseUrl: string, modelId: string): void
   const isDomestic = ALLOWED_DOMESTIC_HOST_SUFFIXES.some(
     (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`),
   );
+  if (privacyMode === "local-llm" && !isLocal) {
+    throw new Error(
+      `Disallowed LLM endpoint '${hostname}' for local-llm mode: only localhost or private intranet hosts are permitted.`,
+    );
+  }
   if (!isLocal && !isDomestic) {
     throw new Error(
       `Disallowed LLM endpoint '${hostname}': only localhost/private gateways or domestic compliant APIs are permitted.`,
@@ -122,25 +141,31 @@ export function assertCompliantLlmConfig(baseUrl: string, modelId: string): void
   const trimmedModel = modelId.trim();
   if (!trimmedModel || DISALLOWED_MODEL_RE.test(trimmedModel)) {
     throw new Error(
-      `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. opencode-go/deepseek-v4.1-flash).`,
+      `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. deepseek-chat or qwen2.5:14b).`,
     );
   }
 }
 
-export function createMagpieModel(modelId: string): Model<"openai-completions"> {
-  const baseUrl = resolveBaseUrl();
-  assertCompliantLlmConfig(baseUrl, modelId);
+export function createOpenAiCompatModel(
+  modelId: string,
+  opts?: {
+    baseUrl?: string;
+    privacyMode?: "offline" | "redacted" | "local-llm";
+  },
+): Model<"openai-completions"> {
+  const baseUrl = opts?.baseUrl?.trim() || resolveBaseUrl();
+  assertCompliantLlmConfig(baseUrl, modelId, opts?.privacyMode);
   return {
     id: modelId,
     name: modelId,
     api: "openai-completions",
-    provider: "magpie",
+    provider: "openai-compat",
     baseUrl,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
-    maxTokens: 8192,
+    maxTokens: 32_768,
     compat: {
       supportsStore: false,
       supportsDeveloperRole: false,
@@ -151,6 +176,8 @@ export function createMagpieModel(modelId: string): Model<"openai-completions"> 
     },
   };
 }
+
+export const createMagpieModel = createOpenAiCompatModel;
 
 export interface RunBoundedAgentOptions {
   roleName: string;
@@ -163,6 +190,9 @@ export interface RunBoundedAgentOptions {
   maxToolCallsPerTurn?: number;
   streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
   trace?: TraceWriter;
+  endpoint?: string;
+  apiKey?: string;
+  privacyMode?: "offline" | "redacted" | "local-llm";
 }
 
 export interface BoundedAgentResult {
@@ -175,7 +205,10 @@ export async function runBoundedAgent(
   opts: RunBoundedAgentOptions,
 ): Promise<BoundedAgentResult> {
   const started = Date.now();
-  const model = createMagpieModel(opts.modelId);
+  const model = createOpenAiCompatModel(opts.modelId, {
+    baseUrl: opts.endpoint,
+    privacyMode: opts.privacyMode,
+  });
   let turns = 0;
   let llmCalls = 0;
   let inputTokens = 0;
@@ -244,7 +277,7 @@ export async function runBoundedAgent(
       tools: opts.tools,
     },
     streamFn: boundedStreamFn,
-    getApiKey: () => resolveApiKey(),
+    getApiKey: () => opts.apiKey?.trim() || resolveApiKey(),
     toolExecution: "sequential",
     beforeToolCall: async ({ toolCall }) => {
       if (terminatedByWallClock) {

@@ -259,13 +259,16 @@ function checkContradiction(
 
     case "metric_mix_guard": {
       const prev = entry.metricMixProtected;
+      const ruleDims = new Set(
+        [rule.dimensionColumn, ...(rule.dimensionColumns ?? [])].map((d) => d.trim()),
+      );
       if (
         prev &&
         prev.valueColumn === rule.valueColumn &&
-        prev.dimensionColumn === rule.dimensionColumn &&
+        ruleDims.has(prev.dimensionColumn.trim()) &&
         prev.requireFilterOnAggregate !== rule.requireFilterOnAggregate
       ) {
-        return `历史裁决对指标列「${rule.valueColumn}」/维度列「${rule.dimensionColumn}」的过滤约束设定相反`;
+        return `历史裁决对指标列「${rule.valueColumn}」/维度列「${prev.dimensionColumn}」的过滤约束设定相反`;
       }
       if (
         !isSameOriginCase &&

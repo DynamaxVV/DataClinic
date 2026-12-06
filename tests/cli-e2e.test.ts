@@ -83,8 +83,11 @@ test('CLI gate, Studio rule flywheel and independent verification share one pipe
     assert.ok(!secondReport.findings.some((f) => f.id === 'nonai-sentinel-Unnamed_0'));
     gate = await GateReadOnlyEngine.open({duckdbPath: path.join(second, 'verified_gate.duckdb'), meteringPath: path.join(dir, 'meter.sqlite')});
     await assert.rejects(() => gate!.queryVerifiedSql('SELECT SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view'), /metric_mix_guard/);
-    const result = await gate.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
-    assert.equal(result.rows.length, 2);
+    await assert.rejects(() => gate!.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"'), /metric_mix_guard/);
+    const avgGrouped = await gate.queryVerifiedSql('SELECT "指标", AVG(CAST("指标值" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
+    assert.equal(avgGrouped.rows.length, 2);
+    const filteredSum = await gate.queryVerifiedSql('SELECT SUM(CAST("指标值" AS DOUBLE)) FROM clean_verified_view WHERE "指标" = \'人数\'');
+    assert.equal(filteredSum.rows.length, 1);
     assert.ok((await verifyGateSafe({duckdbPath: path.join(second, 'verified_gate.duckdb'), receiptPath: path.join(second, 'gate_receipt.json')})).ok);
     const head = fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8');
     fs.appendFileSync(source, '5,人数,1,暂无信息,13800138004,有效,普通\n');
@@ -172,7 +175,7 @@ test('Studio decisions serialize with compile, canary privacy stays closed and r
     promote(createRuleDraft({id: 'numeric', type: 'numeric_guard', column: '指标值(万元)', max: 200, action: 'hold_for_human', rationale: '数值范围检查'}));
     const {runAgentScan} = await import('../src/inspect/agent-scan.js');
     await runAgentScan({ws, tools: [], pluginTools: [], budget: {maxTurnsPerAgent: 1}}, {
-      modelId: 'opencode-go/deepseek-v4.1-flash', rules: store.getActiveRules({includeCanary: true}), includeCanary: true,
+      modelId: 'deepseek-chat', endpoint: 'https://api.deepseek.com/v1', rules: store.getActiveRules({includeCanary: true}), includeCanary: true,
       agentRunner: async (opts) => {
         assert.ok(!opts.userPrompt.includes('13800138000'));
         const query = opts.tools.find((tool) => tool.name === 'query_sql')!;
@@ -207,8 +210,11 @@ test('Studio decisions serialize with compile, canary privacy stays closed and r
     assert.ok(secondCases.some((c) => c.findingId === 'rule-numeric-guard-numeric'));
     gate = await GateReadOnlyEngine.open({duckdbPath: path.join(second, 'verified_gate.duckdb'), meteringPath: path.join(dir, 'meter.sqlite')});
     await assert.rejects(() => gate!.queryVerifiedSql('SELECT SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view'), /metric_mix_guard/);
-    const grouped = await gate.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
+    await assert.rejects(() => gate!.queryVerifiedSql('SELECT "指标", SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"'), /metric_mix_guard/);
+    const grouped = await gate.queryVerifiedSql('SELECT "指标", AVG(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view GROUP BY "指标"');
     assert.ok(grouped.rows.length > 0);
+    const filtered = await gate.queryVerifiedSql('SELECT SUM(CAST("指标值(万元)" AS DOUBLE)) FROM clean_verified_view WHERE "指标" = \'人数\'');
+    assert.equal(filtered.rows.length, 1);
     assert.ok((await verifyGateSafe({duckdbPath: path.join(second, 'verified_gate.duckdb'), receiptPath: path.join(second, 'gate_receipt.json')})).ok);
     store.transitionStage('allow-phone', 'enforced', {actor: 'human-operator', confirmed: true});
     const enforced = path.join(dir, 'enforced');

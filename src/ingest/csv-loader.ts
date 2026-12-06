@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ColumnStats, PatternBucket, TableProfile, TableFormat } from "../types.js";
+import { normalizeFullwidthPii } from "../privacy/detectors/column-rules.js";
 import { sanitizeHeaders, validateTableSource, readRegularFile, readXlsx, readParquet, type ParsedTable } from "./formats.js";
 export { assertTextTableBuffer, sanitizeHeaders } from "./formats.js";
 
@@ -12,6 +13,8 @@ export interface LoadOptions {
   profilePath: string;
   preferredPk?: string;
   sheet?: string | number;
+  /** Optional target table name inside SQLite (defaults to `"dataset"`). */
+  tableName?: string;
   /** Optional pre-read source bytes to avoid double-reading the file from disk. */
   rawBuffer?: Buffer;
 }
@@ -121,40 +124,41 @@ function splitPhysicalLines(rawText: string): string[] {
 }
 
 export function toPatternMask(value: string): string {
-  const trimmed = value.trim();
+  const trimmed = normalizeFullwidthPii(value.trim());
   if (trimmed === "") return "<empty>";
   if (/^[+-]?\d+$/.test(trimmed)) return "<int>";
   if (/^[+-]?(?:\d+\.\d+|\.\d+|\d+\.)$/.test(trimmed)) return "<float>";
 
+  const cjkRe = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+  const digitRe = /[0-9\p{Nd}]/u;
+  const letterRe = /[A-Za-z\p{L}]/u;
+  const cpLen = (pos: number): number => {
+    const cp = trimmed.codePointAt(pos);
+    return cp !== undefined && cp > 0xffff ? 2 : 1;
+  };
+  const cpAt = (pos: number): string => trimmed.slice(pos, pos + cpLen(pos));
+
   const tokens: string[] = [];
   let i = 0;
   while (i < trimmed.length && tokens.length < 7) {
-    const ch = trimmed[i];
-    if (ch >= "0" && ch <= "9") {
-      while (i < trimmed.length && trimmed[i] >= "0" && trimmed[i] <= "9") i += 1;
+    const ch = cpAt(i);
+    if (digitRe.test(ch)) {
+      while (i < trimmed.length && digitRe.test(cpAt(i))) i += cpLen(i);
       tokens.push("\\d+");
-    } else if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
-      while (
-        i < trimmed.length &&
-        ((trimmed[i] >= "a" && trimmed[i] <= "z") || (trimmed[i] >= "A" && trimmed[i] <= "Z"))
-      ) {
-        i += 1;
+    } else if (cjkRe.test(ch)) {
+      while (i < trimmed.length && cjkRe.test(cpAt(i))) i += cpLen(i);
+      tokens.push("<cjk>");
+    } else if (letterRe.test(ch)) {
+      while (i < trimmed.length && !cjkRe.test(cpAt(i)) && letterRe.test(cpAt(i))) {
+        i += cpLen(i);
       }
       tokens.push("[a-z]+");
-    } else if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(ch)) {
-      while (
-        i < trimmed.length &&
-        /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(trimmed[i])
-      ) {
-        i += 1;
-      }
-      tokens.push("<cjk>");
     } else if (/\s/.test(ch)) {
-      while (i < trimmed.length && /\s/.test(trimmed[i])) i += 1;
+      while (i < trimmed.length && /\s/.test(cpAt(i))) i += cpLen(i);
       tokens.push(" ");
     } else {
       tokens.push(ch);
-      i += 1;
+      i += ch.length;
     }
   }
   if (i < trimmed.length) {
@@ -212,15 +216,16 @@ class ColumnAccumulator {
     }
   }
 
-  finalize(db: DatabaseSync, totalRows: number): ColumnStats {
+  finalize(db: DatabaseSync, totalRows: number, tableName = "dataset"): ColumnStats {
     let distinctCount: number;
     if (this.valueCounts.size < 100_000) {
       distinctCount = this.valueCounts.size;
     } else {
       const colId = quoteIdent(this.name);
+      const tableId = quoteIdent(tableName);
       const row = db
         .prepare(
-          `SELECT COUNT(DISTINCT ${colId}) AS cnt FROM dataset WHERE ${colId} IS NOT NULL AND TRIM(${colId}) <> ''`,
+          `SELECT COUNT(DISTINCT ${colId}) AS cnt FROM ${tableId} WHERE ${colId} IS NOT NULL AND TRIM(${colId}) <> ''`,
         )
         .get() as { cnt: number };
       distinctCount = Number(row.cnt);
@@ -277,7 +282,23 @@ function parseJsonlRecords(
     const line = lines[i];
     if (line.trim() === "") continue;
     try {
-      const parsed = JSON.parse(line);
+      const parsed = JSON.parse(
+        line,
+        ((_key: string, value: unknown, context?: { source?: string }) => {
+          if (
+            typeof value === "number" &&
+            context &&
+            typeof context.source === "string" &&
+            !Number.isSafeInteger(value)
+          ) {
+            const rawNum = context.source.trim();
+            if (/^-?\d+$/.test(rawNum)) {
+              return rawNum;
+            }
+          }
+          return value;
+        }) as Parameters<typeof JSON.parse>[1],
+      );
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         malformed.push({ lineNo: i + 1, rawLine: line, error: "JSONL row is not an object" });
         continue;
@@ -451,10 +472,42 @@ export async function buildSqliteSnapshotAsync(options: LoadOptions): Promise<Ta
   return writeSnapshot(options, absSource, raw, format, table);
 }
 
+function createReferenceIndexes(
+  db: DatabaseSync,
+  tableName: string,
+  columns: ColumnStats[],
+): void {
+  const tableId = quoteIdent(tableName);
+  if (columns.length > 0) {
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_ref_first ON ${tableId} (${quoteIdent(columns[0].name)});`);
+  }
+  const keyPriorityRe = /(?:代码|编码|编号|主键|名称|id|code|key|name)/i;
+  const candidates = columns
+    .filter(
+      (c, idx) =>
+        idx > 0 &&
+        c.inferredType !== "empty" &&
+        c.distinctCount >= 2 &&
+        (c.uniqueRatio >= 0.25 || keyPriorityRe.test(c.name)),
+    )
+    .sort((a, b) => {
+      const aScore = (keyPriorityRe.test(a.name) ? 2 : 0) + a.uniqueRatio;
+      const bScore = (keyPriorityRe.test(b.name) ? 2 : 0) + b.uniqueRatio;
+      return bScore - aScore;
+    })
+    .slice(0, 6);
+  candidates.forEach((col, idx) => {
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_ref_key_${idx} ON ${tableId} (${quoteIdent(col.name)});`);
+  });
+}
+
 function writeSnapshot(options: LoadOptions, absSource: string, rawBuffer: Buffer, format: TableFormat, table: ParsedTable & { detectedEncoding?: string }): TableProfile {
   const sourceHash = createHash("sha256").update(rawBuffer).digest("hex");
   const { headers, rows, malformed, detectedEncoding, sheetName, availableSheets } = table;
   if (!headers.length) throw new Error("Input table has no columns");
+  const targetTable = options.tableName?.trim() || "dataset";
+  const isPrimary = targetTable === "dataset";
+  const targetTableId = quoteIdent(targetTable);
   const nonce = randomUUID();
   const tmpSqlite = `${options.sqlitePath}.${nonce}.tmp`;
   const tmpProfile = `${options.profilePath}.${nonce}.tmp`;
@@ -466,19 +519,21 @@ function writeSnapshot(options: LoadOptions, absSource: string, rawBuffer: Buffe
       db.exec("PRAGMA journal_mode = OFF;");
       db.exec("PRAGMA synchronous = OFF;");
       const colDefs = headers.map((h) => `${quoteIdent(h)} TEXT`).join(", ");
-      db.exec(`CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, ${colDefs});`);
-      db.exec(
-        "CREATE TABLE _malformed_rows (line_no INTEGER PRIMARY KEY, raw_line TEXT NOT NULL, parse_error TEXT NOT NULL);",
-      );
+      db.exec(`CREATE TABLE ${targetTableId} (_row_id INTEGER PRIMARY KEY, ${colDefs});`);
+      if (isPrimary) {
+        db.exec(
+          "CREATE TABLE _malformed_rows (line_no INTEGER PRIMARY KEY, raw_line TEXT NOT NULL, parse_error TEXT NOT NULL);",
+        );
+      }
 
       const accumulators = headers.map((h) => new ColumnAccumulator(h));
       const placeholders = ["?", ...headers.map(() => "?")].join(", ");
       const insertRow = db.prepare(
-        `INSERT INTO dataset (_row_id, ${headers.map(quoteIdent).join(", ")}) VALUES (${placeholders})`,
+        `INSERT INTO ${targetTableId} (_row_id, ${headers.map(quoteIdent).join(", ")}) VALUES (${placeholders})`,
       );
-      const insertMalformed = db.prepare(
-        "INSERT INTO _malformed_rows (line_no, raw_line, parse_error) VALUES (?, ?, ?)",
-      );
+      const insertMalformed = isPrimary
+        ? db.prepare("INSERT INTO _malformed_rows (line_no, raw_line, parse_error) VALUES (?, ?, ?)")
+        : null;
 
       db.exec("BEGIN;");
       for (let idx = 0; idx < rows.length; idx += 1) {
@@ -491,25 +546,33 @@ function writeSnapshot(options: LoadOptions, absSource: string, rawBuffer: Buffe
         }
         insertRow.run(...params);
       }
-      const seenMalformedLines = new Set<number>();
-      for (const bad of malformed) {
-        let lineNo = Number.isInteger(bad.lineNo) && bad.lineNo > 0 ? bad.lineNo : 1;
-        while (seenMalformedLines.has(lineNo)) lineNo += 1;
-        seenMalformedLines.add(lineNo);
-        insertMalformed.run(lineNo, bad.rawLine, bad.error);
+      if (insertMalformed) {
+        const seenMalformedLines = new Set<number>();
+        for (const bad of malformed) {
+          let lineNo = Number.isInteger(bad.lineNo) && bad.lineNo > 0 ? bad.lineNo : 1;
+          while (seenMalformedLines.has(lineNo)) lineNo += 1;
+          seenMalformedLines.add(lineNo);
+          insertMalformed.run(lineNo, bad.rawLine, bad.error);
+        }
       }
       db.exec("COMMIT;");
 
-      const columnStats = accumulators.map((acc) => acc.finalize(db, rows.length));
-      const primaryKey = pickPrimaryKey(columnStats, rows.length, options.preferredPk);
-      createHelpfulIndexes(db, columnStats, primaryKey, rows.length);
+      const columnStats = accumulators.map((acc) => acc.finalize(db, rows.length, targetTable));
+      const primaryKey = isPrimary
+        ? pickPrimaryKey(columnStats, rows.length, options.preferredPk)
+        : "_row_id";
+      if (isPrimary) {
+        createHelpfulIndexes(db, columnStats, primaryKey, rows.length);
+      } else {
+        createReferenceIndexes(db, targetTable, columnStats);
+      }
 
       const sampleRows = db
-        .prepare("SELECT * FROM dataset LIMIT 5")
+        .prepare(`SELECT * FROM ${targetTableId} LIMIT 5`)
         .all() as Record<string, unknown>[];
 
       const profile: TableProfile = {
-        tableName: "dataset",
+        tableName: targetTable,
         sourcePath: absSource,
         sourceHash,
         sourceFormat: format,

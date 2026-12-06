@@ -124,7 +124,9 @@
     "compile",
     "verify",
     "query",
+    "query_verified_metric",
     "inspect_gate_schema",
+    "inspect_data_contract",
     "get_case_evidence",
     "list_quarantine_summary",
     "get_metering_summary",
@@ -136,8 +138,9 @@
   ],
   "downstream-agent": [
     "query",
+    "query_verified_metric",
     "inspect_gate_schema",
-    "get_case_evidence",
+    "inspect_data_contract",
     "list_quarantine_summary",
     "get_metering_summary"
   ]
@@ -764,6 +767,7 @@
           "enum": [
             "force_exclude",
             "pseudonymize",
+            "mask_partial",
             "allow_expose"
           ]
         }
@@ -926,6 +930,14 @@
           "type": "string",
           "minLength": 1
         },
+        "dimensionColumns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
         "requireFilterOnAggregate": {
           "type": "boolean"
         }
@@ -1058,6 +1070,7 @@
   "enum": [
     "force_exclude",
     "pseudonymize",
+    "mask_partial",
     "allow_expose"
   ]
 }
@@ -1620,6 +1633,7 @@
       "enum": [
         "force_exclude",
         "pseudonymize",
+        "mask_partial",
         "allow_expose"
       ]
     },
@@ -2095,6 +2109,163 @@
 }
 ```
 
+## Command: query_verified_metric
+
+### 输入
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "metric": {
+      "type": "string",
+      "minLength": 1
+    },
+    "filters": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      }
+    },
+    "template": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parameters": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      }
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+### 输出
+
+```json
+{
+  "type": "object",
+  "required": [
+    "columns",
+    "rows",
+    "returned_rows",
+    "truncated",
+    "data_gate_meta",
+    "metering_receipt"
+  ],
+  "properties": {
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "returned_rows": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "data_gate_meta": {
+      "type": "object",
+      "required": [
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
+      ],
+      "properties": {
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "metering_receipt": {
+      "type": "object",
+      "required": [
+        "call_id",
+        "tool_name",
+        "rows_scanned",
+        "rows_returned"
+      ],
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "rows_scanned": {
+          "type": "number"
+        },
+        "rows_returned": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
+}
+```
+
 ## Command: inspect_gate_schema
 
 ### 输入
@@ -2137,6 +2308,253 @@
     },
     "clean_view_ddl": {
       "type": "string"
+    },
+    "data_gate_meta": {
+      "type": "object",
+      "required": [
+        "source_sha256",
+        "clean_row_count",
+        "quarantined_conflict_rows",
+        "excluded_sensitive_columns"
+      ],
+      "properties": {
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "clean_row_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined_conflict_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded_sensitive_columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "metering_receipt": {
+      "type": "object",
+      "required": [
+        "call_id",
+        "tool_name",
+        "rows_scanned",
+        "rows_returned"
+      ],
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "rows_scanned": {
+          "type": "number"
+        },
+        "rows_returned": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+## Command: inspect_data_contract
+
+### 输入
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
+}
+```
+
+### 输出
+
+```json
+{
+  "type": "object",
+  "required": [
+    "contract_version",
+    "source_file",
+    "source_sha256",
+    "chain_head_hash",
+    "data_health_index",
+    "health_grade",
+    "conservation",
+    "excluded_sensitive_columns",
+    "clean_view_columns",
+    "quarantine_breakdown",
+    "semantic_catalog",
+    "access_policy",
+    "data_gate_meta",
+    "metering_receipt"
+  ],
+  "properties": {
+    "contract_version": {
+      "type": "string"
+    },
+    "dataset_id": {
+      "type": "string"
+    },
+    "source_file": {
+      "type": "string"
+    },
+    "source_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "chain_head_hash": {
+      "type": "string"
+    },
+    "data_health_index": {
+      "type": "number"
+    },
+    "health_grade": {
+      "type": "string"
+    },
+    "conservation": {
+      "type": "object",
+      "required": [
+        "raw",
+        "clean",
+        "quarantined",
+        "deduplicated"
+      ],
+      "properties": {
+        "raw": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clean": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quarantined": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deduplicated": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "excluded_sensitive_columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "clean_view_columns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "quarantine_breakdown": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "patternProperties": {
+          "^.*$": {}
+        }
+      }
+    },
+    "semantic_catalog": {
+      "type": "object",
+      "required": [
+        "has_semantic_config",
+        "metrics",
+        "templates"
+      ],
+      "properties": {
+        "has_semantic_config": {
+          "type": "boolean"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "patternProperties": {
+              "^.*$": {}
+            }
+          }
+        },
+        "templates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "patternProperties": {
+              "^.*$": {}
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "access_policy": {
+      "type": "object",
+      "required": [
+        "profile",
+        "max_rows_per_query",
+        "billing_mode",
+        "free_tools",
+        "billable_tools"
+      ],
+      "properties": {
+        "profile": {
+          "enum": [
+            "local",
+            "commerce"
+          ]
+        },
+        "max_rows_per_query": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "billing_mode": {
+          "type": "string"
+        },
+        "free_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "billable_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "caller_quota": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {}
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "data_gate_meta": {
       "type": "object",

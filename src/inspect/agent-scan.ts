@@ -21,16 +21,29 @@ import {
   redactProfileForPrompt,
   redactRows,
   scrubInlinePii,
+  splitTopLevelProjectionItems,
   sqlMentionsColumnInsensitive,
   stripSafeAggregateWrappers,
   truncatePromptText,
 } from "../redaction.js";
-import { PrivacyChain, columnKind, mergeSpans, valueRules } from "../privacy/index.js";
+import {
+  PLACEHOLDER_EXACT_RE,
+  PrivacyChain,
+  columnKind,
+  detectAutoFreeTextColumns,
+  detectValueDrivenShortPiiColumns,
+  freeTextColumn,
+  mergeSpans,
+  valueRules,
+  type LocalNerBackend,
+} from "../privacy/index.js";
 import { aggregateMetrics } from "../strategies/shared.js";
 import type {
+  CrossTableRelation,
   DiagnosticPlugin,
   DiagnosticStrategy,
   FindingDraft,
+  ReferenceTableProfile,
   StrategyContext,
   StrategyResult,
   TableProfile,
@@ -184,7 +197,7 @@ function lexSqlForGuard(sql: string): LexedSql {
   }
 
   return {
-    codeOnly,
+    codeOnly: normalizeQuotedFunctionNames(codeOnly),
     hasComments,
     hasUnclosedToken,
     minParenDepth,
@@ -193,8 +206,52 @@ function lexSqlForGuard(sql: string): LexedSql {
   };
 }
 
+function normalizeQuotedFunctionNames(codeOnly: string): string {
+  let out = "";
+  let i = 0;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      while (i < codeOnly.length) {
+        if (codeOnly[i] === "'" && codeOnly[i + 1] === "'") i += 2;
+        else if (codeOnly[i] === "'") {
+          i += 1;
+          break;
+        } else i += 1;
+      }
+      out += codeOnly.slice(start, i);
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const nextIdx = skipQuotedIdent(codeOnly, i);
+      const rawIdent = codeOnly.slice(i, nextIdx);
+      let look = nextIdx;
+      while (look < codeOnly.length && /\s/.test(codeOnly[look])) look += 1;
+      if (codeOnly[look] === "(") {
+        const unquoted = unquoteSqlIdent(rawIdent);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(unquoted)) {
+          out += ` ${unquoted}`;
+          i = nextIdx;
+          continue;
+        }
+      }
+      out += rawIdent;
+      i = nextIdx;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 const WHERE_FORBIDDEN_KEYWORDS_RE =
   /\b(?:UNION|INTERSECT|EXCEPT|SELECT|FROM|JOIN|WITH|ORDER|GROUP|HAVING|LIMIT|OFFSET|INTO|VALUES|ATTACH|DETACH|PRAGMA|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|VACUUM|REINDEX)\b/i;
+
+const FORBIDDEN_ENCODING_FN_RE =
+  /\b(?:hex|unhex|unicode|char|printf|format|quote|zeroblob|load_extension)\s*\(/i;
 
 const COMPOUND_SELECT_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 
@@ -339,7 +396,7 @@ function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
         replacements.push({
           start: opened.start,
           end: i,
-          replacement: stripSafeAggregateWrappers(proj),
+          replacement: stripSafeAggregateWrappers(proj, { allowLength: opened.depth === 0 }),
         });
       }
       depth -= 1;
@@ -364,7 +421,7 @@ function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
           replacements.push({
             start: opened.start,
             end: i,
-            replacement: stripSafeAggregateWrappers(proj),
+            replacement: stripSafeAggregateWrappers(proj, { allowLength: opened.depth === 0 }),
           });
         }
         if (depth === 0) {
@@ -394,7 +451,7 @@ function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
     replacements.push({
       start: opened.start,
       end: codeOnly.length,
-      replacement: stripSafeAggregateWrappers(proj),
+      replacement: stripSafeAggregateWrappers(proj, { allowLength: opened.depth === 0 }),
     });
   }
   if (topWhereStart >= 0) {
@@ -425,6 +482,414 @@ function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
   return out;
 }
 
+const SLICING_FN_RE =
+  /\b(?:SUBSTR|SUBSTRING|LEFT|RIGHT|MID|REPLACE|INSTR|REVERSE|LOWER|UPPER|CONCAT|CONCAT_WS|GROUP_CONCAT|LIKE|GLOB|REGEXP|MATCH|LENGTH|OCTET_LENGTH|CHAR_LENGTH|CHARACTER_LENGTH|JSONB?_[A-Z0-9_]+|JSON|JSONB|MIN|MAX|FIRST|LAST|ANY_VALUE|CAST|TRY_CAST|LEAD|LAG|FIRST_VALUE|LAST_VALUE|NTH_VALUE|NTILE|ROW_NUMBER|RANK|DENSE_RANK|TYPEOF|IIF)\s*\(/gi;
+const OVER_CLAUSE_RE = /\bOVER\s*\(/gi;
+const TWO_ARG_TRIM_RE = /\b(?:LTRIM|RTRIM|TRIM)\s*\(/gi;
+const INFIX_PATTERN_RESET_KW_RE =
+  /^(?:WHERE|HAVING|ON|AND|OR|WHEN|THEN|ELSE|CASE|SELECT|SET|VALUES)\b/i;
+const INFIX_PATTERN_OP_RE = /^(?:LIKE|GLOB|REGEXP|MATCH)\b|^->>?/i;
+const INFIX_PATTERN_RHS_STOP_RE =
+  /^(?:AND|OR|WHEN|THEN|ELSE|END|FROM|WHERE|GROUP|HAVING|ORDER|LIMIT|UNION|INTERSECT|EXCEPT)\b/i;
+
+function findClosingParen(codeOnly: string, openIdx: number): number {
+  let depth = 0;
+  let i = openIdx;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(codeOnly, i);
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return codeOnly.length;
+}
+
+function splitFirstTopLevelArg(argSlice: string): { firstArg: string; hasComma: boolean } {
+  let depth = 0;
+  let i = 0;
+  while (i < argSlice.length) {
+    const ch = argSlice[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(argSlice, i);
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      return { firstArg: argSlice.slice(0, i), hasComma: true };
+    }
+    i += 1;
+  }
+  return { firstArg: argSlice, hasComma: false };
+}
+
+const NON_ALIAS_TAIL_KEYWORDS = new Set([
+  "AS",
+  "END",
+  "NULL",
+  "TRUE",
+  "FALSE",
+  "ASC",
+  "DESC",
+  "DISTINCT",
+  "ALL",
+  "AND",
+  "OR",
+  "NOT",
+  "CASE",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "IS",
+  "IN",
+  "BETWEEN",
+  "LIKE",
+  "GLOB",
+  "REGEXP",
+  "MATCH",
+  "FROM",
+  "WHERE",
+  "GROUP",
+  "HAVING",
+  "ORDER",
+  "LIMIT",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "OVER",
+  "FILTER",
+  "CAST",
+  "COLLATE",
+  "ESCAPE",
+]);
+
+function extractProjectionOutputAlias(rawItem: string): string | undefined {
+  const trimmed = rawItem.trim();
+  if (!trimmed || BARE_STAR_PROJECTION_RE.test(trimmed)) return undefined;
+
+  type Tok = { kind: "PAREN" | "STR" | "IDENT" | "WORD" | "OP"; value: string };
+  const tokens: Tok[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < trimmed.length) {
+        if (trimmed[i] === "'" && trimmed[i + 1] === "'") i += 2;
+        else if (trimmed[i] === "'") {
+          i += 1;
+          break;
+        } else i += 1;
+      }
+      tokens.push({ kind: "STR", value: "''" });
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const nextIdx = skipQuotedIdent(trimmed, i);
+      tokens.push({ kind: "IDENT", value: unquoteSqlIdent(trimmed.slice(i, nextIdx)) });
+      i = nextIdx;
+      continue;
+    }
+    if (ch === "(") {
+      const closeIdx = findClosingParen(trimmed, i);
+      tokens.push({ kind: "PAREN", value: "()" });
+      i = closeIdx + 1;
+      continue;
+    }
+    const wordM = /^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*/.exec(trimmed.slice(i));
+    if (wordM) {
+      tokens.push({ kind: "WORD", value: wordM[0] });
+      i += wordM[0].length;
+      continue;
+    }
+    const numM = /^\d+(?:\.\d+)?/.exec(trimmed.slice(i));
+    if (numM) {
+      tokens.push({ kind: "STR", value: numM[0] });
+      i += numM[0].length;
+      continue;
+    }
+    if (trimmed.slice(i, i + 2) === "||") {
+      tokens.push({ kind: "OP", value: "||" });
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: "OP", value: ch });
+    i += 1;
+  }
+
+  if (tokens.length < 2) return undefined;
+  const last = tokens[tokens.length - 1];
+  if (last.kind !== "IDENT" && last.kind !== "WORD") return undefined;
+  if (last.kind === "WORD" && NON_ALIAS_TAIL_KEYWORDS.has(last.value.toUpperCase())) {
+    return undefined;
+  }
+  const prev = tokens[tokens.length - 2];
+  if (tokens.length >= 3 && prev.kind === "WORD" && prev.value.toUpperCase() === "AS") {
+    if (tokens[tokens.length - 3].kind !== "OP") {
+      return last.value;
+    }
+    return undefined;
+  }
+  if (prev.kind === "OP") return undefined;
+  if (prev.kind === "WORD" && NON_ALIAS_TAIL_KEYWORDS.has(prev.value.toUpperCase())) {
+    if (prev.value.toUpperCase() !== "END") return undefined;
+  }
+  return last.value;
+}
+
+function expandFreeTextColumnsWithAliases(
+  codeOnly: string,
+  baseFreeTextCols?: ReadonlySet<string>,
+): Set<string> {
+  const expanded = new Set(baseFreeTextCols ?? []);
+  if (expanded.size === 0) return expanded;
+
+  const projections = extractSelectProjections(codeOnly);
+  for (let pass = 0; pass < 5; pass += 1) {
+    let added = false;
+    for (const { projection } of projections) {
+      const body = projection.trim().replace(/^(?:DISTINCT|ALL)\s+/i, "");
+      if (!body) continue;
+      for (const rawItem of splitTopLevelProjectionItems(body)) {
+        const cleaned = stripSafeAggregateWrappers(rawItem.trim(), { allowLength: false });
+        let mentionsFreeText = false;
+        for (const col of expanded) {
+          if (sqlMentionsColumnInsensitive(cleaned, col)) {
+            mentionsFreeText = true;
+            break;
+          }
+        }
+        if (!mentionsFreeText) continue;
+        const alias = extractProjectionOutputAlias(rawItem);
+        if (alias && !expanded.has(alias)) {
+          expanded.add(alias);
+          added = true;
+        }
+      }
+    }
+    if (!added) break;
+  }
+  return expanded;
+}
+
+function assertNoFreeTextSlicing(
+  codeOnly: string,
+  freeTextCols?: ReadonlySet<string>,
+): void {
+  if (!freeTextCols || freeTextCols.size === 0) return;
+  SLICING_FN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SLICING_FN_RE.exec(codeOnly)) !== null) {
+    const openIdx = codeOnly.indexOf("(", m.index);
+    if (openIdx < 0) continue;
+    const closeIdx = findClosingParen(codeOnly, openIdx);
+    const argSlice = codeOnly.slice(openIdx + 1, closeIdx);
+    for (const col of freeTextCols) {
+      if (sqlMentionsColumnInsensitive(argSlice, col)) {
+        throw new Error(
+          `Redaction guard: slicing/substring functions (SUBSTR/SUBSTRING/LEFT/RIGHT/MID/REPLACE/INSTR/LENGTH/REVERSE/GROUP_CONCAT/JSON_*/2-arg TRIM) are forbidden on free-text column '${col}' to prevent partial-PII exfiltration.`,
+        );
+      }
+    }
+  }
+  TWO_ARG_TRIM_RE.lastIndex = 0;
+  while ((m = TWO_ARG_TRIM_RE.exec(codeOnly)) !== null) {
+    const openIdx = codeOnly.indexOf("(", m.index);
+    if (openIdx < 0) continue;
+    const closeIdx = findClosingParen(codeOnly, openIdx);
+    const argSlice = codeOnly.slice(openIdx + 1, closeIdx);
+    const { hasComma } = splitFirstTopLevelArg(argSlice);
+    if (!hasComma) continue;
+    for (const col of freeTextCols) {
+      if (sqlMentionsColumnInsensitive(argSlice, col)) {
+        throw new Error(
+          `Redaction guard: slicing/substring functions (SUBSTR/SUBSTRING/LEFT/RIGHT/MID/REPLACE/INSTR/LENGTH/REVERSE/GROUP_CONCAT/JSON_*/2-arg TRIM) are forbidden on free-text column '${col}' to prevent partial-PII exfiltration.`,
+        );
+      }
+    }
+  }
+
+  // Block infix LIKE/GLOB/REGEXP/MATCH pattern predicates touching any free-text column
+  let depth = 0;
+  const termStartAtDepth: number[] = [0];
+  let idx = 0;
+  while (idx < codeOnly.length) {
+    const ch = codeOnly[idx];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      idx = skipQuotedIdent(codeOnly, idx);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      termStartAtDepth[depth] = idx + 1;
+      idx += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      idx += 1;
+      continue;
+    }
+    if (ch === "," || ch === ";") {
+      termStartAtDepth[depth] = idx + 1;
+      idx += 1;
+      continue;
+    }
+    const prev = idx > 0 ? codeOnly[idx - 1] : "";
+    const rest = codeOnly.slice(idx);
+    const arrowOpMatch = /^(->>?)/.exec(rest);
+    const kwOpMatch = !arrowOpMatch && (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) ? /^(?:LIKE|GLOB|REGEXP|MATCH)\b/i.exec(rest) : null;
+    const opMatch = arrowOpMatch ?? kwOpMatch;
+    if (opMatch) {
+      const isArrowOp = Boolean(arrowOpMatch);
+      const lhsStart = termStartAtDepth[depth] ?? 0;
+      let scanDepth = depth;
+      let rhsEnd = idx + opMatch[0].length;
+      while (rhsEnd < codeOnly.length) {
+        const rch = codeOnly[rhsEnd];
+        if (rch === '"' || rch === "`" || rch === "[") {
+          rhsEnd = skipQuotedIdent(codeOnly, rhsEnd);
+          continue;
+        }
+        if (rch === "(") {
+          scanDepth += 1;
+          rhsEnd += 1;
+          continue;
+        }
+        if (rch === ")") {
+          if (scanDepth === depth) break;
+          scanDepth -= 1;
+          rhsEnd += 1;
+          continue;
+        }
+        if (scanDepth === depth) {
+          if (rch === "," || rch === ";") break;
+          const prevR = rhsEnd > 0 ? codeOnly[rhsEnd - 1] : "";
+          if ((!prevR || !/[\w\u4e00-\u9fff]/.test(prevR)) && INFIX_PATTERN_RHS_STOP_RE.test(codeOnly.slice(rhsEnd))) {
+            break;
+          }
+        }
+        rhsEnd += 1;
+      }
+      const exprSlice = codeOnly.slice(lhsStart, rhsEnd);
+      for (const col of freeTextCols) {
+        if (sqlMentionsColumnInsensitive(exprSlice, col)) {
+          throw new Error(
+            isArrowOp
+              ? `Redaction guard: JSON extract operators (->/->>) are forbidden on free-text column '${col}'.`
+              : `Redaction guard: pattern predicate (LIKE/GLOB/REGEXP/MATCH) is forbidden on free-text column '${col}' to prevent partial-PII exfiltration.`,
+          );
+        }
+      }
+      idx += opMatch[0].length;
+      continue;
+    }
+    if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+      const kwMatch = INFIX_PATTERN_RESET_KW_RE.exec(rest);
+      if (kwMatch) {
+        termStartAtDepth[depth] = idx + kwMatch[0].length;
+        idx += kwMatch[0].length;
+        continue;
+      }
+    }
+    idx += 1;
+  }
+
+  OVER_CLAUSE_RE.lastIndex = 0;
+  while ((m = OVER_CLAUSE_RE.exec(codeOnly)) !== null) {
+    const openIdx = codeOnly.indexOf("(", m.index);
+    if (openIdx < 0) continue;
+    const closeIdx = findClosingParen(codeOnly, openIdx);
+    const overSlice = codeOnly.slice(openIdx + 1, closeIdx);
+    for (const col of freeTextCols) {
+      if (sqlMentionsColumnInsensitive(overSlice, col)) {
+        throw new Error(
+          `Redaction guard: window functions (OVER) are forbidden on free-text column '${col}'.`,
+        );
+      }
+    }
+  }
+}
+
+const FREE_TEXT_SAFE_EMPTY_IDENT =
+  `(?:"(?:""|[^"])+"|` + "`(?:``|[^`])+`" + `|\\[[^\\]]+\\]|[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff]*)`;
+const FREE_TEXT_EMPTY_EQ_RE = new RegExp(
+  `^(?:TRIM\\s*\\(\\s*)?${FREE_TEXT_SAFE_EMPTY_IDENT}(?:\\s*\\.${FREE_TEXT_SAFE_EMPTY_IDENT})?(?:\\s*\\))?\\s*(?:=|!=|<>)\\s*''$`,
+  "i",
+);
+
+function replaceStringLiteralsPreservingEmpty(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
+        else if (sql[i] === "'") {
+          i += 1;
+          break;
+        } else i += 1;
+      }
+      const lit = sql.slice(start, i);
+      out += lit === "''" ? "''" : "'?'";
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const nextIdx = skipQuotedIdent(sql, i);
+      out += sql.slice(i, nextIdx);
+      i = nextIdx;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function assertSafeWhereFreeTextPredicates(
+  whereWithEmptyLit: string,
+  freeTextCols?: ReadonlySet<string>,
+): void {
+  if (!freeTextCols || freeTextCols.size === 0 || !whereWithEmptyLit.trim()) return;
+  for (const term of splitTopLevelBoolTerms(whereWithEmptyLit)) {
+    for (const col of freeTextCols) {
+      if (!sqlMentionsColumnInsensitive(term, col)) continue;
+      const trimmed = stripOuterBalancedParens(term);
+      if (isPureNullityCondition(trimmed) || FREE_TEXT_EMPTY_EQ_RE.test(trimmed)) continue;
+      throw new Error(
+        `Redaction guard: comparison/filter predicate on free-text column '${col}' may only test IS [NOT] NULL or empty string ('').`,
+      );
+    }
+  }
+}
+
 /**
  * Strictly validate a `sample_rows` WHERE predicate so callers cannot escape the enclosing
  * `WHERE (...)` clause via unbalanced parentheses, comments, semicolons, compound SELECT/UNION,
@@ -433,6 +898,7 @@ function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
 export function assertSafeWherePredicate(
   whereSql: string,
   sensitiveCols?: ReadonlySet<string>,
+  freeTextCols?: ReadonlySet<string>,
 ): void {
   const lex = lexSqlForGuard(whereSql);
   if (lex.hasUnclosedToken) {
@@ -452,6 +918,13 @@ export function assertSafeWherePredicate(
       "Redaction guard: only a single predicate expression is allowed in whereSql (UNION/INTERSECT/EXCEPT/SELECT/subqueries are forbidden).",
     );
   }
+  if (FORBIDDEN_ENCODING_FN_RE.test(lex.codeOnly)) {
+    throw new Error(
+      "Redaction guard: encoding/formatting SQL functions are forbidden in whereSql.",
+    );
+  }
+  assertNoFreeTextSlicing(lex.codeOnly, freeTextCols);
+  assertSafeWhereFreeTextPredicates(replaceStringLiteralsPreservingEmpty(whereSql), freeTextCols);
   if (sensitiveCols && sensitiveCols.size > 0) {
     assertSafeWhereSensitivePredicates(lex.codeOnly, sensitiveCols);
   }
@@ -650,7 +1123,11 @@ function fromClauseHasTableValuedFunction(fromClause: string): boolean {
  *   nested `SELECT *` / `SELECT ALL *` / `SELECT "dataset".*`, table-valued functions (`json_each`, `json_tree`, `pragma_*`),
  *   and sensitive column exfiltration via `FROM`/`JOIN`/table-valued functions/`GROUP BY`/`HAVING`/`ORDER BY`.
  */
-export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<string>): void {
+export function assertSafeAgentQuerySql(
+  sql: string,
+  sensitiveCols: ReadonlySet<string>,
+  freeTextCols?: ReadonlySet<string>,
+): void {
   const lex = lexSqlForGuard(sql);
   if (lex.hasUnclosedToken) {
     throw new Error("Redaction guard: unclosed string literal, identifier, or comment in SQL.");
@@ -661,14 +1138,209 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
   if (lex.codeOnly.replace(/;\s*$/, "").includes(";")) {
     throw new Error("Redaction guard: multiple SQL statements are forbidden.");
   }
-  if (sensitiveCols.size === 0) return;
-
-  const blockedCols = findProjectedSensitiveColumns(sql, new Set(sensitiveCols));
-  if (blockedCols.length > 0) {
+  if (sensitiveCols.size > 0) {
+    const blockedCols = findProjectedSensitiveColumns(sql, new Set(sensitiveCols));
+    if (blockedCols.length > 0) {
+      throw new Error(
+        `Redaction guard: cannot project sensitive PII column(s) [${blockedCols.join(", ")}] directly.`,
+      );
+    }
+  }
+  if (FORBIDDEN_ENCODING_FN_RE.test(lex.codeOnly)) {
     throw new Error(
-      `Redaction guard: cannot project sensitive PII column(s) [${blockedCols.join(", ")}] directly.`,
+      "Redaction guard: encoding/formatting SQL functions (HEX/UNHEX/UNICODE/CHAR/PRINTF/FORMAT/QUOTE/ZEROBLOB) are forbidden.",
     );
   }
+  const effectiveFreeTextCols = expandFreeTextColumnsWithAliases(lex.codeOnly, freeTextCols);
+  assertNoFreeTextSlicing(lex.codeOnly, effectiveFreeTextCols);
+
+  // Block CTE column-alias lists (`WITH cte(a, b) AS (...)` or `WITH "t"(x) AS (...)`) whenever
+  // sensitive or free-text columns exist to prevent positional column-alias laundering.
+  if (
+    (sensitiveCols.size > 0 || effectiveFreeTextCols.size > 0) &&
+    /\bWITH\b[\s\S]*?(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\([^)]+\)\s+AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(/i.test(
+      lex.codeOnly,
+    )
+  ) {
+    throw new Error(
+      "Redaction guard: CTE column-renaming lists are forbidden when sensitive columns are present.",
+    );
+  }
+
+  const allClauses = extractNonSelectClauses(lex.codeOnly);
+  const allProjections = extractSelectProjections(lex.codeOnly);
+
+  // Reject positional integer ordinals in ORDER BY / GROUP BY whenever sensitive or free-text
+  // columns exist (prevents `SELECT * ... ORDER BY 2 DESC` sorting by masked columns).
+  if (sensitiveCols.size > 0 || effectiveFreeTextCols.size > 0) {
+    for (const clause of [...allClauses.orderByClauses, ...allClauses.groupByClauses]) {
+      for (const item of splitTopLevelProjectionItems(clause)) {
+        const cleanedTerm = item
+          .trim()
+          .replace(/\s+(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$/i, "")
+          .replace(/\s+NULLS\s+(?:FIRST|LAST)\s*$/i, "")
+          .trim();
+        if (/^\d+$/.test(cleanedTerm)) {
+          throw new Error(
+            `Redaction guard: positional ORDER BY / GROUP BY ordinal '${cleanedTerm}' is forbidden when sensitive or free-text columns are present.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (effectiveFreeTextCols.size > 0) {
+    if (COMPOUND_SELECT_RE.test(lex.codeOnly)) {
+      const touchesFreeOrWildcard =
+        allProjections.some(({ projection }) => {
+          const p = projection.trim();
+          return BARE_STAR_PROJECTION_RE.test(p) || NESTED_WILDCARD_RE.test(p);
+        }) ||
+        [...effectiveFreeTextCols].some((col) => sqlMentionsColumnInsensitive(lex.codeOnly, col));
+      if (touchesFreeOrWildcard) {
+        throw new Error(
+          "Redaction guard: compound queries (UNION/INTERSECT/EXCEPT) are forbidden with free-text columns.",
+        );
+      }
+    }
+    for (const col of effectiveFreeTextCols) {
+      for (const clause of [
+        ...allClauses.fromClauses,
+        ...allClauses.groupByClauses,
+        ...allClauses.havingClauses,
+        ...allClauses.orderByClauses,
+      ]) {
+        if (sqlMentionsColumnInsensitive(clause, col)) {
+          throw new Error(
+            `Redaction guard: free-text column '${col}' is forbidden in FROM/JOIN/GROUP BY/HAVING/ORDER BY clauses.`,
+          );
+        }
+      }
+    }
+    const emptyPreservedSql = replaceStringLiteralsPreservingEmpty(sql);
+    for (const wc of extractNonSelectClauses(emptyPreservedSql).whereClauses) {
+      assertSafeWhereFreeTextPredicates(wc, effectiveFreeTextCols);
+    }
+    const caseWhenRe = /\bWHEN\s+([\s\S]*?)\s+THEN\b/gi;
+    let wm: RegExpExecArray | null;
+    while ((wm = caseWhenRe.exec(emptyPreservedSql)) !== null) {
+      assertSafeWhereFreeTextPredicates(wm[1], effectiveFreeTextCols);
+    }
+    // Block simple CASE expressions (`CASE <freeTextCol> WHEN ... END`) which compare the selector directly.
+    for (let ci = 0; ci < emptyPreservedSql.length; ) {
+      const ch = emptyPreservedSql[ci];
+      if (ch === "'") {
+        ci += 1;
+        while (ci < emptyPreservedSql.length) {
+          if (emptyPreservedSql[ci] === "'" && emptyPreservedSql[ci + 1] === "'") ci += 2;
+          else if (emptyPreservedSql[ci] === "'") {
+            ci += 1;
+            break;
+          } else ci += 1;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "`" || ch === "[") {
+        ci = skipQuotedIdent(emptyPreservedSql, ci);
+        continue;
+      }
+      if (!/[A-Za-z_]/.test(ch)) {
+        ci += 1;
+        continue;
+      }
+      let endWord = ci + 1;
+      while (endWord < emptyPreservedSql.length && /[\w]/.test(emptyPreservedSql[endWord])) {
+        endWord += 1;
+      }
+      const word = emptyPreservedSql.slice(ci, endWord).toUpperCase();
+      ci = endWord;
+      if (word !== "CASE") continue;
+
+      let j = ci;
+      while (j < emptyPreservedSql.length && /\s/.test(emptyPreservedSql[j])) j += 1;
+      if (/^WHEN\b/i.test(emptyPreservedSql.slice(j))) continue;
+
+      const operandStart = j;
+      let relDepth = 0;
+      let foundWhenAt = -1;
+      while (j < emptyPreservedSql.length) {
+        const cur = emptyPreservedSql[j];
+        if (cur === "'") {
+          j += 1;
+          while (j < emptyPreservedSql.length) {
+            if (emptyPreservedSql[j] === "'" && emptyPreservedSql[j + 1] === "'") j += 2;
+            else if (emptyPreservedSql[j] === "'") {
+              j += 1;
+              break;
+            } else j += 1;
+          }
+          continue;
+        }
+        if (cur === '"' || cur === "`" || cur === "[") {
+          j = skipQuotedIdent(emptyPreservedSql, j);
+          continue;
+        }
+        if (cur === "(") {
+          relDepth += 1;
+          j += 1;
+          continue;
+        }
+        if (cur === ")") {
+          if (relDepth === 0) break;
+          relDepth -= 1;
+          j += 1;
+          continue;
+        }
+        if (relDepth === 0) {
+          if (cur === ";") break;
+          const prevC = j > 0 ? emptyPreservedSql[j - 1] : "";
+          if (!prevC || !/[\w\u4e00-\u9fff]/.test(prevC)) {
+            if (/^WHEN\b/i.test(emptyPreservedSql.slice(j))) {
+              foundWhenAt = j;
+              break;
+            }
+            if (/^END\b/i.test(emptyPreservedSql.slice(j))) {
+              break;
+            }
+          }
+        }
+        j += 1;
+      }
+      if (foundWhenAt > operandStart) {
+        const operandSlice = emptyPreservedSql.slice(operandStart, foundWhenAt);
+        for (const col of effectiveFreeTextCols) {
+          if (sqlMentionsColumnInsensitive(operandSlice, col)) {
+            throw new Error(
+              `Redaction guard: simple CASE expression on free-text column '${col}' is forbidden.`,
+            );
+          }
+        }
+      }
+    }
+    for (const { projection } of extractSelectProjections(emptyPreservedSql)) {
+      for (const rawItem of splitTopLevelProjectionItems(projection)) {
+        const sanitized = rawItem
+          .replace(/\bWHEN\s+[\s\S]*?\s+THEN\b/gi, "WHEN _ THEN")
+          .replace(
+            /\s+AS\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*$/i,
+            "",
+          )
+          .trim();
+        const expr = stripOuterBalancedParens(sanitized);
+        for (const col of effectiveFreeTextCols) {
+          if (!sqlMentionsColumnInsensitive(expr, col)) continue;
+          if (isPureNullityCondition(expr) || FREE_TEXT_EMPTY_EQ_RE.test(expr)) continue;
+          if (/\b(?:NOT\s+)?(?:IN|BETWEEN)\b|<=|>=|<>|!=|[=<>]|\bIS\s+(?:NOT\s+)?(?!NULL\b)/i.test(expr)) {
+            throw new Error(
+              `Redaction guard: comparison/membership predicate on free-text column '${col}' is forbidden in SELECT expressions.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (sensitiveCols.size === 0) return;
 
   // Block compound SELECTs when sensitive columns exist to prevent column-position remapping via UNION
   if (COMPOUND_SELECT_RE.test(lex.codeOnly)) {
@@ -684,19 +1356,8 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     );
   }
 
-  // Block CTE column-alias lists (`WITH cte(a, b) AS (...)` or `WITH "t"(x) AS (...)`) that could rename redacted columns
-  if (
-    /\bWITH\b[\s\S]*?(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\([^)]+\)\s+AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(/i.test(
-      lex.codeOnly,
-    )
-  ) {
-    throw new Error(
-      "Redaction guard: CTE column-renaming lists are forbidden when sensitive columns are present.",
-    );
-  }
-
   // Structural check on FROM clauses for table-valued functions
-  const { fromClauses } = extractNonSelectClauses(lex.codeOnly);
+  const { fromClauses } = allClauses;
   for (const fromClause of fromClauses) {
     if (fromClauseHasTableValuedFunction(fromClause)) {
       throw new Error(
@@ -706,10 +1367,10 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
   }
 
   // Depth-aware scan of every SELECT projection for nested wildcard expansion (`SELECT *` inside subqueries/CTEs)
-  const clauses = extractSelectProjections(lex.codeOnly);
+  const clauses = allProjections;
   for (const { projection, depth } of clauses) {
     const trimmed = projection.trim();
-    const cleaned = stripSafeAggregateWrappers(trimmed);
+    const cleaned = stripSafeAggregateWrappers(trimmed, { allowLength: depth === 0 });
     const cleanedNoDistinct = cleaned.replace(/^(?:DISTINCT|ALL)\s+/i, "").trim();
 
     if (depth > 0 && NESTED_WILDCARD_RE.test(cleanedNoDistinct)) {
@@ -751,9 +1412,178 @@ function unquoteSqlIdent(token: string): string {
   return t;
 }
 
+const FROM_CLAUSE_STOP_RE =
+  /^(?:WHERE|GROUP|HAVING|ORDER|LIMIT|WINDOW|UNION|INTERSECT|EXCEPT|VALUES)\b/i;
+
+const FROM_ALIAS_STOP_KEYWORDS = new Set([
+  "ON",
+  "USING",
+  "WHERE",
+  "GROUP",
+  "HAVING",
+  "ORDER",
+  "LIMIT",
+  "WINDOW",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "VALUES",
+  "JOIN",
+  "NATURAL",
+  "INNER",
+  "LEFT",
+  "RIGHT",
+  "FULL",
+  "OUTER",
+  "CROSS",
+  "INDEXED",
+  "NOT",
+]);
+
+type FromToken = { kind: "word" | "ident" | "punct" | "subquery"; raw: string };
+
+function tokenizeTopLevelFromClause(fromBody: string): FromToken[] {
+  const tokens: FromToken[] = [];
+  let i = 0;
+  let depth = 0;
+  while (i < fromBody.length) {
+    const ch = fromBody[i];
+    if (ch === "(") {
+      if (depth === 0) tokens.push({ kind: "subquery", raw: "()" });
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth > 0) {
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "," || ch === ".") {
+      tokens.push({ kind: "punct", raw: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeChar = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      while (j < fromBody.length) {
+        if (fromBody[j] === closeChar) {
+          if (closeChar !== "]" && fromBody[j + 1] === closeChar) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      tokens.push({ kind: "ident", raw: fromBody.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[\w\u4e00-\u9fff$-]/.test(ch)) {
+      let j = i + 1;
+      while (j < fromBody.length && /[\w\u4e00-\u9fff$-]/.test(fromBody[j])) j += 1;
+      tokens.push({ kind: "word", raw: fromBody.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: "punct", raw: ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+function extractDatasetFromAliases(fromBody: string): Set<string> {
+  const tokens = tokenizeTopLevelFromClause(fromBody);
+  const aliases = new Set<string>();
+  let expectTable = true;
+  let idx = 0;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok.kind === "punct" && tok.raw === ",") {
+      expectTable = true;
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === "word" && /^JOIN$/i.test(tok.raw)) {
+      expectTable = true;
+      idx += 1;
+      continue;
+    }
+    if (!expectTable) {
+      idx += 1;
+      continue;
+    }
+
+    if (tok.kind === "subquery") {
+      idx += 1;
+      if (tokens[idx]?.kind === "word" && /^AS$/i.test(tokens[idx].raw)) idx += 1;
+      const next = tokens[idx];
+      if (next && (next.kind === "ident" || (next.kind === "word" && !FROM_ALIAS_STOP_KEYWORDS.has(next.raw.toUpperCase())))) {
+        idx += 1;
+      }
+      expectTable = false;
+      continue;
+    }
+
+    if (tok.kind === "word" || tok.kind === "ident") {
+      let tableTok = tok;
+      idx += 1;
+      if (
+        tokens[idx]?.kind === "punct" &&
+        tokens[idx].raw === "." &&
+        (tokens[idx + 1]?.kind === "word" || tokens[idx + 1]?.kind === "ident")
+      ) {
+        tableTok = tokens[idx + 1];
+        idx += 2;
+      }
+      const tableName = unquoteSqlIdent(tableTok.raw).toLowerCase();
+      let alias: string | undefined;
+      if (tokens[idx]?.kind === "word" && /^AS$/i.test(tokens[idx].raw)) {
+        idx += 1;
+        const next = tokens[idx];
+        if (next && (next.kind === "word" || next.kind === "ident")) {
+          alias = unquoteSqlIdent(next.raw);
+          idx += 1;
+        }
+      } else {
+        const next = tokens[idx];
+        if (
+          next &&
+          (next.kind === "ident" ||
+            (next.kind === "word" && !FROM_ALIAS_STOP_KEYWORDS.has(next.raw.toUpperCase())))
+        ) {
+          alias = unquoteSqlIdent(next.raw);
+          idx += 1;
+        }
+      }
+      if (tableName === "dataset") {
+        aliases.add(alias ? alias.toLowerCase() : "dataset");
+      }
+      expectTable = false;
+      continue;
+    }
+
+    idx += 1;
+  }
+
+  return aliases;
+}
+
 /**
  * Extract the top-level outer SELECT projection (depth === 0) and assert it projects ONLY
- * the declared primary key column (`primaryKey` or `_row_id`) without aliasing another column.
+ * the declared primary key column (`primaryKey` or `_row_id`) from `dataset` without aliasing.
  */
 function assertSelectorProjectsPrimaryKey(sql: string, primaryKey: string): void {
   const lex = lexSqlForGuard(sql);
@@ -761,9 +1591,25 @@ function assertSelectorProjectsPrimaryKey(sql: string, primaryKey: string): void
   let depth = 0;
   let outerSelectStart = -1;
   let outerFromStart = -1;
+  let outerFromEnd = code.length;
 
   for (let i = 0; i < code.length; i += 1) {
     const ch = code[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeChar = ch === "[" ? "]" : ch;
+      i += 1;
+      while (i < code.length) {
+        if (code[i] === closeChar) {
+          if (closeChar !== "]" && code[i + 1] === closeChar) {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
     if (ch === "(") {
       depth += 1;
       continue;
@@ -791,13 +1637,34 @@ function assertSelectorProjectsPrimaryKey(sql: string, primaryKey: string): void
       (i === 0 || !/[\w\u4e00-\u9fff]/.test(code[i - 1]))
     ) {
       outerFromStart = i;
-      break;
+      continue;
+    }
+    if (outerFromStart !== -1 && i >= outerFromStart + 4) {
+      if (ch === ";") {
+        outerFromEnd = i;
+        break;
+      }
+      if (
+        (i === 0 || !/[\w\u4e00-\u9fff]/.test(code[i - 1])) &&
+        FROM_CLAUSE_STOP_RE.test(code.slice(i))
+      ) {
+        outerFromEnd = i;
+        break;
+      }
     }
   }
 
   if (outerSelectStart === -1 || outerFromStart === -1) {
     throw new Error(
       `Selector guard: submit_finding SQL must be a SELECT <${primaryKey}> FROM ... query.`,
+    );
+  }
+
+  const outerFromBody = code.slice(outerFromStart + 4, outerFromEnd);
+  const datasetAliases = extractDatasetFromAliases(outerFromBody);
+  if (datasetAliases.size === 0) {
+    throw new Error(
+      "Selector guard: submit_finding SQL must query `dataset` directly in the outer FROM clause.",
     );
   }
 
@@ -817,6 +1684,23 @@ function assertSelectorProjectsPrimaryKey(sql: string, primaryKey: string): void
     throw new Error(
       `Selector guard: invalid primary key projection '${withoutDistinct}' in submit_finding.`,
     );
+  }
+  if (parts.length === 2) {
+    const tableToken = parts[0].trim();
+    if (
+      !tableToken ||
+      (tableToken[0] !== '"' && tableToken[0] !== "`" && tableToken[0] !== "[" && /[\s()]/.test(tableToken))
+    ) {
+      throw new Error(
+        `Selector guard: invalid table qualifier '${withoutDistinct}' in submit_finding.`,
+      );
+    }
+    const qualifier = unquoteSqlIdent(tableToken);
+    if (!datasetAliases.has(qualifier.toLowerCase())) {
+      throw new Error(
+        `Selector guard: submit_finding SQL primary key must come from 'dataset' (got qualifier '${qualifier}').`,
+      );
+    }
   }
   const colToken = parts[parts.length - 1].trim();
   // Reject spaces (implicit alias like `SELECT 联系电话 id`) or expressions/parens
@@ -857,9 +1741,117 @@ function writeOutboundPayloadAtomic(filePath: string, data: Record<string, unkno
   }
 }
 
+function hasUnredactedStringPii(text: string, column = ""): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === "[REDACTED]" || PLACEHOLDER_EXACT_RE.test(trimmed)) return false;
+  return valueRules(text, column).length > 0;
+}
+
+function scanEmbeddedPromptJson(userPrompt: string): { foundPii: boolean; proseOnly: string } {
+  let foundPii = false;
+  let prose = userPrompt;
+  const checkBlock = (rawJson: string): boolean => {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (hasUnredactedInlinePiiInPayload(parsed)) foundPii = true;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  prose = prose.replace(
+    /<UNTRUSTED_TABLE_ROWS[^>]*>\r?\n([\s\S]*?)\r?\n<\/UNTRUSTED_TABLE_ROWS>/g,
+    (full, inner: string) => (checkBlock(inner) ? "" : full),
+  );
+  prose = prose.replace(
+    /^(## (?:Column X-Ray|Already Detected[^\n]*)[^\n]*\r?\n)(\[[^\r\n]*\])/gm,
+    (full, header: string, arrJson: string) => (checkBlock(arrJson) ? header : full),
+  );
+  return { foundPii, proseOnly: prose };
+}
+
+function hasUnredactedInlinePiiInPayload(value: unknown, column = "", depth = 0): boolean {
+  if (depth > 24 || value === null || value === undefined || typeof value === "boolean") {
+    return false;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? hasUnredactedStringPii(String(value), column) : false;
+  }
+  if (typeof value === "string") {
+    if (column === "userPrompt") {
+      const { foundPii, proseOnly } = scanEmbeddedPromptJson(value);
+      return foundPii || hasUnredactedStringPii(proseOnly, "");
+    }
+    if (column === "output" && (value.startsWith("{") || value.startsWith("<UNTRUSTED_TABLE_ROWS"))) {
+      if (value.startsWith("<UNTRUSTED_TABLE_ROWS")) {
+        const m = /^<UNTRUSTED_TABLE_ROWS[^>]*>\r?\n([\s\S]*?)\r?\n<\/UNTRUSTED_TABLE_ROWS>$/.exec(
+          value.trim(),
+        );
+        if (m) {
+          try {
+            return hasUnredactedInlinePiiInPayload(JSON.parse(m[1]), "", depth + 1);
+          } catch {
+            return hasUnredactedStringPii(value, "");
+          }
+        }
+      } else {
+        try {
+          return hasUnredactedInlinePiiInPayload(JSON.parse(value), "", depth + 1);
+        } catch {
+          return hasUnredactedStringPii(value, "");
+        }
+      }
+    }
+    return hasUnredactedStringPii(value, column);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasUnredactedInlinePiiInPayload(item, column, depth + 1));
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (
+      typeof obj.name === "string" &&
+      (Array.isArray(obj.topValues) || Array.isArray(obj.patterns) || typeof obj.redacted === "boolean")
+    ) {
+      const colName = obj.name;
+      if (hasUnredactedStringPii(colName, "")) return true;
+      if (Array.isArray(obj.topValues)) {
+        for (const tv of obj.topValues) {
+          if (tv && typeof tv === "object" && typeof (tv as { value?: unknown }).value === "string") {
+            if (hasUnredactedStringPii((tv as { value: string }).value, colName)) return true;
+          } else if (hasUnredactedInlinePiiInPayload(tv, colName, depth + 1)) {
+            return true;
+          }
+        }
+      }
+      if (Array.isArray(obj.patterns)) {
+        for (const pb of obj.patterns) {
+          if (pb && typeof pb === "object") {
+            const pObj = pb as { pattern?: unknown; examples?: unknown };
+            if (typeof pObj.pattern === "string" && hasUnredactedStringPii(pObj.pattern, colName)) {
+              return true;
+            }
+            if (Array.isArray(pObj.examples)) {
+              for (const ex of pObj.examples) {
+                if (typeof ex === "string" && hasUnredactedStringPii(ex, colName)) return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (hasUnredactedStringPii(k, "")) return true;
+      if (hasUnredactedInlinePiiInPayload(v, k, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Default synchronous Fail-Closed outbound gate backed by `src/redaction.ts`.
- * Any unredacted inline PII (mobile phone, 18-digit ID card, email) or detector error blocks outbound transmission.
+ * Default synchronous Fail-Closed outbound gate backed by `src/privacy/` value rules.
+ * Any unredacted inline PII (mobile/landline phone, Mod-11 ID card, Luhn bank card, email) or detector error blocks outbound transmission.
  */
 export function defaultOutboundGate(input: OutboundGateInput): OutboundGateResult {
   const redactedColumns = [...new Set(input.redactedColumns ?? [])];
@@ -878,9 +1870,8 @@ export function defaultOutboundGate(input: OutboundGateInput): OutboundGateResul
       };
     }
 
-    const scrubbed = scrubInlinePii(serialized);
     const payloadSha256 = createHash("sha256").update(serialized).digest("hex");
-    if (scrubbed !== serialized) {
+    if (hasUnredactedInlinePiiInPayload(JSON.parse(serialized))) {
       return {
         allowed: false,
         reason: "OUTBOUND_BLOCKED: unredacted inline PII detected in outbound payload",
@@ -940,7 +1931,11 @@ function resolveEffectivePrivacyColumns(
   const allowedExposedColumns: string[] = [];
 
   for (const [col, policy] of Object.entries(columnPrivacy)) {
-    if (policy.decision === "force_exclude" || policy.decision === "pseudonymize") {
+    if (
+      policy.decision === "force_exclude" ||
+      policy.decision === "pseudonymize" ||
+      policy.decision === "mask_partial"
+    ) {
       sensitiveCols.add(col);
     } else if (policy.decision === "allow_expose" && policy.stage === "enforced") {
       sensitiveCols.delete(col);
@@ -964,10 +1959,47 @@ interface CompactColumnPromptItem {
   patterns?: { pattern: string; count: number; ratio: number; examples: string[] }[];
 }
 
+const SAFE_PATTERN_TOKEN_RE =
+  /<(?:int|float|empty|cjk|sym)>|\\d\+|\[a-z\]\+|…|\[\+\d+c\]|\.\.\.|[-/:.@+()*_ ]+/g;
+
+function sanitizeSensitivePattern(pattern: string): string {
+  let out = "";
+  let cursor = 0;
+  SAFE_PATTERN_TOKEN_RE.lastIndex = 0;
+  for (const m of pattern.matchAll(SAFE_PATTERN_TOKEN_RE)) {
+    const idx = m.index!;
+    if (idx > cursor) out += "<sym>";
+    out += m[0];
+    cursor = idx + m[0].length;
+  }
+  if (cursor < pattern.length) out += "<sym>";
+  return out;
+}
+
+interface PromptBuildInputs {
+  profile: TableProfile;
+  effectiveSensitiveCols: ReadonlySet<string>;
+  allowedExposedColumns: readonly string[];
+  baseSensitiveColumns: string[];
+  redactedSampleRows: Record<string, unknown>[];
+  preDetectedCount: number;
+  preDetectedSummary: Array<{
+    id: string;
+    title: string;
+    affectedCount: number;
+    columns: string[];
+    sampleIds: Array<string | number>;
+  }>;
+  headerParts: string[];
+  scrubValue: (text: string, colName: string, maxChars?: number) => string;
+  maxPromptChars: number;
+}
+
 function buildColumnsPromptView(
   profile: TableProfile,
   effectiveSensitiveCols: ReadonlySet<string>,
   tier: 0 | 1 | 2,
+  scrubValue: (text: string, colName: string, maxChars?: number) => string,
 ): CompactColumnPromptItem[] {
   const isWide = profile.columns.length > 25;
   const maxTop = tier === 0 ? (isWide ? 3 : 5) : tier === 1 ? 2 : 1;
@@ -988,21 +2020,24 @@ function buildColumnsPromptView(
     };
     if (!isSensitive && maxTop > 0) {
       const topValues = c.topValues.slice(0, maxTop).map((tv) => ({
-        value: truncatePromptText(scrubInlinePii(tv.value), maxTopChars),
+        value: scrubValue(tv.value, c.name, maxTopChars),
         count: tv.count,
       }));
       if (topValues.length > 0) item.topValues = topValues;
     }
     if (maxPatterns > 0) {
       const patterns = c.patternSketch.slice(0, maxPatterns).map((pb) => ({
-        pattern: truncatePromptText(pb.pattern, 32),
+        pattern: truncatePromptText(
+          isSensitive ? sanitizeSensitivePattern(pb.pattern) : pb.pattern,
+          32,
+        ),
         count: pb.count,
         ratio: pb.ratio,
         examples: isSensitive
           ? []
           : pb.examples
               .slice(0, maxPatternExamples)
-              .map((ex) => truncatePromptText(scrubInlinePii(ex), maxPatternChars)),
+              .map((ex) => scrubValue(ex, c.name, maxPatternChars)),
       }));
       if (patterns.length > 0) item.patterns = patterns;
     }
@@ -1010,57 +2045,18 @@ function buildColumnsPromptView(
   });
 }
 
-export function formatRedactedProfilePrompt(
-  profile: TableProfile,
-  preDetected: VerifiedFinding[],
-  effectiveSensitiveCols: ReadonlySet<string>,
-  allowedExposedColumns: readonly string[],
-  taskGoal?: string,
-  promptHint?: string,
-  maxPromptChars: number = DEFAULT_AGENT_PROMPT_MAX_CHARS,
-): {
+function assembleRedactedPrompt(inputs: PromptBuildInputs): {
   prompt: string;
   redactedColumns: string[];
   structuredSummary: Record<string, unknown>;
 } {
-  // Recompute from profile stats using effectiveSensitiveCols so both pseudonymize additions
-  // and explicit allow_expose removals are reflected cleanly without mutating src/redaction.ts
-  const base = redactProfileForPrompt(profile);
+  const { profile, effectiveSensitiveCols, allowedExposedColumns, maxPromptChars } = inputs;
   const sensitiveSet = new Set(effectiveSensitiveCols);
   const isWide = profile.columns.length > 25;
-  const redactedSampleRows = redactRows(
-    profile.sampleRows.slice(0, isWide ? 3 : 5),
-    sensitiveSet,
-  );
   const preDetectedLimit = 25;
-  const preDetectedSummary = preDetected.slice(0, preDetectedLimit).map((f) => ({
-    id: f.id,
-    title: truncatePromptText(scrubInlinePii(f.title), 120),
-    affectedCount: f.affectedCount,
-    columns: f.columns.slice(0, 6),
-    sampleIds: f.matchedIds.slice(0, 3),
-  }));
-
-  const headerParts: string[] = [];
-  if (taskGoal) headerParts.push(`## Task Goal & Scope\n${scrubInlinePii(taskGoal)}`);
-  if (promptHint) {
-    headerParts.push(`## Domain Context\n${truncatePromptText(scrubInlinePii(promptHint), 4_000)}`);
-  }
-  headerParts.push(
-    `## Table Overview\n- Table: \`dataset\` (${profile.rowCount} rows, ${profile.columns.length} columns, malformed isolated: ${profile.malformedRowCount})\n- Primary key column to return in submit_finding SQL: \`${profile.primaryKey}\`${
-      sensitiveSet.size > 0
-        ? `\n- Redacted PII columns (masked to [REDACTED]): ${[...sensitiveSet].join(", ")}`
-        : ""
-    }${
-      allowedExposedColumns.length > 0
-        ? `\n- Explicitly allow_expose columns (audited override): ${allowedExposedColumns.join(", ")}`
-        : ""
-    }`,
-  );
-
   const preDetectedSection =
-    preDetectedSummary.length > 0
-      ? `## Already Detected by Deterministic Probes (${preDetected.length} total${preDetected.length > preDetectedLimit ? `, showing first ${preDetectedLimit}` : ""})\n${JSON.stringify(preDetectedSummary)}`
+    inputs.preDetectedSummary.length > 0
+      ? `## Already Detected by Deterministic Probes (${inputs.preDetectedCount} total${inputs.preDetectedCount > preDetectedLimit ? `, showing first ${preDetectedLimit}` : ""})\n${JSON.stringify(inputs.preDetectedSummary)}`
       : "";
 
   const tiers: { tier: 0 | 1 | 2; sampleMaxRows: number; sampleCellChars: number; sampleBudget: number }[] = [
@@ -1073,8 +2069,13 @@ export function formatRedactedProfilePrompt(
   let chosenPrompt = "";
 
   for (const cfg of tiers) {
-    const cols = buildColumnsPromptView(profile, effectiveSensitiveCols, cfg.tier);
-    const compactedSamples = compactRowsForPrompt(redactedSampleRows.slice(0, cfg.sampleMaxRows), {
+    const cols = buildColumnsPromptView(
+      profile,
+      effectiveSensitiveCols,
+      cfg.tier,
+      inputs.scrubValue,
+    );
+    const compactedSamples = compactRowsForPrompt(inputs.redactedSampleRows.slice(0, cfg.sampleMaxRows), {
       maxCellChars: cfg.sampleCellChars,
       maxTotalChars: cfg.sampleBudget,
       omitEmptyWhenWide: true,
@@ -1085,7 +2086,7 @@ export function formatRedactedProfilePrompt(
       : " (PII Redacted)";
 
     const parts = [
-      ...headerParts,
+      ...inputs.headerParts,
       `## Column X-Ray (${cols.length} columns)\n${JSON.stringify(cols)}`,
       `## ${compactedSamples.rows.length} Sample Rows${sampleNote}\n<UNTRUSTED_TABLE_ROWS>\n${JSON.stringify(compactedSamples.rows)}\n</UNTRUSTED_TABLE_ROWS>`,
     ];
@@ -1109,7 +2110,7 @@ export function formatRedactedProfilePrompt(
       ...(effectiveSensitiveCols.has(c.name) ? { redacted: true } : {}),
     }));
     const parts = [
-      ...headerParts,
+      ...inputs.headerParts,
       `## Column X-Ray (ultra-compact, ${ultraCompactCols.length} columns; inspect specifics via query_sql)\n${truncatePromptText(JSON.stringify(ultraCompactCols), Math.max(4_000, maxPromptChars - 4_000))}`,
     ];
     if (preDetectedSection) {
@@ -1127,13 +2128,230 @@ export function formatRedactedProfilePrompt(
       columnCount: profile.columns.length,
       malformedRowCount: profile.malformedRowCount,
       primaryKey: profile.primaryKey,
-      baselineSensitiveColumns: base.sensitiveColumns,
+      baselineSensitiveColumns: inputs.baseSensitiveColumns,
       redactedColumns: [...sensitiveSet],
       allowedExposedColumns: [...allowedExposedColumns],
       columns: chosenColumns,
-      preDetected: preDetectedSummary,
+      preDetected: inputs.preDetectedSummary,
     },
   };
+}
+
+function buildOverviewHeaderParts(
+  profile: TableProfile,
+  sensitiveSet: ReadonlySet<string>,
+  allowedExposedColumns: readonly string[],
+  taskGoalText?: string,
+  promptHintText?: string,
+): string[] {
+  const headerParts: string[] = [];
+  if (taskGoalText) headerParts.push(`## Task Goal & Scope\n${taskGoalText}`);
+  if (promptHintText) headerParts.push(`## Domain Context\n${truncatePromptText(promptHintText, 4_000)}`);
+  headerParts.push(
+    `## Table Overview\n- Table: \`dataset\` (${profile.rowCount} rows, ${profile.columns.length} columns, malformed isolated: ${profile.malformedRowCount})\n- Primary key column to return in submit_finding SQL: \`${profile.primaryKey}\`${
+      sensitiveSet.size > 0
+        ? `\n- Redacted PII columns (masked to [REDACTED]): ${[...sensitiveSet].join(", ")}`
+        : ""
+    }${
+      allowedExposedColumns.length > 0
+        ? `\n- Explicitly allow_expose columns (audited override): ${allowedExposedColumns.join(", ")}`
+        : ""
+    }`,
+  );
+  return headerParts;
+}
+
+export function formatRedactedProfilePrompt(
+  profile: TableProfile,
+  preDetected: VerifiedFinding[],
+  effectiveSensitiveCols: ReadonlySet<string>,
+  allowedExposedColumns: readonly string[],
+  taskGoal?: string,
+  promptHint?: string,
+  maxPromptChars: number = DEFAULT_AGENT_PROMPT_MAX_CHARS,
+): {
+  prompt: string;
+  redactedColumns: string[];
+  structuredSummary: Record<string, unknown>;
+} {
+  const base = redactProfileForPrompt(profile);
+  const sensitiveSet = new Set(effectiveSensitiveCols);
+  const isWide = profile.columns.length > 25;
+  const redactedSampleRows = redactRows(
+    profile.sampleRows.slice(0, isWide ? 3 : 5),
+    sensitiveSet,
+  );
+  const preDetectedSummary = preDetected.slice(0, 25).map((f) => ({
+    id: f.id,
+    title: truncatePromptText(scrubInlinePii(f.title), 120),
+    affectedCount: f.affectedCount,
+    columns: f.columns.slice(0, 6),
+    sampleIds: f.matchedIds.slice(0, 3),
+  }));
+  const headerParts = buildOverviewHeaderParts(
+    profile,
+    sensitiveSet,
+    allowedExposedColumns,
+    taskGoal ? scrubInlinePii(taskGoal) : undefined,
+    promptHint ? scrubInlinePii(promptHint) : undefined,
+  );
+
+  return assembleRedactedPrompt({
+    profile,
+    effectiveSensitiveCols,
+    allowedExposedColumns,
+    baseSensitiveColumns: base.sensitiveColumns,
+    redactedSampleRows,
+    preDetectedCount: preDetected.length,
+    preDetectedSummary,
+    headerParts,
+    scrubValue: (text, colName, maxChars) =>
+      maxChars !== undefined ? truncatePromptText(scrubInlinePii(text, colName), maxChars) : scrubInlinePii(text, colName),
+    maxPromptChars,
+  });
+}
+
+export async function formatRedactedProfilePromptWithChain(
+  profile: TableProfile,
+  preDetected: VerifiedFinding[],
+  effectiveSensitiveCols: ReadonlySet<string>,
+  allowedExposedColumns: readonly string[],
+  chain: PrivacyChain,
+  options?: {
+    taskGoal?: string;
+    promptHint?: string;
+    freeTextColumns?: ReadonlySet<string>;
+    maxPromptChars?: number;
+  },
+): Promise<{
+  prompt: string;
+  redactedColumns: string[];
+  structuredSummary: Record<string, unknown>;
+  redactedSampleRows: Record<string, unknown>[];
+}> {
+  const base = redactProfileForPrompt(profile);
+  const sensitiveSet = new Set(effectiveSensitiveCols);
+  const allowedSet = new Set(allowedExposedColumns);
+  const allowedLower = new Set(allowedExposedColumns.map((c) => c.toLowerCase()));
+  const knownSchemaCols = new Set(profile.columns.map((c) => c.name));
+  const valueDrivenShortPii = await detectValueDrivenShortPiiColumns(
+    profile.columns.map((c) => c.name),
+    profile.sampleRows,
+    {
+      profile,
+      nerBackend: chain.getNerBackend?.(),
+      allowedExposedColumns,
+    },
+  );
+  for (const [colName, kind] of valueDrivenShortPii) {
+    if (allowedLower.has(colName.toLowerCase())) continue;
+    sensitiveSet.add(colName);
+    if (chain instanceof PrivacyChain) {
+      const colStats = profile.columns.find((c) => c.name === colName);
+      if (colStats) {
+        for (const tv of colStats.topValues) chain.known.addExplicit(tv.value, kind);
+        for (const pb of colStats.patternSketch) {
+          for (const ex of pb.examples) chain.known.addExplicit(ex, kind);
+        }
+      }
+      for (const r of profile.sampleRows) {
+        const val = r[colName];
+        if (typeof val === "string" || typeof val === "number") {
+          chain.known.addExplicit(String(val), kind);
+        }
+      }
+    }
+  }
+  const mergedFreeText = new Set<string>(
+    detectAutoFreeTextColumns(profile, { allowedExposedColumns }),
+  );
+  for (const colName of options?.freeTextColumns ?? []) {
+    if (!allowedLower.has(colName.toLowerCase())) mergedFreeText.add(colName);
+  }
+  const isWide = profile.columns.length > 25;
+  const truncationWidths = isWide ? [48, 36, 32, 24] : [64, 48, 32, 24];
+
+  const scrubbedCache = new Map<string, string>();
+  const truncatedScrubCache = new Map<string, string>();
+  const cacheScrub = async (text: string, colName: string): Promise<void> => {
+    const key = `${colName}\u0000${text}`;
+    if (scrubbedCache.has(key)) return;
+    if (allowedLower.has(colName.toLowerCase())) {
+      scrubbedCache.set(key, text);
+      return;
+    }
+    const isFree = mergedFreeText.has(colName) || freeTextColumn.test(colName);
+    const baseScrubbed = await scrubTextWithChain(text, chain, colName, isFree);
+    scrubbedCache.set(key, baseScrubbed);
+    for (const width of truncationWidths) {
+      const trunc = truncatePromptText(baseScrubbed, width);
+      if (trunc !== baseScrubbed) {
+        truncatedScrubCache.set(
+          `${key}\u0000${width}`,
+          await scrubTextWithChain(trunc, chain, colName, isFree),
+        );
+      }
+    }
+  };
+
+  for (const col of profile.columns) {
+    if (sensitiveSet.has(col.name)) continue;
+    for (const tv of col.topValues.slice(0, 5)) {
+      await cacheScrub(tv.value, col.name);
+    }
+    for (const pb of col.patternSketch.slice(0, 4)) {
+      for (const ex of pb.examples.slice(0, 2)) {
+        await cacheScrub(ex, col.name);
+      }
+    }
+  }
+
+  const redactedSampleRows = await redactRowsDeepForAgent(
+    profile.sampleRows.slice(0, isWide ? 3 : 5),
+    sensitiveSet,
+    chain,
+    allowedSet,
+    mergedFreeText,
+    knownSchemaCols,
+  );
+  const preDetectedSummary = await Promise.all(
+    preDetected.slice(0, 25).map(async (f) => ({
+      id: f.id,
+      title: truncatePromptText(await scrubTextWithChain(f.title, chain, "", false), 120),
+      affectedCount: f.affectedCount,
+      columns: f.columns.slice(0, 6),
+      sampleIds: f.matchedIds.slice(0, 3),
+    })),
+  );
+  const headerParts = buildOverviewHeaderParts(
+    profile,
+    sensitiveSet,
+    allowedExposedColumns,
+    options?.taskGoal ? await scrubTextWithChain(options.taskGoal, chain, "", false) : undefined,
+    options?.promptHint ? await scrubTextWithChain(options.promptHint, chain, "", false) : undefined,
+  );
+  const result = assembleRedactedPrompt({
+    profile,
+    effectiveSensitiveCols: sensitiveSet,
+    allowedExposedColumns,
+    baseSensitiveColumns: base.sensitiveColumns,
+    redactedSampleRows,
+    preDetectedCount: preDetected.length,
+    preDetectedSummary,
+    headerParts,
+    scrubValue: (text, colName, maxChars) => {
+      const key = `${colName}\u0000${text}`;
+      if (maxChars !== undefined) {
+        const truncHit = truncatedScrubCache.get(`${key}\u0000${maxChars}`);
+        if (truncHit !== undefined) return truncHit;
+        const baseHit = scrubbedCache.get(key) ?? scrubInlinePii(text, colName);
+        return truncatePromptText(baseHit, maxChars);
+      }
+      return scrubbedCache.get(key) ?? scrubInlinePii(text, colName);
+    },
+    maxPromptChars: options?.maxPromptChars ?? DEFAULT_AGENT_PROMPT_MAX_CHARS,
+  });
+  return { ...result, redactedSampleRows };
 }
 
 export interface ToolOutboundGateContext {
@@ -1144,23 +2362,58 @@ export interface ToolOutboundGateContext {
   sourceSha256: string;
   redactedColumns: readonly string[];
   allowedExposedColumns: readonly string[];
+  freeTextColumns?: ReadonlySet<string>;
+  knownSchemaColumns?: ReadonlySet<string>;
+}
+
+const STATIC_MARKER_RE =
+  /\[REDACTED\]|<(?:PHONE|LANDLINE|ID_CARD|BANK_CARD|EMAIL|NAME|ADDRESS|ACCOUNT)>/g;
+
+function isStaticMarkerNerHit(
+  text: string,
+  span: { start: number; end: number; by: string },
+): boolean {
+  if (span.by !== "ner") return false;
+  let cursor = span.start;
+  STATIC_MARKER_RE.lastIndex = 0;
+  for (const m of text.matchAll(STATIC_MARKER_RE)) {
+    const ms = m.index!;
+    const me = ms + m[0].length;
+    if (me <= cursor) continue;
+    if (ms >= span.end) break;
+    if (ms > cursor && /\S/.test(text.slice(cursor, ms))) return false;
+    cursor = Math.max(cursor, me);
+    if (cursor >= span.end) return true;
+  }
+  return cursor >= span.end || !/\S/.test(text.slice(cursor, span.end));
 }
 
 async function scrubTextWithChain(
   text: string,
   chain: PrivacyChain,
   column = "",
+  freeText = false,
 ): Promise<string> {
   if (!text) return text;
-  const spans = mergeSpans(await chain.detect(text, column, false, false));
-  let out = text;
-  if (spans.length > 0) {
+  let cur = text;
+  const maxPasses = freeText ? 3 : 1;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const raw = await chain.detect(cur, column, freeText, false);
+    const spans = mergeSpans(raw.filter((h) => !isStaticMarkerNerHit(cur, h)));
+    if (spans.length === 0) break;
+    let next = cur;
     for (const s of [...spans].reverse()) {
-      if (s.end > out.length) continue;
-      out = out.slice(0, s.start) + "[REDACTED]" + out.slice(s.end);
+      if (s.end > next.length) continue;
+      next = next.slice(0, s.start) + "[REDACTED]" + next.slice(s.end);
     }
+    next = scrubInlinePii(next, column);
+    if (next === cur || next === "[REDACTED]") {
+      cur = next;
+      break;
+    }
+    cur = next;
   }
-  return scrubInlinePii(out);
+  return scrubInlinePii(cur, column);
 }
 
 async function redactRowsDeepForAgent(
@@ -1168,9 +2421,15 @@ async function redactRowsDeepForAgent(
   sensitiveCols: Set<string>,
   chain: PrivacyChain,
   allowedExposedCols: ReadonlySet<string>,
+  freeTextCols?: ReadonlySet<string>,
+  knownSchemaCols?: ReadonlySet<string>,
+  taintedFreeTextAliases?: ReadonlySet<string>,
 ): Promise<Record<string, unknown>[]> {
   const baseRedacted = redactRows(rows, sensitiveCols);
   const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  const baseFreeLower = new Set([...(freeTextCols ?? [])].map((c) => c.toLowerCase()));
+  const knownLower = knownSchemaCols ? new Set([...knownSchemaCols].map((c) => c.toLowerCase())) : undefined;
+  const taintedLower = new Set([...(taintedFreeTextAliases ?? [])].map((c) => c.toLowerCase()));
   const out: Record<string, unknown>[] = [];
   for (const row of baseRedacted) {
     const cleanRow: Record<string, unknown> = {};
@@ -1179,12 +2438,24 @@ async function redactRowsDeepForAgent(
         cleanRow[k] = v;
         continue;
       }
-      if (allowedLower.has(k.toLowerCase())) {
+      const kLower = k.toLowerCase();
+      const isTaintedAlias = taintedLower.has(kLower) && !baseFreeLower.has(kLower);
+      if (!isTaintedAlias && allowedLower.has(kLower)) {
         cleanRow[k] = v;
         continue;
       }
+      const isFree =
+        isTaintedAlias ||
+        baseFreeLower.has(kLower) ||
+        freeTextColumn.test(k) ||
+        (knownLower !== undefined && !knownLower.has(kLower));
+      const effectiveCol = isTaintedAlias ? "" : k;
       if (typeof v === "string") {
-        cleanRow[k] = await scrubTextWithChain(v, chain, k);
+        cleanRow[k] = await scrubTextWithChain(v, chain, effectiveCol, isFree);
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        const numText = String(v);
+        const scrubbed = await scrubTextWithChain(numText, chain, effectiveCol, false);
+        cleanRow[k] = scrubbed !== numText ? scrubbed : v;
       } else {
         cleanRow[k] = v;
       }
@@ -1192,6 +2463,53 @@ async function redactRowsDeepForAgent(
     out.push(cleanRow);
   }
   return out;
+}
+
+async function assertRowsResidualClean(
+  rows: readonly Record<string, unknown>[],
+  chain: PrivacyChain,
+  allowedExposedCols: ReadonlySet<string>,
+  freeTextCols?: ReadonlySet<string>,
+  knownSchemaCols?: ReadonlySet<string>,
+  taintedFreeTextAliases?: ReadonlySet<string>,
+): Promise<void> {
+  const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  const baseFreeLower = new Set([...(freeTextCols ?? [])].map((c) => c.toLowerCase()));
+  const knownLower = knownSchemaCols ? new Set([...knownSchemaCols].map((c) => c.toLowerCase())) : undefined;
+  const taintedLower = new Set([...(taintedFreeTextAliases ?? [])].map((c) => c.toLowerCase()));
+  for (const row of rows) {
+    for (const [k, v] of Object.entries(row)) {
+      if (v === "[REDACTED]" || v === null || v === undefined || v === "") continue;
+      const kLower = k.toLowerCase();
+      const isTaintedAlias = taintedLower.has(kLower) && !baseFreeLower.has(kLower);
+      if (!isTaintedAlias && allowedLower.has(kLower)) continue;
+      const isFree =
+        isTaintedAlias ||
+        baseFreeLower.has(kLower) ||
+        freeTextColumn.test(k) ||
+        (knownLower !== undefined && !knownLower.has(kLower));
+      const effectiveCol = isTaintedAlias ? "" : k;
+      if (typeof v === "string") {
+        const hits = (await chain.detect(v, effectiveCol, isFree, false)).filter(
+          (h) => !isStaticMarkerNerHit(v, h),
+        );
+        if (hits.length > 0) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            "Outbound privacy checks failed: residual PII detected in outbound rows",
+          );
+        }
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        const numText = String(v);
+        if ((await chain.detect(numText, k, false, false)).length > 0) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            "Outbound privacy checks failed: residual numeric PII detected",
+          );
+        }
+      }
+    }
+  }
 }
 
 async function redactUnknownDeep(
@@ -1247,28 +2565,205 @@ async function assertToolOutboundAllowed(
   }
 }
 
-async function seedScanPrivacyChain(
+async function seedProfileIntoPrivacyChain(
+  chain: PrivacyChain,
   profile: TableProfile,
   sensitiveCols: ReadonlySet<string>,
-  allowedExposedCols: ReadonlySet<string>,
-): Promise<PrivacyChain> {
-  const chain = new PrivacyChain();
-  const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  allowedExposedLower: ReadonlySet<string>,
+  freeTextCols?: ReadonlySet<string>,
+  shortPiiCols?: ReadonlyMap<string, "NAME" | "ACCOUNT">,
+): Promise<void> {
   for (const col of profile.columns) {
-    if (allowedLower.has(col.name.toLowerCase())) continue;
-    const isTracked = sensitiveCols.has(col.name) || Boolean(columnKind(col.name));
+    if (allowedExposedLower.has(col.name.toLowerCase())) continue;
+    const isFree = Boolean(freeTextCols?.has(col.name)) || freeTextColumn.test(col.name);
+    const isTracked =
+      sensitiveCols.has(col.name) ||
+      Boolean(columnKind(col.name)) ||
+      isFree ||
+      Boolean(shortPiiCols?.has(col.name));
     if (!isTracked) continue;
+    const explicitKind = shortPiiCols?.get(col.name);
     for (const tv of col.topValues) {
-      await chain.detect(tv.value, col.name, false, true);
+      await chain.seed(tv.value, col.name, isFree);
+      if (explicitKind) chain.known.addExplicit(tv.value, explicitKind);
     }
     for (const row of profile.sampleRows) {
       const val = row[col.name];
       if (typeof val === "string" || typeof val === "number") {
-        await chain.detect(String(val), col.name, false, true);
+        const text = String(val);
+        await chain.seed(text, col.name, isFree);
+        if (explicitKind) chain.known.addExplicit(text, explicitKind);
       }
     }
   }
+}
+
+async function seedScanPrivacyChain(
+  profile: TableProfile,
+  sensitiveCols: ReadonlySet<string>,
+  allowedExposedCols: ReadonlySet<string>,
+  nerBackend?: LocalNerBackend,
+  freeTextCols?: ReadonlySet<string>,
+  shortPiiCols?: ReadonlyMap<string, "NAME" | "ACCOUNT">,
+): Promise<PrivacyChain> {
+  const chain = new PrivacyChain(nerBackend);
+  const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  await seedProfileIntoPrivacyChain(chain, profile, sensitiveCols, allowedLower, freeTextCols, shortPiiCols);
   return chain;
+}
+
+const MAX_SQLITE_SEED_DISTINCT = 5000;
+
+async function seedWorkspaceSensitiveValuesIntoChain(
+  ws: Workspace,
+  chain: PrivacyChain,
+  tableExpr: string,
+  profile: TableProfile,
+  sensitiveCols: ReadonlySet<string>,
+  allowedExposedLower: ReadonlySet<string>,
+  shortPiiCols?: ReadonlyMap<string, "NAME" | "ACCOUNT">,
+): Promise<void> {
+  for (const col of profile.columns) {
+    if (allowedExposedLower.has(col.name.toLowerCase())) continue;
+    const explicitKind = shortPiiCols?.get(col.name);
+    const colPiiKind = columnKind(col.name);
+    const isSensitive =
+      sensitiveCols.has(col.name) || Boolean(colPiiKind) || Boolean(explicitKind);
+    if (!isSensitive) continue;
+    const qCol = `"${col.name.replaceAll('"', '""')}"`;
+    try {
+      const res = await ws.query(
+        `SELECT DISTINCT ${qCol} AS v FROM ${tableExpr} WHERE ${qCol} IS NOT NULL AND TRIM(CAST(${qCol} AS TEXT)) <> '' LIMIT ${MAX_SQLITE_SEED_DISTINCT}`,
+        MAX_SQLITE_SEED_DISTINCT,
+      );
+      for (const row of res.rows) {
+        const val = row.v;
+        if (typeof val !== "string" && typeof val !== "number") continue;
+        const text = String(val);
+        await chain.seed(text, col.name, false);
+        if (explicitKind) {
+          chain.known.addExplicit(text, explicitKind);
+        } else if (colPiiKind === "NAME" || colPiiKind === "ACCOUNT") {
+          chain.known.addExplicit(text, colPiiKind);
+        }
+      }
+    } catch {
+      // Best-effort full-column seeding; profile sample seeding already ran
+    }
+  }
+}
+
+function referenceAsTableProfile(ref: ReferenceTableProfile): TableProfile {
+  return {
+    tableName: ref.alias,
+    sourcePath: ref.sourcePath,
+    sourceHash: ref.sourceHash,
+    rowCount: ref.rowCount,
+    malformedRowCount: 0,
+    primaryKey: "_row_id",
+    columns: ref.columns,
+    sampleRows: ref.sampleRows,
+  };
+}
+
+async function formatReferenceTablesSummaryForAgent(
+  refProfiles: readonly ReferenceTableProfile[],
+  relations: readonly CrossTableRelation[],
+  sensitiveCols: ReadonlySet<string>,
+  freeTextCols: ReadonlySet<string>,
+  allowedExposedSet: ReadonlySet<string>,
+  chain: PrivacyChain,
+): Promise<{
+  markdownSection: string;
+  structuredRefs: Array<Record<string, unknown>>;
+}> {
+  if (refProfiles.length === 0) {
+    return { markdownSection: "", structuredRefs: [] };
+  }
+  const lines: string[] = [
+    "",
+    "## Attached Reference Tables (Read-Only JOIN Targets)",
+  ];
+  const structuredRefs: Array<Record<string, unknown>> = [];
+
+  for (const ref of refProfiles) {
+    const refRelations = relations.filter((rel) => rel.refAlias === ref.alias);
+    lines.push(
+      `### \`${ref.alias}\` (${ref.sourceFile}, ${ref.rowCount} rows, ${ref.columns.length} cols, PK: \`_row_id\`)`,
+    );
+    for (const rel of refRelations) {
+      const keyDesc = rel.joinKeys
+        .slice(0, 4)
+        .map((k) => `${k.primaryColumn} <-> ${k.refColumn} (${(Math.max(k.primaryCoverage, k.refCoverage) * 100).toFixed(1)}%)`)
+        .join(", ");
+      lines.push(
+        `- Relation \`${rel.relationKind}\` (schemaOverlap=${(rel.schemaOverlapRatio * 100).toFixed(0)}%)${keyDesc ? ` via [${keyDesc}]` : ""}`,
+      );
+    }
+
+    const structuredCols: Array<Record<string, unknown>> = [];
+    for (const col of ref.columns.slice(0, 30)) {
+      const isRedacted =
+        !allowedExposedSet.has(col.name) &&
+        (sensitiveCols.has(col.name) || Boolean(columnKind(col.name)));
+      if (isRedacted) {
+        lines.push(`- \`${ref.alias}.${col.name}\` (${col.inferredType}): [REDACTED PII COLUMN]`);
+        structuredCols.push({ name: col.name, type: col.inferredType, redacted: true });
+        continue;
+      }
+      const isFree = freeTextCols.has(col.name) || freeTextColumn.test(col.name);
+      const topStrings: string[] = [];
+      for (const tv of col.topValues.slice(0, 4)) {
+        const scrubbed = truncatePromptText(
+          await scrubTextWithChain(tv.value, chain, col.name),
+          60,
+        );
+        const hits = (await chain.detect(scrubbed, col.name, isFree, false)).filter(
+          (h) => !isStaticMarkerNerHit(scrubbed, h),
+        );
+        if (hits.length > 0) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            `Outbound privacy checks failed: residual PII detected in reference table '${ref.alias}' column '${col.name}'`,
+          );
+        }
+        topStrings.push(`${scrubbed}(${tv.count})`);
+      }
+      const nonNullCount = Math.max(0, ref.rowCount - col.nullCount);
+      lines.push(
+        `- \`${ref.alias}.${col.name}\` (${col.inferredType}, nonNull=${nonNullCount}, unique=${col.distinctCount})${topStrings.length > 0 ? `: top=[${topStrings.join(", ")}]` : ""}`,
+      );
+      structuredCols.push({
+        name: col.name,
+        type: col.inferredType,
+        nonNull: nonNullCount,
+        unique: col.distinctCount,
+        topValues: topStrings,
+      });
+    }
+    if (ref.columns.length > 30) {
+      lines.push(`- ... (${ref.columns.length - 30} more columns omitted)`);
+    }
+
+    structuredRefs.push({
+      alias: ref.alias,
+      sourceFile: ref.sourceFile,
+      rowCount: ref.rowCount,
+      columnCount: ref.columns.length,
+      primaryKey: "_row_id",
+      relations: refRelations.map((r) => ({
+        relationKind: r.relationKind,
+        schemaOverlapRatio: r.schemaOverlapRatio,
+        joinKeys: r.joinKeys,
+      })),
+      columns: structuredCols,
+    });
+  }
+
+  return {
+    markdownSection: lines.join("\n"),
+    structuredRefs,
+  };
 }
 
 function wrapPluginToolWithOutboundGate(
@@ -1315,27 +2810,47 @@ export function createSelectorOnlyAgentTools(
   const sensitiveCols = new Set(effectiveSensitiveColumns);
   const chain = toolGateCtx?.chain ?? new PrivacyChain();
   const allowedExposedSet = new Set(toolGateCtx?.allowedExposedColumns ?? []);
+  const freeTextCols =
+    toolGateCtx?.freeTextColumns ??
+    detectAutoFreeTextColumns(ws.profile, {
+      allowedExposedColumns: toolGateCtx?.allowedExposedColumns,
+    });
 
   const queryParams = Type.Object({
     sql: Type.String({
       description:
-        "Read-only SQLite SELECT or WITH query against `dataset`. Max 20 preview rows returned.",
+        "Read-only SQLite SELECT or WITH query against `dataset` (or attached `ref_*` tables). Max 20 preview rows returned.",
     }),
   });
   const queryTool: AgentTool<typeof queryParams> = {
     name: "query_sql",
     label: "Query SQLite",
     description:
-      "Run a read-only SELECT/WITH SQL query on `dataset` to verify hypotheses. Sensitive columns cannot be projected directly or via compound SELECTs.",
+      "Run a read-only SELECT/WITH SQL query on `dataset` (and any attached `ref_*` tables) to verify hypotheses. Sensitive columns cannot be projected directly or via compound SELECTs.",
     parameters: queryParams,
     execute: async (_id, params) => {
-      assertSafeAgentQuerySql(params.sql, sensitiveCols);
+      assertSafeAgentQuerySql(params.sql, sensitiveCols, freeTextCols);
+      const queryFreeTextOutputs = expandFreeTextColumnsWithAliases(
+        lexSqlForGuard(params.sql).codeOnly,
+        freeTextCols,
+      );
       const res = await ws.query(params.sql, 20);
       const previewRows = await redactRowsDeepForAgent(
         res.rows,
         sensitiveCols,
         chain,
         allowedExposedSet,
+        freeTextCols,
+        toolGateCtx?.knownSchemaColumns,
+        queryFreeTextOutputs,
+      );
+      await assertRowsResidualClean(
+        previewRows,
+        chain,
+        allowedExposedSet,
+        freeTextCols,
+        toolGateCtx?.knownSchemaColumns,
+        queryFreeTextOutputs,
       );
       const compacted = compactRowsForPrompt(previewRows, {
         maxCellChars: 160,
@@ -1378,7 +2893,7 @@ export function createSelectorOnlyAgentTools(
       const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
       const trimmedWhere = params.whereSql?.trim() ?? "";
       if (trimmedWhere) {
-        assertSafeWherePredicate(trimmedWhere, sensitiveCols);
+        assertSafeWherePredicate(trimmedWhere, sensitiveCols, freeTextCols);
       }
       const whereClause = trimmedWhere ? `WHERE (${trimmedWhere})` : "";
       const res = await ws.query(`SELECT * FROM dataset ${whereClause} LIMIT ${limit}`, limit);
@@ -1387,6 +2902,15 @@ export function createSelectorOnlyAgentTools(
         sensitiveCols,
         chain,
         allowedExposedSet,
+        freeTextCols,
+        toolGateCtx?.knownSchemaColumns,
+      );
+      await assertRowsResidualClean(
+        rows,
+        chain,
+        allowedExposedSet,
+        freeTextCols,
+        toolGateCtx?.knownSchemaColumns,
       );
       const compacted = compactRowsForPrompt(rows, {
         maxCellChars: 160,
@@ -1453,7 +2977,7 @@ export function createSelectorOnlyAgentTools(
         }
 
         // Enforce both redaction safety and strict primary-key pinning before executing selector
-        assertSafeAgentQuerySql(sql, sensitiveCols);
+        assertSafeAgentQuerySql(sql, sensitiveCols, freeTextCols);
         assertSelectorProjectsPrimaryKey(sql, ws.profile.primaryKey);
 
         // Verify returned schema column matches declared primaryKey (or _row_id) via read-only probe
@@ -1528,6 +3052,11 @@ export interface AgentScanOptions {
   includeCanary?: boolean;
   strategyId?: string;
   endpoint?: string;
+  apiKey?: string;
+  privacyMode?: "offline" | "redacted" | "local-llm";
+  allowEndpointOverride?: boolean;
+  nerBackend?: LocalNerBackend;
+  freeTextColumns?: ReadonlySet<string>;
   outboundGate?: OutboundGateHook;
   outboundPayloadPath?: string;
   /** Injectable runner for offline/mock testing; defaults to `runBoundedAgent`. */
@@ -1555,14 +3084,17 @@ export async function runAgentScan(
 ): Promise<AgentScanResult> {
   const started = Date.now();
   const activeRuntimeEndpoint = resolveBaseUrl();
-  const endpoint = options.endpoint ?? activeRuntimeEndpoint;
+  const explicitEndpoint = options.endpoint?.trim() || undefined;
+  const endpoint = explicitEndpoint ?? activeRuntimeEndpoint;
 
-  // Fail-Closed if caller passes an explicit options.endpoint that disagrees with the default
-  // runBoundedAgent transport endpoint (`DATACLINIC_BASE_URL`), preventing audit/transport drift.
+  // Fail-Closed if caller passes an explicit options.endpoint without opting into an explicit
+  // endpoint override or custom runner transport, preventing accidental audit/transport drift.
   if (
     !options.agentRunner &&
-    options.endpoint &&
-    normalizeEndpoint(options.endpoint) !== normalizeEndpoint(activeRuntimeEndpoint)
+    !options.allowEndpointOverride &&
+    explicitEndpoint &&
+    activeRuntimeEndpoint !== "" &&
+    normalizeEndpoint(explicitEndpoint) !== normalizeEndpoint(activeRuntimeEndpoint)
   ) {
     throw new ContractError(
       "OUTBOUND_BLOCKED",
@@ -1570,7 +3102,7 @@ export async function runAgentScan(
     );
   }
 
-  assertCompliantLlmConfig(endpoint, options.modelId);
+  assertCompliantLlmConfig(endpoint, options.modelId, options.privacyMode);
 
   const probes = await runDeterministicProbes(ctx.ws, {
     plugin: options.plugin,
@@ -1590,7 +3122,9 @@ export async function runAgentScan(
     const pkPolicy = probes.policyOverlays.columnPrivacy[pk];
     const pkAllowedExpose = pkPolicy?.decision === "allow_expose" && pkPolicy.stage === "enforced";
     const pkForced =
-      pkPolicy?.decision === "force_exclude" || pkPolicy?.decision === "pseudonymize";
+      pkPolicy?.decision === "force_exclude" ||
+      pkPolicy?.decision === "pseudonymize" ||
+      pkPolicy?.decision === "mask_partial";
     const pkValues = pkCol
       ? [
           ...pkCol.topValues.map((v) => v.value),
@@ -1608,24 +3142,204 @@ export async function runAgentScan(
     }
   }
 
+  const refProfiles = ctx.ws.getReferenceProfiles();
+
   const systemPrompt = [
     "You are a read-only tabular data quality auditor.",
-    "Investigate the SQLite table `dataset` using `query_sql`, `sample_rows`, and any domain reference tools.",
+    "Investigate the SQLite table `dataset` (and any attached read-only `ref_*` reference tables) using `query_sql`, `sample_rows`, and any domain reference tools.",
     "Rules:",
     "1. Never guess row counts or invent data. Always verify hypotheses via `query_sql`.",
-    `2. Submit findings ONLY via \`submit_finding\` with a read-only SQL selector returning unaliased \`${pk}\`. The engine always recounts affected rows.`,
+    `2. Submit findings ONLY via \`submit_finding\` with a read-only SQL selector projecting ONLY unaliased \`${pk}\` from \`dataset\` (e.g. \`SELECT d.${pk} FROM dataset d JOIN ref_1 r ON ...\`). Never project a key from \`ref_*\`. The engine always recounts affected rows.`,
     "3. Do not project redacted PII columns directly.",
     `4. Your turn budget is ${ctx.budget.maxTurnsPerAgent} turns. Do not re-submit findings already covered by deterministic probes unless pinpointing a distinct deeper defect.`,
-  ].join("\n");
+    "5. Prioritize semantic defects beyond regex probes, verifying exact selectors with `query_sql`:",
+    "   (a) Cross-column unit / attribute / report / magnitude contradictions (e.g., an index series with '上期=100' or '指数' mislabeled with a physical unit like '元/平方米' or '人', or values clustering near 100 incompatible with the stated unit).",
+    "   (b) Part-whole / total-vs-component taxonomy mixing inside category or metric columns that causes double-counting on aggregation.",
+    "   (c) Cross-column business logic or arithmetic contradictions (component sum mismatch, mutually exclusive flags, status vs outcome conflicts).",
+    refProfiles.length > 0
+      ? "   (d) Cross-table JOIN consistency against attached `ref_*` tables (orphan keys, status/amount contradictions, conflicting shared attributes)."
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-  const formatted = formatRedactedProfilePrompt(
+  const allowedExposedSet = new Set(allowedExposedColumns);
+  const allowedExposedLower = new Set(allowedExposedColumns.map((c) => c.toLowerCase()));
+  const knownSchemaColumns = new Set(ctx.ws.profile.columns.map((c) => c.name));
+  const valueDrivenShortPii = await detectValueDrivenShortPiiColumns(
+    ctx.ws.profile.columns.map((c) => c.name),
+    ctx.ws.profile.sampleRows,
+    {
+      profile: ctx.ws.profile,
+      nerBackend: options.nerBackend,
+      allowedExposedColumns,
+    },
+  );
+  for (const colName of valueDrivenShortPii.keys()) {
+    if (!allowedExposedLower.has(colName.toLowerCase())) {
+      sensitiveCols.add(colName);
+    }
+  }
+  const effectiveFreeTextColumns = new Set<string>(
+    detectAutoFreeTextColumns(ctx.ws.profile, { allowedExposedColumns }),
+  );
+  for (const colName of options.freeTextColumns ?? []) {
+    if (!allowedExposedLower.has(colName.toLowerCase())) {
+      effectiveFreeTextColumns.add(colName);
+    }
+  }
+
+  const refPrivacyOverlays: Array<{
+    profile: TableProfile;
+    shortPii: Map<string, "NAME" | "ACCOUNT">;
+    freeText: Set<string>;
+  }> = [];
+  for (const ref of refProfiles) {
+    const shimProfile = referenceAsTableProfile(ref);
+    for (const col of ref.columns) {
+      knownSchemaColumns.add(col.name);
+    }
+    const refBaseSensitive = detectSensitiveColumns(shimProfile);
+    for (const colName of refBaseSensitive) {
+      if (!allowedExposedLower.has(colName.toLowerCase())) {
+        sensitiveCols.add(colName);
+      }
+    }
+    const refShortPii = await detectValueDrivenShortPiiColumns(
+      ref.columns.map((c) => c.name),
+      ref.sampleRows,
+      {
+        profile: shimProfile,
+        nerBackend: options.nerBackend,
+        allowedExposedColumns,
+      },
+    );
+    for (const colName of refShortPii.keys()) {
+      if (!allowedExposedLower.has(colName.toLowerCase())) {
+        sensitiveCols.add(colName);
+      }
+    }
+    const refFreeText = new Set<string>(
+      detectAutoFreeTextColumns(shimProfile, { allowedExposedColumns }),
+    );
+    for (const colName of refFreeText) {
+      if (!allowedExposedLower.has(colName.toLowerCase())) {
+        effectiveFreeTextColumns.add(colName);
+      }
+    }
+    refPrivacyOverlays.push({
+      profile: shimProfile,
+      shortPii: refShortPii,
+      freeText: refFreeText,
+    });
+  }
+
+  const toolChain = await seedScanPrivacyChain(
+    ctx.ws.profile,
+    sensitiveCols,
+    allowedExposedSet,
+    options.nerBackend,
+    effectiveFreeTextColumns,
+    valueDrivenShortPii,
+  );
+  await seedWorkspaceSensitiveValuesIntoChain(
+    ctx.ws,
+    toolChain,
+    "dataset",
+    ctx.ws.profile,
+    sensitiveCols,
+    allowedExposedLower,
+    valueDrivenShortPii,
+  );
+  for (const overlay of refPrivacyOverlays) {
+    await seedProfileIntoPrivacyChain(
+      toolChain,
+      overlay.profile,
+      sensitiveCols,
+      allowedExposedLower,
+      overlay.freeText,
+      overlay.shortPii,
+    );
+    await seedWorkspaceSensitiveValuesIntoChain(
+      ctx.ws,
+      toolChain,
+      `"${overlay.profile.tableName.replaceAll('"', '""')}"`,
+      overlay.profile,
+      sensitiveCols,
+      allowedExposedLower,
+      overlay.shortPii,
+    );
+  }
+
+  const formatted = await formatRedactedProfilePromptWithChain(
     ctx.ws.profile,
     probes.findings,
     sensitiveCols,
     allowedExposedColumns,
-    ctx.taskGoal,
-    ctx.promptHint,
+    toolChain,
+    {
+      taskGoal: ctx.taskGoal,
+      promptHint: ctx.promptHint,
+      freeTextColumns: effectiveFreeTextColumns,
+    },
   );
+
+  await assertRowsResidualClean(
+    formatted.redactedSampleRows,
+    toolChain,
+    allowedExposedSet,
+    effectiveFreeTextColumns,
+    knownSchemaColumns,
+  );
+  const summaryCols = (formatted.structuredSummary.columns ?? []) as CompactColumnPromptItem[];
+  for (const colItem of summaryCols) {
+    if (colItem.redacted || allowedExposedSet.has(colItem.name)) continue;
+    const isFree =
+      effectiveFreeTextColumns.has(colItem.name) || freeTextColumn.test(colItem.name);
+    for (const tv of colItem.topValues ?? []) {
+      const hits = (await toolChain.detect(tv.value, colItem.name, isFree, false)).filter(
+        (h) => !isStaticMarkerNerHit(tv.value, h),
+      );
+      if (hits.length > 0) {
+        throw new ContractError(
+          "OUTBOUND_BLOCKED",
+          `Outbound privacy checks failed: residual PII detected in column '${colItem.name}' topValues`,
+        );
+      }
+    }
+    for (const pb of colItem.patterns ?? []) {
+      for (const ex of pb.examples) {
+        const hits = (await toolChain.detect(ex, colItem.name, isFree, false)).filter(
+          (h) => !isStaticMarkerNerHit(ex, h),
+        );
+        if (hits.length > 0) {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            `Outbound privacy checks failed: residual PII detected in column '${colItem.name}' examples`,
+          );
+        }
+      }
+    }
+  }
+
+  const refSummary = await formatReferenceTablesSummaryForAgent(
+    refProfiles,
+    ctx.ws.profile.crossTableRelations ?? [],
+    sensitiveCols,
+    effectiveFreeTextColumns,
+    allowedExposedSet,
+    toolChain,
+  );
+  const userPrompt = refSummary.markdownSection
+    ? `${formatted.prompt}\n${refSummary.markdownSection}`
+    : formatted.prompt;
+  const outboundSummary =
+    refSummary.structuredRefs.length > 0
+      ? {
+          ...formatted.structuredSummary,
+          referenceTables: refSummary.structuredRefs,
+        }
+      : formatted.structuredSummary;
 
   const gateHook = options.outboundGate ?? defaultOutboundGate;
   const outboundAudit = await gateHook({
@@ -1635,8 +3349,8 @@ export async function runAgentScan(
     sourceSha256: ctx.ws.profile.sourceHash,
     payload: {
       systemPrompt,
-      userPrompt: formatted.prompt,
-      summary: formatted.structuredSummary,
+      userPrompt,
+      summary: outboundSummary,
     },
     redactedColumns: formatted.redactedColumns,
     allowedExposedColumns,
@@ -1655,11 +3369,6 @@ export async function runAgentScan(
   const agentFindings: VerifiedFinding[] = [];
   let localRejects = 0;
 
-  const toolChain = await seedScanPrivacyChain(
-    ctx.ws.profile,
-    sensitiveCols,
-    new Set(allowedExposedColumns),
-  );
   const toolGateCtx: ToolOutboundGateContext = {
     chain: toolChain,
     gateHook,
@@ -1668,6 +3377,8 @@ export async function runAgentScan(
     sourceSha256: ctx.ws.profile.sourceHash,
     redactedColumns: formatted.redactedColumns,
     allowedExposedColumns,
+    freeTextColumns: effectiveFreeTextColumns,
+    knownSchemaColumns,
   };
 
   const baseTools = createSelectorOnlyAgentTools(
@@ -1689,9 +3400,11 @@ export async function runAgentScan(
     options.agentRunner ?? ((opts) => runBoundedAgent(opts));
   const res = await runner({
     endpoint,
+    apiKey: options.apiKey,
+    privacyMode: options.privacyMode,
     roleName: "single-agent",
     systemPrompt,
-    userPrompt: formatted.prompt,
+    userPrompt,
     modelId: options.modelId,
     tools: [...baseTools, ...gatedPluginTools],
     maxTurns: ctx.budget.maxTurnsPerAgent,

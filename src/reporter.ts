@@ -356,6 +356,33 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
   }
   lines.push("");
 
+  if (profile.referenceTables && profile.referenceTables.length > 0) {
+    const relationsByAlias = new Map(
+      (profile.crossTableRelations ?? []).map((rel) => [rel.refAlias, rel]),
+    );
+    lines.push("## 关联参照表与跨表拓扑");
+    lines.push("");
+    lines.push("| 别名 | 源文件 | 行数 | 列数 | 跨表关系与连接键 |");
+    lines.push("| :--- | :--- | ---: | ---: | :--- |");
+    for (const ref of profile.referenceTables) {
+      const rel = relationsByAlias.get(ref.alias);
+      const relSummary = rel
+        ? `${rel.relationKind} (列重合 ${(rel.schemaOverlapRatio * 100).toFixed(0)}%)${
+            rel.joinKeys.length > 0
+              ? `: ${rel.joinKeys
+                  .slice(0, 3)
+                  .map((k) => `${k.primaryColumn} ↔ ${k.refColumn} (${(Math.max(k.primaryCoverage, k.refCoverage) * 100).toFixed(1)}%)`)
+                  .join(", ")}`
+              : ""
+          }`
+        : "未发现强连接键";
+      lines.push(
+        `| \`${ref.alias}\` | ${escapeCell(ref.sourceFile)} | ${ref.rowCount.toLocaleString()} | ${ref.columnNames.length} | ${escapeCell(scrubReportText(relSummary, "", knownSensitiveValues))} |`,
+      );
+    }
+    lines.push("");
+  }
+
   if (report.schemaDrift) {
     const d = report.schemaDrift;
     lines.push("## 基线版本对比（--baseline）");

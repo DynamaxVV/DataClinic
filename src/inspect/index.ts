@@ -16,6 +16,8 @@ export {
   createAgentScanStrategy,
   createSelectorOnlyAgentTools,
   defaultOutboundGate,
+  formatRedactedProfilePrompt,
+  formatRedactedProfilePromptWithChain,
   isDeterministicProbeFinding,
   runAgentScan,
   type AgentRunnerOptions,

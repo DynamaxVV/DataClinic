@@ -18,12 +18,16 @@ import {
   PrivacyChain,
   columnKind,
   columnRules,
+  detectAutoFreeTextColumnsFromRows,
+  detectValueDrivenShortPiiColumns,
   freeTextColumn,
+  isMintedPlaceholderNerHit,
   isNonPiiColumn,
   isNonPiiScalarValue,
   isPrivacySentinel,
   mergeSpans,
   pseudonymWithDigest,
+  redactWithBoundedConvergence,
   valueRules,
   type LocalNerBackend,
   type OutboundDetector,
@@ -348,30 +352,6 @@ function createTrackedPseudonymizer(
   };
 }
 
-function applyRedactionSpans(
-  text: string,
-  spans: readonly RuntimeDetection[],
-  pseudonymize: (kind: RuntimeDetection["kind"], raw: string) => string,
-  audit?: PrivacyAudit[],
-): string {
-  if (spans.length === 0) return text;
-  let out = text;
-  for (const span of [...spans].reverse()) {
-    if (span.end > text.length || span.start < 0 || span.start > span.end) {
-      throw new Error("Invalid detector span");
-    }
-    const placeholder = pseudonymize(span.kind, text.slice(span.start, span.end));
-    audit?.push({
-      kind: span.kind,
-      by: span.by,
-      placeholder,
-      len: span.end - span.start,
-    });
-    out = out.slice(0, span.start) + placeholder + out.slice(span.end);
-  }
-  return out;
-}
-
 export interface RedactStringValueOptions {
   /** Ephemeral 32+ byte key for deterministic HMAC pseudonyms. */
   pseudonymKey: Buffer;
@@ -401,11 +381,17 @@ export async function redactStringValue(
     if (isStructuralHashField(col, text)) return text;
     const freeText = Boolean(options.freeText) || FREE_TEXT_COL_RE.test(col);
     const pseudonymize = createTrackedPseudonymizer(options.pseudonymKey, options.fingerprints);
-    const spans = mergeSpans(await options.chain.detect(text, col, freeText, false));
-    const out = applyRedactionSpans(text, spans, pseudonymize);
+    const { text: out, minted } = await redactWithBoundedConvergence({
+      text,
+      detect: (candidate) => options.chain.detect(candidate, col, freeText, false),
+      pseudonymize,
+    });
 
     // Pass 3 (Fail-Closed): verify zero residual PII in the column/free-text context.
-    if ((await options.chain.detect(out, col, freeText, false)).length > 0) {
+    const residualHits = (await options.chain.detect(out, col, freeText, false)).filter(
+      (hit) => !isMintedPlaceholderNerHit(out, hit, minted),
+    );
+    if (residualHits.length > 0) {
       throw new Error("Residual PII detected after string redaction");
     }
 
@@ -455,7 +441,8 @@ export async function redactReplayData<T>(
     const audit: PrivacyAudit[] = [];
     const snapshot = JSON.parse(JSON.stringify(input)) as JsonValue;
 
-    const pseudonymizeTracked = createTrackedPseudonymizer(key);
+    const fingerprints = new Map<string, string>();
+    const pseudonymizeTracked = createTrackedPseudonymizer(key, fingerprints);
 
     const scan = async (
       text: string,
@@ -495,9 +482,13 @@ export async function redactReplayData<T>(
           }
           return value;
         }
-        const spans = mergeSpans(await scan(text, column, false, forceFreeText));
-        if (spans.length === 0) return value;
-        return applyRedactionSpans(text, spans, pseudonymizeTracked, audit);
+        const { text: redacted } = await redactWithBoundedConvergence({
+          text,
+          detect: (candidate) => scan(candidate, column, false, forceFreeText),
+          pseudonymize: pseudonymizeTracked,
+          audit,
+        });
+        return redacted !== text ? redacted : value;
       }
       if (Array.isArray(value)) {
         const mapped: JsonValue[] = [];
@@ -541,7 +532,11 @@ export async function redactReplayData<T>(
       forceFreeText = false,
     ): Promise<void> => {
       if (typeof value === "string" || typeof value === "number") {
-        if ((await scan(String(value), column, false, forceFreeText)).length > 0) {
+        const str = String(value);
+        const hits = (await scan(str, column, false, forceFreeText)).filter(
+          (hit) => !isMintedPlaceholderNerHit(str, hit, fingerprints),
+        );
+        if (hits.length > 0) {
           throw new Error("Residual PII detected after redaction");
         }
       } else if (Array.isArray(value)) {
@@ -764,6 +759,20 @@ export async function redactRowsForDisplay(
       profileSensitiveLower.add(col.toLowerCase());
     }
   }
+  const valueDrivenShortPii = await detectValueDrivenShortPiiColumns(
+    effectiveProfile.columns.map((c) => c.name),
+    rows.slice(0, 60),
+    {
+      profile: effectiveProfile,
+      nerBackend: options.nerBackend,
+      allowedExposedColumns: allowedLower,
+    },
+  );
+  for (const col of valueDrivenShortPii.keys()) {
+    if (!allowedLower.has(col.toLowerCase())) {
+      profileSensitiveLower.add(col.toLowerCase());
+    }
+  }
   for (const col of effectiveProfile.columns) {
     if (columnKind(col.name) && !allowedLower.has(col.name.toLowerCase())) {
       profileSensitiveLower.add(col.name.toLowerCase());
@@ -789,8 +798,9 @@ export async function redactRowsForDisplay(
           for (const s of valueRules(text, k)) {
             chain.known.add(text.slice(s.start, s.end), s.kind);
           }
-          if (extraLower.has(k.toLowerCase())) {
-            chain.known.addExplicit(text, columnKind(k) ?? "NAME");
+          const shortKind = valueDrivenShortPii.get(k);
+          if (extraLower.has(k.toLowerCase()) || shortKind) {
+            chain.known.addExplicit(text, shortKind ?? columnKind(k) ?? "NAME");
           }
         } else {
           await chain.detect(text, k, false, true);
@@ -834,8 +844,22 @@ export async function redactRowsForDisplay(
     return out;
   });
 
+  const autoFreeText = detectAutoFreeTextColumnsFromRows(
+    effectiveProfile.columns.map((c) => c.name),
+    rows.slice(0, 60),
+    {
+      profile: effectiveProfile,
+      allowedExposedColumns: allowedLower,
+    },
+  );
+  const mergedFreeText = new Set<string>(autoFreeText);
+  for (const c of options.freeTextColumns ?? []) {
+    if (!allowedLower.has(c.toLowerCase())) mergedFreeText.add(c);
+  }
+
   const { data } = await redactReplayData(prepared, {
     ...options,
+    freeTextColumns: mergedFreeText,
     pseudonymKey: key,
     chain,
   });

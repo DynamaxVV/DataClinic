@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,8 +11,32 @@ export interface McpConfigSnippet {
   mcpServers: Record<string, McpServerEntry>;
 }
 
+export interface HttpMcpServerEntry {
+  type: "streamable-http";
+  url: string;
+  headers: Record<string, string>;
+}
+
+export interface HttpMcpConfigSnippet {
+  mcpServers: Record<string, HttpMcpServerEntry>;
+}
+
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_REPO_ROOT = path.resolve(MODULE_DIR, "..", "..");
+
+function findRepoRoot(startDir: string): string {
+  let cur = startDir;
+  for (let i = 0; i < 4; i += 1) {
+    if (fs.existsSync(path.join(cur, "package.json"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.resolve(startDir, "..", "..");
+}
+
+const DEFAULT_REPO_ROOT = findRepoRoot(MODULE_DIR);
 
 export function resolveRepoRoot(overrideRoot?: string): string {
   return overrideRoot ? path.resolve(overrideRoot) : DEFAULT_REPO_ROOT;
@@ -33,9 +58,8 @@ export function formatMcpServerKey(sourceFile: string): string {
 }
 
 /**
- * Build a ready-to-paste stdio MCP config snippet using the repository's local
- * `node_modules/.bin/tsx` binary so clients launched from any CWD (e.g. `$HOME`)
- * do not fail with `ERR_MODULE_NOT_FOUND` on `tsx/esm`.
+ * Build a ready-to-paste stdio MCP config snippet. Prefers compiled `dist/src/cli.js`
+ * when present so external clients run directly via Node without needing `tsx`.
  */
 export function buildReadyMcpConfigSnippet(options: {
   sourceFile: string;
@@ -43,10 +67,21 @@ export function buildReadyMcpConfigSnippet(options: {
   repoRoot?: string;
 }): McpConfigSnippet {
   const root = resolveRepoRoot(options.repoRoot);
-  const tsxBin = resolveLocalTsxBin(root);
-  const cliAbs = path.join(root, "src", "cli.ts");
+  const distCliAbs = path.join(root, "dist", "src", "cli.js");
   const dbAbs = path.resolve(options.duckdbPath);
   const serverKey = formatMcpServerKey(options.sourceFile);
+  if (fs.existsSync(distCliAbs)) {
+    return {
+      mcpServers: {
+        [serverKey]: {
+          command: process.execPath,
+          args: [distCliAbs, "mcp", "--db", dbAbs],
+        },
+      },
+    };
+  }
+  const tsxBin = resolveLocalTsxBin(root);
+  const cliAbs = path.join(root, "src", "cli.ts");
   return {
     mcpServers: {
       [serverKey]: {
@@ -73,6 +108,29 @@ export function buildSanitizedMcpConfigSnippet(sourceFile: string): McpConfigSni
           "--db",
           "<GATE_DB>/verified_gate.duckdb",
         ],
+      },
+    },
+  };
+}
+
+/**
+ * Build a Streamable HTTP MCP client config snippet for remote/team platforms (Dify/n8n/Cursor).
+ */
+export function buildHttpMcpConfigSnippet(options: {
+  datasetId: string;
+  url: string;
+  bearerTokenPlaceholder?: string;
+}): HttpMcpConfigSnippet {
+  const safeId = options.datasetId.replace(/[^a-zA-Z0-9_-]+/g, "-") || "dataset";
+  const token = options.bearerTokenPlaceholder ?? "<BEARER_TOKEN>";
+  return {
+    mcpServers: {
+      [`dataclinic-${safeId}`]: {
+        type: "streamable-http",
+        url: options.url,
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
       },
     },
   };

@@ -5,6 +5,7 @@ import { after, describe, it } from "node:test";
 import { validateToolArguments } from "@mariozechner/pi-ai";
 import { resolveCacheRoot } from "../src/cache.js";
 import { mergeFindings } from "../src/merger.js";
+import { runDeterministicProbes } from "../src/inspect/probes.js";
 import { writeReportArtifacts } from "../src/reporter.js";
 import { createNonAiStrategy } from "../src/strategies/non-ai.js";
 import type { VerifiedFinding } from "../src/types.js";
@@ -612,5 +613,35 @@ describe("Stage 1 core workspace, guards, merger, and baseline", () => {
     const resolvedRoute = resolveConflictRouting("nonai-dup-pk-合同编号", [canaryExactSkip, enforcedRule]);
     assert.equal(resolvedRoute?.ruleId, "rule-enforced-hold");
     assert.equal(resolvedRoute?.route, "hold_for_human");
+  });
+
+  it("excludes 18-char USCC codes containing E at pos 9 from nonai-sci-notation while preserving real scientific notation detection", async () => {
+    const usccCsv = path.join(testRoot, "uscc-and-sci.csv");
+    fs.writeFileSync(
+      usccCsv,
+      [
+        "id,统一社会信用代码,金额",
+        "1,12330381E947760970,1.25e+08",
+        "2,91330100E000000123,1.66e12",
+        "3,33010200E123456789,3.31082E+11",
+        "4,91330106MA27ABCD12,-1e-05",
+        "5,91330108311234567X,250.5",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({ sourcePath: usccCsv, cacheDir: path.join(testRoot, "c-uscc-sci") });
+    try {
+      const { findings } = await runDeterministicProbes(ws);
+      assert.equal(
+        findings.some((f: VerifiedFinding) => f.id === "nonai-sci-notation-统一社会信用代码"),
+        false,
+        "18-char USCC values must never trigger nonai-sci-notation false positives",
+      );
+      const sciAmount = findings.find((f: VerifiedFinding) => f.id === "nonai-sci-notation-金额");
+      assert.ok(sciAmount, "Real Excel scientific notation column must still be flagged");
+      assert.equal(sciAmount.affectedCount, 4);
+    } finally {
+      await ws.close();
+    }
   });
 });

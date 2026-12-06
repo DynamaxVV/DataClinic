@@ -1,6 +1,6 @@
 import {DuckDBInstance, type DuckDBConnection} from '@duckdb/node-api';
 import {parseQuery,walk,reject} from './parse.js';
-import {validateAst} from './allowlist.js';
+import {validateAst, collectQueryFreeTextOutputs} from './allowlist.js';
 import {lockQueryConnection,MAX_RESPONSE_BYTES,rowCap,withTimeout} from './cost.js';
 import {checkMetricMix,resolveQuery,type QueryRequest,type SemanticConfig} from './semantic.js';
 export * from './parse.js';
@@ -42,7 +42,7 @@ function parseDuckDbByteSize(raw: unknown): number | null {
 export async function runQueryGate(
   conn:DuckDBConnection,
   request:QueryRequest,
-  options:{semantic?:SemanticConfig;maxRows?:number;timeoutMs?:number;maxResponseBytes?:number}={},
+  options:{semantic?:SemanticConfig;maxRows?:number;maxOffset?:number;timeoutMs?:number;maxResponseBytes?:number;freeTextColumns?:ReadonlySet<string>}={},
 ) {
   let resolved=resolveQuery(request,options.semantic);
   if(resolved.sql.includes('\0')) reject('parse','SQL contains a NUL byte');
@@ -54,12 +54,15 @@ export async function runQueryGate(
   return withTimeout(conn,async(check)=>{
     check();
     const settings=await conn.runAndReadAll(
-      "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), current_setting('memory_limit'), current_setting('threads'), current_setting('max_temp_directory_size')",
+      "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), current_setting('memory_limit'), current_setting('threads'), current_setting('max_temp_directory_size'), current_setting('autoinstall_known_extensions'), current_setting('autoload_known_extensions'), current_setting('allow_community_extensions'), current_setting('allow_unsigned_extensions')",
     );
-    const [external,locked,memoryLimit,threads,maxTempDir]=settings.getRowsJson()[0];
+    const [external,locked,memoryLimit,threads,maxTempDir,autoinstall,autoload,allowCommunity,allowUnsigned]=settings.getRowsJson()[0];
     if(!locked) await lockQueryConnection(conn,check);
     else {
       if(external) reject('engine','Locked connection permits external access');
+      if(autoinstall || autoload || allowCommunity || allowUnsigned) {
+        reject('engine','Locked connection permits DuckDB extension autoload/install/community/unsigned');
+      }
       const memoryBytes=parseDuckDbByteSize(memoryLimit);
       if(memoryBytes===null || memoryBytes>MAX_LOCKED_MEMORY_BYTES) {
         reject('engine','Locked connection memory_limit exceeds 512 MiB cap',{memoryLimit});
@@ -96,7 +99,10 @@ export async function runQueryGate(
       }
     }
     const ast=await parseQuery(conn,resolved.sql,check);
-    validateAst(ast);
+    validateAst(ast,{freeTextColumns:options.freeTextColumns,maxOffset:options.maxOffset});
+    const taintedFreeTextOutputs=options.freeTextColumns && options.freeTextColumns.size>0
+      ? [...collectQueryFreeTextOutputs(ast,new Set(Array.from(options.freeTextColumns,c=>String(c).toLowerCase()).filter(Boolean)))]
+      : [];
     checkMetricMix(ast,options.semantic,resolved.values);
     const relations=new Set<string>();
     walk(ast,n=>{if(n.type==='BASE_TABLE') relations.add(String(n.table_name).toLowerCase());});
@@ -114,7 +120,7 @@ export async function runQueryGate(
     if(serializedBytes>maxBytes) {
       reject('cost','Query response exceeds maximum serialized byte cap',{serializedBytes,maxBytes});
     }
-    return {columns,rows,truncated:all.length>cap,provenance:resolved.provenance,relations:[...relations]};
+    return {columns,rows,truncated:all.length>cap,provenance:resolved.provenance,relations:[...relations],taintedFreeTextOutputs};
   },options.timeoutMs);
 }
 /** Compatibility entry point now uses the same native parser, never lexical scanning. */

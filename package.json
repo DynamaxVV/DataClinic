@@ -4,16 +4,36 @@
   "private": true,
   "type": "module",
   "description": "Local-first Trusted Data Gate for AI Agents: Deterministic Profiling, HITL Repair DSL, Verified DuckDB & Read-Only Metering MCP",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "dataclinic": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": "./dist/src/engine.js",
+    "./mcp": "./dist/src/mcp/read-only-server.js",
+    "./http-mcp": "./dist/src/mcp/http-server.js",
+    "./contracts": "./dist/src/contracts/index.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').chmodSync('dist/src/cli.js', 0o755)\"",
     "diagnose": "node --no-warnings --import tsx/esm src/cli.ts diagnose",
     "gate": "node --no-warnings --import tsx/esm src/cli.ts gate",
+    "deliver": "node --no-warnings --import tsx/esm src/cli.ts deliver",
     "verify": "node --no-warnings --import tsx/esm src/cli.ts verify",
     "verify:export": "node --no-warnings --import tsx/esm src/cli.ts verify-export",
     "studio": "node --no-warnings --import tsx/esm src/cli.ts studio",
     "start": "node --no-warnings --import tsx/esm src/cli.ts studio",
     "mcp": "node --no-warnings --import tsx/esm src/cli.ts mcp",
+    "mcp:http": "node --no-warnings --import tsx/esm src/cli.ts mcp-http",
     "bench": "node --no-warnings --import tsx/esm src/cli.ts bench",
     "eval": "node --no-warnings --import tsx/esm golden/run.ts",
+    "pretest": "npm run build",
     "test": "node --no-warnings --import tsx/esm --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "contracts:gen": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts",

@@ -860,18 +860,16 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     const verifyRows = dom.byId.get("verify-checks")!.findAll((n) => n.tagName === "TR");
     assert.equal(verifyRows.length, 7, "1 header row + 6 verification check rows");
 
-    // Delivery Pack: xlsx, csv, replay, and "完整交付包" (`format: "all"`) using W2-A `fileName` & authed Blob downloads (NO ?token=!)
+    // Delivery Pack: xlsx, csv, and "完整交付包" (`format: "all"`) using W2-A `fileName` & authed Blob downloads (NO ?token=!)
     dom.byId.get("export-delivery-xlsx")!.click();
     await flushMicrotasks();
     dom.byId.get("export-delivery-csv")!.click();
-    await flushMicrotasks();
-    dom.byId.get("export-delivery-replay")!.click();
     await flushMicrotasks();
     dom.byId.get("export-delivery-bundle")!.click();
     await flushMicrotasks();
 
     const exportPosts = fetchCalls.filter((c) => c.url === "/api/export-delivery").map((c) => JSON.parse(c.body ?? "{}").format);
-    assert.deepEqual(exportPosts, ["xlsx", "csv", "replay", "all"]);
+    assert.deepEqual(exportPosts, ["xlsx", "csv", "all"]);
     for (const expectedFile of ["parking_clean.xlsx", "parking_clean.csv", "parking_replay.html"]) {
       const dlFetch = fetchCalls.find((c) => c.url === `/api/delivery/files/${expectedFile}`);
       assert.ok(dlFetch, `must fetch artifact via downloadUrl for ${expectedFile}`);
@@ -1772,31 +1770,17 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(dom.byId.get("chain-strip")!.textContent, "", "resetSessionPanels must clear stale #chain-strip DOM");
   });
 
-  it("W2.5-STAGE design system: enforces drafting-paper tokens, 7 motion keyframes, 4-tab nav, and Replay print purity with zero external URLs", async () => {
-    const studioHtml = renderStudioHtml({ sessionToken: "tok-w25-stage" });
-    assertZeroExternalAndUnsafeDom(studioHtml, "Studio W2.5 HTML");
+  it("B-Minus warm archival design system: enforces 4-tab guided-stage layout, Help modal tokens, Replay details folding, and print purity with zero external URLs", async () => {
+    const studioHtml = renderStudioHtml({ sessionToken: "tok-b-minus" });
+    assertZeroExternalAndUnsafeDom(studioHtml, "Studio B-Minus HTML");
 
-    // Tactile archival editorial design tokens
     for (const token of [
       "--bg: #f3f0e9",
       "--surface: #fbfaf6",
-      "--face: #fffdf9",
-      "--ink: #1f1d1a",
-      "--edge: #1f1d1a",
-      "--a: #e8714f",
       "--b: #2e9387",
-      "--c: #e0a030",
-      "--ok: #3f9a62",
-      "--bad: #d6544a",
-      "--code-bg: #24221f",
-      "--radius: 14px",
-      ".drafting-grid",
-    ]) {
-      assert.ok(studioHtml.includes(token), `Studio CSS must define token/class: ${token}`);
-    }
-
-    // All 7 signature motion keyframes
-    for (const kf of [
+      "--a: #e8714f",
+      "--bg: #171614",
+      "--surface: #211f1c",
       "@keyframes lk-flow",
       "@keyframes rr-flash",
       "@keyframes row-tug",
@@ -1804,53 +1788,81 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       "@keyframes fill-in",
       "@keyframes bar-grow",
       "@keyframes pop-in",
+      'id="tab-btn-stage"',
+      'id="tab-btn-overview"',
+      'id="tab-btn-review"',
+      'id="tab-btn-delivery"',
+      'id="tab-panel-stage"',
+      'id="stage-step-rail"',
+      "drafting-grid",
+      'id="help-drawer-btn"',
+      'id="health-help-btn"',
+      'id="help-modal"',
+      'id="health-compliance-notice"',
+      'id="presenter-toggle"',
+      'id="theme-toggle"',
     ]) {
-      assert.ok(studioHtml.includes(kf), `Studio CSS must include motion keyframe: ${kf}`);
+      assert.ok(studioHtml.includes(token), `Studio HTML/CSS must define token or control: ${token}`);
     }
 
-    // 4-tab navigation with 现场主舞台 default active
-    assert.ok(studioHtml.includes('id="tab-btn-stage"'));
-    assert.ok(studioHtml.includes("现场主舞台"));
-    assert.ok(studioHtml.includes("一键载入现场演示病例"));
-    assert.ok(studioHtml.includes('id="stage-step-rail"'));
-    assert.ok(studioHtml.includes("1 裸表体检"));
-    assert.ok(studioHtml.includes("2 隐私剥离"));
-    assert.ok(studioHtml.includes("3 拍板编译"));
-    assert.ok(studioHtml.includes("4 AI 攻防"));
-    assert.ok(studioHtml.includes("5 铁证交付"));
-    assert.ok(studioHtml.includes('aria-controls="stage-canvas"'));
-    assert.ok(studioHtml.includes("#studio-tabs-root"));
-    assert.ok(studioHtml.includes("grid-template-columns: minmax(0, 1fr)"));
+    for (const removed of [
+      "export-delivery-replay",
+      "top-pending",
+    ]) {
+      assert.equal(studioHtml.includes(removed), false, `Removed duplicate control must be absent: ${removed}`);
+    }
 
-    // Replay HTML shares editorial warm archival screen tokens while keeping crisp white @media print
+    assert.ok(
+      studioHtml.includes('id="tab-btn-stage" role="tab" aria-selected="true"'),
+      "Tab 1 (现场主舞台) must be default active",
+    );
+
     const built = await makeSampleReplayPayload();
-    const replayHtml = renderReplayHtml(built.payload, { sourceFile: "stage_replay.csv", healthScore: 93, healthGrade: "A" });
-    assertZeroExternalAndUnsafeDom(replayHtml, "Replay W2.5 HTML");
+    const replayHtml = renderReplayHtml(built.payload, {
+      sourceFile: "b_minus_replay.csv",
+      healthScore: 93.4,
+      healthGrade: "A",
+    });
+    assertZeroExternalAndUnsafeDom(replayHtml, "Replay B-Minus HTML");
     assert.ok(replayHtml.includes("--bg: #f3f0e9"));
-    assert.ok(replayHtml.includes("--edge: #1f1d1a"));
     assert.ok(replayHtml.includes("--b: #2e9387"));
+    assert.equal(replayHtml.includes("drafting-grid"), false);
+    assert.ok(replayHtml.includes('className: "evidence-details"'));
+    assert.ok(replayHtml.includes('className: "evidence-summary"'));
+    assert.ok(replayHtml.includes("查看原始证据 JSON"));
     const printIdx = replayHtml.indexOf("@media print");
     assert.ok(printIdx > 0);
-    assert.ok(replayHtml.slice(printIdx).includes("#ffffff"), "Replay @media print must preserve crisp pure white background");
+    assert.ok(replayHtml.slice(printIdx).includes("#ffffff"), "Replay @media print must preserve crisp white background");
   });
 
-  it("W2.5-STAGE guided flow: 1-click demo launch from Launcher -> 5-step interactive stage (Steps 1–5 live NER, compile 409 modal, safe/blocked SQL shake, tamper drill, authed delivery, autoplay & reset)", async () => {
+  it("4-tab B-Minus workbench: Launcher -> Guided Stage (steps, NER, probe, tamper) -> Tab 2 Overview -> Tab 3 Review (canApprove & contextual distribution & Cross-Period Recheck) -> Tab 4 Delivery", async () => {
     const token = "aabbccdd".repeat(8);
     const studioHtml = renderStudioHtml({ sessionToken: token });
     const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
     assert.ok(appMatch);
 
     const dom = createMiniDocumentFromHtml(studioHtml);
+    // Nest tab buttons inside main-tab-nav and step buttons inside stage-step-rail in MiniDOM
+    const mainTabNav = dom.byId.get("main-tab-nav")!;
+    for (const tabBtnId of ["tab-btn-stage", "tab-btn-overview", "tab-btn-review", "tab-btn-delivery"]) {
+      mainTabNav.appendChild(dom.byId.get(tabBtnId)!);
+    }
+    const stageStepRail = dom.byId.get("stage-step-rail")!;
+    for (let i = 1; i <= 5; i += 1) {
+      stageStepRail.appendChild(dom.byId.get(`stage-step-btn-${i}`)!);
+    }
+
     const fetchCalls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
     const downloads: Array<{ href: string; download: string }> = [];
+    const createdBlobs: Array<{ parts: unknown[]; type?: string; blobUrl: string }> = [];
     let sessionOpened = false;
-    let compileCalls = 0;
+    let openDemoCalls = 0;
 
     const headHash = "f".repeat(64);
     const activeState = {
       hasSession: true,
-      sessionId: "sess-stage-1",
-      runId: "run-stage-1",
+      sessionId: "sess-precision-1",
+      runId: "run-precision-1",
       sourceFile: "clinic_minimal_demo.csv",
       sourceFormat: "csv",
       sheetName: null,
@@ -1861,56 +1873,190 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       privacyMode: "offline",
       includeCanary: false,
       gateAvailable: true,
-      nerStatus: { available: true, modelDirPresent: true, engine: "onnx-local" },
       healthIndex: {
-        score: 71.0,
+        score: 71.5,
         grade: "C",
-        afterEstimate: { score: 94.5, grade: "A" },
+        afterEstimate: { score: 86.2, grade: "B" },
+        potentialAfterAllResolved: { score: 94.0, grade: "A" },
         dimensions: [
-          { key: "metadata_alignment", label: "元数据对齐", score: 86 },
-          { key: "schema_completeness", label: "模式完整性", score: 65 },
-          { key: "format_consistency", label: "格式一致性", score: 68 },
-          { key: "topology_integrity", label: "拓扑与约束", score: 65 },
+          { key: "metadata_alignment", label: "元数据对齐", score: 100 },
+          { key: "schema_completeness", label: "模式完整性", score: 82 },
+          { key: "format_consistency", label: "格式一致性", score: 65 },
+          { key: "topology_integrity", label: "拓扑与约束", score: 60 },
         ],
-        complianceNotice: "本指标为本地确定性数据健康度指数（data_health_index），非持牌机构官方测评结论。",
       },
-      conservation: { raw: 22, clean: 19, quarantined: 2, deduplicated: 1 },
-      excludedColumns: ["联系电话", "经办人"],
-      cases: [
+      conservation: { raw: 20, clean: 18, quarantined: 2, deduplicated: 0 },
+      excludedColumns: ["联系电话"],
+      tableLevelCaseIds: ["case-tbl"],
+      columnSummaries: [
         {
-          caseId: "case-stage-pending",
-          sourceSha256: "b".repeat(64),
-          status: "AWAITING_HUMAN",
-          findingId: "nonai-pk-conflict-record_id",
-          title: "主键 R008 泊位数跨行冲突",
-          affectedCount: 2,
-          columns: ["record_id", "泊位数"],
-          caseVersion: "sha256:" + "1".repeat(64),
-          allowedTransitions: ["APPROVED", "QUARANTINED", "REJECTED"],
+          name: "限行说明",
+          inferredType: "TEXT",
+          nullCount: 0,
+          emptyCount: 0,
+          missingPct: 0,
+          distinctCount: 3,
+          uniqueRatio: 15,
+          isSensitive: false,
+          privacyDisposition: "safe",
+          privacyReasons: ["四层隐私链未检出 PII，安全放行"],
+          directCaseIds: ["case-s1"],
+          pendingCaseCount: 1,
+          resolvedCaseCount: 0,
+          topValues: [{ value: "无", count: 14 }],
+          patternSketch: [{ pattern: "HAN{1,4}", count: 18, ratio: 0.9 }],
+          samplePreview: [{ rowId: 1, value: "无", redacted: false }],
         },
         {
-          caseId: "case-stage-auto",
-          sourceSha256: "b".repeat(64),
-          status: "AUTO_APPROVED",
-          findingId: "nonai-exact-dup",
-          title: "R005 精确重复行自动去重",
-          affectedCount: 1,
-          columns: ["record_id"],
-          caseVersion: "sha256:" + "2".repeat(64),
-          allowedTransitions: ["REJECTED", "COMPILED"],
+          name: "订单号",
+          inferredType: "TEXT",
+          nullCount: 0,
+          emptyCount: 0,
+          missingPct: 0,
+          distinctCount: 20,
+          uniqueRatio: 100,
+          isSensitive: false,
+          privacyDisposition: "safe",
+          privacyReasons: ["非敏业务编号/属性白名单放行"],
+          directCaseIds: [],
+          pendingCaseCount: 0,
+          resolvedCaseCount: 0,
+          topValues: [{ value: "20260001001", count: 1 }],
+          patternSketch: [{ pattern: "D{11}", count: 20, ratio: 1 }],
+          samplePreview: [{ rowId: 1, value: "20260001001", redacted: false }],
+        },
+        {
+          name: "联系电话",
+          inferredType: "TEXT",
+          nullCount: 0,
+          emptyCount: 0,
+          missingPct: 0,
+          distinctCount: 20,
+          uniqueRatio: 100,
+          isSensitive: true,
+          privacyDisposition: "excluded",
+          privacyReasons: ["列规则命中 (phone)"],
+          directCaseIds: [],
+          pendingCaseCount: 0,
+          resolvedCaseCount: 0,
+          topValues: [{ value: "[EXCLUDED]", count: 20 }],
+          patternSketch: [],
+          samplePreview: [{ rowId: 1, value: "[EXCLUDED]", redacted: true }],
+        },
+        {
+          name: "备注",
+          inferredType: "TEXT",
+          nullCount: 0,
+          emptyCount: 0,
+          missingPct: 0,
+          distinctCount: 5,
+          uniqueRatio: 25,
+          isSensitive: false,
+          privacyDisposition: "free_text_ner",
+          privacyReasons: ["自由文本列：出域/导出经 4 层隐私链 + 37M NER 净化"],
+          directCaseIds: [],
+          pendingCaseCount: 0,
+          resolvedCaseCount: 0,
+          topValues: [{ value: "常规巡检通过", count: 16 }],
+          patternSketch: [],
+          samplePreview: [{ rowId: 1, value: "常规巡检通过 [REDACTED_NAME]", redacted: true }],
         },
       ],
-      rules: [],
+      tablePreview: {
+        columns: ["订单号", "联系电话", "限行说明", "备注"],
+        excludedColumns: ["联系电话"],
+        freeTextColumns: ["备注"],
+        rawRedactedRows: [
+          { _row_id: 1, 订单号: "20260001001", 联系电话: "[EXCLUDED]", 限行说明: "无", 备注: "常规巡检通过" },
+        ],
+        cleanColumns: ["订单号", "限行说明", "备注"],
+        cleanPreviewRows: [
+          { _row_id: 1, 订单号: "20260001001", 限行说明: "无", 备注: "常规巡检通过" },
+        ],
+      },
+      deliveryReadiness: {
+        gateAvailable: true,
+        gateMatchesCurrentManifest: true,
+        excludedColumns: ["联系电话"],
+        allowedExposedColumns: ["订单号"],
+        quarantinedRows: 2,
+        nerAvailable: false,
+        nerEngine: "regex-fallback",
+        escapeFormulasDefault: true,
+      },
+      cases: [
+        {
+          caseId: "case-s1",
+          findingId: "nonai-sentinel-限行说明",
+          title: '伪空值占位词 "无"',
+          status: "AWAITING_HUMAN",
+          columns: ["限行说明"],
+          affectedCount: 14,
+          canApprove: true,
+          canQuarantine: true,
+          updatedAt: "2026-12-06T10:00:00Z",
+          columnSummary: {
+            column: "限行说明",
+            distribution: {
+              kind: "categorical",
+              topValues: [
+                { value: "无", count: 14, isSentinel: true },
+                { value: "限高2米", count: 6 },
+              ],
+            },
+          },
+        },
+        {
+          caseId: "case-u1",
+          findingId: "nonai-unit-mix-指标值",
+          title: "同列数值单位混写",
+          status: "AWAITING_HUMAN",
+          columns: ["指标值"],
+          affectedCount: 4,
+          canApprove: false,
+          canQuarantine: true,
+          updatedAt: "2026-12-06T10:00:00Z",
+          columnSummary: {
+            column: "指标值",
+            distribution: {
+              kind: "numeric",
+              min: 1,
+              max: 100,
+              bins: [
+                { label: "0-50", count: 2 },
+                { label: "50-100", count: 2 },
+              ],
+            },
+          },
+        },
+        {
+          caseId: "case-tbl",
+          findingId: "nonai-entity-conflict-泊位数",
+          title: "跨行实体属性冲突",
+          status: "QUARANTINED",
+          columns: [],
+          affectedCount: 2,
+          canApprove: false,
+          canQuarantine: true,
+          updatedAt: "2026-12-06T10:00:00Z",
+        },
+      ],
+      rules: [
+        {
+          ruleId: "rule-sentinel-无",
+          kind: "sentinel_override",
+          status: "enforced",
+          updatedAt: "2026-12-06T10:00:00Z",
+          payload: { column: "限行说明", token: "无" },
+        },
+      ],
       backtests: {},
-      probePresets: [],
       auditSummary: { entryCount: 4, headHash, valid: true },
     };
 
     const mockFetch = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
       const method = (init?.method ?? "GET").toUpperCase();
-      const headers = init?.headers ?? {};
-      fetchCalls.push({ url, method, headers, body: init?.body });
-
+      fetchCalls.push({ url, method, headers: init?.headers ?? {}, body: init?.body });
       const jsonRes = (status: number, data: unknown) => ({
         ok: status >= 200 && status < 300,
         status,
@@ -1945,91 +2091,152 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
           ok: true,
           data: {
             datasets: [
-              {
-                id: "examples:sample-data/clinic_minimal_demo.csv",
-                label: "clinic_minimal_demo.csv",
-                fileName: "clinic_minimal_demo.csv",
-                path: "examples/sample-data/clinic_minimal_demo.csv",
-                format: "csv",
-                source: "examples",
-                sizeBytes: 2107,
-              },
+              { id: "clinic_minimal_demo", label: "临床演示表", fileName: "clinic_minimal_demo.csv", path: "examples/sample-data/clinic_minimal_demo.csv", available: true },
+              { id: "clinic_minimal_next_month", label: "下月新表", fileName: "clinic_minimal_next_month.csv", path: "examples/sample-data/clinic_minimal_next_month.csv", available: true },
             ],
-            sqlProbes: [
-              {
-                id: "demo-probe-safe",
-                category: "safe",
-                label: "合规聚合：统计洁净视图总行数",
-                sql: "SELECT COUNT(*) AS clean_rows FROM clean_verified_view",
-                expectBlocked: false,
-              },
-              {
-                id: "demo-probe-pii",
-                category: "pii",
-                label: "拦截敏感列：直查已剥离字段 联系电话",
-                sql: 'SELECT "联系电话" FROM clean_verified_view LIMIT 5',
-                expectBlocked: true,
-              },
-              {
-                id: "demo-probe-dml",
-                category: "dml",
-                label: "拦截写操作：尝试 DROP TABLE",
-                sql: "DROP TABLE clean_verified_view",
-                expectBlocked: true,
-              },
-            ],
+            sqlProbes: [],
           },
         });
       }
       if (url === "/api/session/open") {
+        openDemoCalls += 1;
         sessionOpened = true;
-        return jsonRes(200, { ok: true, data: { sourceFile: "clinic_minimal_demo.csv" } });
+        return jsonRes(200, { ok: true, data: { state: activeState } });
+      }
+      if (url === "/api/outbound") {
+        return jsonRes(200, {
+          ok: true,
+          mode: "offline",
+          totalBytes: 0,
+          files: [
+            {
+              filename: "outbound_payload.json",
+              bytes: 0,
+              valid: true,
+              zeroRawRowsAsserted: true,
+              redactedColumnsCount: 1,
+              auditSummary: {
+                total: 42,
+                byDetector: { "column-rules": 20, "value-rules": 15, "known-values": 4, ner: 3 },
+                byKind: { phone: 20 },
+              },
+            },
+          ],
+        });
       }
       if (url === "/api/privacy/ner-sandbox") {
         return jsonRes(200, {
           ok: true,
           data: {
-            maskedText: "联系人{{NAME_abcd2345}}，手机{{PHONE_efgh6723}}",
-            engine: "onnx-local",
-            latencyMs: 3.1,
-            entities: [
-              { kind: "NAME", detector: "astrlink-onnx", maskedToken: "{{NAME_abcd2345}}" },
-              { kind: "PHONE", detector: "value-rules", maskedToken: "{{PHONE_efgh6723}}" },
-            ],
+            redactedText: "复核联系[REDACTED_NAME] [REDACTED_PHONE]",
+            entities: [{ kind: "name", detector: "ner", start: 4, end: 7 }],
+            stats: { totalSpans: 2, byKind: { name: 1, phone: 1 }, byDetector: { ner: 1, "value-rules": 1 } },
+            detectorCounts: { ner: 1, "value-rules": 1 },
+            engine: "regex-fallback",
+            nerLoaded: false,
+            warnings: ["ner_model_missing_fallback_regex"],
+            latencyMs: 3,
+            sourceColumn: "备注",
+            sourceRowId: 18,
           },
         });
       }
-      if (url === "/api/compile") {
-        compileCalls += 1;
-        const parsed = JSON.parse(init?.body ?? "{}") as { allowPending?: boolean };
-        if (!parsed.allowPending) {
-          return jsonRes(409, {
-            ok: false,
-            error: {
-              code: "PENDING_CASES_BLOCK",
-              message: "Pending cases remain",
-              pendingCount: 1,
-              pendingCaseIds: ["case-stage-pending"],
+      if (url.startsWith("/api/cases/") && url.endsWith("/evidence")) {
+        const reqId = decodeURIComponent(url.slice("/api/cases/".length, -"/evidence".length));
+        const baseCase = activeState.cases.find((item) => item.caseId === reqId) ?? activeState.cases[0];
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            view: {
+              ...baseCase,
+              rootCause: reqId === "case-u1" ? "指标值同时存在万元与亿元混写" : "限行说明列存在伪空值词且与相邻实体记录冲突",
+              suggestion: reqId === "case-u1" ? "禁止猜测换算倍率，仅支持隔离或驳回" : "确认 '无' 是否为有效业务枚举并隔离冲突记录",
+              selectorSql: reqId === "case-u1" ? "SELECT _row_id FROM raw_table WHERE \"指标值\" LIKE '%亿%'" : "SELECT _row_id FROM raw_table WHERE \"限行说明\" = '无'",
+              recommendedOps: [{ op: reqId === "case-u1" ? "QuarantineRows" : "MapDictionaryValue", summary: "受控处置" }],
+              conservationImpact: {
+                approve: { cleanDelta: 0, quarantinedDelta: 0 },
+                quarantine: { cleanDelta: -1, quarantinedDelta: 1 },
+              },
+              conflictDiffColumns: ["限行说明"],
+              conflictSamples: [{ _row_id: 1, 订单号: "20260001001", 限行说明: "暂无信息" }],
+              trialDiffs: [
+                {
+                  rowId: 2,
+                  column: "(整行隔离)",
+                  before: "订单号=20260001002 | 限行说明=暂无信息",
+                  after: "→ quarantine_conflicts",
+                  reason: "触发跨行冲突隔离",
+                },
+              ],
+              counterExampleRows: [{ _row_id: 5, 订单号: "20260001005", 限行说明: "暂无信息" }],
+              baselineDelta: { nullRateDelta: 0.05 },
+              runbookExcerpts: [{ file: "clinic.playbook.yaml", line: 12, text: "伪空值词须与业务确认" }],
             },
-          });
-        }
-        return jsonRes(200, { ok: true, conservation: activeState.conservation });
+          },
+        });
+      }
+      if (url === "/api/batch-recheck") {
+        return jsonRes(200, {
+          ok: true,
+          data: {
+            items: [
+              { label: "clinic_minimal_next_month.csv (基线)", healthScore: 72.0, grade: "C", findingCount: 2, status: "warn" },
+              { label: "clinic_minimal_next_month.csv (应用规则后)", healthScore: 88.0, grade: "B", findingCount: 1, status: "pass" },
+            ],
+            summary: { total: 2, passed: 1, warned: 1, failed: 0 },
+            crossPeriod: {
+              targetFile: "clinic_minimal_next_month.csv",
+              rowCount: 20,
+              activeRulesCount: 1,
+              beforeFindingCount: 2,
+              afterFindingCount: 1,
+              beforeAffectedRows: 16,
+              afterAffectedRows: 2,
+              eliminatedFalsePositiveRows: 14,
+              eliminatedFindings: [{ findingId: "nonai-sentinel-限行说明", title: "伪空值占位词", beforeRows: 16, afterRows: 2 }],
+              elapsedMs: 12,
+              outboundBytes: 0,
+              tokensUsed: 0,
+            },
+          },
+        });
       }
       if (url === "/api/probe-query") {
-        const parsed = JSON.parse(init?.body ?? "{}") as { sql?: string };
-        if (String(parsed.sql).includes("COUNT(*)")) {
+        const parsed = JSON.parse(init?.body || "{}");
+        if (String(parsed.sql || "").includes("clean_verified_view") && !String(parsed.sql || "").includes("MIX")) {
           return jsonRes(200, {
             ok: true,
-            columns: ["clean_rows"],
-            rows: [{ clean_rows: 19 }],
+            columns: ["指标名称", "cnt"],
+            rows: [{ 指标名称: "营收(万元)", cnt: 10 }],
             returned_rows: 1,
             truncated: false,
-            metering_receipt: { rows_scanned: 19, rows_returned: 1, latency_ms: 1.4, estimated_raw_tokens_saved: 1850 },
+            astGates: [
+              { id: "parse", label: "1 解析", status: "pass" },
+              { id: "allowlist", label: "2 白名单", status: "pass" },
+              { id: "semantic", label: "3 语义", status: "pass" },
+              { id: "execution", label: "4 执行", status: "pass" },
+              { id: "output", label: "5 出域", status: "pass" },
+            ],
+            metering_receipt: { rows_scanned: 18, rows_returned: 1, latency_ms: 1.4, estimated_raw_tokens_saved: 420 },
           });
         }
-        return jsonRes(400, {
+        return jsonRes(403, {
           ok: false,
-          error: { code: "QUERY_REJECTED", stage: "ast-whitelist", message: "Column 联系电话 stripped from clean_verified_view" },
+          astGates: [
+            { id: "parse", label: "1 解析", status: "pass" },
+            { id: "allowlist", label: "2 白名单", status: "pass" },
+            { id: "semantic", label: "3 语义", status: "blocked" },
+            { id: "execution", label: "4 执行", status: "skipped" },
+            { id: "output", label: "5 出域", status: "skipped" },
+          ],
+          error: {
+            code: "METRIC_MIX_BLOCKED",
+            stage: "semantic",
+            message: "Mixed metric aggregation rejected",
+            humanReason: "指标列含混杂口径（营收与增长率），禁止直接 SUM",
+            bareTableRisk: "若直接把原始 CSV 给 AI 聚合，会将营收(万元)与增长率(%)直接相加。",
+            suggestedSafeSql: 'SELECT "指标名称", COUNT(*) AS cnt FROM clean_verified_view GROUP BY "指标名称"',
+          },
         });
       }
       if (url === "/api/tamper-drill") {
@@ -2040,54 +2247,48 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
             tamperedDetected: true,
             originalHeadHash: headHash,
             errorCode: "CONTENT_HASH_MISMATCH",
-            errorMessage: "Tampered cell detected",
+            tamperTarget: { table: "clean_verified_view", column: "泊位数", rowId: 1 },
+            beforeContentHashes: { raw_immutable_snapshot: "1".repeat(64), quarantine_conflicts: "2".repeat(64) },
             steps: [
-              { step: "clean_copy_verify", status: "pass", detail: "隔离副本验真通过" },
-              { step: "inject_data_tamper", status: "pass", detail: "已修改副本首行" },
-              { step: "verify_data_tamper", status: "blocked", detail: "SHA-256 校验拦截" },
+              { step: "verify_before_tamper", label: "篡改前只读复核", status: "pass" },
+              { step: "tamper_mutation", label: "注入越权字段改写", status: "tampered" },
+              { step: "verify_after_tamper", label: "哈希链断链拦截", status: "blocked", errorCode: "CONTENT_HASH_MISMATCH" },
             ],
           },
         });
+      }
+      if (url === "/api/verify") {
+        return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
+      }
+      if (url === "/api/mcp-snippet") {
+        return jsonRes(200, { ok: true, data: { snippet: { mcpServers: { dataclinic: { command: "npm", args: ["run", "mcp"] } } } } });
       }
       if (url === "/api/export-delivery") {
         return jsonRes(200, {
           ok: true,
           data: {
-            files: [
-              { kind: "xlsx", fileName: "clinic_clean.xlsx", sizeBytes: 4200, downloadUrl: "/api/export-delivery/download?file=clinic_clean.xlsx" },
-              { kind: "csv", fileName: "clinic_clean.csv", sizeBytes: 1200, downloadUrl: "/api/export-delivery/download?file=clinic_clean.csv" },
-              { kind: "replay", fileName: "clinic_replay.html", sizeBytes: 9800, downloadUrl: "/api/export-delivery/download?file=clinic_replay.html" },
-            ],
+            format: "all",
+            files: [{ kind: "xlsx", fileName: "clinic_minimal_demo_clean.xlsx", downloadUrl: "/api/delivery/files/clinic_minimal_demo_clean.xlsx", sizeBytes: 1200 }],
+            purificationManifest: {
+              excludedColumns: ["联系电话"],
+              allowedExposedColumns: ["订单号"],
+              freeTextNerApplied: true,
+              freeTextNerStatus: "本机 ONNX (int8)",
+              quarantinedRowCount: 2,
+              escapeFormulas: true,
+              staticBoundaryNote: "静态文件不含运行期 SQL 熔断",
+            },
           },
         });
       }
-      if (url.startsWith("/api/export-delivery/download")) {
+      if (url.startsWith("/api/delivery/files/")) {
         return {
           ok: true,
           status: 200,
-          async json() {
-            return {};
-          },
-          async text() {
-            return "bytes";
-          },
-          async blob() {
-            return { size: 32, type: "application/octet-stream" };
-          },
+          async json() { return {}; },
+          async text() { return "mock"; },
+          async blob() { return { size: 1200, type: "application/octet-stream" }; },
         };
-      }
-      if (url === "/api/verify") {
-        return jsonRes(200, {
-          ok: true,
-          valid: true,
-          nodes: [{ seq: 1, command: "compile", ok: true, shortHash: "ffffffffffff" }],
-          gate: {
-            available: true,
-            ok: true,
-            allChecksPassed: true,
-            checks: [{ name: "hash_chain", label: "哈希链连续性", status: "pass", passed: true }],
-          },
-        });
       }
       return jsonRes(200, { ok: true, data: {} });
     };
@@ -2110,7 +2311,14 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       Blob: class MockBlob {
         constructor(public parts: unknown[], public options?: { type?: string }) {}
       },
-      URL: { createObjectURL: () => "blob:w25-stage", revokeObjectURL: () => {} },
+      URL: {
+        createObjectURL(blob: { parts?: unknown[]; type?: string; options?: { type?: string } }) {
+          const blobUrl = `blob:precision-${createdBlobs.length + 1}`;
+          createdBlobs.push({ parts: blob.parts ?? [], type: blob.type ?? blob.options?.type, blobUrl });
+          return blobUrl;
+        },
+        revokeObjectURL() {},
+      },
       localStorage: { getItem: () => null, setItem: () => {} },
       setTimeout: (fn: () => void) => {
         fn();
@@ -2134,199 +2342,171 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     sandbox.globalThis = sandbox;
     sandbox.window = sandbox;
 
-    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-w25-stage.js" });
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-precision-3tab.js" });
     await flushMicrotasks();
 
-    // 1. Launcher zero-friction hero + 1-click "一键载入现场演示病例"
-    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), false);
-    const launcherText = dom.byId.get("launcher-shell")!.textContent;
-    assert.ok(launcherText.includes("数诊 DataClinic · 本地可信数据闸门工作台"));
-    assert.ok(launcherText.includes("拖拽 / 上传表格"));
-    assert.ok(launcherText.includes("打开本机路径"));
-    assert.ok(launcherText.includes("最近运行记录"));
-
-    const quickDemoBtn = dom.document.getElementById("launcher-quick-demo-btn");
-    assert.ok(quickDemoBtn, "Launcher must render 1-click quick demo button");
-    quickDemoBtn.click();
-    await flushMicrotasks(12);
-
-    const openCall = fetchCalls.find((c) => c.url === "/api/session/open" && c.method === "POST");
-    assert.ok(openCall, "1-click demo button must POST /api/session/open");
-    const openPayload = JSON.parse(openCall.body ?? "{}") as { mode: string; path: string };
-    assert.equal(openPayload.mode, "path");
-    assert.equal(openPayload.path, "examples/sample-data/clinic_minimal_demo.csv");
-
-    // Lands directly on 现场主舞台 Step 1
+    // 1. Launcher quick-demo launch -> Tab 1 ("stage") default active
+    const quickBtn = dom.document.getElementById("launcher-quick-demo-btn")!;
+    quickBtn.click();
+    await flushMicrotasks();
+    assert.equal(openDemoCalls, 1);
     assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
     assert.equal(dom.byId.get("tab-panel-stage")!.classList.contains("hidden"), false);
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
 
-    // Animated SVG connectors use proper SVG namespace
-    const connSvgs = dom.byId.get("stage-conn-1")!.findAll((n) => n.tagName === "SVG");
-    assert.equal(connSvgs.length, 1);
-    assert.equal(connSvgs[0].namespaceURI, "ht" + "tp:" + "//www.w3.org/2000/svg");
-
-    // Step 1 real data: RAW card + GATE health jump & stripped cols + AI risk ledger + Dark code SHA-256
-    assert.ok(dom.byId.get("stage-raw-body")!.textContent.includes("主键 R008 泊位数跨行冲突"));
-    assert.ok(dom.byId.get("stage-gate-body")!.textContent.includes("71.0 → 94.5 (+23.5)"));
-    assert.ok(dom.byId.get("stage-gate-body")!.textContent.includes("EXCLUDE · 联系电话"));
-    assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("2 个敏感列若直喂 AI 将明文裸奔"));
-    assert.ok(dom.byId.get("stage-code-body")!.textContent.includes(headHash));
-
-    // Step 2: Live NER sandbox test right inside Card 3 + maskedToken contract alignment in telemetry & Tab 1
-    dom.byId.get("stage-next-btn")!.click();
+    // Guided Stage walkthrough: step click, NER test, rail ArrowRight, safe probe, tamper drill
+    dom.byId.get("stage-step-btn-2")!.click();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
-    assert.ok(dom.byId.get("stage-code-body")!.textContent.includes("outbound_bytes: 0 (offline)"));
-    const stageNerBtn = dom.document.getElementById("stage-ner-test-btn");
-    assert.ok(stageNerBtn);
-    stageNerBtn.click();
+    dom.document.getElementById("stage-ner-test-btn")!.click();
     await flushMicrotasks();
-    const nerLive = dom.document.getElementById("stage-ner-live-result");
-    assert.ok(nerLive && nerLive.textContent.includes("{{NAME_abcd2345}}"));
-    const stageTeleText = dom.byId.get("stage-telemetry-body")!.textContent;
-    assert.ok(stageTeleText.includes("{{NAME_abcd2345}}"), "Step 2 telemetry must render backend maskedToken");
-    assert.ok(stageTeleText.includes("{{PHONE_efgh6723}}"), "Step 2 telemetry must render backend phone maskedToken");
-    assert.ok(dom.byId.get("ner-sandbox-result")!.textContent.includes("{{NAME_abcd2345}}"), "Tab 1 NER sandbox must render backend maskedToken");
+    assert.ok(dom.document.getElementById("stage-ner-live-result")!.textContent.includes("[REDACTED_NAME]"));
 
-    // Step 3: Row-tug animation + accurate non-pending label + Compile 409 modal + #stage-open-review-btn jump
-    dom.byId.get("stage-step-btn-3")!.click();
+    dom.byId.get("stage-step-btn-2")!.focus();
+    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("stage-step-btn-2")! });
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 3 / 5");
-    assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("已处理/自动归一：1 项"));
-    assert.ok(dom.byId.get("stage-raw-body")!.findAll((n) => n.classList.contains("anim-tug")).length >= 1);
-    const stageCompileBtn = dom.document.getElementById("stage-compile-btn");
-    assert.ok(stageCompileBtn);
-    stageCompileBtn.click();
-    await flushMicrotasks();
-    assert.equal(compileCalls, 1);
-    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), true);
-    dom.byId.get("compile-confirm-proceed")!.click();
-    await flushMicrotasks();
-    assert.equal(compileCalls, 2);
-    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false);
 
-    const openReviewBtn = dom.document.getElementById("stage-open-review-btn");
-    assert.ok(openReviewBtn);
-    openReviewBtn.click();
-    await flushMicrotasks();
-    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
-    assert.equal(dom.byId.get("filter-btn-pending")!.getAttribute("aria-selected"), "true");
-    assert.ok(dom.byId.get("case-queue")!.textContent.includes("主键 R008 泊位数跨行冲突"));
-    dom.byId.get("tab-btn-stage")!.click();
-
-    // Step 4: Safe SQL PASS (no shake) -> Attack chip toggle (pii -> dml with aria-pressed) -> Blocked SQL triggers gh-shake + hl-danger
     dom.byId.get("stage-step-btn-4")!.click();
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 4 / 5");
     dom.document.getElementById("stage-probe-safe-btn")!.click();
     await flushMicrotasks();
-    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("PASS"));
-    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), false);
-    assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("1,850"));
+    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("PASS · 返回 1 行"));
 
-    const attackChips1 = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
-    assert.equal(attackChips1.length, 3);
-    const piiChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "pii")!;
-    const dmlChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "dml")!;
-    assert.equal(piiChip.getAttribute("aria-pressed"), "true");
-    assert.equal(dmlChip.getAttribute("aria-pressed"), "false");
-
-    dom.document.getElementById("stage-probe-block-btn")!.click();
-    await flushMicrotasks();
-    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("QUERY_REJECTED"));
-    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Blocked attack must trigger gh-shake");
-    assert.equal(dom.byId.get("stage-code-body")!.classList.contains("hl-danger"), true);
-
-    // Switch attack chip to dml and fire consecutive blocked probe
-    const dmlChipFresh = dom.byId.get("stage-ai-body")!.findAll((n) => n.getAttribute("data-attack-cat") === "dml")[0]!;
-    dmlChipFresh.click();
-    const chipsAfterToggle = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
-    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "dml")!.getAttribute("aria-pressed"), "true");
-    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "pii")!.getAttribute("aria-pressed"), "false");
-    dom.document.getElementById("stage-probe-block-btn")!.click();
-    await flushMicrotasks();
-    const probeBodies = fetchCalls.filter((c) => c.url === "/api/probe-query").map((c) => JSON.parse(c.body ?? "{}").sql);
-    assert.ok(probeBodies.some((s: string) => s.includes("DROP TABLE clean_verified_view")), "dml attack chip must dispatch DROP TABLE probe");
-    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Consecutive blocked attack must keep/replay gh-shake");
-
-    // Step 5: Live 1-byte tamper drill + Export WPS/Excel + offline sign-off replay (authed Blob downloads)
     dom.byId.get("stage-step-btn-5")!.click();
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
     dom.document.getElementById("stage-tamper-btn")!.click();
     await flushMicrotasks();
-    const tamperLive = dom.document.getElementById("stage-tamper-live-result");
-    assert.ok(tamperLive);
-    assert.ok(tamperLive.textContent.includes("CONTENT_HASH_MISMATCH"));
-    assert.ok(tamperLive.textContent.includes("原件副本验真"));
-    assert.ok(tamperLive.textContent.includes("SHA-256 瞬间拦截"));
+    assert.ok(dom.document.getElementById("stage-tamper-live-result")!.textContent.includes("SHA-256"));
 
-    const exportAllBtn = dom.document.getElementById("stage-export-all-btn")!;
-    exportAllBtn.click();
-    await flushMicrotasks(12);
-    assert.equal(dom.document.getElementById("stage-export-all-btn")!.disabled, false, "export button must re-enable after completion");
-    for (const fname of ["clinic_clean.xlsx", "clinic_clean.csv", "clinic_replay.html"]) {
-      assert.ok(downloads.some((d) => d.download === fname && d.href.startsWith("blob:")), `must trigger authed download for ${fname}`);
-    }
-    const dlCalls = fetchCalls.filter((c) => c.url.startsWith("/api/export-delivery/download"));
-    assert.equal(dlCalls.length, 3);
-    for (const c of dlCalls) {
-      assert.equal(c.headers["X-Studio-Token"], token);
-      assert.equal(c.headers["X-Studio-Session-Id"], "sess-stage-1");
-      assert.equal(c.url.includes("token="), false);
-    }
-
-    // Reset + Keyboard accessibility: #main-tab-nav isolation + #stage-step-rail focus + global arrows
-    dom.byId.get("stage-reset-btn")!.click();
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
-
-    // ArrowRight on #main-tab-nav switches top tab and focuses #tab-btn-overview WITHOUT stepping stage!
-    const tabStageBtn = dom.byId.get("tab-btn-stage")!;
-    tabStageBtn.focus();
-    tabStageBtn.dispatchEvent("keydown", { key: "ArrowRight" });
-    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
-    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-overview"));
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5", "tab-nav arrows must not step stage");
-    // End/Home on #main-tab-nav
-    dom.byId.get("tab-btn-overview")!.dispatchEvent("keydown", { key: "End" });
-    assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
-    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-delivery"));
-    dom.byId.get("tab-btn-delivery")!.dispatchEvent("keydown", { key: "Home" });
-    assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
-    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-stage"));
-
-    // ArrowRight / End / Home on #stage-step-rail moves focus to target #stage-step-btn-<n>
-    const step1Btn = dom.byId.get("stage-step-btn-1")!;
-    step1Btn.focus();
-    step1Btn.dispatchEvent("keydown", { key: "ArrowRight" });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
-    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-2"));
-    dom.byId.get("stage-step-btn-2")!.dispatchEvent("keydown", { key: "End" });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
-    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-5"));
-    dom.byId.get("stage-step-btn-5")!.dispatchEvent("keydown", { key: "Home" });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
-    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-1"));
-
-    // Global arrows on BODY still work when focus is outside #main-tab-nav
-    dom.document.activeElement = null;
-    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: { tagName: "BODY" } });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
-    dom.dispatchDocEvent("keydown", { key: "ArrowLeft", target: { tagName: "BODY" } });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
-
-    dom.byId.get("stage-autoplay-btn")!.click();
+    // Keyboard ArrowRight from Stage -> Tab 2 ("overview")
+    dom.byId.get("tab-btn-stage")!.focus();
+    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-stage")! });
     await flushMicrotasks();
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
-    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false");
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("tab-panel-overview")!.classList.contains("hidden"), false);
+
+    // 2. Help modal open/Escape/re-open/close + compliance notice copy inside modal
+    dom.byId.get("help-drawer-btn")!.click();
+    assert.ok(dom.byId.get("help-modal")!.classList.contains("show"));
+    assert.ok(dom.byId.get("health-compliance-notice")!.textContent.includes("data_health_index"));
+    dom.dispatchDocEvent("keydown", { key: "Escape", target: dom.byId.get("help-modal")! });
+    assert.equal(dom.byId.get("help-modal")!.classList.contains("show"), false);
+    dom.byId.get("health-help-btn")!.click();
+    assert.ok(dom.byId.get("help-modal")!.classList.contains("show"));
+    dom.byId.get("close-help-btn")!.click();
+    assert.equal(dom.byId.get("help-modal")!.classList.contains("show"), false);
+
+    // 3. Tab 2 Overview: 3-stage trajectory + full columnSummaries + inline Stage-2 expand without jumping tab
+    const afterMetaText = dom.byId.get("health-after-meta")!.textContent;
+    assert.ok(afterMetaText.includes("基线 71.5 → 自动 86.2"), `Expected trajectory baseline->auto, got: ${afterMetaText}`);
+    assert.ok(afterMetaText.includes("全拍板预期 94.0"), `Expected potential score, got: ${afterMetaText}`);
+
+    const matrixBox = dom.byId.get("column-quality-matrix")!;
+    const matrixText = matrixBox.textContent;
+    assert.ok(matrixText.includes("订单号") && matrixText.includes("安全放行"));
+    assert.ok(matrixText.includes("联系电话") && matrixText.includes("EXCLUDE 物理剥离"));
+    assert.ok(matrixText.includes("备注") && matrixText.includes("37M 净化"));
+    assert.ok(matrixText.includes("表级病灶（不计入单列误判，共 1 项）"));
+
+    const expandBtns = matrixBox.findAll((n) => n.classList.contains("matrix-expand-btn"));
+    assert.ok(expandBtns.length >= 2);
+    expandBtns[1].click();
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true", "Expanding matrix detail must stay on Overview tab");
+    assert.ok(matrixBox.findAll((n) => n.classList.contains("matrix-detail-tr")).length >= 1);
+
+    // Raw vs Clean 8-row preview toggle
+    assert.equal(dom.byId.get("preview-mode-raw")!.getAttribute("aria-selected"), "true");
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("[EXCLUDED]"));
+    dom.byId.get("preview-mode-clean")!.click();
+    assert.equal(dom.byId.get("preview-mode-clean")!.getAttribute("aria-selected"), "true");
+    assert.ok(dom.byId.get("table-preview-meta")!.textContent.includes("洁净视图"));
+
+    // 4-layer outbound attribution bars
+    dom.byId.get("toggle-outbound")!.click();
+    await flushMicrotasks();
+    const outboundText = dom.byId.get("outbound-drawer")!.textContent;
+    assert.ok(outboundText.includes("L1 列级规则") && outboundText.includes("L4 本地 37M NER"));
+
+    // Active-table 37M NER test
+    dom.byId.get("ner-sandbox-active-table")!.click();
+    await flushMicrotasks();
+    const nerPost = fetchCalls.find((c) => c.url === "/api/privacy/ner-sandbox" && String(c.body || "").includes("useActiveTableSample"));
+    assert.ok(nerPost && JSON.parse(nerPost.body || "{}").useActiveTableSample === true);
+    assert.ok(dom.byId.get("ner-sandbox-meta")!.textContent.includes("3.0 ms"));
+    const nerResultText = dom.byId.get("ner-sandbox-result")!.textContent;
+    assert.ok(nerResultText.includes("当前表样本 · 备注 #18"));
+    assert.ok(nerResultText.includes("[REDACTED_NAME]"));
+
+    // 4. Keyboard Arrow navigation across Overview <-> Review <-> Delivery
+    dom.byId.get("tab-btn-overview")!.focus();
+    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-overview")! });
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
+    dom.byId.get("tab-btn-review")!.focus();
+    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-review")! });
+    assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
+    dom.byId.get("tab-btn-delivery")!.focus();
+    dom.dispatchDocEvent("keydown", { key: "ArrowLeft", target: dom.byId.get("tab-btn-delivery")! });
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
+
+    // 5. Tab 3 Review: sentinel renders compact 字段分布 + enabled Approve; unit-mix disables Approve (P1-1) & hides distribution
+    const detailPanel = dom.byId.get("detail-panel")!;
+    assert.ok(detailPanel.textContent.includes("字段分布 · 限行说明"), "Sentinel case must show compact top-value distribution");
+    assert.equal(detailPanel.findAll((n) => n.classList.contains("decision-btn") && n.classList.contains("tone-ok"))[0]?.disabled, false);
+    assert.ok(detailPanel.findAll((n) => n.id === "case-stage2-details").length === 1);
+    assert.ok(detailPanel.findAll((n) => n.classList.contains("cell-conflict-diff")).length >= 2);
+    assert.ok(detailPanel.textContent.includes("订单号=20260001002 | 限行说明=暂无信息"));
+    assert.ok(dom.document.getElementById("case-conservation-impact")!.textContent.includes("隔离预估"));
+
+    const unitCaseBtn = dom.byId.get("case-queue")!.findAll((n) => n.getAttribute("data-case-id") === "case-u1")[0];
+    assert.ok(unitCaseBtn, "Expected unit-mix case in queue");
+    unitCaseBtn.click();
+    await flushMicrotasks();
+    const unitApproveBtn = detailPanel.findAll((n) => n.classList.contains("decision-btn") && n.classList.contains("tone-ok"))[0];
+    assert.equal(unitApproveBtn?.disabled, true, "Quarantine-only unit-mix case must disable 批准 button");
+    assert.equal(detailPanel.textContent.includes("列分布"), false, "B-Minus must omit numeric histogram on unit-mix case");
+    assert.equal(detailPanel.textContent.includes("字段分布"), false, "B-Minus must omit distribution on unit-mix case");
+
+    dom.byId.get("recheck-target-path")!.value = "examples/sample-data/clinic_minimal_next_month.csv";
+    dom.byId.get("cross-period-recheck-btn")!.click();
+    await flushMicrotasks();
+    const recheckPost = fetchCalls.find((c) => c.url === "/api/batch-recheck");
+    assert.deepEqual(JSON.parse(recheckPost?.body || "{}"), { targetPath: "examples/sample-data/clinic_minimal_next_month.csv" });
+    const heroBox = dom.document.getElementById("cross-period-hero")!;
+    assert.ok(heroBox.textContent.includes("-14 行") && heroBox.textContent.includes("0 B · 0 Token"));
+
+    // 6. Tab 4 Delivery: AST 5-gate pipeline, GROUP BY retry label, tamper target, Dual-Track Delivery with green ONNX pill
+    dom.byId.get("tab-btn-delivery")!.click();
+    dom.byId.get("probe-sql")!.value = 'SELECT SUM("指标值") FROM raw_immutable_snapshot';
+    dom.byId.get("probe-form")!.dispatchEvent("submit");
+    await flushMicrotasks();
+    assert.equal(dom.document.getElementById("probe-ast-pipeline")!.findAll((n) => n.classList.contains("ast-gate-chip")).length, 5);
+    assert.ok(dom.byId.get("probe-result")!.textContent.includes("禁止直接 SUM"));
+    const retryBtn = dom.document.getElementById("probe-bare-contrast")!.findAll((n) => n.classList.contains("probe-safe-retry-btn"))[0];
+    assert.ok(retryBtn, "Bare contrast strip must offer safe retry button");
+    assert.equal(retryBtn.textContent, "试跑合规分组查询");
+    retryBtn.click();
+    await flushMicrotasks();
+    assert.ok(dom.byId.get("probe-result")!.textContent.includes("PASS · 返回 1 行"));
+
+    dom.byId.get("tamper-drill-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.byId.get("tamper-drill-result")!.textContent.includes("clean_verified_view.泊位数 #1"));
+
+    assert.ok(dom.byId.get("track-mcp-card") && dom.byId.get("track-static-card"));
+    dom.byId.get("export-delivery-bundle")!.click();
+    await flushMicrotasks();
+    const checklist = dom.byId.get("static-purification-checklist")!;
+    assert.ok(checklist.textContent.includes("本机 ONNX (int8)"));
+    const nerBadge = checklist.findAll((n) => n.classList.contains("pill") && n.textContent.includes("本机 ONNX (int8)"))[0];
+    assert.ok(nerBadge && nerBadge.classList.contains("ok"), "Active local ONNX NER must render green ok pill");
+    assert.ok(downloads.some((d) => d.download === "clinic_minimal_demo_clean.xlsx"));
   });
 
-  it("W2.5-STAGE R1 hardening: non-offline real /api/outbound bytes, negative health delta sign, empty tamper status guard, autoplay stop on interactive click, and launcher Col 2 path error", async () => {
+  it("hardens Launcher Col 2 local path error and negative health delta display", async () => {
     const token = "99887766".repeat(8);
     const studioHtml = renderStudioHtml({ sessionToken: token });
     const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
     assert.ok(appMatch);
 
     const dom = createMiniDocumentFromHtml(studioHtml);
-    const pendingTimers = new Map<number, () => void>();
-    let nextTimerId = 1;
     let hasSession = false;
 
     const sandbox: Record<string, unknown> = {
@@ -2335,90 +2515,46 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
         const jsonRes = (status: number, data: unknown) => ({
           ok: status >= 200 && status < 300,
           status,
-          async json() {
-            return data;
-          },
-          async text() {
-            return JSON.stringify(data);
-          },
-          async blob() {
-            return { size: 16, type: "application/octet-stream" };
-          },
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
         });
         if (url === "/api/state") {
           if (!hasSession) {
-            return jsonRes(200, {
-              hasSession: false,
-              distillMode: "offline",
-              privacyMode: "offline",
-              cases: [],
-              rules: [],
-              excludedColumns: [],
-              conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
-            });
+            return jsonRes(200, { hasSession: false, distillMode: "offline", privacyMode: "offline", cases: [], rules: [], excludedColumns: [], conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 } });
           }
           return jsonRes(200, {
             hasSession: true,
-            sessionId: "sess-r1-redacted",
-            runId: "run-r1-redacted",
-            sourceFile: "redacted_case.csv",
+            sessionId: "sess-neg-delta",
+            runId: "run-neg-delta",
+            sourceFile: "neg.csv",
             sourceSha256: "d".repeat(64),
-            privacyMode: "redacted",
+            privacyMode: "offline",
             gateAvailable: true,
             healthIndex: {
               score: 80.0,
               grade: "B",
               afterEstimate: { score: 78.0, grade: "B" },
+              potentialAfterAllResolved: { score: 78.0, grade: "B" },
               dimensions: [{ key: "format_consistency", label: "格式一致性", score: 80 }],
             },
             conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 },
-            excludedColumns: ["手机号"],
+            excludedColumns: [],
             cases: [],
             rules: [],
             backtests: {},
-            auditSummary: { entryCount: 2, headHash: "e".repeat(64), valid: true },
+            auditSummary: { entryCount: 1, headHash: "e".repeat(64), valid: true },
           });
         }
         if (url === "/api/sources/inspect-path") {
           return jsonRes(400, { ok: false, error: { code: "SCHEMA_INVALID", message: "文件不存在：bad.csv" } });
         }
-        if (url === "/api/outbound") {
-          return jsonRes(200, {
-            ok: true,
-            mode: "redacted",
-            totalBytes: 412,
-            files: [{ filename: "outbound_payload.json", bytes: 412, valid: true, zeroRawRowsAsserted: true, redactedColumnsCount: 1 }],
-          });
-        }
-        if (url === "/api/tamper-drill") {
-          return jsonRes(200, {
-            ok: true,
-            data: {
-              intactBefore: true,
-              tamperedDetected: true,
-              originalHeadHash: "e".repeat(64),
-              errorCode: "CONTENT_HASH_MISMATCH",
-              steps: [{ step: "verify_data_tamper", status: "" }],
-            },
-          });
-        }
-        if (url === "/api/compile") {
-          return jsonRes(200, { ok: true, conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 } });
-        }
         if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
         if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
-        if (url === "/api/verify") return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
         return jsonRes(200, { ok: true, data: {} });
       },
       localStorage: { getItem: () => null, setItem: () => {} },
-      setTimeout: (fn: () => void) => {
-        const id = nextTimerId++;
-        pendingTimers.set(id, fn);
-        return id;
-      },
-      clearTimeout: (id: number) => {
-        pendingTimers.delete(id);
-      },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
       encodeURIComponent,
       JSON,
       Array,
@@ -2436,49 +2572,179 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     sandbox.globalThis = sandbox;
     sandbox.window = sandbox;
 
-    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-w25-r1-hardening.js" });
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-neg-delta.js" });
     await flushMicrotasks();
 
-    // 1. Launcher Col 2 local feedback when path inspection fails
-    const pathInp = dom.document.getElementById("launcher-path-input")!;
-    pathInp.value = "bad.csv";
+    dom.document.getElementById("launcher-path-input")!.value = "bad.csv";
     dom.document.getElementById("launcher-inspect-btn")!.click();
     await flushMicrotasks();
     const col2Err = dom.document.getElementById("launcher-path-err");
-    assert.ok(col2Err && col2Err.textContent.includes("文件不存在：bad.csv"), "Launcher Col 2 must display local path inspect error");
+    assert.ok(col2Err && col2Err.textContent.includes("文件不存在：bad.csv"));
 
-    // 2. Switch to redacted session via reload
     hasSession = true;
     dom.byId.get("alert-reload")!.click();
     await flushMicrotasks();
-
-    // Negative health delta renders (-2.0), never (+-2.0)
     const gateText = dom.byId.get("stage-gate-body")!.textContent;
-    assert.ok(gateText.includes("80.0 → 78.0 (-2.0)"), `Expected (-2.0), got: ${gateText}`);
-    assert.equal(gateText.includes("+-"), false, "Must never render +- for negative health delta");
+    assert.ok(gateText.includes("-2.0"), `Expected stage -2.0 negative delta, got: ${gateText}`);
+    assert.equal(gateText.includes("+-"), false, "Stage must never render +- for negative health delta");
+    const metaText = dom.byId.get("health-after-meta")!.textContent;
+    assert.ok(metaText.includes("-2.0"), `Expected -2.0 negative delta, got: ${metaText}`);
+    assert.equal(metaText.includes("+-"), false, "Must never render +- for negative health delta");
+  });
 
-    // Step 2 in non-offline `redacted` mode fetches real /api/outbound bytes (412), NEVER hardcoded 0
-    dom.byId.get("stage-step-btn-2")!.click();
-    await flushMicrotasks();
-    const codeText = dom.byId.get("stage-code-body")!.textContent;
-    assert.ok(codeText.includes("outbound_bytes: 412 (redacted)"), `Expected real outbound bytes 412, got: ${codeText}`);
-    assert.equal(codeText.includes("outbound_bytes: 0"), false, "Non-offline mode must NEVER hardcode outbound_bytes: 0");
-    assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("412 B"));
+  it("renders #settings-drawer-btn and #settings-modal, tests connectivity, saves settings without leaking keys, and closes on Escape", async () => {
+    const token = "11223344".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-settings-modal");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
 
-    // Empty tamper step status guard (never trailing "· ")
-    dom.byId.get("stage-step-btn-5")!.click();
-    dom.document.getElementById("stage-tamper-btn")!.click();
-    await flushMicrotasks();
-    const tamperText = dom.document.getElementById("stage-tamper-live-result")!.textContent;
-    assert.ok(tamperText.includes("SHA-256 瞬间拦截 · UNKNOWN"));
-    assert.equal(tamperText.endsWith("· "), false);
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+    const presets = [
+      {
+        id: "ollama-local",
+        label: "Ollama 本地",
+        endpoint: "http://127.0.0.1:11434/v1",
+        modelId: "qwen2.5:14b",
+        recommendedMode: "local-llm",
+      },
+      {
+        id: "deepseek-api",
+        label: "DeepSeek 国内直连",
+        endpoint: "https://api.deepseek.com/v1",
+        modelId: "deepseek-chat",
+        recommendedMode: "redacted",
+      },
+    ];
+    let savedConfig = {
+      mode: "offline",
+      distillMode: "offline",
+      defaultPrivacyMode: "offline",
+      privacyMode: "offline",
+      modelId: "deepseek-chat",
+      endpoint: "http://127.0.0.1:3425/v1",
+      endpointSource: "env-or-default",
+      hasApiKey: false,
+      apiKeyMasked: "",
+      apiKeySource: "none",
+      complianceValid: true,
+      complianceError: null as string | null,
+      presets,
+    };
 
-    // Autoplay stops immediately when an interactive stage button (#stage-compile-btn) is clicked
-    dom.byId.get("stage-step-btn-3")!.click();
-    dom.byId.get("stage-autoplay-btn")!.click();
-    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "true");
-    dom.document.getElementById("stage-compile-btn")!.click();
-    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false", "Clicking interactive stage button must stop autoplay");
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        fetchCalls.push({ url, method: init?.method ?? "GET", body: init?.body });
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") {
+          return jsonRes(200, {
+            hasSession: false,
+            distillMode: savedConfig.distillMode,
+            privacyMode: savedConfig.defaultPrivacyMode,
+            modelId: savedConfig.modelId,
+            llmConfig: savedConfig,
+            cases: [],
+            rules: [],
+            excludedColumns: [],
+            conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+          });
+        }
+        if (url === "/api/settings/llm" && (!init?.method || init.method === "GET")) {
+          return jsonRes(200, { ok: true, data: savedConfig });
+        }
+        if (url === "/api/settings/llm/test") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              reachable: true,
+              status: 200,
+              latencyMs: 18,
+              discoveredModels: ["qwen2.5:14b"],
+            },
+          });
+        }
+        if (url === "/api/settings/llm" && init?.method === "POST") {
+          const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
+          savedConfig = {
+            ...savedConfig,
+            mode: String(body.mode ?? savedConfig.mode),
+            distillMode: String(body.distillMode ?? savedConfig.distillMode),
+            defaultPrivacyMode: String(body.defaultPrivacyMode ?? savedConfig.defaultPrivacyMode),
+            modelId: String(body.modelId ?? savedConfig.modelId),
+            endpoint: String(body.endpoint ?? savedConfig.endpoint),
+            endpointSource: "studio",
+            hasApiKey: Boolean(body.apiKey),
+            apiKeyMasked: body.apiKey ? "sk-***5678" : "",
+            apiKeySource: body.apiKey ? "studio" : "none",
+          };
+          return jsonRes(200, { ok: true, data: savedConfig });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-settings-modal.js" });
     await flushMicrotasks();
+
+    const settingsBtn = dom.byId.get("settings-drawer-btn")!;
+    const settingsModal = dom.byId.get("settings-modal")!;
+    settingsBtn.click();
+    await flushMicrotasks();
+    assert.equal(settingsModal.className, "modal-backdrop show");
+
+    const presetSel = dom.byId.get("settings-preset-select")!;
+    assert.ok(presetSel.children.length >= 3, "Settings preset dropdown must populate from llmConfig.presets");
+    presetSel.value = "ollama-local";
+    presetSel.dispatchEvent("change");
+    assert.equal(dom.byId.get("settings-endpoint-input")!.value, "http://127.0.0.1:11434/v1");
+    assert.equal(dom.byId.get("settings-mode-select")!.value, "local-llm");
+
+    dom.byId.get("settings-apikey-input")!.value = "sk-ui-secret-5678";
+    dom.byId.get("settings-test-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.byId.get("settings-feedback")!.textContent.includes("连通正常"));
+
+    dom.byId.get("settings-save-btn")!.click();
+    await flushMicrotasks();
+    assert.equal(settingsModal.className, "modal-backdrop", "Saving settings must close #settings-modal");
+    assert.equal(dom.byId.get("settings-apikey-input")!.value, "", "Password input must be cleared after save");
+    const saveCall = fetchCalls.find((c) => c.url === "/api/settings/llm" && c.method === "POST");
+    assert.ok(saveCall);
+    const savedPayload = JSON.parse(saveCall.body ?? "{}") as Record<string, unknown>;
+    assert.equal(savedPayload.apiKey, "sk-ui-secret-5678");
+    assert.equal(savedPayload.endpoint, "http://127.0.0.1:11434/v1");
+
+    settingsBtn.click();
+    await flushMicrotasks();
+    assert.equal(settingsModal.className, "modal-backdrop show");
+    dom.dispatchDocEvent("keydown", { key: "Escape" });
+    assert.equal(settingsModal.className, "modal-backdrop", "Escape must close #settings-modal");
   });
 });

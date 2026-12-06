@@ -694,6 +694,7 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
         runDir: heavyCatRunDir,
         format: "csv",
         out: path.join(dir, "heavy-cat-out"),
+        skipVerify: true, // Synthetic fixture directly mutated quarantine_conflicts via SQL to test afterHealth math
       });
       // Both comma-separated findings resolved; only nonai-exposed-cdc-cols remains (-6 meta).
       // Unclamped catalogPenalty = 15 + 30 + 10 = 55 -> adjustedMeta = 94 - 55 = 39!

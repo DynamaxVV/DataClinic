@@ -9,3 +9,4 @@ plugins/yamibo/data/*.sqlite-*
 .DS_Store
 *.log
 *.tmp
+docs/showcase/pitch-deck/.verify-shots/

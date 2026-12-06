@@ -115,17 +115,18 @@ test('default scan and compile execute existing deterministic kernels and real M
   const ledgerDir=path.join(dir,'ledger');
   gate=await GateReadOnlyEngine.open({duckdbPath:path.join(out,'verified_gate.duckdb'),meteringPath:path.join(ledgerDir,'metering.sqlite')});
   const defaultFacade=createGateFacade(gate);
-  assert.equal(errorCode(await defaultFacade.execute({type:'get_case_evidence',caseId:'case-1'},'downstream-agent')),'ILLEGAL_TRANSITION');
+  assert.equal(errorCode(await defaultFacade.execute({type:'get_case_evidence',caseId:'case-1'},'downstream-agent')),'CAPABILITY_REQUIRED');
   assert.ok(fs.existsSync(path.join(ledgerDir,'engine_audit.jsonl')));
   assert.equal(fs.existsSync(path.join(out,'engine_audit.jsonl')),false);
   const customAudit=path.join(dir,'custom-audit.jsonl');
   const customFacade=createGateFacade(gate,{auditPath:customAudit});
-  assert.equal(errorCode(await customFacade.execute({type:'get_case_evidence',caseId:'case-1'},'downstream-agent')),'ILLEGAL_TRANSITION');
+  assert.equal(errorCode(await customFacade.execute({type:'get_case_evidence',caseId:'case-1'},'downstream-agent')),'CAPABILITY_REQUIRED');
   assert.ok(fs.existsSync(customAudit));
   server=createGateMcpServer(gate);client=new Client({name:'contract-test',version:'1'});
   const [ct,st]=InMemoryTransport.createLinkedPair();await server.connect(st);await client.connect(ct);
   const {tools}=await client.listTools();
   assert.equal(tools.some(t=>t.name==='compile'),false);
+  assert.equal(tools.some(t=>t.name==='get_case_evidence'),false);
   const queryTool=tools.find(t=>t.name==='query_verified_sql')!;
   const {CommandInputs}=await import('../src/contracts/index.js');
   assert.deepEqual(queryTool.inputSchema,JSON.parse(JSON.stringify(CommandInputs.query)));
@@ -135,8 +136,12 @@ test('default scan and compile execute existing deterministic kernels and real M
   assert.match(queryTool.description!,/MAX_ROWS=50/);
   const invalidInspection=await client.callTool({name:'inspect_gate_schema',arguments:{caseId:'case-1'}});
   assert.equal(errorCode(JSON.parse((invalidInspection.content as {text:string}[])[0].text)),'SCHEMA_INVALID');
+  const contractRes=await client.callTool({name:'inspect_data_contract',arguments:{}});
+  const contractEnv=JSON.parse((contractRes.content as {text:string}[])[0].text);
+  assert.equal(contractEnv.ok,true);
+  assert.equal(Value.Check(CommandOutputs.inspect_data_contract,contractEnv),true);
   const evidence=await client.callTool({name:'get_case_evidence',arguments:{caseId:'case-1'}});
-  assert.equal(errorCode(JSON.parse((evidence.content as {text:string}[])[0].text)),'ILLEGAL_TRANSITION');
+  assert.equal(errorCode(JSON.parse((evidence.content as {text:string}[])[0].text)),'CAPABILITY_REQUIRED');
   const args={sql:'SELECT 1',limit:0};
   const result=await client.callTool({name:'query_verified_sql',arguments:args});
   const envelope=JSON.parse((result.content as {text:string}[])[0].text);
@@ -152,7 +157,7 @@ test('five rule primitives match the design and reject retired branches',()=>{
  const rules=[
   {type:'sentinel_override',column:'state',excludeTokens:['无']},
   {type:'numeric_guard',column:'count',min:0,max:100,disallowZero:true,disallowSciNotation:true,action:'quarantine'},
-  ...['force_exclude','pseudonymize','allow_expose'].map(decision=>({type:'column_privacy_policy',column:'phone',decision})),
+  ...['force_exclude','pseudonymize','mask_partial','allow_expose'].map(decision=>({type:'column_privacy_policy',column:'phone',decision})),
   {type:'conflict_routing_policy',findingPattern:'dup-',route:'deduplicate_exact'},
   {type:'metric_mix_guard',valueColumn:'value',dimensionColumn:'unit',requireFilterOnAggregate:true},
  ];

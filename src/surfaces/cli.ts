@@ -16,6 +16,7 @@ import {
   runDeterministicProbes,
   type ProbePolicyOverlays,
 } from '../inspect/probes.js';
+import { discoverCrossTableRelations } from '../inspect/cross-table.js';
 import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
 import os from "node:os";
@@ -27,7 +28,9 @@ import { previewRepairOpsWithSavepoint } from "../dsl.js";
 import { compileVerifiedDuckDbGate, sanitizeAuditOpAndDiffs } from "../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../health-index.js";
 import { buildReadyMcpConfigSnippet } from "../mcp/config-snippet.js";
-import { runStdioGateMcpServer } from "../mcp/read-only-server.js";
+import type { LocalKeyEntry, GatewaySeamSettingsInput } from "../mcp/billing.js";
+import { startGateHttpMcpServer, type HttpMcpDatasetSpec } from "../mcp/http-server.js";
+import { runStdioGateMcpServer, type McpToolProfile } from "../mcp/read-only-server.js";
 import { mergeFindings } from "../merger.js";
 import { buildReportArtifact, renderMarkdownReport, writeReportArtifacts } from "../reporter.js";
 import {
@@ -59,15 +62,20 @@ import { computeDatasetKey } from "../ingest/csv-loader.js";
 import { exportDeliveryPack, type DeliveryExportFormat } from "../export/index.js";
 import { createWorkspace } from "../workspace.js";
 import { verifyGateSafe, verifyExportFile, ExportVerifyError } from "../verify/index.js";
-import { createLocalAstrLinkNer, resolveAstrLinkModelDir, type LocalNerRuntime } from "../privacy/index.js";
+import {
+  createLocalAstrLinkNer,
+  resolveAstrLinkModelDir,
+  type LocalNerBackend,
+  type LocalNerRuntime,
+} from "../privacy/index.js";
 import { startStudioServer } from "./studio/index.js";
 
 const SCAN_OPTIONS = {
       plugin: { type: "string" },
       mode: { type: "string", default: "offline" },
       strategy: { type: "string", default: "non-ai" },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      model: { type: "string", default: "deepseek-chat" },
+      "critic-model": { type: "string", default: "deepseek-chat" },
       catalog: { type: "string" },
       goal: { type: "string" },
       pk: { type: "string" },
@@ -80,6 +88,8 @@ const SCAN_OPTIONS = {
       rules: { type: "string" },
       "include-canary": { type: "boolean", default: false },
       sheet: { type: "string" },
+      ref: { type: "string", multiple: true },
+      ai: { type: "boolean", default: false },
     } as const;
 
 const COMPILE_OPTIONS = {
@@ -89,13 +99,14 @@ const COMPILE_OPTIONS = {
       report: { type: "string" },
       decisions: { type: "string" },
       catalog: { type: "string" },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      model: { type: "string", default: "deepseek-chat" },
+      "critic-model": { type: "string", default: "deepseek-chat" },
       goal: { type: "string" },
       pk: { type: "string" },
       out: { type: "string" },
       "regression-out": { type: "string" },
       "sensitive-cols": { type: "string" },
+      "pseudonym-key": { type: "string" },
       "no-auto-approve": { type: "boolean", default: false },
       "fail-on-pending": { type: "boolean", default: false },
       "max-turns": { type: "string", default: "10" },
@@ -103,9 +114,36 @@ const COMPILE_OPTIONS = {
       rules: { type: "string" },
       "include-canary": { type: "boolean", default: false },
       sheet: { type: "string" },
+      ref: { type: "string", multiple: true },
+      ai: { type: "boolean", default: false },
     } as const;
 
 const SAFE_PLUGIN_NAME_RE = /^[A-Za-z0-9_-]+$/;
+
+async function mountCliReferenceTables(
+  ws: Awaited<ReturnType<typeof createWorkspace>>,
+  refPaths: readonly string[],
+): Promise<void> {
+  if (refPaths.length === 0) return;
+  if (refPaths.length > 10) {
+    throw new Error(`At most 10 reference tables can be attached (received ${refPaths.length}).`);
+  }
+  const seen = new Set<string>();
+  let idx = 1;
+  for (const rawPath of refPaths) {
+    const absPath = path.resolve(rawPath);
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+      throw new Error(`Reference table not found: ${rawPath}`);
+    }
+    if (seen.has(absPath)) continue;
+    seen.add(absPath);
+    await ws.mountReferenceTable(`ref_${idx}`, absPath);
+    idx += 1;
+  }
+  if (idx > 1) {
+    await discoverCrossTableRelations(ws);
+  }
+}
 
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
   if (!name || name === "none") return undefined;
@@ -215,6 +253,30 @@ function parsePrivacyMode(raw?: string): PrivacyMode {
   );
 }
 
+function resolveCliPrivacyAndStrategy(
+  values: { mode?: string; strategy: string; ai?: boolean },
+  tokens: ReadonlyArray<{ kind: string; name?: string }>,
+): { privacyMode: PrivacyMode; strategyName: string } {
+  const hasExplicitMode = tokens.some((t) => t.kind === "option" && t.name === "mode");
+  const hasExplicitStrategy = tokens.some((t) => t.kind === "option" && t.name === "strategy");
+  let privacyMode = parsePrivacyMode(values.mode);
+  let strategyName = values.strategy;
+  if (values.ai) {
+    if (hasExplicitMode && privacyMode === "offline") {
+      throw new Error(
+        "Cannot combine '--ai' with explicit '--mode offline'. Use '--ai' (defaults to '--mode redacted --strategy single') or omit '--mode offline'.",
+      );
+    }
+    if (!hasExplicitMode) {
+      privacyMode = "redacted";
+    }
+    if (!hasExplicitStrategy) {
+      strategyName = "single";
+    }
+  }
+  return { privacyMode, strategyName };
+}
+
 async function resolveStrategy(
   spec: string,
   opts: {
@@ -223,13 +285,21 @@ async function resolveStrategy(
     rules?: ReturnType<RuleStore['getActiveRules']>;
     includeCanary?: boolean;
     outDir?: string;
+    nerBackend?: LocalNerBackend;
+    privacyMode?: "offline" | "redacted" | "local-llm";
   },
 ): Promise<DiagnosticStrategy> {
   if (spec === "non-ai") {
     return createNonAiStrategy(opts.plugin, {rules: opts.rules, includeCanary: opts.includeCanary});
   }
   if (spec === "single") {
-    return createSingleAgentStrategy(opts.model, opts.plugin, undefined, {rules: opts.rules, includeCanary: opts.includeCanary, outboundPayloadPath: opts.outDir ? path.join(opts.outDir, 'outbound_payload.json') : undefined});
+    return createSingleAgentStrategy(opts.model, opts.plugin, undefined, {
+      rules: opts.rules,
+      includeCanary: opts.includeCanary,
+      nerBackend: opts.nerBackend,
+      privacyMode: opts.privacyMode,
+      outboundPayloadPath: opts.outDir ? path.join(opts.outDir, 'outbound_payload.json') : undefined,
+    });
   }
   throw new Error(
     `Unknown strategy '${spec}'. Available: non-ai, single`,
@@ -365,9 +435,29 @@ function renderGateSummaryMarkdown(params: {
   lines.push(
     `| 行级守恒核验 | 原始 ${meta.raw_row_count.toLocaleString()} 行 = 洁净供数 **${meta.clean_row_count.toLocaleString()}** 行 + 冲突隔离 **${meta.quarantined_conflict_rows.toLocaleString()}** 行 + 精确去重 **${gateResult.deduplicatedRows.toLocaleString()}** 行（另语法坏行 ${meta.malformed_syntax_rows}） |`,
   );
+  if ((meta.pending_review_case_count ?? 0) > 0) {
+    const pkNote = meta.pending_pk_conflict_findings?.length
+      ? `（含未自动隔离的主键冲突: [${meta.pending_pk_conflict_findings.join(", ")}]，按保守策略待人工裁决）`
+      : "";
+    lines.push(
+      `| 待人工复核案卷 | 共 ${meta.pending_review_case_count} 件待裁决${pkNote} |`,
+    );
+  }
   lines.push(
     `| 视图物理剥离列 | 敏感 PII 列: [${meta.excluded_sensitive_columns.join(", ") || "无"}] ｜ 冗余/技术列: [${meta.dropped_redundant_columns.join(", ") || "无"}] |`,
   );
+  if (meta.transformed_sensitive_columns && meta.transformed_sensitive_columns.length > 0) {
+    const formatted = meta.transformed_sensitive_columns
+      .map((t) =>
+        `${t.column} (${t.decision}:${t.kind}${
+          t.key_scope
+            ? `, key=${t.key_scope}${t.key_fingerprint ? `:${t.key_fingerprint}` : ""}`
+            : ""
+        })`,
+      )
+      .join(" / ");
+    lines.push(`| 特征保留脱敏列 | ${formatted} |`);
+  }
   lines.push(`| DuckDB 单文件产物 | \`${duckdbPath}\` |`);
   lines.push(`| MCP 客户端配置片段 | \`${mcpConfigPath}\`（强制 \`READ_ONLY\` + 单次上限 ${meta.max_rows_cap} 行 + 调用计量账本） |`);
   lines.push("");
@@ -391,7 +481,10 @@ function renderGateSummaryMarkdown(params: {
     );
   }
 
-  const excludedSensitiveSet = new Set(meta.excluded_sensitive_columns);
+  const excludedSensitiveSet = new Set([
+    ...meta.excluded_sensitive_columns,
+    ...(meta.transformed_sensitive_columns?.map((c) => c.column) ?? []),
+  ]);
   const diffOps = dryRun.opPreviews.filter((p) => p.cellDiffSamples.length > 0);
   if (diffOps.length > 0) {
     lines.push("");
@@ -417,26 +510,27 @@ function renderGateSummaryMarkdown(params: {
 }
 
 export async function runScan(argv: string[], quiet=false): Promise<unknown> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: SCAN_OPTIONS,
+    tokens: true,
   });
 
   const filePath = positionals[0];
   if (!filePath) {
     throw new Error(
-      "Usage: diagnose <csv-or-jsonl-path> [--mode offline|redacted|local-llm] [--plugin yamibo] [--strategy non-ai|...] [--out dir]",
+      "Usage: diagnose <csv-or-jsonl-path> [--mode offline|redacted|local-llm] [--ai] [--plugin yamibo] [--strategy non-ai|...] [--out dir]",
     );
   }
   if (!fs.existsSync(filePath)) {
     throw new Error(`Dataset not found: ${filePath}`);
   }
 
-  const privacyMode = parsePrivacyMode(values.mode);
-  if (privacyMode === "offline" && values.strategy !== "non-ai") {
+  const { privacyMode, strategyName } = resolveCliPrivacyAndStrategy(values, tokens);
+  if (privacyMode === "offline" && strategyName !== "non-ai") {
     throw new Error(
-      `Privacy mode 'offline' forbids network/LLM strategy '${values.strategy}'. Pass --mode redacted or --mode local-llm to enable LLM lenses.`,
+      `Privacy mode 'offline' forbids network/LLM strategy '${strategyName}'. Pass --mode redacted (or --ai) to enable single-agent diagnosis.`,
     );
   }
 
@@ -449,17 +543,31 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     sheet: values.sheet !== undefined && values.sheet.length > 0 ? values.sheet : undefined,
   });
 
-  const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, values.strategy);
+  const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, strategyName);
   const rules = activeRules(values.rules, values['include-canary']);
   const trace = createJsonlTraceWriter(path.join(outDir, "trace.jsonl"));
+  let nerRuntime: LocalNerRuntime | undefined;
 
   try {
+    if (strategyName === "single" && privacyMode === "redacted") {
+      const resolvedNerDir = resolveAstrLinkModelDir();
+      if (resolvedNerDir) {
+        nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" }).catch(
+          () => undefined,
+        );
+      }
+    }
+    await mountCliReferenceTables(ws, [...(values.ref ?? []), ...positionals.slice(1)]);
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
     const pluginTools = setupRes.tools ?? [];
-    const strategy = await resolveStrategy(values.strategy, {
+    const strategy = await resolveStrategy(strategyName, {
       plugin,
       model: values.model,
-      rules, includeCanary: values['include-canary'], outDir,
+      rules,
+      includeCanary: values['include-canary'],
+      outDir,
+      nerBackend: nerRuntime,
+      privacyMode,
     });
 
     const findingsAcc = [] as ReturnType<typeof mergeFindings>;
@@ -503,7 +611,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     });
 
     report.privacyMode = privacyMode;
-    if (values.strategy === 'single') report.outboundPayloadHash = (result as AgentScanResult).outboundAudit.payloadSha256;
+    if (strategyName === 'single') report.outboundPayloadHash = (result as AgentScanResult).outboundAudit.payloadSha256;
     report.healthIndex = computeDataHealthIndex(
       ws.profile,
       report.findings,
@@ -522,32 +630,34 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     );
     return report;
   } finally {
+    await nerRuntime?.close().catch(() => {});
     await trace.close();
     await ws.close();
   }
 }
 
 export async function runCompile(argv: string[], quiet=false): Promise<unknown> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: COMPILE_OPTIONS,
+    tokens: true,
   });
 
   const filePath = positionals[0];
   if (!filePath) {
     throw new Error(
-      "Usage: gate <csv-or-jsonl-path> [--mode offline|redacted|local-llm] [--report existing-report.json] [--decisions decisions.json] [--out dir]",
+      "Usage: gate <csv-or-jsonl-path> [--mode offline|redacted|local-llm] [--ai] [--report existing-report.json] [--decisions decisions.json] [--pseudonym-key path] [--out dir]",
     );
   }
   if (!fs.existsSync(filePath)) {
     throw new Error(`Dataset not found: ${filePath}`);
   }
 
-  const privacyMode = parsePrivacyMode(values.mode);
-  if (privacyMode === "offline" && !values.report && values.strategy !== "non-ai") {
+  const { privacyMode, strategyName } = resolveCliPrivacyAndStrategy(values, tokens);
+  if (privacyMode === "offline" && !values.report && strategyName !== "non-ai") {
     throw new Error(
-      `Privacy mode 'offline' forbids running live LLM strategy '${values.strategy}'. Use --strategy non-ai, pass an existing --report, or switch to --mode redacted.`,
+      `Privacy mode 'offline' forbids running live LLM strategy '${strategyName}'. Use --strategy non-ai, pass an existing --report, or switch to --mode redacted.`,
     );
   }
 
@@ -562,7 +672,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
 
   const outDir = values.out
     ? path.resolve(values.out)
-    : defaultRunDir(filePath, `gate-${values.strategy}`);
+    : defaultRunDir(filePath, `gate-${strategyName}`);
   const rules = activeRules(values.rules, values['include-canary']);
   let policyOverlays: ProbePolicyOverlays | undefined;
   let outboundPayloadHash: string | undefined;
@@ -571,8 +681,10 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
   let singleAgentOutboundPath: string | undefined;
   let stagedOutboundPath: string | undefined;
   let publishedOutbound = false;
+  let nerRuntime: LocalNerRuntime | undefined;
 
   try {
+    await mountCliReferenceTables(ws, [...(values.ref ?? []), ...positionals.slice(1)]);
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
     const expectedDatasetKey = computeDatasetKey(ws.profile);
     let findings: VerifiedFinding[];
@@ -629,16 +741,26 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       reportToPersist = { ...existingReport };
     } else {
       const pluginTools = setupRes.tools ?? [];
-      if (values.strategy === "single") {
+      if (strategyName === "single") {
         stageOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-compile-stage-"));
         singleAgentOutboundPath = path.join(stageOutDir, "outbound_payload.json");
+        if (privacyMode === "redacted") {
+          const resolvedNerDir = resolveAstrLinkModelDir();
+          if (resolvedNerDir) {
+            nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" }).catch(
+              () => undefined,
+            );
+          }
+        }
       }
-      const strategy = await resolveStrategy(values.strategy, {
+      const strategy = await resolveStrategy(strategyName, {
         plugin,
         model: values.model,
         rules,
         includeCanary: values['include-canary'],
         outDir: stageOutDir ?? outDir,
+        nerBackend: nerRuntime,
+        privacyMode,
       });
       const baseTools = ws.createBaseTools(() => {}, {
         redactSensitive: privacyMode !== "local-llm",
@@ -652,7 +774,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         budget: { maxTurnsPerAgent: Number(values["max-turns"]) || 10 },
       });
       findings = mergeScanFindings(res.findings);
-      if (values.strategy === 'single') {
+      if (strategyName === 'single') {
         policyOverlays = (res as AgentScanResult).policyOverlays;
         outboundPayloadHash = (res as AgentScanResult).outboundAudit.payloadSha256;
         if (singleAgentOutboundPath && fs.existsSync(singleAgentOutboundPath)) {
@@ -856,10 +978,12 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       privacyMode,
       duckdbPath: stagedDuckdbPath,
       extraSensitiveColumns,
+      pseudonymKeyPath: values["pseudonym-key"] ? path.resolve(values["pseudonym-key"]) : undefined,
       findings,
       policyOverlays,
       outboundPayloadHash,
       rulesSha256: computeRulesetSha256(rules),
+      nerBackend: nerRuntime,
     });
 
     // Post-compile verification in stageCompileDir: confirm EVERY active soft-deleted/mirror CDC row was isolated.
@@ -903,7 +1027,10 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
 
     // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
-    const excludedSensitiveSet = new Set(gateResult.meta.excluded_sensitive_columns);
+    const excludedSensitiveSet = new Set([
+      ...gateResult.meta.excluded_sensitive_columns,
+      ...(gateResult.meta.transformed_sensitive_columns?.map((c) => c.column) ?? []),
+    ]);
     const trialDiffsByFinding = new Map<
       string,
       Array<{ rowId: string | number; column: string; before: unknown; after: unknown }>
@@ -1076,6 +1203,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
     throw err;
   } finally {
+    await nerRuntime?.close().catch(() => {});
     if (stageCompileDir) {
       fs.rmSync(stageCompileDir, { recursive: true, force: true });
     }
@@ -1086,6 +1214,45 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
   }
 }
 
+async function resolveOptionalCliNerRuntime(opts: {
+  ner?: boolean;
+  noNer?: boolean;
+  nerModelDir?: string;
+}): Promise<LocalNerRuntime | undefined> {
+  const explicit = Boolean(opts.ner || opts.nerModelDir);
+  if (explicit && opts.noNer) {
+    throw new Error("Conflicting flags: cannot combine --ner/--ner-model-dir with --no-ner.");
+  }
+  if (opts.noNer) return undefined;
+  const resolvedDir = opts.nerModelDir
+    ? path.resolve(opts.nerModelDir)
+    : resolveAstrLinkModelDir();
+  if (!resolvedDir) {
+    if (explicit) {
+      throw new Error(
+        "Local NER requested (--ner), but no verified AstrLink Guard model directory was found. Pass --ner-model-dir or run scripts/pull-ner-model.ts first.",
+      );
+    }
+    return undefined;
+  }
+  return createLocalAstrLinkNer({ modelDir: resolvedDir, mode: "offline" });
+}
+
+function parseMcpProfileArg(raw?: string, fallback: McpToolProfile = "local"): McpToolProfile {
+  const mode = (raw ?? fallback).trim().toLowerCase();
+  if (mode === "local" || mode === "commerce") return mode;
+  throw new Error(`Invalid --profile '${String(raw)}'. Expected one of: local, commerce`);
+}
+
+function parseOptionalNonNegInt(raw: string | undefined, flagName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`Invalid ${flagName} '${raw}'. Expected a non-negative integer.`);
+  }
+  return n;
+}
+
 async function cmdMcp(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -1094,20 +1261,242 @@ async function cmdMcp(argv: string[]): Promise<void> {
       db: { type: "string" },
       ledger: { type: "string" },
       "max-rows": { type: "string" },
+      "max-offset": { type: "string" },
+      profile: { type: "string", default: "local" },
+      ner: { type: "boolean", default: false },
+      "no-ner": { type: "boolean", default: false },
+      "ner-model-dir": { type: "string" },
     },
   });
 
   if (!values.db) {
     throw new Error(
-      "Usage: mcp --db <verified_gate.duckdb> [--ledger gate_metering.sqlite] [--max-rows 50]",
+      "Usage: mcp --db <verified_gate.duckdb> [--ledger gate_metering.sqlite] [--profile local|commerce] [--max-rows 50] [--max-offset n] [--ner|--no-ner] [--ner-model-dir <dir>]",
     );
   }
+
+  const profile = parseMcpProfileArg(values.profile, "local");
+  const maxOffset = parseOptionalNonNegInt(values["max-offset"], "--max-offset");
+
+  const nerRuntime = await resolveOptionalCliNerRuntime({
+    ner: values.ner,
+    noNer: values["no-ner"],
+    nerModelDir: values["ner-model-dir"],
+  });
+  process.once("exit", () => {
+    void nerRuntime?.close();
+  });
 
   await runStdioGateMcpServer({
     duckdbPath: values.db,
     meteringPath: values.ledger,
     maxRows: values["max-rows"] ? Number(values["max-rows"]) : undefined,
+    profile,
+    maxOffset,
+    nerBackend: nerRuntime,
   });
+}
+
+function deriveDatasetIdFromDbPath(dbPath: string, existing: Set<string>): string {
+  const resolved = path.resolve(dbPath);
+  const base = path.basename(resolved, path.extname(resolved));
+  const candidateRaw =
+    base === "verified_gate" ? path.basename(path.dirname(resolved)) : base;
+  const clean =
+    candidateRaw.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) ||
+    "dataset";
+  let candidate = clean;
+  let suffix = 2;
+  while (existing.has(candidate)) {
+    candidate = `${clean.slice(0, 56)}-${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
+}
+
+function loadRegistryDatasets(registryPath: string): HttpMcpDatasetSpec[] {
+  const abs = path.resolve(registryPath);
+  if (!fs.existsSync(abs)) throw new Error(`Registry file not found: ${registryPath}`);
+  const parsed = JSON.parse(fs.readFileSync(abs, "utf8")) as unknown;
+  const baseDir = path.dirname(abs);
+  const normalizeSpec = (id: string, raw: Record<string, unknown>): HttpMcpDatasetSpec => {
+    const dbVal = typeof raw.duckdbPath === "string" ? raw.duckdbPath : typeof raw.db === "string" ? raw.db : "";
+    if (!dbVal) throw new Error(`Registry dataset '${id}' missing duckdbPath`);
+    const resolveRel = (p?: unknown) =>
+      typeof p === "string" && p.trim() ? path.resolve(baseDir, p.trim()) : undefined;
+    return {
+      id,
+      duckdbPath: path.resolve(baseDir, dbVal),
+      semanticPath: resolveRel(raw.semanticPath),
+      meteringPath: resolveRel(raw.meteringPath),
+      receiptPath: resolveRel(raw.receiptPath),
+    };
+  };
+  if (Array.isArray(parsed)) {
+    return parsed.map((item) => {
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.id !== "string" || !obj.id.trim()) {
+        throw new Error("Each entry in registry array must have an 'id'");
+      }
+      return normalizeSpec(obj.id.trim(), obj);
+    });
+  }
+  if (parsed && typeof parsed === "object") {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.datasets)) {
+      return (obj.datasets as Array<Record<string, unknown>>).map((item) => {
+        if (typeof item.id !== "string" || !item.id.trim()) {
+          throw new Error("Each entry in registry.datasets must have an 'id'");
+        }
+        return normalizeSpec(item.id.trim(), item);
+      });
+    }
+    if (obj.gates && typeof obj.gates === "object" && !Array.isArray(obj.gates)) {
+      return Object.entries(obj.gates as Record<string, unknown>).map(([id, val]) => {
+        if (typeof val === "string") return { id, duckdbPath: path.resolve(baseDir, val) };
+        return normalizeSpec(id, val as Record<string, unknown>);
+      });
+    }
+  }
+  throw new Error(`Unrecognized registry JSON format in ${registryPath}`);
+}
+
+function loadCallerKeysFile(keysPath: string): LocalKeyEntry[] {
+  const abs = path.resolve(keysPath);
+  if (!fs.existsSync(abs)) throw new Error(`Keys file not found: ${keysPath}`);
+  const parsed = JSON.parse(fs.readFileSync(abs, "utf8")) as unknown;
+  if (Array.isArray(parsed)) return parsed as LocalKeyEntry[];
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as { keys?: unknown }).keys)) {
+    return (parsed as { keys: LocalKeyEntry[] }).keys;
+  }
+  throw new Error(`Unrecognized keys JSON format in ${keysPath}`);
+}
+
+async function cmdMcpHttp(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      registry: { type: "string" },
+      db: { type: "string", multiple: true },
+      keys: { type: "string" },
+      key: { type: "string", multiple: true },
+      "gateway-config": { type: "string" },
+      profile: { type: "string" },
+      host: { type: "string", default: "127.0.0.1" },
+      port: { type: "string", default: "4320" },
+      "allow-remote": { type: "boolean", default: false },
+      "max-rows": { type: "string" },
+      "max-offset": { type: "string" },
+      "max-concurrent": { type: "string" },
+      "max-rpm": { type: "string" },
+      "max-daily-calls": { type: "string" },
+      "max-daily-rows": { type: "string" },
+      ner: { type: "boolean", default: false },
+      "no-ner": { type: "boolean", default: false },
+      "ner-model-dir": { type: "string" },
+    },
+  });
+
+  let gwFileConfig: GatewaySeamSettingsInput = {};
+  if (values["gateway-config"]) {
+    const absGw = path.resolve(values["gateway-config"]);
+    if (!fs.existsSync(absGw)) throw new Error(`Gateway config not found: ${values["gateway-config"]}`);
+    gwFileConfig = JSON.parse(fs.readFileSync(absGw, "utf8")) as GatewaySeamSettingsInput;
+  }
+
+  const datasets: HttpMcpDatasetSpec[] = [];
+  const usedIds = new Set<string>();
+  if (values.registry) {
+    for (const spec of loadRegistryDatasets(values.registry)) {
+      usedIds.add(spec.id);
+      datasets.push(spec);
+    }
+  }
+  for (const rawDb of values.db ?? []) {
+    const eqIdx = rawDb.indexOf("=");
+    if (eqIdx > 0) {
+      const id = rawDb.slice(0, eqIdx).trim();
+      const dbPath = rawDb.slice(eqIdx + 1).trim();
+      usedIds.add(id);
+      datasets.push({ id, duckdbPath: path.resolve(dbPath) });
+    } else {
+      const id = deriveDatasetIdFromDbPath(rawDb, usedIds);
+      usedIds.add(id);
+      datasets.push({ id, duckdbPath: path.resolve(rawDb) });
+    }
+  }
+  if (datasets.length === 0) {
+    throw new Error(
+      "Usage: mcp-http (--registry <gates.json> | --db <id=verified_gate.duckdb> ...) [--keys <keys.json> | --key <token>] [--profile commerce|local] [--host 127.0.0.1] [--port 4320] [--allow-remote] [--max-rows 50] [--max-offset 100] [--max-concurrent 2] [--max-rpm 60] [--max-daily-calls 200] [--max-daily-rows 500]",
+    );
+  }
+
+  const keys: LocalKeyEntry[] = [];
+  if (values.keys) keys.push(...loadCallerKeysFile(values.keys));
+  for (const tok of values.key ?? []) {
+    if (tok.trim()) keys.push({ token: tok.trim(), allowedDatasets: ["*"] });
+  }
+
+  const profile = parseMcpProfileArg(values.profile ?? gwFileConfig.profile, "commerce");
+  const portNum = Number(values.port ?? "4320");
+  if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+    throw new Error(`Invalid --port '${values.port}'`);
+  }
+
+  const nerRuntime = await resolveOptionalCliNerRuntime({
+    ner: values.ner,
+    noNer: values["no-ner"],
+    nerModelDir: values["ner-model-dir"],
+  });
+
+  const handle = await startGateHttpMcpServer({
+    datasets,
+    host: values.host ?? "127.0.0.1",
+    port: portNum,
+    allowRemote: Boolean(values["allow-remote"]),
+    profile,
+    billingMode: gwFileConfig.billingMode,
+    maxRows: parseOptionalNonNegInt(values["max-rows"], "--max-rows") ?? gwFileConfig.maxRows,
+    maxOffset: parseOptionalNonNegInt(values["max-offset"], "--max-offset") ?? gwFileConfig.maxOffset,
+    maxConcurrentPerCaller:
+      parseOptionalNonNegInt(values["max-concurrent"], "--max-concurrent") ??
+      gwFileConfig.maxConcurrentPerCaller,
+    maxRequestsPerMinute:
+      parseOptionalNonNegInt(values["max-rpm"], "--max-rpm") ??
+      gwFileConfig.maxRequestsPerMinute,
+    maxDailyCalls:
+      parseOptionalNonNegInt(values["max-daily-calls"], "--max-daily-calls") ??
+      gwFileConfig.maxDailyCalls,
+    maxDailyRows:
+      parseOptionalNonNegInt(values["max-daily-rows"], "--max-daily-rows") ??
+      gwFileConfig.maxDailyRows,
+    keys: keys.length > 0 ? keys : undefined,
+    nerBackend: nerRuntime,
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        url: handle.url,
+        profile: handle.profile,
+        billingMode: handle.billingMode,
+        datasets: handle.datasetIds.map((id) => ({ id, endpoint: `${handle.url}/mcp/${id}` })),
+        ...(handle.demoToken ? { demoBearerToken: handle.demoToken } : {}),
+      },
+      null,
+      2,
+    ),
+  );
+
+  const shutdown = async () => {
+    await handle.close();
+    await nerRuntime?.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
 }
 
 async function cmdBench(argv: string[]): Promise<void> {
@@ -1121,8 +1510,8 @@ async function cmdBench(argv: string[]): Promise<void> {
         type: "string",
         default: "non-ai,single:deepseek",
       },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
-      "critic-model": { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      model: { type: "string", default: "deepseek-chat" },
+      "critic-model": { type: "string", default: "deepseek-chat" },
       goal: { type: "string" },
       pk: { type: "string" },
       out: { type: "string", default: "runs/bench" },
@@ -1166,7 +1555,7 @@ async function cmdBench(argv: string[]): Promise<void> {
       if (spec === "non-ai") return createNonAiStrategy(plugin);
       if (spec === "single") return createSingleAgentStrategy(values.model, plugin);
       if (spec === "single:deepseek") {
-        return createSingleAgentStrategy("opencode-go/deepseek-v4.1-flash", plugin, "single:deepseek");
+        return createSingleAgentStrategy("deepseek-chat", plugin, "single:deepseek");
       }
       if (spec.startsWith("single:")) {
         return createSingleAgentStrategy(spec.slice("single:".length), plugin, spec);
@@ -1204,8 +1593,19 @@ export function executeCliCommand(engine: DataClinicEngine, command: unknown) {
 /** Extract the first positional using the same valued/boolean flags as the legacy command. */
 export function parseLegacyIngestArgs(cmd:'diagnose'|'gate',args:string[]) {
  const parsed=parseArgs({args,allowPositionals:true,tokens:true,options:cmd==='diagnose'?SCAN_OPTIONS:COMPILE_OPTIONS});
- const source=parsed.tokens.find(token=>token.kind==='positional');
- return {sourcePath:source?.value,args:args.filter((_,index)=>index!==source?.index)};
+ const positionals=parsed.tokens.filter(token=>token.kind==='positional');
+ const source=positionals[0];
+ const extraIndexes=new Set(positionals.slice(1).map(token=>token.index));
+ const forwarded: string[] = [];
+ args.forEach((arg, index) => {
+  if (index === source?.index) return;
+  if (extraIndexes.has(index)) {
+   forwarded.push('--ref', arg);
+  } else {
+   forwarded.push(arg);
+  }
+ });
+ return {sourcePath:source?.value,args:forwarded};
 }
 async function cmdVerify(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -1292,12 +1692,13 @@ async function cmdStudio(argv: string[]): Promise<void> {
       source: { type: "string" },
       "runs-dir": { type: "string" },
       "distill-mode": { type: "string", default: "offline" },
-      model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
+      model: { type: "string", default: "deepseek-chat" },
       "include-canary": { type: "boolean", default: false },
       "ner-model-dir": { type: "string" },
       runbooks: { type: "string" },
       port: { type: "string" },
       host: { type: "string", default: "127.0.0.1" },
+      ref: { type: "string", multiple: true },
       open: { type: "boolean", default: false },
     },
   });
@@ -1386,7 +1787,10 @@ async function cmdStudio(argv: string[]): Promise<void> {
               sheet: reportSheet,
             })
           : undefined;
-      if (ws) await plugin?.setup?.(ws);
+      if (ws) {
+        await mountCliReferenceTables(ws, values.ref ?? []);
+        await plugin?.setup?.(ws);
+      }
 
       handle = await startStudioWithPortFallback(
         {
@@ -1461,31 +1865,25 @@ async function cmdDeliver(argv: string[]): Promise<void> {
       out: { type: "string" },
       force: { type: "boolean", default: false },
       ner: { type: "boolean", default: false },
+      "no-ner": { type: "boolean", default: false },
       "ner-model-dir": { type: "string" },
       "no-escape-formulas": { type: "boolean", default: false },
     },
   });
   if (!values.run) {
     throw new Error(
-      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--ner] [--ner-model-dir <dir>] [--no-escape-formulas]",
+      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--ner|--no-ner] [--ner-model-dir <dir>] [--no-escape-formulas]",
     );
   }
   const fmt = (values.format ?? "both").trim().toLowerCase();
   if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "both") {
     throw new Error(`Invalid --format '${values.format}'. Expected one of: xlsx, csv, both`);
   }
-  let nerRuntime: LocalNerRuntime | undefined;
-  if (values.ner || values["ner-model-dir"]) {
-    const resolvedNerDir = values["ner-model-dir"]
-      ? path.resolve(values["ner-model-dir"])
-      : resolveAstrLinkModelDir();
-    if (!resolvedNerDir) {
-      throw new Error(
-        "Local NER requested (--ner), but no verified AstrLink Guard model directory was found. Pass --ner-model-dir or run scripts/pull-ner-model.ts first.",
-      );
-    }
-    nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" });
-  }
+  const nerRuntime = await resolveOptionalCliNerRuntime({
+    ner: values.ner,
+    noNer: values["no-ner"],
+    nerModelDir: values["ner-model-dir"],
+  });
   try {
     const result = await exportDeliveryPack({
       runDir: values.run,
@@ -1505,13 +1903,14 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
  // Read-only MCP, verify, deliver and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
+ if(cmd==='mcp-http'){await cmdMcpHttp(rest);return;}
  if(cmd==='bench'){await cmdBench(rest);return;}
  if(cmd==='verify'){await cmdVerify(rest);return;}
  if(cmd==='verify-export'){await cmdVerifyExport(rest);return;}
  if(cmd==='studio'){await cmdStudio(rest);return;}
  if(cmd==='deliver'){await cmdDeliver(rest);return;}
  if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
-  console.error('Usage: tsx src/cli.ts <diagnose|gate|deliver|verify|verify-export|studio|mcp|bench|execute> ...');
+  console.error('Usage: tsx src/cli.ts <diagnose|gate|deliver|verify|verify-export|studio|mcp|mcp-http|bench|execute> ...');
   process.exitCode=1;return;
  }
  if(cmd==='diagnose' || cmd==='gate') {
