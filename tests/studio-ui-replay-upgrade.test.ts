@@ -1016,4 +1016,199 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(emptyAnchorRes.valid, false);
     assert.equal(emptyAnchorRes.code, "CHAIN_BROKEN");
   });
+
+  it("aligns canRejectCase and submitRejectAndDistill with ALLOWED_TRANSITIONS across active and terminal case statuses", async () => {
+    const token = "cafebabe".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+
+    // 1. Direct unit check of extracted canRejectCase helper
+    const fnMatch = studioHtml.match(/function canRejectCase\([\s\S]*?\n  \}/);
+    assert.ok(fnMatch, "canRejectCase helper must exist in Studio script");
+    const fnSandbox: Record<string, unknown> = { Array };
+    vm.runInNewContext(`${fnMatch[0]}\nthis.canRejectCase = canRejectCase;`, fnSandbox);
+    const canRejectCase = fnSandbox.canRejectCase as (c: { status: string; allowedTransitions?: string[] } | null) => boolean;
+
+    assert.equal(canRejectCase(null), false);
+
+    // Server-supplied allowedTransitions takes precedence
+    for (const status of ["AWAITING_HUMAN", "AUTO_APPROVED", "APPROVED", "QUARANTINED"]) {
+      assert.equal(canRejectCase({ status, allowedTransitions: ["REJECTED", "COMPILED"] }), true, `${status} with REJECTED transition must be rejectable`);
+    }
+    assert.equal(canRejectCase({ status: "REJECTED", allowedTransitions: ["RULE_DRAFTED", "ARCHIVED"] }), true, "REJECTED remains distillable even when REJECTED is not in allowedTransitions");
+    assert.equal(canRejectCase({ status: "AWAITING_HUMAN", allowedTransitions: ["APPROVED"] }), false, "server-supplied allowedTransitions omitting REJECTED must be respected");
+    for (const terminal of ["COMPILED", "ARCHIVED", "STALE"]) {
+      assert.equal(canRejectCase({ status: terminal, allowedTransitions: [] }), false, `${terminal} must remain blocked`);
+    }
+
+    // Fallback when allowedTransitions is omitted
+    for (const allowed of ["AWAITING_HUMAN", "AUTO_APPROVED", "APPROVED", "QUARANTINED", "REJECTED"]) {
+      assert.equal(canRejectCase({ status: allowed }), true, `fallback must allow ${allowed}`);
+    }
+    for (const blocked of ["COMPILED", "ARCHIVED", "STALE", "DETECTED", "TRIALED", "RULE_DRAFTED"]) {
+      assert.equal(canRejectCase({ status: blocked }), false, `fallback must block ${blocked}`);
+    }
+
+    // 2. End-to-end Mini-DOM verification of reject-and-distill button state & rejectFirst payload
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const distillPayloads: Array<{ caseId: string; rejectFirst: boolean; reason: string }> = [];
+
+    const sha = "d".repeat(64);
+    const cases = [
+      {
+        caseId: "case-auto",
+        sourceSha256: sha,
+        status: "AUTO_APPROVED",
+        title: "自动归一案卷",
+        caseVersion: "sha256:" + "1".repeat(64),
+        allowedTransitions: ["REJECTED", "COMPILED", "STALE"],
+      },
+      {
+        caseId: "case-quar",
+        sourceSha256: sha,
+        status: "QUARANTINED",
+        title: "已隔离案卷",
+        caseVersion: "sha256:" + "2".repeat(64),
+        allowedTransitions: ["REJECTED", "COMPILED", "STALE"],
+      },
+      {
+        caseId: "case-rejected",
+        sourceSha256: sha,
+        status: "REJECTED",
+        title: "已驳回案卷",
+        caseVersion: "sha256:" + "3".repeat(64),
+        allowedTransitions: ["RULE_DRAFTED", "ARCHIVED", "STALE"],
+      },
+      {
+        caseId: "case-compiled",
+        sourceSha256: sha,
+        status: "COMPILED",
+        title: "已编译终态案卷",
+        caseVersion: "sha256:" + "4".repeat(64),
+        allowedTransitions: [],
+      },
+    ];
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        if (url === "/api/state") {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                hasSession: true,
+                sessionId: "sess-reject-1",
+                runId: "run-reject-1",
+                sourceFile: "reject_test.csv",
+                sourceSha256: sha,
+                healthIndex: { score: 85, grade: "B", dimensions: [] },
+                conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 },
+                excludedColumns: [],
+                cases,
+                rules: [],
+                backtests: {},
+              };
+            },
+          };
+        }
+        if (url === "/api/rules/distill") {
+          const parsed = JSON.parse(init?.body ?? "{}") as { caseId: string; rejectFirst: boolean; reason: string };
+          distillPayloads.push({
+            caseId: parsed.caseId,
+            rejectFirst: parsed.rejectFirst,
+            reason: parsed.reason,
+          });
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                data: {
+                  rule: { id: "rule-1", type: "sentinel_override", stage: "backtested", sourceCaseId: parsed.caseId },
+                  backtest: { summary: { passed: 1, contradictions: 0 } },
+                },
+              };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, data: {} };
+          },
+        };
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-reject-transitions.js" });
+    await flushMicrotasks();
+
+    dom.byId.get("tab-btn-review")!.click();
+
+    const selectQueueItem = async (caseId: string) => {
+      const btn = dom.byId.get("case-queue")!.findAll((n) => n.getAttribute("data-case-id") === caseId)[0];
+      assert.ok(btn, `Queue button for ${caseId} must exist`);
+      btn.click();
+      await flushMicrotasks();
+    };
+    const findRejectBtn = () =>
+      dom.byId.get("detail-panel")!.findAll((n) => n.tagName === "BUTTON" && n.textContent.includes("驳回并提炼规则"))[0];
+    const findDistillSubmitBtn = () =>
+      dom.byId.get("detail-panel")!.findAll((n) => n.tagName === "BUTTON" && n.textContent === "提炼并回测")[0];
+    const findDynamicById = (id: string) => dom.body.findAll((n) => n.id === id)[0];
+
+    // AUTO_APPROVED -> reject enabled, sends rejectFirst: true
+    await selectQueueItem("case-auto");
+    assert.equal(findRejectBtn().disabled, false, "AUTO_APPROVED case must enable reject button");
+    findRejectBtn().click();
+    findDynamicById("reject-reason")!.value = "保留原始业务值";
+    findDistillSubmitBtn().click();
+    await flushMicrotasks();
+    assert.deepEqual(distillPayloads[0], { caseId: "case-auto", rejectFirst: true, reason: "保留原始业务值" });
+
+    // QUARANTINED -> reject enabled, sends rejectFirst: true
+    await selectQueueItem("case-quar");
+    assert.equal(findRejectBtn().disabled, false, "QUARANTINED case must enable reject button");
+    findRejectBtn().click();
+    findDynamicById("reject-reason")!.value = "合法多期签署，勿隔离";
+    findDistillSubmitBtn().click();
+    await flushMicrotasks();
+    assert.deepEqual(distillPayloads[1], { caseId: "case-quar", rejectFirst: true, reason: "合法多期签署，勿隔离" });
+
+    // REJECTED -> reject enabled, sends rejectFirst: false
+    await selectQueueItem("case-rejected");
+    assert.equal(findRejectBtn().disabled, false, "REJECTED case must enable reject-and-distill button");
+    findRejectBtn().click();
+    findDynamicById("reject-reason")!.value = "补充规则提炼";
+    findDistillSubmitBtn().click();
+    await flushMicrotasks();
+    assert.deepEqual(distillPayloads[2], { caseId: "case-rejected", rejectFirst: false, reason: "补充规则提炼" });
+
+    // COMPILED -> terminal state remains disabled and ignores 'r' shortcut
+    await selectQueueItem("case-compiled");
+    assert.equal(findRejectBtn().disabled, true, "COMPILED terminal case must disable reject button");
+    dom.dispatchDocEvent("keydown", { key: "r", target: { tagName: "BODY" } });
+    assert.equal(findDynamicById("reject-box")!.classList.contains("show"), false);
+  });
 });

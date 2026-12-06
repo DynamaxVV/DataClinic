@@ -1678,8 +1678,9 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function canRejectCase(c) {
     if (!c) return false;
-    if (c.status === "AWAITING_HUMAN" || c.status === "REJECTED") return true;
-    return Array.isArray(c.allowedTransitions) && c.allowedTransitions.includes("REJECTED");
+    return Array.isArray(c.allowedTransitions)
+      ? (c.allowedTransitions.includes("REJECTED") || c.status === "REJECTED")
+      : ["AWAITING_HUMAN", "AUTO_APPROVED", "APPROVED", "QUARANTINED", "REJECTED"].includes(c.status);
   }
 
   function selectCaseById(caseId) {
