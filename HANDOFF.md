@@ -57,7 +57,7 @@ npm run contracts:check && npm run typecheck && npm test && npm run eval
 
 ## 5. 40+ 实表全链路只读审计遗留排雷清单（2026-12-06）
 
-- **P0-A 默认 `autoQuarantine` 越权隔离**：`src/state-machine.ts` 默认将 `constraint_ref`（含仅作查询期护栏的 `nonai-metric-mix-*`）与无唯一率门槛的低唯一率外键 `nonai-dup-pk-*` 自动隔离且无比例熔断（实测《第三产业》《数字社会》《招商楼宇层》误隔 >99.8%）；需禁止 `metric-mix` 生成 `QuarantineRows`、收紧 `dup-pk` 唯一率门槛并设比例熔断。
+- **P0-A 默认 `autoQuarantine` 越权隔离（`metric-mix` 已在工作区封堵，余留外键与熔断）**：当前工作区 `src/state-machine.ts` 已阻止 `nonai-metric-mix-*`/`rule-metric-mix-*` 生成 `QuarantineRows` 或自动隔离，但仍未尊重探针默认 `routingGate = "hold_for_human"` 且无比例熔断，叠加 `nonai-dup-pk-*` 对 `主键`/`id` 缺少唯一率门槛（实测《数字社会》《招商楼宇层》误隔 >99.9%）；需收紧 `dup-pk` 唯一率门槛、尊重 `hold_for_human` 并设比例熔断。
 - **P0-B 高歧义 `"无"` 自动清洗与驳回锁死**：`src/dsl.ts` 默认把 `"无"`/`"-"`/`"/"` 与 `暂无*`/`未知` 同等走 `AUTO_APPROVED`，且 `src/contracts/case.ts` / Studio 锁死 `AUTO_APPROVED` 与 `QUARANTINED` 不可转 `REJECTED`；需将高歧义占位词降为 `hold_for_human` 并放开人工驳回提炼规则。
 - **P1-C 执行/证明/探针与展示脱节（5 项）**：① `sentinel_override` 豁免/扩展词表贯通 `src/dsl.ts`；② `src/prove/`（`trialCandidate` / `computeResidual`）与 `src/dsl.ts` 口径对齐并接入编译期核验；③ `nonai-exposed-cdc-cols` 增软删除/旧镜像值域检查并去重空列；④ `nonai-time-inversion-*` 增 10/13 位 Epoch 时间戳及同前缀配对约束；⑤ CLI 透传 `trialDiffs` 至 manifest 并修正 Studio 回退 `computeConservation` 去重口径。
 - 详细论证与分层原则见 [DECISIONS.md](./DECISIONS.md) 第 9 条及 [docs/showcase/READINESS_AUDIT.md](./docs/showcase/READINESS_AUDIT.md)。

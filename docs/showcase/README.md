@@ -11,6 +11,7 @@
 | [DEMO_SAMPLES_AND_MCP_HUB.md](./DEMO_SAMPLES_AND_MCP_HUB.md) | **已定稿**：路线 B 三层 AI 与出域口径、46/47 赛方 `hzdata` 精确对账、路演标靶表矩阵与「补全版赛方数据 MCP 集」设计 | 开发选表、路演弹药与赛场互助 MCP 基线 |
 | [NARRATIVE_AND_OPC_STRATEGY.md](./NARRATIVE_AND_OPC_STRATEGY.md) | **内部校准定稿**：信源分级红线、两轮证伪清单（红队审校 + 互联网生态定价实证）、OPC 先后演进路径（开源底板 → 国内迷你 FDE → 出海买断）、五评委对位与 5 分钟单线骨架 | 重写提交说明书/讲稿、做 PPT 与 Q&A 拆弹基准（内部底稿，不直接外传） |
 | [READINESS_AUDIT.md](./READINESS_AUDIT.md) | **已成稿**：现状核验、P0 缺陷与修复记录、残余风险提示及 P1/P2 行动建议 | 提交前自查排雷与风控口径对齐 |
+| [OFFLINE_MODEL_EVAL_REPORT.md](./OFFLINE_MODEL_EVAL_REPORT.md) | **已成稿**：DataClinic v2 净化基准全量评测报告（14 组云端脱敏/本地开源对照＋4 组垂直模型重算＋37MB 离线 CPU NER＋宽表预算修复复盘与分档部署选型） | 模型部署选型依据、路演答辩数据支撑与工程基线留档 |
 | `catalog/` | **已生成**：[`hzdata_catalog_overview.csv`](./catalog/hzdata_catalog_overview.csv)（23,898 行全库总表预览）与 [`hzdata_patched_preview.csv`](./catalog/hzdata_patched_preview.csv)（48 套本地补全表预览），`utf-8-sig` 编码 | 供自己与其他队伍用 Excel/Numbers 快速浏览选表 |
 | `pitch-deck/` | 路演 PPT / PDF 与讲稿大纲（待导出） | 12 月 8 日 5 分钟路演 + 3–5 分钟问答 |
 | [demo-script.md](./demo-script.md) | **已成稿**：现场演示逐分钟操作脚本、Q&A 预案与三级断网兜底方案 | 防止现场翻车、控制节奏在 5 分钟内 |
