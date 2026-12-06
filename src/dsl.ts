@@ -81,7 +81,16 @@ export function sqlStringLiteral(val: string): string {
 }
 
 /**
- * Normalize `MapDictionaryValue.mapping` keys by trimming whitespace consistently across
+ * Trim ONLY leading and trailing ASCII space (`0x20`) characters, matching the exact semantics
+ * of 1-argument SQL `TRIM(CAST(col AS VARCHAR))` in both SQLite and DuckDB (preserving tabs,
+ * newlines, and Unicode spaces like `\u00a0`).
+ */
+export function trimSqlSpaces(value: string): string {
+  return value.replace(/^ +| +$/g, "");
+}
+
+/**
+ * Normalize `MapDictionaryValue.mapping` keys by trimming ASCII spaces consistently across
  * SQLite savepoint previews, DuckDB compilation, and proof-sandbox trial/residual checks.
  * Fails closed when two distinct keys normalize to the same trimmed key with conflicting targets.
  */
@@ -94,7 +103,7 @@ export function normalizeDictionaryMapping(
   }
   const normalized = new Map<string, string | null>();
   for (const [rawKey, targetVal] of entries) {
-    const trimmedKey = rawKey.trim();
+    const trimmedKey = trimSqlSpaces(rawKey);
     if (normalized.has(trimmedKey) && normalized.get(trimmedKey) !== targetVal) {
       return {
         ok: false,
@@ -115,7 +124,6 @@ const SAFE_WHERE_KEYWORDS = new Set([
   "null",
   "true",
   "false",
-  "glob",
   "between",
   "case",
   "when",
@@ -161,6 +169,15 @@ const SAFE_CAST_TYPES = new Set([
 ]);
 
 const FORBIDDEN_WHERE_KEYWORDS = new Set([
+  "like",
+  "ilike",
+  "regexp",
+  "match",
+  "glob",
+  "similar",
+  "similar_to",
+  "rlike",
+  "window",
   "select",
   "union",
   "intersect",
@@ -761,16 +778,17 @@ export function buildMapDictionarySqlExpr(
   const whenClauses: string[] = [];
   const matchKeys: string[] = [];
 
+  const trimmedCol = `TRIM(CAST(${colExpr} AS VARCHAR))`;
   for (const [trimmedFromVal, toVal] of normalizedResult.normalized.entries()) {
     const fromLit = sqlStringLiteral(trimmedFromVal);
     const toLit = toVal === null ? "NULL" : sqlStringLiteral(toVal);
     matchKeys.push(fromLit);
-    whenClauses.push(`WHEN TRIM(${colExpr}) = ${fromLit} THEN ${toLit}`);
+    whenClauses.push(`WHEN ${trimmedCol} = ${fromLit} THEN ${toLit}`);
   }
 
   const guard = whereSql?.trim() ? `(${whereSql.trim()}) AND ` : "";
   const matchCond =
-    `${guard}${colExpr} IS NOT NULL AND TRIM(${colExpr}) IN (${matchKeys.join(", ")})`;
+    `${guard}${colExpr} IS NOT NULL AND ${trimmedCol} IN (${matchKeys.join(", ")})`;
   const nextExpr = `CASE WHEN ${matchCond} THEN (CASE ${whenClauses.join(" ")} ELSE ${colExpr} END) ELSE ${colExpr} END`;
   return { nextExpr, changedPredicate: matchCond };
 }

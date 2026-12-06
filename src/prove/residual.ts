@@ -1,5 +1,5 @@
 import type { RepairOp, RiskTier } from '../contracts/repair.js';
-import { DEFAULT_SENTINEL_TOKENS, normalizeDictionaryMapping } from '../dsl.js';
+import { DEFAULT_SENTINEL_TOKENS, normalizeDictionaryMapping, trimSqlSpaces } from '../dsl.js';
 import { canonicalJson } from '../contracts/case.js';
 import { rowHash, type Row } from './control-totals.js';
 
@@ -98,7 +98,7 @@ export function computeResidual(op: RepairOp, before: Row[], after: Row[], quara
             if (!mapCheck.ok) {
               fail(mapCheck.reason);
             } else {
-              const trimmedKey = String(old[col]).trim();
+              const trimmedKey = trimSqlSpaces(String(old[col]));
               if (!mapCheck.normalized.has(trimmedKey) || next[col] !== mapCheck.normalized.get(trimmedKey)) {
                 fail('Value outside declared mapping');
               }

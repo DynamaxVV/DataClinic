@@ -1580,4 +1580,295 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       await wsRare.close();
     }
   });
+
+  it("R3 hardening: opened-conn view check (B1), late-discovered sensitive backfill (M3), ambiguous-only label & unobserved all-sentinel (M4/#14), forbidden unquoted SQL ops (M10), and tab trim parity (M11)", async () => {
+    const { verifyOpenedGateIdentity } = await import("../src/mcp/read-only-server.js");
+    const { ContractError } = await import("../src/contracts/envelope.js");
+    const { createRuleDraft } = await import("../src/rules/schema.js");
+
+    // 1. M3 + M11: Late-discovered sensitive column ('联系备注' has 'Li' on row 1 and phone on row 200)
+    //    AND tab-wrapped cell '\tA\t' parity across preview and DuckDB compilation
+    const lateCsv = path.join(testRoot, "r3-late-pii.csv");
+    const lateRows = ["id,联系备注,状态,like,label"];
+    lateRows.push("1,Li,\tA\t,yes,alpha");
+    lateRows.push("2,正常备注_2,  A  ,no,beta");
+    for (let i = 3; i <= 199; i += 1) {
+      lateRows.push(`${i},正常备注_${i},正常,no,gamma`);
+    }
+    // Row 200 reveals '联系备注' contains a phone number far outside topValues & sampleRows!
+    lateRows.push("200,13800138000,正常,no,delta");
+    fs.writeFileSync(lateCsv, lateRows.join("\n") + "\n", "utf8");
+
+    const wsLate = await createWorkspace({
+      sourcePath: lateCsv,
+      cacheDir: path.join(testRoot, "cache-r3-late"),
+    });
+    try {
+      // M10: Forbidden unquoted SQL operators take precedence even when a column is literally named 'like'
+      for (const badWhere of [
+        "\"label\" like 'a%'",
+        "\"label\" ILIKE 'a%'",
+        "\"label\" glob 'a*'",
+        "\"label\" regexp 'a'",
+        "\"label\" rlike 'a'",
+        "\"label\" match 'a'",
+      ]) {
+        const res = validateRepairOpSchema(wsLate.profile, {
+          op: "MapDictionaryValue",
+          findingId: "f-m10",
+          column: "label",
+          mapping: { alpha: "ALPHA" },
+          whereSql: badWhere,
+          reason: "test forbidden unquoted op",
+        });
+        assert.equal(res.ok, false, `unquoted operator must be rejected even with column 'like': ${badWhere}`);
+      }
+      // Properly double-quoted column "like" IS still allowed
+      const quotedLikeCol = validateRepairOpSchema(wsLate.profile, {
+        op: "MapDictionaryValue",
+        findingId: "f-m10-ok",
+        column: "label",
+        mapping: { alpha: "ALPHA" },
+        whereSql: "\"like\" = 'yes'",
+        reason: "quoted column named like",
+      });
+      assert.equal(quotedLikeCol.ok, true, quotedLikeCol.ok ? "" : quotedLikeCol.reason);
+
+      // M4 + Minor #14: Ambiguous-only Option A explicitly names observed ambiguous tokens;
+      // nonai-all-sentinel-empty-col ALWAYS holds when hasUnobservedDistinct even if all 4 ambiguous tokens are included
+      const ambOnlyProfile = {
+        ...wsLate.profile,
+        columns: [
+          ...wsLate.profile.columns,
+          {
+            name: "仅无列",
+            inferredType: "text" as const,
+            nullCount: 0,
+            emptyCount: 0,
+            distinctCount: 2,
+            uniqueRatio: 0.01,
+            topValues: [{ value: "无", count: 10 }, { value: "有效", count: 190 }],
+            patternSketch: [],
+          },
+          {
+            name: "未观测全占位列",
+            inferredType: "text" as const,
+            nullCount: 0,
+            emptyCount: 0,
+            distinctCount: 5,
+            uniqueRatio: 0.025,
+            topValues: [{ value: "暂无信息", count: 100 }, { value: "N/A", count: 90 }],
+            patternSketch: [],
+          },
+        ],
+      };
+      const ambOnlyFindings = [
+        {
+          id: "nonai-sentinel-仅无列",
+          kind: "field_pollution" as const,
+          tier: "deterministic" as const,
+          severity: "medium" as const,
+          columns: ["仅无列"],
+          title: "疑似语义占位词",
+          selector: { type: "sql" as const, query: "SELECT id FROM dataset" },
+          rootCause: "ambiguous",
+          suggestion: "review",
+          affectedCount: 10,
+          affectedRatio: 0.05,
+          matchedIds: ["1"],
+          sampleRows: [{ id: "1", 仅无列: "无" }],
+        },
+        {
+          id: "nonai-all-sentinel-empty-col",
+          kind: "schema_slice" as const,
+          tier: "deterministic" as const,
+          severity: "low" as const,
+          columns: ["未观测全占位列"],
+          title: "全伪空占位列",
+          selector: { type: "sql" as const, query: "SELECT id FROM dataset" },
+          rootCause: "all sentinel",
+          suggestion: "drop",
+          affectedCount: 200,
+          affectedRatio: 1,
+          matchedIds: ["1"],
+          sampleRows: [{ id: "1", 未观测全占位列: "暂无信息" }],
+        },
+      ];
+      const includeAll4Ambiguous = {
+        ...createRuleDraft({
+          id: "incl-all-4",
+          type: "sentinel_override",
+          column: "未观测全占位列",
+          includeTokens: ["-", "--", "/", "无"],
+          rationale: "全部纳入",
+        }),
+        stage: "enforced" as const,
+      };
+      const r3BuiltCases = buildGateCaseFiles(ambOnlyProfile, ambOnlyFindings, {
+        autoApproveDeterministic: true,
+        rules: [includeAll4Ambiguous],
+      });
+      const ambOnlyCase = r3BuiltCases.find((c) => c.findingId === "nonai-sentinel-仅无列");
+      assert.ok(ambOnlyCase);
+      assert.equal(ambOnlyCase.routingGate, "hold_for_human");
+      assert.match(ambOnlyCase.options[0]?.label ?? "", /疑似语义占位词.*'无'.*其余未观测歧义词保持原值/);
+      if (ambOnlyCase.options[0]?.ops[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(ambOnlyCase.options[0].ops[0].excludeSentinels?.sort(), ["-", "--", "/"].sort());
+      }
+      const allSentUnobsCase = r3BuiltCases.find((c) => c.findingId === "nonai-all-sentinel-empty-col");
+      assert.ok(allSentUnobsCase);
+      assert.equal(
+        allSentUnobsCase.routingGate,
+        "hold_for_human",
+        "nonai-all-sentinel-empty-col with hasUnobservedDistinct must ALWAYS hold even if all 4 ambiguous tokens are included",
+      );
+
+      // Compile gate with M3 (late-discovered sensitive '联系备注' containing 'Li' on row 1) + M11 ('\tA\t' vs '  A  ')
+      const lateCases = [
+        {
+          caseId: "case-r3-m11",
+          findingId: "manual-map-r3",
+          sourceSha256: wsLate.profile.sourceHash,
+          kind: "format_type" as const,
+          severity: "low" as const,
+          routingGate: "hold_for_human" as const,
+          status: "approved_human" as const,
+          title: "映射状态并测试回填Li脱敏",
+          columns: ["状态"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "A",
+          approvedOps: [
+            {
+              op: "MapDictionaryValue" as const,
+              findingId: "manual-map-r3",
+              column: "状态",
+              mapping: { A: "Alpha" },
+              reason: "Contact Li and Link approved A -> Alpha",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          caseId: "case-r3-q",
+          findingId: "manual-q-r3",
+          sourceSha256: wsLate.profile.sourceHash,
+          kind: "entity_topology" as const,
+          severity: "high" as const,
+          routingGate: "hold_for_human" as const,
+          status: "quarantined" as const,
+          title: "隔离异常行",
+          columns: ["label"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "Q",
+          approvedOps: [
+            {
+              op: "QuarantineRows" as const,
+              findingId: "manual-q-r3",
+              conflictKind: "entity_topology" as const,
+              selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE id = '3'" },
+              reason: "Check owner Li record",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      const r3Dir = path.join(testRoot, "r3-late-gate");
+      const r3Db = path.join(r3Dir, "verified_gate.duckdb");
+      const r3Receipt = path.join(r3Dir, "gate_receipt.json");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: wsLate.sqlitePath,
+        profile: wsLate.profile,
+        healthIndex: computeDataHealthIndex(wsLate.profile, []),
+        cases: lateCases,
+        findings: [],
+        privacyMode: "offline",
+        duckdbPath: r3Db,
+        receiptPath: r3Receipt,
+      });
+
+      // M3: 'Li' from row 1 of late-discovered sensitive col '联系备注' (detected at row 200) is masked in opPreviews, audit_lineage_log, and quarantine_summary_view!
+      assert.equal(compiled.meta.excluded_sensitive_columns.includes("联系备注"), true);
+      const opPrevText = JSON.stringify(compiled.dryRun.opPreviews);
+      assert.equal(/\bLi\b/.test(opPrevText), false, "late-discovered sensitive col backfill must mask 'Li' in opPreviews");
+      assert.equal(opPrevText.includes("Link"), true);
+      // M11: preview only affected row 2 ('  A  '), NOT row 1 ('\tA\t')
+      assert.equal(compiled.dryRun.opPreviews[0]?.affectedRows, 1);
+
+      const engine = await GateReadOnlyEngine.open({ duckdbPath: r3Db, receiptPath: r3Receipt });
+      try {
+        // M11: in compiled DuckDB clean_verified_view, row 1 ('\tA\t') is untouched while row 2 ('  A  ') -> 'Alpha'
+        const rows = await engine.queryVerifiedSql("SELECT id, \"状态\" FROM clean_verified_view WHERE id IN ('1', '2') ORDER BY CAST(id AS INT)");
+        assert.equal(rows.rows.find((r) => String(r.id) === "1")?.["状态"], "\tA\t", "SQL TRIM must preserve tabs on row 1");
+        assert.equal(rows.rows.find((r) => String(r.id) === "2")?.["状态"], "Alpha", "SQL TRIM must match ASCII spaces on row 2");
+
+        // M3: 'Li' never leaks in audit_lineage_log or quarantine_summary_view
+        const auditDump = JSON.stringify((await engine.queryVerifiedSql("SELECT * FROM audit_lineage_log")).rows);
+        assert.equal(/\bLi\b/.test(auditDump), false, "late-discovered sensitive col backfill must mask 'Li' in audit_lineage_log");
+        assert.equal(auditDump.includes("Link"), true);
+        const qDump = JSON.stringify((await engine.queryVerifiedSql("SELECT * FROM quarantine_summary_view")).rows);
+        assert.equal(/\bLi\b/.test(qDump), false, "late-discovered sensitive col backfill must mask 'Li' in quarantine_summary_view");
+      } finally {
+        await engine.close();
+      }
+
+      // B1: Tampering quarantine_summary_view to expose raw_record_json (while leaving all 3 content hashes,
+      //     _gate_metadata, and audit_lineage_log untouched!) MUST fail closed in BOTH verifyOpenedGateIdentity and GateReadOnlyEngine.open!
+      const verifiedR3 = await verifyGateSafe({ duckdbPath: r3Db, receiptPath: r3Receipt });
+      assert.equal(verifiedR3.ok, true);
+      if (verifiedR3.ok) {
+        const badViewDb = path.join(r3Dir, "tampered_qview.duckdb");
+        fs.copyFileSync(r3Db, badViewDb);
+        {
+          const wInst = await DuckDBInstance.create(badViewDb);
+          const wConn = await wInst.connect();
+          try {
+            await wConn.run(
+              "CREATE OR REPLACE VIEW quarantine_summary_view AS SELECT _row_id, primary_key_value, finding_id, conflict_kind, quarantine_reason, quarantined_at, raw_record_json FROM quarantine_conflicts;",
+            );
+            await wConn.run("CHECKPOINT;");
+          } finally {
+            wConn.closeSync();
+            wInst.closeSync();
+          }
+        }
+        const badStat = fs.statSync(badViewDb);
+        const bInst = await DuckDBInstance.create(badViewDb, { access_mode: "READ_ONLY" });
+        const bConn = await bInst.connect();
+        try {
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(bConn, badViewDb, {
+                statBefore: { dev: badStat.dev, ino: badStat.ino, size: badStat.size, mtimeMs: badStat.mtimeMs },
+                canonicalDbPath: fs.realpathSync(badViewDb),
+                chainHeadHash: verifiedR3.report.chain.headHash,
+                chainEntryCount: verifiedR3.report.chain.entryCount,
+                conservation: {
+                  raw: verifiedR3.report.conservation.raw,
+                  clean: verifiedR3.report.conservation.clean,
+                  quarantined: verifiedR3.report.conservation.quarantined,
+                },
+                contentHashes: verifiedR3.report.contentHashes,
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+            "verifyOpenedGateIdentity must reject quarantine_summary_view exposing raw_record_json even when content hashes & chain match",
+          );
+        } finally {
+          bConn.closeSync();
+          bInst.closeSync();
+        }
+        await assert.rejects(
+          () => GateReadOnlyEngine.open({ duckdbPath: badViewDb }),
+          (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          "GateReadOnlyEngine.open must fail closed when quarantine_summary_view exposes raw_record_json",
+        );
+        fs.rmSync(badViewDb, { force: true });
+      }
+    } finally {
+      await wsLate.close();
+    }
+  });
 });

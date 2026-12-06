@@ -2500,6 +2500,69 @@ describe("Rule flywheel hardening: self-contradiction skip, store tamper/conflic
         { passed: 2, failed: 0, contradictions: 0 },
         { expectedAnchor: freshAnchor },
       );
+
+      // 9. R3 M7: Unified lock across rulesPath & regressionPath — live lock on rulesPath blocks appendRegression too
+      const unifiedLockPath = `${sheetStore.rulesPath}.lock`;
+      fs.writeFileSync(
+        unifiedLockPath,
+        JSON.stringify({ pid: process.pid, lockToken: "unified-holder", createdAt: new Date().toISOString() }),
+      );
+      try {
+        assert.throws(
+          () =>
+            sheetStore.appendRegression({
+              sourceSha256: ws.profile.sourceHash,
+              caseId: "case-blocked-by-unified-lock",
+              findingId: "nonai-sentinel-合作类型",
+              kind: "field_pollution",
+              columns: ["合作类型"],
+              decision: "skipped",
+              rationale: "blocked",
+            }),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "appendRegression must serialize on the same unified rulesPath lock as transitionStage/recordBacktestSummary",
+        );
+      } finally {
+        fs.rmSync(unifiedLockPath, { force: true });
+      }
+
+      // 10. R3 Minor #16: scope='source' enforces BOTH datasetKey AND sourceSha256 for :sheet: datasets,
+      //     while scope='dataset' matches across different workbook SHA versions of the same sheet
+      const otherShaSheetEntry = sheetStore.appendRegression({
+        sourceSha256: "b".repeat(64),
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        caseId: "case-other-sha-sheet1",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "rejected",
+        rationale: "旧版本Sheet1保留'无'",
+        preservedTokens: ["无"],
+      });
+      const btSourceStrict = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [otherShaSheetEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        regressionScope: "source",
+      });
+      assert.equal(
+        btSourceStrict.summary.contradictions,
+        0,
+        "scope='source' must require matching sourceSha256 even when :sheet: datasetKey matches",
+      );
+      const btDatasetAcrossVersions = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [otherShaSheetEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        regressionScope: "dataset",
+      });
+      assert.equal(
+        btDatasetAcrossVersions.summary.contradictions,
+        1,
+        "scope='dataset' matches across sourceSha256 versions of the same :sheet: datasetKey",
+      );
     } finally {
       await ws.close();
     }

@@ -286,12 +286,9 @@ export function buildGateCaseFiles(
           f.id === "nonai-all-sentinel-empty-col" &&
           droppable.some((c) => {
             const info = analyzeColumnSentinels(profile, f, c, options?.rules);
-            // Hold for human if an ambiguous token is observed OR if bounded profiling did not
-            // observe every distinct value in the column (rare unseen '无'/'-'/'--'/'/' cannot be ruled out).
-            return (
-              info.hasUnresolvedAmbiguous ||
-              (info.hasUnobservedDistinct && info.allUnincludedAmbiguousTokens.length > 0)
-            );
+            // Always hold for human if an ambiguous token is observed OR if bounded profiling did not
+            // observe every distinct value in the column (unobserved non-sentinel or ambiguous tokens cannot be ruled out).
+            return info.hasUnresolvedAmbiguous || info.hasUnobservedDistinct;
           });
         routingGate = allSentinelHasAmbiguous ? "hold_for_human" : "auto_recommend";
         candidateOptions.push({
@@ -398,7 +395,7 @@ export function buildGateCaseFiles(
         ]);
         candidateOptions.push({
           key: "A",
-          label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
+          label: `将列「${colName}」中的疑似语义占位词（${sentinelInfo.unresolvedAmbiguousTokens.map((t) => `'${t}'`).join("/")}）归一为规范 NULL（其余未观测歧义词保持原值）`,
           ops: [
             {
               op: "NormalizeColumnFormat",
@@ -691,11 +688,18 @@ export function isFindingSuppressedByActiveRules(
       case "sentinel_override": {
         const col = rule.column.trim();
         if (!col) break;
-        if (
-          findingId === `nonai-sentinel-${col}` ||
-          findingId === `nonai-zero-sentinel-${col}` ||
-          (findingId === "nonai-all-sentinel-empty-col" && caseCols.has(col))
-        ) {
+        const excludeTokens = rule.excludeTokens ?? [];
+        const includeTokens = rule.includeTokens ?? [];
+        const hasExclude = excludeTokens.length > 0;
+        const hasInclude = includeTokens.length > 0;
+        const excludesZero = excludeTokens.some((t) => t.trim() === "0");
+        if (findingId === `nonai-sentinel-${col}` && (hasExclude || hasInclude)) {
+          return true;
+        }
+        if (findingId === "nonai-all-sentinel-empty-col" && hasExclude && caseCols.has(col)) {
+          return true;
+        }
+        if (findingId === `nonai-zero-sentinel-${col}` && excludesZero) {
           return true;
         }
         break;
@@ -703,15 +707,12 @@ export function isFindingSuppressedByActiveRules(
       case "numeric_guard": {
         const col = rule.column.trim();
         if (!col) break;
-        if (
-          findingId === `nonai-zero-sentinel-${col}` ||
-          findingId === `nonai-sci-notation-${col}` ||
-          findingId === `rule-numeric-guard-${col}` ||
-          (caseCols.has(col) &&
-            (findingId.startsWith("nonai-zero-sentinel-") ||
-              findingId.startsWith("nonai-sci-notation-") ||
-              findingId.startsWith("rule-numeric-guard-")))
-        ) {
+        // Only explicit disallowZero=false suppresses zero-sentinel probes, and only explicit
+        // disallowSciNotation=false suppresses sci-notation probes; min/max-only guards never do.
+        if (findingId === `nonai-zero-sentinel-${col}` && rule.disallowZero === false) {
+          return true;
+        }
+        if (findingId === `nonai-sci-notation-${col}` && rule.disallowSciNotation === false) {
           return true;
         }
         break;
@@ -720,10 +721,8 @@ export function isFindingSuppressedByActiveRules(
         const valCol = rule.valueColumn.trim();
         if (!valCol) break;
         if (
-          findingId === `nonai-metric-mix-${valCol}` ||
-          findingId === `rule-metric-mix-${valCol}` ||
-          (caseCols.has(valCol) &&
-            (findingId.startsWith("nonai-metric-mix-") || findingId.startsWith("rule-metric-mix-")))
+          rule.requireFilterOnAggregate === false &&
+          (findingId === `nonai-metric-mix-${valCol}` || findingId === `rule-metric-mix-${rule.id}`)
         ) {
           return true;
         }
@@ -733,6 +732,7 @@ export function isFindingSuppressedByActiveRules(
         const col = rule.column.trim();
         if (!col) break;
         if (
+          rule.decision === "allow_expose" &&
           (findingId.includes("privacy") || findingId.includes("pii")) &&
           (caseCols.has(col) || findingId.endsWith(`-${col}`))
         ) {
@@ -743,6 +743,19 @@ export function isFindingSuppressedByActiveRules(
     }
   }
   return false;
+}
+
+function hasCaseSnapshotDrifted(c: Case, base: GateCaseFile): boolean {
+  const hasFp =
+    typeof c.uiHints?.findingFingerprint === "string" &&
+    typeof base.findingFingerprint === "string";
+  if (hasFp) {
+    return c.uiHints!.findingFingerprint !== base.findingFingerprint;
+  }
+  return (
+    typeof c.uiHints?.affectedCount === "number" &&
+    c.uiHints.affectedCount !== base.affectedCount
+  );
 }
 
 export function reconcileStudioCases(
@@ -778,20 +791,66 @@ export function reconcileStudioCases(
     );
   }
 
-  // Track findingIds that already have a non-ARCHIVED active case so a superseded older ARCHIVED
-  // entry for the same finding is cleanly dropped rather than retained or reopened a second time.
-  const activeNonArchivedFindings = new Set<string>();
+  // Pre-scan per findingId so:
+  // 1) A valid (non-drifted) non-ARCHIVED case supersedes any stale ARCHIVED or stale decision records.
+  // 2) Multiple ARCHIVED records for the same findingId deduplicate cleanly (preferring a non-drifted match).
+  const validNonArchivedFindings = new Set<string>();
+  const preferredArchivedByFinding = new Map<string, Case>();
   for (const c of cases) {
-    if (c.findingId && baselineById.has(c.findingId) && c.status !== "ARCHIVED") {
-      activeNonArchivedFindings.add(c.findingId);
+    if (!c.findingId) continue;
+    const base = baselineById.get(c.findingId);
+    if (!base) continue;
+    const drifted = hasCaseSnapshotDrifted(c, base);
+    if (c.status === "ARCHIVED") {
+      if (!drifted && !preferredArchivedByFinding.has(c.findingId)) {
+        preferredArchivedByFinding.set(c.findingId, c);
+      }
+    } else if (
+      c.status === "APPROVED" ||
+      c.status === "QUARANTINED" ||
+      c.status === "COMPILED"
+    ) {
+      if (!drifted) {
+        validNonArchivedFindings.add(c.findingId);
+      }
+    } else {
+      validNonArchivedFindings.add(c.findingId);
     }
   }
 
   const existingCaseIds = new Set(cases.map((c) => c.caseId));
+  const allocateReopenedId = (base: GateCaseFile): string => {
+    let reopenedId = base.caseId;
+    if (existingCaseIds.has(reopenedId)) {
+      reopenedId = `${base.caseId}-reopened-${base.affectedCount}`;
+      let suffix = 2;
+      while (existingCaseIds.has(reopenedId)) {
+        reopenedId = `${base.caseId}-reopened-${base.affectedCount}-${suffix}`;
+        suffix += 1;
+      }
+    }
+    existingCaseIds.add(reopenedId);
+    return reopenedId;
+  };
+
   const retained: Case[] = [];
   const reopened: GateCaseFile[] = [];
   const represented = new Set<string>();
   const reopenedFindings = new Set<string>();
+
+  const reopenOnce = (base: GateCaseFile): void => {
+    represented.add(base.findingId);
+    if (reopenedFindings.has(base.findingId)) return;
+    reopenedFindings.add(base.findingId);
+    reopened.push({
+      ...base,
+      caseId: allocateReopenedId(base),
+      status: "pending_review",
+      actor: "unassigned",
+      selectedOptionKey: null,
+      approvedOps: [],
+    });
+  };
 
   for (const c of cases) {
     if (!c.findingId) continue;
@@ -799,43 +858,35 @@ export function reconcileStudioCases(
     if (!base) continue;
 
     if (c.status === "ARCHIVED") {
-      if (activeNonArchivedFindings.has(c.findingId)) {
-        // Superseded by a newer non-ARCHIVED case for the same finding; omit stale ARCHIVED record.
+      if (validNonArchivedFindings.has(c.findingId)) {
+        // Superseded by a valid non-ARCHIVED case for the same finding; omit stale ARCHIVED record.
         continue;
       }
-      const countChanged =
-        typeof c.uiHints?.affectedCount === "number" &&
-        c.uiHints.affectedCount !== base.affectedCount;
-      const fingerprintChanged =
-        typeof c.uiHints?.findingFingerprint === "string" &&
-        typeof base.findingFingerprint === "string" &&
-        c.uiHints.findingFingerprint !== base.findingFingerprint;
-      if (countChanged || fingerprintChanged) {
-        represented.add(c.findingId);
-        if (!reopenedFindings.has(c.findingId)) {
-          reopenedFindings.add(c.findingId);
-          let reopenedId = base.caseId;
-          if (existingCaseIds.has(reopenedId)) {
-            reopenedId = `${base.caseId}-reopened-${base.affectedCount}`;
-            let suffix = 2;
-            while (existingCaseIds.has(reopenedId)) {
-              reopenedId = `${base.caseId}-reopened-${base.affectedCount}-${suffix}`;
-              suffix += 1;
-            }
-          }
-          existingCaseIds.add(reopenedId);
-          reopened.push({
-            ...base,
-            caseId: reopenedId,
-            status: "pending_review",
-            actor: "unassigned",
-            selectedOptionKey: null,
-            approvedOps: [],
-          });
+      const preferred = preferredArchivedByFinding.get(c.findingId);
+      if (preferred) {
+        // Deduplicate multiple ARCHIVED records for the same findingId: retain only the preferred match.
+        if (c === preferred && !represented.has(c.findingId)) {
+          represented.add(c.findingId);
+          retained.push(c);
         }
-        // Explicitly do NOT push stale ARCHIVED case `c` into `retained`
         continue;
       }
+      // Every ARCHIVED record for this findingId has drifted -> reopen at most once and drop stale ARCHIVED.
+      reopenOnce(base);
+      continue;
+    }
+
+    if (
+      (c.status === "APPROVED" || c.status === "QUARANTINED" || c.status === "COMPILED") &&
+      hasCaseSnapshotDrifted(c, base)
+    ) {
+      // Stale approval/quarantine/compile whose underlying finding shifted: never silently apply
+      // the old selectedOptionKey to the mutated baseline ops; exclude stale record and reopen once
+      // (unless a newer valid case for the same findingId is already present).
+      if (!validNonArchivedFindings.has(c.findingId)) {
+        reopenOnce(base);
+      }
+      continue;
     }
 
     represented.add(c.findingId);

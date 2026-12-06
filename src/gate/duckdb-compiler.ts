@@ -761,6 +761,8 @@ export async function compileVerifiedDuckDbGate(
       batchTuples = [];
     };
 
+    const lateDiscoveredSensitiveCols: string[] = [];
+
     for (const rawRow of sqliteStmt.iterate()) {
       const rec = rawRow as Record<string, unknown>;
       const rowId = Number(rec._row_id);
@@ -791,6 +793,7 @@ export async function compileVerifiedDuckDbGate(
               addShortPiiValue(shortPiiSet, text);
               detectedSensitive.add(col);
               shortPiiSourceCols.add(col);
+              lateDiscoveredSensitiveCols.push(col);
               scanRemainingCols.delete(col);
             }
           }
@@ -807,6 +810,24 @@ export async function compileVerifiedDuckDbGate(
       }
     }
     await flushRawBatch();
+
+    // Backfill earlier rows for any column newly discovered as sensitive mid-stream so early short
+    // PII values (e.g. "Li" on row 1 before a phone number on row 200) are masked everywhere.
+    for (const lateCol of lateDiscoveredSensitiveCols) {
+      const colIdent = quoteIdent(lateCol);
+      const backfillStmt = roSqlite.prepare(
+        `SELECT ${colIdent} AS v FROM dataset WHERE ${colIdent} IS NOT NULL`,
+      );
+      for (const bfRow of backfillStmt.iterate()) {
+        const val = (bfRow as { v?: unknown }).v;
+        if (val === null || val === undefined) continue;
+        const text = String(val);
+        addShortPiiValue(shortPiiSet, text);
+        for (const hit of valueRules(text, lateCol)) {
+          known.add(text.slice(hit.start, hit.end), hit.kind);
+        }
+      }
+    }
 
     // Also register any PII values present in quarantined raw records so KnownValues & shortPiiValues catch them in reasons/diffs
     for (const q of dryRun.quarantineEntries) {
@@ -1386,11 +1407,6 @@ export async function compileVerifiedDuckDbGate(
       fs.renameSync(tmpReceiptPath, targetReceiptPath);
       placedReceipt = true;
       committed = true;
-
-      // Phase 3: Remove backups after full 3-artifact publication succeeds
-      if (movedDuckBak) fs.rmSync(bakDuckPath, { force: true });
-      if (movedSemanticBak) fs.rmSync(bakSemanticPath, { force: true });
-      if (movedReceiptBak) fs.rmSync(bakReceiptPath, { force: true });
     } catch (publishErr) {
       // Transactional rollback: undo any placed artifacts and restore all backups cleanly
       const restoreFile = (placed: boolean, target: string, hadBak: boolean, bak: string): void => {
@@ -1410,6 +1426,21 @@ export async function compileVerifiedDuckDbGate(
       restoreFile(placedDuck, absDuckPath, movedDuckBak, bakDuckPath);
       fs.rmSync(tmpReceiptPath, { force: true });
       throw publishErr;
+    }
+
+    // Phase 3: Best-effort backup cleanup OUTSIDE rollback catch so a post-commit unlink error
+    // can never trigger rollback of the newly committed DuckDB container.
+    for (const [moved, bakPath] of [
+      [movedDuckBak, bakDuckPath],
+      [movedSemanticBak, bakSemanticPath],
+      [movedReceiptBak, bakReceiptPath],
+    ] as const) {
+      if (!moved) continue;
+      try {
+        fs.rmSync(bakPath, { force: true });
+      } catch {
+        // Best-effort post-commit cleanup
+      }
     }
 
     const receiptPath = targetReceiptPath;

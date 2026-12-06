@@ -14,6 +14,7 @@ import {
   GATE_CHAIN_GENESIS,
   computeGateEntryHash,
   createTableContentHasher,
+  normalizeViewSql,
 } from "../gate/hash-chain.js";
 import { quoteIdent } from "../csv-loader.js";
 import type { DataGateMeta, MeteringReceipt } from "../types.js";
@@ -124,6 +125,25 @@ async function computeLiveTableContentHash(
     result.closeSync();
   }
   return { hash: hasher.digest(), rowCount };
+}
+
+const EXPECTED_QUARANTINE_SUMMARY_COLUMNS = [
+  "_row_id",
+  "primary_key_value",
+  "finding_id",
+  "conflict_kind",
+  "quarantine_reason",
+  "quarantined_at",
+] as const;
+
+async function describeOpenedRelationColumns(
+  conn: DuckDBConnection,
+  relationName: string,
+): Promise<string[]> {
+  const reader = await conn.runAndReadAll(`DESCRIBE ${quoteIdent(relationName)};`);
+  return (reader.getRowObjectsJson() as Array<{ column_name?: unknown }>).map((r) =>
+    String(r.column_name ?? ""),
+  );
 }
 
 /**
@@ -269,6 +289,103 @@ export async function verifyOpenedGateIdentity(
       "CHAIN_BROKEN",
       `Opened DuckDB gate recomputed chain head mismatch (expected ${expected.chainHeadHash}, got ${expectedPrev})`,
     );
+  }
+
+  // Extract anchored view SQL & excluded columns directly from the verified tail COMPILE_VIEW audit entry
+  const tailEntry = chainRows[chainRows.length - 1];
+  if (String(tailEntry?.stage ?? "") !== "COMPILE_VIEW") {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate audit_lineage_log tail entry is not COMPILE_VIEW",
+    );
+  }
+  let compileDetail: Record<string, unknown>;
+  try {
+    const parsedDetail = JSON.parse(String(tailEntry.detail_json ?? ""));
+    if (!parsedDetail || typeof parsedDetail !== "object" || Array.isArray(parsedDetail)) {
+      throw new Error("not object");
+    }
+    compileDetail = parsedDetail as Record<string, unknown>;
+  } catch {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate COMPILE_VIEW detail_json is malformed",
+    );
+  }
+  const expectedCleanViewSql =
+    typeof compileDetail.cleanViewSql === "string" ? compileDetail.cleanViewSql : "";
+  const expectedQuarantineViewSql =
+    typeof compileDetail.quarantineSummaryViewSql === "string"
+      ? compileDetail.quarantineSummaryViewSql
+      : "";
+  const anchoredExcludedSensitive = Array.isArray(compileDetail.excludedSensitiveColumns)
+    ? compileDetail.excludedSensitiveColumns.map(String)
+    : [];
+  const anchoredDroppedRedundant = Array.isArray(compileDetail.droppedRedundantColumns)
+    ? compileDetail.droppedRedundantColumns.map(String)
+    : [];
+
+  // Inspect live views directly on the ALREADY OPENED read-only connection:
+  // both view SQL definitions and DESCRIBE column lists must match the verified chain and expose zero PII / raw_record_json.
+  const viewsReader = await conn.runAndReadAll(
+    "SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND view_name IN ('quarantine_summary_view', 'clean_verified_view');",
+  );
+  const viewSqlByName = new Map<string, string>();
+  for (const vRow of viewsReader.getRowObjectsJson() as Array<{ view_name?: unknown; sql?: unknown }>) {
+    viewSqlByName.set(String(vRow.view_name ?? ""), normalizeViewSql(String(vRow.sql ?? "")));
+  }
+  const liveCleanViewSql = viewSqlByName.get("clean_verified_view");
+  const liveQuarantineViewSql = viewSqlByName.get("quarantine_summary_view");
+  if (!liveCleanViewSql || !liveQuarantineViewSql) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate is missing clean_verified_view or quarantine_summary_view",
+    );
+  }
+  if (!expectedCleanViewSql || liveCleanViewSql !== expectedCleanViewSql) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate clean_verified_view SQL does not match audited definition",
+    );
+  }
+  if (!expectedQuarantineViewSql || liveQuarantineViewSql !== expectedQuarantineViewSql) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate quarantine_summary_view SQL does not match audited definition",
+    );
+  }
+
+  const qViewCols = await describeOpenedRelationColumns(conn, "quarantine_summary_view");
+  if (
+    qViewCols.length !== EXPECTED_QUARANTINE_SUMMARY_COLUMNS.length ||
+    EXPECTED_QUARANTINE_SUMMARY_COLUMNS.some((col, idx) => qViewCols[idx] !== col)
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Opened DuckDB gate quarantine_summary_view schema mismatch (got [${qViewCols.join(", ")}])`,
+    );
+  }
+
+  const cleanViewCols = await describeOpenedRelationColumns(conn, "clean_verified_view");
+  const cleanViewColsLower = new Set(cleanViewCols.map((c) => c.toLowerCase()));
+  const forbiddenCleanCols = new Set<string>([
+    "_source_sha256",
+    ...anchoredExcludedSensitive.map((c) => c.toLowerCase()),
+    ...anchoredDroppedRedundant.map((c) => c.toLowerCase()),
+    ...(Array.isArray(parsedMeta.excluded_sensitive_columns)
+      ? parsedMeta.excluded_sensitive_columns.map((c) => String(c).toLowerCase())
+      : []),
+    ...(Array.isArray(parsedMeta.dropped_redundant_columns)
+      ? parsedMeta.dropped_redundant_columns.map((c) => String(c).toLowerCase())
+      : []),
+  ]);
+  for (const forbidden of forbiddenCleanCols) {
+    if (cleanViewColsLower.has(forbidden)) {
+      throw new ContractError(
+        "CHAIN_BROKEN",
+        `Opened DuckDB gate clean_verified_view exposes excluded column '${forbidden}'`,
+      );
+    }
   }
 
   // Recompute streaming content hashes of all 3 core relations sequentially on the opened connection

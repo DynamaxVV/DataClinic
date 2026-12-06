@@ -4,7 +4,7 @@ import { RepairOpSchema, type RepairOp, type RiskTier } from '../contracts/repai
 import { ContractError } from '../contracts/envelope.js';
 import { canonicalJson } from '../contracts/case.js';
 import { quoteIdent } from '../csv-loader.js';
-import { normalizeDictionaryMapping, validateSafeWhereSql } from '../dsl.js';
+import { normalizeDictionaryMapping, trimSqlSpaces, validateSafeWhereSql } from '../dsl.js';
 import { hash, readSnapshot, rowHash, extractControlTotals, controlTotals, type Row } from './control-totals.js';
 import { computeResidual, expectedStripDotZero, isSentinel } from './residual.js';
 export interface TrialResult { fingerprint:string; rowsChanged:number; changeRatio:number; residual:number; violations:string[]; riskTier:RiskTier; columns:string[]; cellDiffSamples:{rowId:string|number|null;column:string;before:unknown;after:unknown}[]; rows:Row[]; quarantined:Row[]; rollbackVerified:boolean }
@@ -184,7 +184,7 @@ export function trialCandidate(file:string, ops:RepairOp[], primaryKey='_row_id'
             const v=r[op.column]; let next=v;
             if(op.op==='MapDictionaryValue') {
               if((!eligible || eligible.has(r._row_id)) && v!==null) {
-                const trimmedKey = String(v).trim();
+                const trimmedKey = trimSqlSpaces(String(v));
                 if (normalizedMapping!.has(trimmedKey)) next = normalizedMapping!.get(trimmedKey)!;
               }
             }

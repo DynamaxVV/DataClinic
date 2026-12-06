@@ -531,6 +531,18 @@ export class RuleStore {
     };
   }
 
+  private withUnifiedLock<T>(fn: () => T): T {
+    // Serialize all mutations across rulesPath and regressionPath under ONE unified lock target
+    // (`this.rulesPath`) when co-located, or in deterministic canonical path order if a custom
+    // cross-directory regressionPath was supplied, preventing concurrent appendRegression vs
+    // transitionStage/recordBacktestSummary anchor races.
+    if (path.dirname(this.regressionPath) === path.dirname(this.rulesPath)) {
+      return withFileLock(this.rulesPath, fn);
+    }
+    const ordered = [this.rulesPath, this.regressionPath].sort();
+    return withFileLock(ordered[0], () => withFileLock(ordered[1], fn));
+  }
+
   private currentRegressionAnchorUnlocked(): RuleBacktestAnchor {
     const entries = this.readRegressionsUnlocked();
     return {
@@ -583,7 +595,7 @@ export class RuleStore {
       );
     }
     const fp = ruleFingerprint(rule);
-    return withFileLock(this.rulesPath, () => {
+    return this.withUnifiedLock(() => {
       const current = this.readUnlocked();
       if (current.rules.some((r) => r.id === rule.id)) {
         throw new ContractError("SCHEMA_INVALID", `Rule id '${rule.id}' already exists`);
@@ -627,7 +639,7 @@ export class RuleStore {
     if (options?.expectedAnchor !== undefined && !isValidBacktestAnchor(options.expectedAnchor)) {
       throw new ContractError("SCHEMA_INVALID", "Invalid expectedAnchor");
     }
-    return withFileLock(this.rulesPath, () => {
+    return this.withUnifiedLock(() => {
       const current = this.readUnlocked();
       const idx = current.rules.findIndex((r) => r.id === ruleId);
       if (idx === -1) {
@@ -684,7 +696,7 @@ export class RuleStore {
     toStage: RuleStage,
     options?: RuleStageTransitionOptions,
   ): { rule: ClinicRule; file: ClinicRuleFile } {
-    return withFileLock(this.rulesPath, () => {
+    return this.withUnifiedLock(() => {
       const current = this.readUnlocked();
       const idx = current.rules.findIndex((r) => r.id === ruleId);
       if (idx === -1) {
@@ -864,7 +876,7 @@ export class RuleStore {
    * Toggle enabled flag on a non-archived rule.
    */
   setEnabled(ruleId: string, enabled: boolean): { rule: ClinicRule; file: ClinicRuleFile } {
-    return withFileLock(this.rulesPath, () => {
+    return this.withUnifiedLock(() => {
       const current = this.readUnlocked();
       const idx = current.rules.findIndex((r) => r.id === ruleId);
       if (idx === -1) {
@@ -952,7 +964,7 @@ export class RuleStore {
     if (!isJsonInput(input)) {
       throw new ContractError("SCHEMA_INVALID", "Golden regression entry must be plain JSON");
     }
-    return withFileLock(this.regressionPath, () => {
+    return this.withUnifiedLock(() => {
       const existing = this.readRegressionsUnlocked();
       const seq = existing.length + 1;
       const prevHash = existing.at(-1)?.entryHash ?? ZERO_HASH;

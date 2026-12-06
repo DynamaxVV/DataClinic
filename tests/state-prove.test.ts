@@ -368,6 +368,29 @@ test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespac
   ],'id'),
   {code:'SCHEMA_INVALID'},
  );
+
+ // 10. R3 M11: MapDictionaryValue trims ASCII spaces (0x20) only, preserving tabs ('\tA\t') identically to SQL TRIM
+ const tabFile=path.join(dir,'tab-trim.sqlite');
+ {
+  const db=new DatabaseSync(tabFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT)");
+  const ins=db.prepare("INSERT INTO dataset VALUES (?, ?, ?)");
+  ins.run(1,'a','\tA\t');
+  ins.run(2,'b','  A  ');
+  db.close();
+ }
+ const asciiTrimTrial=trialCandidate(tabFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{A:'Alpha'}},
+ ],'id');
+ assert.equal(asciiTrimTrial.residual,0);
+ assert.equal(asciiTrimTrial.rows.find(r=>r._row_id===1)?.value,'\tA\t','tabs must not be trimmed by ASCII-space MapDictionaryValue');
+ assert.equal(asciiTrimTrial.rows.find(r=>r._row_id===2)?.value,'Alpha');
+ const tabKeyTrial=trialCandidate(tabFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{' \tA\t ':'Tabbed',A:'Alpha'}},
+ ],'id');
+ assert.equal(tabKeyTrial.residual,0);
+ assert.equal(tabKeyTrial.rows.find(r=>r._row_id===1)?.value,'Tabbed');
+ assert.equal(tabKeyTrial.rows.find(r=>r._row_id===2)?.value,'Alpha');
 }));
 
 test('R2 M11 & M12: rule-specific suppression in reconcileStudioCases and ARCHIVED fingerprint reopen without duplicates',async()=>{
@@ -459,4 +482,101 @@ test('R2 M11 & M12: rule-specific suppression in reconcileStudioCases and ARCHIV
  assert.equal(secondPass.cases[0].status,'quarantined');
  assert.equal(secondPass.newCases.length,0,'must not re-open an already-reopened finding');
  assert.equal(secondPass.reconciledStudioCases.length,1);
+
+ // R3 M5: exact isFindingSuppressedByActiveRules matching for numeric_guard (min-only must NOT suppress sci-notation or zero-sentinel)
+ const missingSciCompiled:Case={
+  caseId:'case-sci-amt',
+  findingId:'nonai-sci-notation-金额',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['金额']},
+ };
+ const missingZeroCompiled:Case={
+  caseId:'case-zero-amt',
+  findingId:'nonai-zero-sentinel-金额',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['金额']},
+ };
+ const minOnlyGuard={
+  ...createRuleDraft({id:'ng-min-only',type:'numeric_guard',column:'金额',min:0,action:'quarantine',rationale:'金额非负'}),
+  stage:'enforced' as const,
+ };
+ const disallowZeroTrueGuard={
+  ...createRuleDraft({id:'ng-disallow-zero',type:'numeric_guard',column:'金额',disallowZero:true,action:'quarantine',rationale:'禁止0'}),
+  stage:'enforced' as const,
+ };
+ const allowZeroGuard={
+  ...createRuleDraft({id:'ng-allow-zero',type:'numeric_guard',column:'金额',min:0,disallowZero:false,action:'hold_for_human',rationale:'允许0'}),
+  stage:'enforced' as const,
+ };
+ const allowSciGuard={
+  ...createRuleDraft({id:'ng-allow-sci',type:'numeric_guard',column:'金额',min:0,disallowSciNotation:false,action:'hold_for_human',rationale:'允许科学计数法'}),
+  stage:'enforced' as const,
+ };
+ assert.throws(()=>reconcileStudioCases([missingSciCompiled],[],{activeRules:[minOnlyGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingZeroCompiled],[],{activeRules:[minOnlyGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingZeroCompiled],[],{activeRules:[disallowZeroTrueGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingSciCompiled],[],{activeRules:[allowZeroGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.equal(reconcileStudioCases([missingZeroCompiled],[],{activeRules:[allowZeroGuard]}).cases.length,0);
+ assert.equal(reconcileStudioCases([missingSciCompiled],[],{activeRules:[allowSciGuard]}).cases.length,0);
+
+ // R3 M6: stale APPROVED / QUARANTINED / COMPILED decisions whose findingFingerprint shifted are invalidated & reopened as pending_review
+ for (const staleStatus of ['APPROVED','QUARANTINED','COMPILED'] as const) {
+  const staleDecision:Case={
+   caseId:`case-stale-${staleStatus}`,
+   findingId:'nonai-dup-pk-id',
+   sourceSha256,
+   status:staleStatus,
+   updatedAt:'2026-12-06T00:00:00Z',
+   uiHints:{affectedCount:2,findingFingerprint:'fp-v1',selectedOptionKey:'Q'},
+  };
+  const invRes=reconcileStudioCases([staleDecision],[baselineV2]);
+  assert.equal(invRes.cases.length,1,`stale ${staleStatus} must not stay alongside reopened case`);
+  assert.equal(invRes.cases[0].status,'pending_review',`stale ${staleStatus} must be invalidated to pending_review`);
+  assert.equal(invRes.newCases.length,1);
+  assert.equal(invRes.reconciledStudioCases.length,1);
+  assert.equal(invRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+ }
+
+ // R3 Minor #15: multiple ARCHIVED records for the same findingId deduplicate cleanly
+ const archivedStale1:Case={
+  caseId:'case-arch-1',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v0'},
+ };
+ const archivedStale2:Case={
+  caseId:'case-arch-2',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:01:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v1'},
+ };
+ const archivedMatching:Case={
+  caseId:'case-arch-3',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:02:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v2'},
+ };
+ // Prefer matching ARCHIVED when present (1 retained, 0 reopened)
+ const dedupMatchRes=reconcileStudioCases([archivedStale1,archivedMatching,archivedStale2],[baselineV2]);
+ assert.equal(dedupMatchRes.cases.length,1);
+ assert.equal(dedupMatchRes.cases[0].status,'skipped');
+ assert.equal(dedupMatchRes.newCases.length,0);
+ assert.equal(dedupMatchRes.reconciledStudioCases.length,1);
+ assert.equal(dedupMatchRes.reconciledStudioCases[0].caseId,'case-arch-3');
+ // When all ARCHIVED entries are stale, reopen at most ONE pending_review and drop duplicates
+ const dedupStaleRes=reconcileStudioCases([archivedStale1,archivedStale2],[baselineV2]);
+ assert.equal(dedupStaleRes.cases.length,1);
+ assert.equal(dedupStaleRes.cases[0].status,'pending_review');
+ assert.equal(dedupStaleRes.newCases.length,1);
+ assert.equal(dedupStaleRes.reconciledStudioCases.length,1);
 });

@@ -121,8 +121,10 @@ function filterRegressionEntriesByScope(
     const entryIsMultiSheet = Boolean(entry.datasetKey && entry.datasetKey.includes(":sheet:"));
     if (isMultiSheetDataset) {
       // Multi-sheet workbooks share one raw file SHA-256 across sheets:
-      // isolate regression checks strictly by matching datasetKey (including :sheet:<name>).
-      included = entry.datasetKey === datasetKey;
+      // isolate regression checks strictly by matching datasetKey (including :sheet:<name>),
+      // and when scope === "source", also require exact sourceSha256 match.
+      const matchesDataset = entry.datasetKey === datasetKey;
+      included = scope === "source" ? matchesDataset && entry.sourceSha256 === sourceSha256 : matchesDataset;
     } else if (entryIsMultiSheet) {
       // Non-sheet or un-keyed runs must never inherit sheet-scoped entries via shared raw sourceSha256.
       included = false;
