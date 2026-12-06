@@ -4,17 +4,23 @@
 
 ![DataClinic v0.3.0 架构总览](docs/assets/architecture.svg)
 
-## Local Studio 实表界面预览
+## Local Studio 与离线签核界面预览
 
-以下截图均采自杭州公共开放实表（`数据集-跨表-拱墅区城管局停车场基本信息.csv`，2,479 行 × 30 列，不含个人隐私）：
+以下截图采自内置最小脱敏演示病例（`examples/sample-data/clinic_minimal_demo.csv`，22 行 × 8 列，可在工作台点击「一键载入现场演示病例」即时复现）：
 
-**1. 浅色高对比默认首屏 · 字段 3 色质量条与 P1–P99 内联 SVG 数值直方图**
-![Local Studio 浅色默认与 P1-P99 直方图](docs/assets/studio-light-histogram.png)
+**1. 5 步「现场主舞台」对照视图 · 原始脏表 → 可信数据闸门 → AI 攻防红盾 `QUERY_REJECTED` 拦截**
+![Local Studio 5 步现场主舞台对照视图](docs/assets/studio-stage-hero-light.png)
 
-**2. Step-3 信任交付与只读 MCP 试探 · 6 项独立验真绿勾与红盾 `QUERY_REJECTED` 拦截**
-![Local Studio Step-3 信任交付与红盾拦截](docs/assets/studio-trust-delivery-mcp.png)
+**2. 零外链单文件离线治理签核回放单（`replay.html`） · 断网 SHA-256 链与载荷自验、行守恒与打印/PDF 签核**
+![离线治理签核回放单 replay.html](docs/assets/replay-offline-signoff.png)
 
-**3. 投屏模式（~125%）暗色主题与 390px 移动端窄屏响应式适配**
+**3. 体检与隐私视图 · 四维健康度指数、行守恒与敏感列剥离矩阵**
+![Local Studio 体检与隐私视图](docs/assets/studio-light-histogram.png)
+
+**4. 攻防与交付视图 · AI 熔断演练、防篡改实时检出 `CHAIN_BROKEN`、6 项验真与交付包导出**
+![Local Studio 攻防与交付视图](docs/assets/studio-trust-delivery-mcp.png)
+
+**5. 投屏暗色模式与 390px 移动端窄屏响应式适配**
 <table>
   <tr>
     <td width="72%">
@@ -29,8 +35,9 @@
 ## 项目入口与核心文档
 
 - [文档总索引](docs/README.md)：[黄金骨架](docs/architecture/GOLDEN_SKELETON.md)（架构唯一事实源）、[v0.3 设计](docs/architecture/DESIGN.md)、[外部借鉴与安全加固](docs/architecture/REFERENCE_AND_ENHANCEMENTS.md)、[自动生成契约清单](docs/contracts.md)、[ADR 架构决策](docs/adr/README.md)、[数据集区分与边界](docs/DATASETS.md)、[赛制与合规要点](docs/competition/KEY_TAKEAWAYS.md)。
+- [中国政企商业化与离线交付手册](docs/commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md) 与 [桌面工作台使用说明](desktop/README.md)：本土四层商业包装、物理断网交付 SOP、国产模型分级选型与 macOS / Windows 桌面启动指南。
 - [变更日志](CHANGELOG.md)、[接力状态板](HANDOFF.md) 与 [架构决策备忘](DECISIONS.md)：`v0.3.0` 改动清单、实测基线与工程边界。
-- [实表对比演示区](demos/README.md) 与 [客户端配置区](examples/README.md)：3 套端到端实表 Demo 脚本与跨工作目录只读 MCP 接入配置模板。
+- [实表对比演示区](demos/README.md) 与 [客户端配置区](examples/README.md)：3 套端到端实表 Demo 脚本、行业预置规则模板与跨工作目录只读 MCP 接入配置模板。
 - [三个项目总览](PROJECTS.md)：DataClinic、Yamibo 数据清理与第五元素创新赛的分工与历史基线。
 - 历史归档：v0.2 代码与旧 Observable 查看台保留在本地分支 `archive/v0.2-legacy`（不推远端）。
 
@@ -45,8 +52,8 @@
 | **S4+S7 分层隐私与 AstrLink 本地 NER**：列级校验位（身份证 Mod-11 / 银行卡 Luhn / 手机号段）、值级规则与 Unicode 等长索引防护、`<8B` 已知值追踪、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理（Rust `tokenizers` + `O_NOFOLLOW` 零 TOCTOU 加载）、HMAC Base32 假名与 Fail-Closed 出域闸门 `outbound_payload.json`（`ADR-0010`） | |
 | **S5 探针升级与规则飞轮**：全空/伪空/未命名列修复、全行重复与主键冲突拆分、科学计数法/时间倒挂/混指标探针、单 Agent 安全加固、5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`，`distill -> backtest -> canary -> enforced`）与哈希链回归账本 `golden_regression.jsonl`（`ADR-0011`） | |
 | **S6 哈希链、独立验真与黄金总测**：DuckDB 流式三表内容哈希链与 `gate_receipt.json`、物理隔离的 `src/verify/`（`verify` / `verify:export`）、9 项一键黄金总测 `npm run eval`（`ADR-0012`） | |
-| **S6 演播室 Local Studio 与离线 `replay.html`**：`npm start` / 零参 `npm run studio` 一键启动工作台（浏览器内拖入/上传表、本机路径直开、多 Sheet 切换与最近任务恢复、单键 `A`/`Q`/`R`、Step-3 信任交付、即贴即用 `mcp.json` 与红/绿盾试探、P1–P99 内联 SVG 直方图、投屏/暗色/移动适配）与零外链 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底）（`ADR-0013`） | |
-| **实表 Demo、最小样例与客户端配置**：3 套实表端到端可复现脚本（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及跨工作目录客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
+| **S6 演播室 Local Studio、原生桌面壳与国产办公交付包**：`npm start` / 零参 `npm run studio` 与原生桌面端（macOS `dist/DataClinic.app` Swift+`WKWebView`、Windows `Launch-DataClinic.bat` 启动器），内置「一键载入现场演示病例」、5 步「现场主舞台」对照、防篡改实时演练、WPS/Excel 3 表 `.xlsx` + 公式转义 `UTF-8-BOM .csv`（`src/export/`）与零外链可打印 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底）（`ADR-0013`） | |
+| **实表 Demo、最小样例、行业预置规则与客户端配置**：3 套实表端到端可复现脚本（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板及 3 套行业预置（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及跨工作目录客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
 
 > 表格统计与隐私判断不走 RAG，也不允许生成式模型直接重写原表或绕过确定性闸门执行任意 SQL。
 
@@ -66,6 +73,7 @@ DataClinic/
 │   ├── assets/                   # 矢量架构图（architecture.svg）与 Studio 多视角实拍截图
 │   ├── adr/                      # 已进代码的架构决策记录（ADR-0001..0013）
 │   ├── architecture/             # GOLDEN_SKELETON.md / DESIGN.md / REFERENCE_AND_ENHANCEMENTS.md
+│   ├── commercial/               # 中国政企商业化包装与物理断网交付手册
 │   ├── competition/              # 赛制与合规要点（KEY_TAKEAWAYS.md）+ transcripts/ 备份
 │   ├── showcase/                 # 路演材料与标靶样本对账
 │   ├── DATASETS.md               # 6 类数据集来源与口径边界
@@ -84,12 +92,14 @@ DataClinic/
 │   ├── gate/                     # L4 DuckDB 四表编译、流式内容哈希上链与 gate_receipt.json
 │   ├── verify/                   # S6 物理隔离的独立只读验真器（verify / verify-export）
 │   ├── replay/                   # S6 零外链单文件 replay.html 构建器与离线 SHA-256 自验模板
+│   ├── export/                   # 国产办公交付包导出（WPS/Excel 3 表 .xlsx 与公式转义 UTF-8-BOM CSV）
 │   ├── mcp/                      # 只读计量 MCP 服务（read-only-server.ts + metering.ts）
 │   ├── surfaces/                 # CLI 出口（cli.ts）与零依赖 Local Studio 演播室（studio/）
 │   ├── strategies/               # non-ai 与 single-agent 诊断策略
 │   └── dsl.ts / state-machine.ts / health-index.ts / llm.ts / redaction.ts / bench.ts / reporter.ts
+├── desktop/                      # 原生桌面工作台（macOS Swift+WKWebView 应用脚本与 Windows 双击启动器）
 ├── golden/                       # 黄金场景评测（GC-001..GC-008 + 54 条对抗 SQL，npm run eval）
-├── tests/                        # 13 个测试文件、150 项单测与端到端协议/多格式/真机 NER 测试
+├── tests/                        # 17 个测试文件、223 项单测（19 套件），覆盖全链路、交付包、桌面壳与真机 NER
 ├── demos/                        # 3 套实表可复现 Demo（ai-failure-vs-mcp / rule-flywheel / tamper-verify）
 ├── examples/
 │   ├── mcp-configs/              # Cursor / Cherry Studio / Claude Desktop 只读 stdio MCP 接入配置
@@ -115,16 +125,25 @@ npm test
 npm run eval
 ```
 
-### 1. 一键启动 Local Studio 工作台（推荐）
+### 1. 桌面工作台（macOS / Windows）与一键启动 Local Studio（推荐）
 
-无需记忆命令行参数，直接启动本地工作台，在浏览器中拖入表格（`.csv` / `.tsv` / `.jsonl` / `.xlsx` / `.parquet`）或输入本机路径、切换 Excel 工作表、一键体检编译闸门并复制即贴即用的 `mcp.json`：
+无需记忆命令行参数，支持原生桌面应用双击启动或浏览器工作台直开，内含「一键载入现场演示病例」、5 步「现场主舞台」对照视图、拖入表格（`.csv` / `.tsv` / `.jsonl` / `.xlsx` / `.parquet`）、多 Sheet 切换与一键导出 WPS/Excel 交付包和 `replay.html`：
 
 ```bash
-# 零参数启动（默认 127.0.0.1:4318，端口占用自动回退；加 --open 自动拉起浏览器）
+# macOS 原生 Swift + WKWebView 应用（产物输出至 dist/DataClinic.app，关闭窗口自动回收后台进程）
+npm run desktop:build
+npm run desktop:open
+
+# Windows 零依赖双击启动器（无需 Electron，自动拉起独立窗口 Edge/Chrome 并在关闭后清理进程）
+# 双击 desktop/windows/Launch-DataClinic.bat（底层调用 desktop/windows/launch-dataclinic.ps1）
+
+# 或直接零参数启动浏览器版 Local Studio（默认 127.0.0.1:4318，端口占用自动回退）
 npm start
-# 或显式传入已有产物目录与本地 CPU NER 模型
+# 显式传入已有产物目录与本地 CPU NER 模型
 npm run studio -- --run runs/demo-gate --source /path/to/data.xlsx --sheet Sheet1 --ner-model-dir /path/to/models/astrlink-guard
 ```
+
+> 桌面端构建参数、快捷键与排障说明见 [desktop/README.md](desktop/README.md)。
 
 ### 2. CLI 单表诊断与编译验真（`diagnose` / `gate` / `verify` / `mcp`）
 
@@ -173,9 +192,9 @@ npm run bench -- /path/to/manga-forum30-full.csv \
 
 ## 实测表现
 
-### v0.3.0 自动化回归与实表验收基线（2026-12-05）
+### v0.3.0 自动化回归与实表验收基线（Wave 2.5，2026-12-06）
 
-- **工程与安全门禁**：`npm run contracts:check` 通过，`npm run typecheck` + 3 套 `demos/*/run.ts` 严格检查 0 错误，`npm test` **131/131 通过**（13 套件，0 跳过），`npm run eval` **9/9 通过**（`GC-001`..`GC-008` 与 54 条对抗 SQL）。
+- **工程与安全门禁**：`npm run contracts:check` 通过，`npm run typecheck` + 3 套 `demos/*/run.ts` 严格检查 0 错误，`npm test` **223/223 通过**（19 套件，0 跳过），`npm run eval` **9/9 通过**（`GC-001`..`GC-008` 与 54 条对抗 SQL）。
 - **AstrLink Guard 本地 ONNX CPU 推理**：基于 `QuantumNous/astrlink-guard` v0.1.3 int8 ONNX 实机验证——《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
 - **赛方 `hzdata` 真实原表端到端只读验证**：
   - `镇海区全域旅游系统城市公厕信息.csv`：`npm run diagnose` 以统一审计信封拦截 OLE2 `.xls` 伪装文件（`SCHEMA_INVALID`）并记入哈希链。
