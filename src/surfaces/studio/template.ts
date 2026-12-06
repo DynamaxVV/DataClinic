@@ -203,7 +203,11 @@ html, body {
   margin: 0 auto;
   padding: 14px 16px 28px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+}
+#studio-tabs-root {
+  min-width: 0;
 }
 
 .topbar {
@@ -458,6 +462,7 @@ html, body {
 .card-pad {
   padding: 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-content: start;
 }
@@ -487,6 +492,7 @@ html, body {
 
 .tab-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
 }
@@ -507,6 +513,7 @@ html, body {
   box-shadow: var(--shadow);
   padding: 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
   position: relative;
@@ -598,6 +605,7 @@ html, body {
   box-shadow: var(--shadow);
   padding: 12px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   align-content: start;
   min-width: 0;
@@ -667,6 +675,7 @@ html, body {
 :root[data-presenter="on"] .stage-frame-title { font-size: 16px; }
 .stage-frame-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
 }
@@ -807,6 +816,7 @@ html, body {
   border: 1px solid var(--line-2);
   background: var(--surface);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   font-size: 12px;
   min-width: 0;
@@ -2147,6 +2157,8 @@ const STUDIO_APP_SCRIPT = `(() => {
   let stageProbeShaking = false;
   let stageTamperResult = null;
   let stageCompileFlash = false;
+  let stageExportBusy = false;
+  let stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
   let caseFilter = "all";
   let selectedCaseId = null;
   let activeDraft = null;
@@ -2179,6 +2191,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     busy: false,
     busyText: "",
     error: "",
+    errorSource: null,
     recentRuns: [],
     runsLoaded: false
   };
@@ -2357,7 +2370,10 @@ const STUDIO_APP_SCRIPT = `(() => {
       const btn = document.getElementById("tab-btn-" + id);
       const panel = document.getElementById("tab-panel-" + id);
       const isSelected = id === activeTab;
-      if (btn) btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      if (btn) {
+        btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+        btn.setAttribute("tabindex", isSelected ? "0" : "-1");
+      }
       if (panel) {
         if (isSelected) panel.classList.remove("hidden");
         else panel.classList.add("hidden");
@@ -2417,6 +2433,8 @@ const STUDIO_APP_SCRIPT = `(() => {
     stageProbeShaking = false;
     stageTamperResult = null;
     stageCompileFlash = false;
+    stageExportBusy = false;
+    stageOutboundCache = { loadedForGen: -1, inFlightGen: -1, totalBytes: null, mode: null, error: false };
     lastDeliveryArtifacts = [];
     lastVerify = null;
     outboundOpen = false;
@@ -2524,11 +2542,73 @@ const STUDIO_APP_SCRIPT = `(() => {
     return { safeProbe, attacks, activeAttack };
   }
 
-  function setStageStep(nextStep) {
+  function isInsideElement(node, containerId) {
+    if (!node) return false;
+    if (node.id === containerId) return true;
+    if (containerId === "main-tab-nav" && typeof node.id === "string" && node.id.startsWith("tab-btn-")) return true;
+    if (containerId === "stage-step-rail" && typeof node.id === "string" && node.id.startsWith("stage-step-btn-")) return true;
+    if (typeof node.closest === "function") {
+      try { if (node.closest("#" + containerId)) return true; } catch {}
+    }
+    let cur = node.parentNode || null;
+    while (cur) {
+      if (cur.id === containerId) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function extractOutboundTotalBytes(body) {
+    if (!body || !body.ok) return null;
+    if (typeof body.totalBytes === "number" && Number.isFinite(body.totalBytes)) return body.totalBytes;
+    if (body.data && typeof body.data.totalBytes === "number" && Number.isFinite(body.data.totalBytes)) return body.data.totalBytes;
+    const files = Array.isArray(body.files) ? body.files : (body.data && Array.isArray(body.data.files) ? body.data.files : null);
+    if (files) return files.reduce((acc, f) => acc + (typeof f.bytes === "number" ? f.bytes : 0), 0);
+    return null;
+  }
+
+  async function ensureStageOutboundLoaded() {
+    if (!state || state.hasSession === false) return;
+    const mode = state.privacyMode || "offline";
+    if (mode === "offline") return;
+    const reqGen = sessionGen;
+    if (stageOutboundCache.loadedForGen === reqGen || stageOutboundCache.inFlightGen === reqGen) return;
+    stageOutboundCache.inFlightGen = reqGen;
+    try {
+      const { body } = await apiJson("/api/outbound");
+      if (reqGen !== sessionGen) return;
+      const bytes = extractOutboundTotalBytes(body);
+      stageOutboundCache = {
+        loadedForGen: reqGen,
+        inFlightGen: -1,
+        totalBytes: bytes,
+        mode: (body && body.mode) || mode,
+        error: !(body && body.ok)
+      };
+      if (state && state.hasSession !== false) renderStageTab();
+    } catch {
+      if (reqGen === sessionGen) {
+        stageOutboundCache = {
+          loadedForGen: reqGen,
+          inFlightGen: -1,
+          totalBytes: null,
+          mode,
+          error: true
+        };
+        if (state && state.hasSession !== false) renderStageTab();
+      }
+    }
+  }
+
+  function setStageStep(nextStep, moveFocus) {
     const clamped = Math.max(1, Math.min(5, Number(nextStep) || 1));
     stageStep = clamped;
     if (clamped !== 4) stageProbeShaking = false;
     renderStageTab();
+    if (moveFocus) {
+      const targetBtn = document.getElementById("stage-step-btn-" + stageStep);
+      if (targetBtn && typeof targetBtn.focus === "function") targetBtn.focus();
+    }
   }
 
   function resetStageDemo() {
@@ -2708,6 +2788,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (!sBtn) continue;
       const isCur = i === stageStep;
       sBtn.setAttribute("aria-selected", isCur ? "true" : "false");
+      sBtn.setAttribute("tabindex", isCur ? "0" : "-1");
       sBtn.className = "stage-step-btn" + (i < stageStep ? " visited" : "");
     }
 
@@ -2789,13 +2870,15 @@ const STUDIO_APP_SCRIPT = `(() => {
       const healthBox = el("div", { className: "stage-metric-box" });
       const beforeScore = model ? model.score : null;
       const afterScore = model && model.afterScore !== null ? model.afterScore : null;
+      const deltaScore = beforeScore !== null && afterScore !== null ? afterScore - beforeScore : null;
+      const deltaTone = deltaScore === null ? "accent" : deltaScore > 0 ? "ok" : deltaScore < 0 ? "warn" : "accent";
       const jumpHead = el("div", { className: "stage-health-jump" }, [
         el("span", { className: "sub-label", textContent: "健康度跃迁" }),
         beforeScore !== null
           ? el("span", {
-              className: "pill " + (afterScore !== null && afterScore > beforeScore ? "ok" : "accent"),
-              textContent: afterScore !== null
-                ? beforeScore.toFixed(1) + " → " + afterScore.toFixed(1) + " (+" + (afterScore - beforeScore).toFixed(1) + ")"
+              className: "pill " + deltaTone,
+              textContent: afterScore !== null && deltaScore !== null
+                ? beforeScore.toFixed(1) + " → " + afterScore.toFixed(1) + " (" + (deltaScore >= 0 ? "+" : "") + deltaScore.toFixed(1) + ")"
                 : beforeScore.toFixed(1) + " · " + (model ? model.grade : "")
             })
           : el("span", { className: "pill neutral", textContent: "待体检" })
@@ -2873,9 +2956,13 @@ const STUDIO_APP_SCRIPT = `(() => {
     const aiCallout = document.getElementById("stage-ai-callout");
     const aiBody = document.getElementById("stage-ai-body");
     if (aiCard) {
-      const shakeCls = stageStep === 4 && stageProbeShaking ? " anim-shake" : "";
       const focusCls = stageStep >= 4 ? " active-focus" : "";
-      aiCard.className = "stage-frame stage-frame-app" + focusCls + shakeCls;
+      aiCard.className = "stage-frame stage-frame-app" + focusCls;
+      if (stageStep === 4 && stageProbeShaking) {
+        aiCard.classList.remove("anim-shake");
+        try { void aiCard.offsetWidth; } catch {}
+        aiCard.classList.add("anim-shake");
+      }
     }
     if (aiCallout) {
       let cText = "裸表直喂风险警示";
@@ -2946,7 +3033,10 @@ const STUDIO_APP_SCRIPT = `(() => {
             className: "btn coral",
             id: "stage-ner-test-btn",
             textContent: "现场测一句含手机号/姓名文本",
-            onClick: () => { void runStageNerTest(); }
+            onClick: () => {
+              stopStageAutoplay();
+              void runStageNerTest();
+            }
           })
         ]));
         if (stageNerResult) {
@@ -2977,7 +3067,7 @@ const STUDIO_APP_SCRIPT = `(() => {
           }),
           el("div", {
             className: "stage-risk-item teal",
-            textContent: "确定性自动归一：" + autoCases.length + " 项 · 严守行守恒，绝不猜值覆盖冲突"
+            textContent: "已处理/自动归一：" + autoCases.length + " 项 · 严守行守恒，绝不猜值覆盖冲突"
           })
         ]));
         aiBody.appendChild(el("div", { className: "stage-action-grid" }, [
@@ -2987,6 +3077,7 @@ const STUDIO_APP_SCRIPT = `(() => {
             id: "stage-open-review-btn",
             textContent: "一键打开待裁列表",
             onClick: () => {
+              stopStageAutoplay();
               caseFilter = pendingCases.length > 0 ? "pending" : "all";
               const visible = getOrderedVisibleCases();
               if (visible.length) selectedCaseId = visible[0].caseId;
@@ -3000,7 +3091,10 @@ const STUDIO_APP_SCRIPT = `(() => {
             className: "btn coral",
             id: "stage-compile-btn",
             textContent: "立即编译可信闸门",
-            onClick: (ev) => { void compileGate(false, (ev && (ev.currentTarget || ev.target)) || document.getElementById("stage-compile-btn")); }
+            onClick: (ev) => {
+              stopStageAutoplay();
+              void compileGate(false, (ev && (ev.currentTarget || ev.target)) || document.getElementById("stage-compile-btn"));
+            }
           })
         ]));
         if (state.gateAvailable) {
@@ -3023,8 +3117,11 @@ const STUDIO_APP_SCRIPT = `(() => {
             attackChips.appendChild(el("button", {
               type: "button",
               className: "stage-attack-chip" + (probes.activeAttack === atk ? " active" : ""),
+              "aria-pressed": probes.activeAttack === atk ? "true" : "false",
+              "data-attack-cat": cat,
               textContent: shortName,
               onClick: () => {
+                stopStageAutoplay();
                 stageSelectedAttack = cat;
                 renderStageTab();
               }
@@ -3038,14 +3135,20 @@ const STUDIO_APP_SCRIPT = `(() => {
             className: "btn ok-soft",
             id: "stage-probe-safe-btn",
             textContent: "放行：安全聚合查询",
-            onClick: () => { void runStageProbe(probes.safeProbe.sql, false); }
+            onClick: () => {
+              stopStageAutoplay();
+              void runStageProbe(probes.safeProbe.sql, false);
+            }
           }),
           el("button", {
             type: "button",
             className: "btn bad",
             id: "stage-probe-block-btn",
             textContent: "拦截：AI 越权偷查 / 删表",
-            onClick: () => { void runStageProbe(probes.activeAttack.sql, true); }
+            onClick: () => {
+              stopStageAutoplay();
+              void runStageProbe(probes.activeAttack.sql, true);
+            }
           })
         ]));
         if (!state.gateAvailable && !stageProbeResult) {
@@ -3085,14 +3188,21 @@ const STUDIO_APP_SCRIPT = `(() => {
             className: "btn warn",
             id: "stage-tamper-btn",
             textContent: "现场破坏 1 字节副本验真",
-            onClick: () => { void runStageTamperDrill(); }
+            onClick: () => {
+              stopStageAutoplay();
+              void runStageTamperDrill();
+            }
           }),
           el("button", {
             type: "button",
             className: "btn coral",
             id: "stage-export-all-btn",
-            textContent: "导出 WPS/Excel + 离线签核单",
-            onClick: () => { void exportDelivery("all"); }
+            disabled: stageExportBusy,
+            textContent: stageExportBusy ? "导出中…" : "导出 WPS/Excel + 离线签核单",
+            onClick: () => {
+              stopStageAutoplay();
+              void exportDelivery("all");
+            }
           })
         ]));
         if (stageTamperResult) {
@@ -3118,9 +3228,10 @@ const STUDIO_APP_SCRIPT = `(() => {
               const stepPills = el("div", { className: "chip-list" });
               for (const s of rawSteps) {
                 const st = String(s.status || "").toLowerCase();
+                const stLabel = st === "blocked" ? "已拦截" : (st ? st.toUpperCase() : "UNKNOWN");
                 stepPills.appendChild(el("span", {
                   className: "pill " + (st === "pass" ? "ok" : st === "blocked" ? "accent" : "bad"),
-                  textContent: (s.label || s.name || TAMPER_STEP_LABELS[s.step] || s.step || "步骤") + " · " + (st === "blocked" ? "已拦截" : st.toUpperCase())
+                  textContent: (s.label || s.name || TAMPER_STEP_LABELS[s.step] || s.step || "步骤") + " · " + stLabel
                 }));
               }
               tBox.appendChild(stepPills);
@@ -3162,7 +3273,9 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (stageStep === 1) {
         copy = "当前表共 " + fmtNum(c.raw) + " 行，检出 " + cases.length + " 项病灶与 " + excluded.length + " 个敏感列。若不经体检直接把原表交给 AI，统计口径偏差与个人敏感信息外泄会同时发生。";
       } else if (stageStep === 2) {
-        copy = "数诊在本地物理剥离敏感列，并用 4 层隐私检测为自由文本打上可追踪假名。纯离线模式下 0 字节外联，原始 PII 绝不离开本机。";
+        copy = (state.privacyMode || "offline") === "offline"
+          ? "数诊在本地物理剥离敏感列，并用 4 层隐私检测为自由文本打上可追踪假名。纯离线模式下 0 字节外联，原始 PII 绝不离开本机。"
+          : "数诊在本地物理剥离敏感列，并用 4 层隐私检测为自由文本打上可追踪假名。当前为 " + String(state.privacyMode) + " 模式，仅经出域闸门脱敏后的受限摘要可出域，原始明文绝不离开本机。";
       } else if (stageStep === 3) {
         copy = "确定性格式问题自动归一，存在业务歧义的 " + pendingCases.length + " 件高危案卷交由人工拍板。编译时严格校验「原表 = 洁净 + 隔离 + 去重」行守恒，绝不静默丢行或猜值。";
       } else if (stageStep === 4) {
@@ -3200,9 +3313,17 @@ const STUDIO_APP_SCRIPT = `(() => {
         teleBody.appendChild(dimWrap);
         teleBody.appendChild(el("p", { className: "compliance-note", textContent: model ? model.complianceNotice : DEFAULT_COMPLIANCE_NOTICE }));
       } else if (stageStep === 2) {
-        const modeText = (state.privacyMode || "offline") === "offline" ? "纯离线 · 0 字节出域" : String(state.privacyMode);
+        const mode = state.privacyMode || "offline";
+        if (mode !== "offline" && stageOutboundCache.loadedForGen !== sessionGen && stageOutboundCache.inFlightGen !== sessionGen) {
+          void ensureStageOutboundLoaded();
+        }
+        const modeText = mode === "offline"
+          ? "纯离线 · 0 字节出域"
+          : (stageOutboundCache.loadedForGen === sessionGen && typeof stageOutboundCache.totalBytes === "number"
+            ? mode + " · 出域 " + fmtNum(stageOutboundCache.totalBytes) + " B"
+            : mode + " · 出域审计加载中…");
         teleBody.appendChild(el("div", { className: "chip-list" }, [
-          el("span", { className: "pill ok", textContent: modeText }),
+          el("span", { className: "pill " + (mode === "offline" ? "ok" : "accent"), textContent: modeText }),
           el("span", { className: "pill accent", textContent: "物理剥离 " + excluded.length + " 列" })
         ]));
         if (stageNerResult && stageNerResult.ok) {
@@ -3210,9 +3331,10 @@ const STUDIO_APP_SCRIPT = `(() => {
           const ents = Array.isArray(nd.entities) ? nd.entities : [];
           const eChips = el("div", { className: "chip-list" });
           for (const ent of ents.slice(0, 8)) {
+            const ph = ent.maskedToken || ent.placeholder || ent.token || "";
             eChips.appendChild(el("span", {
               className: "pill accent",
-              textContent: (ent.kind || "PII") + (ent.placeholder ? " → " + ent.placeholder : "")
+              textContent: (ent.kind || ent.type || "PII") + (ph ? " → " + ph : "")
             }));
           }
           teleBody.appendChild(eChips);
@@ -3293,13 +3415,24 @@ const STUDIO_APP_SCRIPT = `(() => {
         ].join("\\n");
       } else if (stageStep === 2) {
         badgeTxt = "EXCLUDE VIEW";
+        const mode = state.privacyMode || "offline";
+        if (mode !== "offline" && stageOutboundCache.loadedForGen !== sessionGen && stageOutboundCache.inFlightGen !== sessionGen) {
+          void ensureStageOutboundLoaded();
+        }
+        const outboundLine = mode === "offline"
+          ? "outbound_bytes: 0 (offline)"
+          : (stageOutboundCache.loadedForGen === sessionGen && typeof stageOutboundCache.totalBytes === "number"
+            ? "outbound_bytes: " + stageOutboundCache.totalBytes + " (" + mode + ")"
+            : stageOutboundCache.loadedForGen === sessionGen && stageOutboundCache.error
+              ? "outbound_bytes: unavailable (" + mode + ")"
+              : "outbound_bytes: loading... (" + mode + ")");
         const exclExpr = excluded.length ? excluded.map((col) => '"' + col + '"').join(", ") : "/* none */";
         codeTxt = [
           "-- clean_verified_view 物理剥离敏感列",
           "CREATE VIEW clean_verified_view AS",
           excluded.length ? "SELECT * EXCLUDE (" + exclExpr + ")" : "SELECT *",
           "FROM _repaired_stage_table;",
-          "outbound_bytes: 0 (" + (state.privacyMode || "offline") + ")"
+          outboundLine
         ].join("\\n");
       } else if (stageStep === 3) {
         badgeTxt = "CONSERVATION";
@@ -4619,7 +4752,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       for (const ent of entities.slice(0, 16)) {
         const kind = ent.kind || ent.type || "PII";
         const det = ent.detector || ent.source || "";
-        const ph = ent.placeholder || ent.token || "";
+        const ph = ent.maskedToken || ent.placeholder || ent.token || "";
         const label = kind + (det ? " · " + det : "") + (ph ? " → " + ph : "");
         chips.appendChild(el("span", { className: "pill accent", textContent: label }));
       }
@@ -5008,7 +5141,16 @@ const STUDIO_APP_SCRIPT = `(() => {
     try {
       const { body } = await apiJson("/api/outbound");
       if (reqGen !== sessionGen) return;
+      const bytes = extractOutboundTotalBytes(body);
+      stageOutboundCache = {
+        loadedForGen: reqGen,
+        inFlightGen: -1,
+        totalBytes: bytes,
+        mode: (body && body.mode) || (state && state.privacyMode) || "offline",
+        error: !(body && body.ok)
+      };
       renderOutboundDrawer(body);
+      if (state && state.hasSession !== false) renderStageTab();
     } catch {
       if (reqGen === sessionGen) showToast("读取出域审计失败", "bad");
     }
@@ -5149,6 +5291,15 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function exportDelivery(format) {
     const reqGen = sessionGen;
+    const isStageBundle = format === "all";
+    if (isStageBundle) {
+      stageExportBusy = true;
+      const stageBtn = document.getElementById("stage-export-all-btn");
+      if (stageBtn) {
+        stageBtn.disabled = true;
+        stageBtn.textContent = "导出中…";
+      }
+    }
     try {
       const { status, body } = await apiJson("/api/export-delivery", {
         method: "POST",
@@ -5199,6 +5350,15 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (reqGen === sessionGen) showToast("已安全下载 " + normalized.length + " 份交付物", "ok");
     } catch (err) {
       if (reqGen === sessionGen) showToast((err && err.message) || "导出交付物失败", "bad");
+    } finally {
+      if (isStageBundle && reqGen === sessionGen) {
+        stageExportBusy = false;
+        const curStageBtn = document.getElementById("stage-export-all-btn");
+        if (curStageBtn) {
+          curStageBtn.disabled = false;
+          curStageBtn.textContent = "导出 WPS/Excel + 离线签核单";
+        }
+      }
     }
   }
 
@@ -5236,6 +5396,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     launcherState.sheets = [];
     launcherState.selectedSheet = "";
     launcherState.error = "";
+    launcherState.errorSource = null;
   }
 
   function applyLauncherPathInput(st, nextPath) {
@@ -5332,6 +5493,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (!res.ok || !body.ok) {
         const msg = (body && body.error && body.error.message) || "上传失败";
         launcherState.error = msg;
+        launcherState.errorSource = "upload";
         showToast(msg, "bad");
         return;
       }
@@ -5344,9 +5506,11 @@ const STUDIO_APP_SCRIPT = `(() => {
       launcherState.sheets = Array.isArray(d.sheets) ? d.sheets : [];
       launcherState.selectedSheet = d.defaultSheet || launcherState.sheets[0] || "";
       launcherState.error = "";
+      launcherState.errorSource = null;
       showToast("已识别：" + d.filename, "ok");
     } catch {
       launcherState.error = "上传请求失败";
+      launcherState.errorSource = "upload";
       showToast("上传请求失败", "bad");
     } finally {
       launcherState.busy = false;
@@ -5359,10 +5523,12 @@ const STUDIO_APP_SCRIPT = `(() => {
     const p = String(rawPath || "").trim();
     if (!p) {
       launcherState.error = "请输入本机文件路径";
+      launcherState.errorSource = "path";
       renderActiveLauncher();
       return false;
     }
     applyLauncherPathInput(launcherState, p);
+    launcherState.errorSource = null;
     launcherState.busy = true;
     launcherState.busyText = "识别文件中…";
     renderActiveLauncher();
@@ -5374,6 +5540,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       if (!body || !body.ok) {
         const msg = (body && body.error && body.error.message) || "路径识别失败";
         launcherState.error = msg;
+        launcherState.errorSource = "path";
         showToast(msg, "bad");
         return false;
       }
@@ -5386,10 +5553,12 @@ const STUDIO_APP_SCRIPT = `(() => {
       launcherState.sheets = Array.isArray(d.sheets) ? d.sheets : [];
       launcherState.selectedSheet = d.defaultSheet || launcherState.sheets[0] || "";
       launcherState.error = "";
+      launcherState.errorSource = null;
       showToast("已识别：" + d.filename, "ok");
       return true;
     } catch {
       launcherState.error = "识别请求失败";
+      launcherState.errorSource = "path";
       showToast("识别请求失败", "bad");
       return false;
     } finally {
@@ -5777,7 +5946,7 @@ const STUDIO_APP_SCRIPT = `(() => {
 
     uploadCol.appendChild(el("div", { className: "launcher-options" }, optFields));
 
-    if (launcherState.error) {
+    if (launcherState.error && launcherState.errorSource !== "path") {
       uploadCol.appendChild(el("div", { className: "launcher-err", role: "alert", textContent: launcherState.error }));
     }
 
@@ -5840,6 +6009,33 @@ const STUDIO_APP_SCRIPT = `(() => {
       onClick: () => { void inspectPathSource(pathInput.value); }
     });
     pathCol.appendChild(el("div", { className: "path-row" }, [pathInput, inspectBtn]));
+
+    if (launcherState.error && launcherState.errorSource === "path") {
+      pathCol.appendChild(el("div", {
+        className: "launcher-err",
+        id: isModal ? "modal-path-err" : "launcher-path-err",
+        role: "alert",
+        textContent: launcherState.error
+      }));
+    } else if (launcherState.sourceMode === "path" && launcherState.filename) {
+      pathCol.appendChild(el("div", {
+        className: "selected-source",
+        id: isModal ? "modal-path-status" : "launcher-path-status"
+      }, [
+        el("div", { className: "selected-source-meta" }, [
+          el("span", { textContent: "已识别：" + launcherState.filename }),
+          launcherState.format ? el("span", { className: "mono-tag", textContent: launcherState.format.toUpperCase() }) : null,
+          launcherState.sheets.length > 1 ? el("span", { className: "pill ok", textContent: launcherState.sheets.length + " 个工作表" }) : null
+        ]),
+        el("button", {
+          type: "button",
+          className: "btn sm primary",
+          disabled: launcherState.busy,
+          textContent: "立即体检",
+          onClick: () => { void openFromLauncher(); }
+        })
+      ]));
+    }
 
     if (Array.isArray(demoPresetsCache.datasets) && demoPresetsCache.datasets.length) {
       const presetGrid = el("div", {
@@ -6212,11 +6408,22 @@ const STUDIO_APP_SCRIPT = `(() => {
         return;
       }
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const inMainTabs = isInsideElement(target, "main-tab-nav") || isInsideElement(activeEl, "main-tab-nav");
+      const inStageRail = isInsideElement(target, "stage-step-rail") || isInsideElement(activeEl, "stage-step-rail");
       const key = ev.key.toLowerCase();
-      if (activeTab === "stage" && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
+      if (inMainTabs && ["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) {
+        handleMainTabNavKeydown(ev);
+        return;
+      }
+      if (inStageRail && activeTab === "stage" && ["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) {
+        handleStageRailKeydown(ev);
+        return;
+      }
+      if (!inMainTabs && !ev._dcTabHandled && !ev._dcStageRailHandled && activeTab === "stage" && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
         stopStageAutoplay();
         ev.preventDefault();
-        setStageStep(stageStep + (ev.key === "ArrowRight" ? 1 : -1));
+        setStageStep(stageStep + (ev.key === "ArrowRight" ? 1 : -1), false);
       } else if (key === "j") {
         if (activeTab !== "review") switchTab("review");
         ev.preventDefault();
@@ -6243,21 +6450,64 @@ const STUDIO_APP_SCRIPT = `(() => {
     });
   }
 
+  const MAIN_TAB_IDS = ["stage", "overview", "review", "delivery"];
+
+  function handleMainTabNavKeydown(ev) {
+    if (!ev || ev._dcTabHandled) return;
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) return;
+    ev._dcTabHandled = true;
+    ev.preventDefault();
+    const curIdx = Math.max(0, MAIN_TAB_IDS.indexOf(activeTab));
+    let nextIdx = curIdx;
+    if (ev.key === "ArrowRight") nextIdx = (curIdx + 1) % MAIN_TAB_IDS.length;
+    else if (ev.key === "ArrowLeft") nextIdx = (curIdx - 1 + MAIN_TAB_IDS.length) % MAIN_TAB_IDS.length;
+    else if (ev.key === "Home") nextIdx = 0;
+    else if (ev.key === "End") nextIdx = MAIN_TAB_IDS.length - 1;
+    const nextTab = MAIN_TAB_IDS[nextIdx];
+    switchTab(nextTab);
+    const nextBtn = document.getElementById("tab-btn-" + nextTab);
+    if (nextBtn && typeof nextBtn.focus === "function") nextBtn.focus();
+  }
+
+  function handleStageRailKeydown(ev) {
+    if (!ev || ev._dcStageRailHandled) return;
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(ev.key)) return;
+    ev._dcStageRailHandled = true;
+    ev.preventDefault();
+    stopStageAutoplay();
+    let nextStep = stageStep;
+    if (ev.key === "ArrowRight") nextStep = stageStep >= 5 ? 1 : stageStep + 1;
+    else if (ev.key === "ArrowLeft") nextStep = stageStep <= 1 ? 5 : stageStep - 1;
+    else if (ev.key === "Home") nextStep = 1;
+    else if (ev.key === "End") nextStep = 5;
+    setStageStep(nextStep, true);
+  }
+
   async function boot() {
     initTheme();
     initPresenter();
     initShortcuts();
 
-    for (const tabId of ["stage", "overview", "review", "delivery"]) {
+    const mainTabNav = document.getElementById("main-tab-nav");
+    if (mainTabNav) mainTabNav.addEventListener("keydown", handleMainTabNavKeydown);
+    for (const tabId of MAIN_TAB_IDS) {
       const btn = document.getElementById("tab-btn-" + tabId);
-      if (btn) btn.addEventListener("click", () => { switchTab(tabId); });
+      if (btn) {
+        btn.addEventListener("click", () => { switchTab(tabId); });
+        btn.addEventListener("keydown", handleMainTabNavKeydown);
+      }
     }
+    const stageStepRail = document.getElementById("stage-step-rail");
+    if (stageStepRail) stageStepRail.addEventListener("keydown", handleStageRailKeydown);
     for (let s = 1; s <= 5; s += 1) {
       const sBtn = document.getElementById("stage-step-btn-" + s);
-      if (sBtn) sBtn.addEventListener("click", () => {
-        stopStageAutoplay();
-        setStageStep(s);
-      });
+      if (sBtn) {
+        sBtn.addEventListener("click", () => {
+          stopStageAutoplay();
+          setStageStep(s, false);
+        });
+        sBtn.addEventListener("keydown", handleStageRailKeydown);
+      }
     }
     const stagePlayBtn = document.getElementById("stage-autoplay-btn");
     if (stagePlayBtn) stagePlayBtn.addEventListener("click", () => { toggleStageAutoplay(); });
@@ -6496,11 +6746,11 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
               <button type="button" class="btn sm" id="stage-reset-btn">↺ 重置</button>
             </div>
             <div class="stage-step-rail" id="stage-step-rail" role="tablist" aria-label="五步现场演示进度">
-              <button type="button" class="stage-step-btn" id="stage-step-btn-1" role="tab" aria-selected="true" data-stage-step="1">1 裸表体检</button>
-              <button type="button" class="stage-step-btn" id="stage-step-btn-2" role="tab" aria-selected="false" data-stage-step="2">2 隐私剥离</button>
-              <button type="button" class="stage-step-btn" id="stage-step-btn-3" role="tab" aria-selected="false" data-stage-step="3">3 拍板编译</button>
-              <button type="button" class="stage-step-btn" id="stage-step-btn-4" role="tab" aria-selected="false" data-stage-step="4">4 AI 攻防</button>
-              <button type="button" class="stage-step-btn" id="stage-step-btn-5" role="tab" aria-selected="false" data-stage-step="5">5 铁证交付</button>
+              <button type="button" class="stage-step-btn" id="stage-step-btn-1" role="tab" aria-selected="true" aria-controls="stage-canvas" tabindex="0" data-stage-step="1">1 裸表体检</button>
+              <button type="button" class="stage-step-btn" id="stage-step-btn-2" role="tab" aria-selected="false" aria-controls="stage-canvas" tabindex="-1" data-stage-step="2">2 隐私剥离</button>
+              <button type="button" class="stage-step-btn" id="stage-step-btn-3" role="tab" aria-selected="false" aria-controls="stage-canvas" tabindex="-1" data-stage-step="3">3 拍板编译</button>
+              <button type="button" class="stage-step-btn" id="stage-step-btn-4" role="tab" aria-selected="false" aria-controls="stage-canvas" tabindex="-1" data-stage-step="4">4 AI 攻防</button>
+              <button type="button" class="stage-step-btn" id="stage-step-btn-5" role="tab" aria-selected="false" aria-controls="stage-canvas" tabindex="-1" data-stage-step="5">5 铁证交付</button>
             </div>
           </div>
         </div>

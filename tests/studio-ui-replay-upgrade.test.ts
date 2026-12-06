@@ -17,7 +17,19 @@ function assertZeroExternalAndUnsafeDom(html: string, label: string): void {
   assert.doesNotMatch(html, /<script\b[^>]*\bsrc\s*=/i, `${label} must not load external scripts`);
   assert.doesNotMatch(html, /@import\s+url\(/i, `${label} must not use @import url()`);
   assert.doesNotMatch(html, /fonts\.googleapis|cdn\.|unpkg\.com|jsdelivr/i, `${label} must not reference CDNs`);
-  assert.doesNotMatch(html, /\.innerHTML\b|document\.write\(/i, `${label} must not use innerHTML or document.write`);
+  assert.doesNotMatch(
+    html,
+    /\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML\s*\(|document\.write\(|\beval\s*\(|\bnew\s+Function\b/i,
+    `${label} must not use innerHTML/outerHTML/insertAdjacentHTML/document.write/eval/new Function`,
+  );
+  const markupOnly = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+  assert.doesNotMatch(
+    markupOnly,
+    /<[^>]*\son[a-z]+\s*=/i,
+    `${label} must not contain inline on*= HTML event attributes`,
+  );
   assert.equal(html.includes("/Users/"), false, `${label} must not contain /Users/ paths`);
 }
 
@@ -1806,6 +1818,9 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(studioHtml.includes("3 拍板编译"));
     assert.ok(studioHtml.includes("4 AI 攻防"));
     assert.ok(studioHtml.includes("5 铁证交付"));
+    assert.ok(studioHtml.includes('aria-controls="stage-canvas"'));
+    assert.ok(studioHtml.includes("#studio-tabs-root"));
+    assert.ok(studioHtml.includes("grid-template-columns: minmax(0, 1fr)"));
 
     // Replay HTML shares editorial warm archival screen tokens while keeping crisp white @media print
     const built = await makeSampleReplayPayload();
@@ -1978,8 +1993,8 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
             engine: "onnx-local",
             latencyMs: 3.1,
             entities: [
-              { kind: "NAME", detector: "astrlink-onnx", placeholder: "{{NAME_abcd2345}}" },
-              { kind: "PHONE", detector: "value-rules", placeholder: "{{PHONE_efgh6723}}" },
+              { kind: "NAME", detector: "astrlink-onnx", maskedToken: "{{NAME_abcd2345}}" },
+              { kind: "PHONE", detector: "value-rules", maskedToken: "{{PHONE_efgh6723}}" },
             ],
           },
         });
@@ -2158,19 +2173,25 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("2 个敏感列若直喂 AI 将明文裸奔"));
     assert.ok(dom.byId.get("stage-code-body")!.textContent.includes(headHash));
 
-    // Step 2: Live NER sandbox test right inside Card 3
+    // Step 2: Live NER sandbox test right inside Card 3 + maskedToken contract alignment in telemetry & Tab 1
     dom.byId.get("stage-next-btn")!.click();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
+    assert.ok(dom.byId.get("stage-code-body")!.textContent.includes("outbound_bytes: 0 (offline)"));
     const stageNerBtn = dom.document.getElementById("stage-ner-test-btn");
     assert.ok(stageNerBtn);
     stageNerBtn.click();
     await flushMicrotasks();
     const nerLive = dom.document.getElementById("stage-ner-live-result");
     assert.ok(nerLive && nerLive.textContent.includes("{{NAME_abcd2345}}"));
+    const stageTeleText = dom.byId.get("stage-telemetry-body")!.textContent;
+    assert.ok(stageTeleText.includes("{{NAME_abcd2345}}"), "Step 2 telemetry must render backend maskedToken");
+    assert.ok(stageTeleText.includes("{{PHONE_efgh6723}}"), "Step 2 telemetry must render backend phone maskedToken");
+    assert.ok(dom.byId.get("ner-sandbox-result")!.textContent.includes("{{NAME_abcd2345}}"), "Tab 1 NER sandbox must render backend maskedToken");
 
-    // Step 3: Row-tug animation + Compile 409 modal flow + jump to pending review
+    // Step 3: Row-tug animation + accurate non-pending label + Compile 409 modal + #stage-open-review-btn jump
     dom.byId.get("stage-step-btn-3")!.click();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 3 / 5");
+    assert.ok(dom.byId.get("stage-ai-body")!.textContent.includes("已处理/自动归一：1 项"));
     assert.ok(dom.byId.get("stage-raw-body")!.findAll((n) => n.classList.contains("anim-tug")).length >= 1);
     const stageCompileBtn = dom.document.getElementById("stage-compile-btn");
     assert.ok(stageCompileBtn);
@@ -2183,7 +2204,16 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(compileCalls, 2);
     assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false);
 
-    // Step 4: Safe SQL PASS (no shake) -> Attack SQL BLOCKED (triggers gh-shake + hl-danger)
+    const openReviewBtn = dom.document.getElementById("stage-open-review-btn");
+    assert.ok(openReviewBtn);
+    openReviewBtn.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("filter-btn-pending")!.getAttribute("aria-selected"), "true");
+    assert.ok(dom.byId.get("case-queue")!.textContent.includes("主键 R008 泊位数跨行冲突"));
+    dom.byId.get("tab-btn-stage")!.click();
+
+    // Step 4: Safe SQL PASS (no shake) -> Attack chip toggle (pii -> dml with aria-pressed) -> Blocked SQL triggers gh-shake + hl-danger
     dom.byId.get("stage-step-btn-4")!.click();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 4 / 5");
     dom.document.getElementById("stage-probe-safe-btn")!.click();
@@ -2192,11 +2222,30 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), false);
     assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("1,850"));
 
+    const attackChips1 = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
+    assert.equal(attackChips1.length, 3);
+    const piiChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "pii")!;
+    const dmlChip = attackChips1.find((n) => n.getAttribute("data-attack-cat") === "dml")!;
+    assert.equal(piiChip.getAttribute("aria-pressed"), "true");
+    assert.equal(dmlChip.getAttribute("aria-pressed"), "false");
+
     dom.document.getElementById("stage-probe-block-btn")!.click();
     await flushMicrotasks();
     assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("QUERY_REJECTED"));
     assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Blocked attack must trigger gh-shake");
     assert.equal(dom.byId.get("stage-code-body")!.classList.contains("hl-danger"), true);
+
+    // Switch attack chip to dml and fire consecutive blocked probe
+    const dmlChipFresh = dom.byId.get("stage-ai-body")!.findAll((n) => n.getAttribute("data-attack-cat") === "dml")[0]!;
+    dmlChipFresh.click();
+    const chipsAfterToggle = dom.byId.get("stage-ai-body")!.findAll((n) => n.classList.contains("stage-attack-chip"));
+    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "dml")!.getAttribute("aria-pressed"), "true");
+    assert.equal(chipsAfterToggle.find((n) => n.getAttribute("data-attack-cat") === "pii")!.getAttribute("aria-pressed"), "false");
+    dom.document.getElementById("stage-probe-block-btn")!.click();
+    await flushMicrotasks();
+    const probeBodies = fetchCalls.filter((c) => c.url === "/api/probe-query").map((c) => JSON.parse(c.body ?? "{}").sql);
+    assert.ok(probeBodies.some((s: string) => s.includes("DROP TABLE clean_verified_view")), "dml attack chip must dispatch DROP TABLE probe");
+    assert.equal(dom.byId.get("stage-card-ai")!.classList.contains("anim-shake"), true, "Consecutive blocked attack must keep/replay gh-shake");
 
     // Step 5: Live 1-byte tamper drill + Export WPS/Excel + offline sign-off replay (authed Blob downloads)
     dom.byId.get("stage-step-btn-5")!.click();
@@ -2209,8 +2258,10 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(tamperLive.textContent.includes("原件副本验真"));
     assert.ok(tamperLive.textContent.includes("SHA-256 瞬间拦截"));
 
-    dom.document.getElementById("stage-export-all-btn")!.click();
+    const exportAllBtn = dom.document.getElementById("stage-export-all-btn")!;
+    exportAllBtn.click();
     await flushMicrotasks(12);
+    assert.equal(dom.document.getElementById("stage-export-all-btn")!.disabled, false, "export button must re-enable after completion");
     for (const fname of ["clinic_clean.xlsx", "clinic_clean.csv", "clinic_replay.html"]) {
       assert.ok(downloads.some((d) => d.download === fname && d.href.startsWith("blob:")), `must trigger authed download for ${fname}`);
     }
@@ -2222,9 +2273,40 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       assert.equal(c.url.includes("token="), false);
     }
 
-    // Reset + Keyboard arrows + Autoplay terminates cleanly at Step 5
+    // Reset + Keyboard accessibility: #main-tab-nav isolation + #stage-step-rail focus + global arrows
     dom.byId.get("stage-reset-btn")!.click();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+
+    // ArrowRight on #main-tab-nav switches top tab and focuses #tab-btn-overview WITHOUT stepping stage!
+    const tabStageBtn = dom.byId.get("tab-btn-stage")!;
+    tabStageBtn.focus();
+    tabStageBtn.dispatchEvent("keydown", { key: "ArrowRight" });
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-overview"));
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5", "tab-nav arrows must not step stage");
+    // End/Home on #main-tab-nav
+    dom.byId.get("tab-btn-overview")!.dispatchEvent("keydown", { key: "End" });
+    assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-delivery"));
+    dom.byId.get("tab-btn-delivery")!.dispatchEvent("keydown", { key: "Home" });
+    assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.activeElement, dom.byId.get("tab-btn-stage"));
+
+    // ArrowRight / End / Home on #stage-step-rail moves focus to target #stage-step-btn-<n>
+    const step1Btn = dom.byId.get("stage-step-btn-1")!;
+    step1Btn.focus();
+    step1Btn.dispatchEvent("keydown", { key: "ArrowRight" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-2"));
+    dom.byId.get("stage-step-btn-2")!.dispatchEvent("keydown", { key: "End" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-5"));
+    dom.byId.get("stage-step-btn-5")!.dispatchEvent("keydown", { key: "Home" });
+    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 1 / 5");
+    assert.equal(dom.document.activeElement, dom.byId.get("stage-step-btn-1"));
+
+    // Global arrows on BODY still work when focus is outside #main-tab-nav
+    dom.document.activeElement = null;
     dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: { tagName: "BODY" } });
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
     dom.dispatchDocEvent("keydown", { key: "ArrowLeft", target: { tagName: "BODY" } });
@@ -2234,5 +2316,169 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     await flushMicrotasks();
     assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 5 / 5");
     assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false");
+  });
+
+  it("W2.5-STAGE R1 hardening: non-offline real /api/outbound bytes, negative health delta sign, empty tamper status guard, autoplay stop on interactive click, and launcher Col 2 path error", async () => {
+    const token = "99887766".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const pendingTimers = new Map<number, () => void>();
+    let nextTimerId = 1;
+    let hasSession = false;
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() {
+            return data;
+          },
+          async text() {
+            return JSON.stringify(data);
+          },
+          async blob() {
+            return { size: 16, type: "application/octet-stream" };
+          },
+        });
+        if (url === "/api/state") {
+          if (!hasSession) {
+            return jsonRes(200, {
+              hasSession: false,
+              distillMode: "offline",
+              privacyMode: "offline",
+              cases: [],
+              rules: [],
+              excludedColumns: [],
+              conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+            });
+          }
+          return jsonRes(200, {
+            hasSession: true,
+            sessionId: "sess-r1-redacted",
+            runId: "run-r1-redacted",
+            sourceFile: "redacted_case.csv",
+            sourceSha256: "d".repeat(64),
+            privacyMode: "redacted",
+            gateAvailable: true,
+            healthIndex: {
+              score: 80.0,
+              grade: "B",
+              afterEstimate: { score: 78.0, grade: "B" },
+              dimensions: [{ key: "format_consistency", label: "格式一致性", score: 80 }],
+            },
+            conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 },
+            excludedColumns: ["手机号"],
+            cases: [],
+            rules: [],
+            backtests: {},
+            auditSummary: { entryCount: 2, headHash: "e".repeat(64), valid: true },
+          });
+        }
+        if (url === "/api/sources/inspect-path") {
+          return jsonRes(400, { ok: false, error: { code: "SCHEMA_INVALID", message: "文件不存在：bad.csv" } });
+        }
+        if (url === "/api/outbound") {
+          return jsonRes(200, {
+            ok: true,
+            mode: "redacted",
+            totalBytes: 412,
+            files: [{ filename: "outbound_payload.json", bytes: 412, valid: true, zeroRawRowsAsserted: true, redactedColumnsCount: 1 }],
+          });
+        }
+        if (url === "/api/tamper-drill") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              intactBefore: true,
+              tamperedDetected: true,
+              originalHeadHash: "e".repeat(64),
+              errorCode: "CONTENT_HASH_MISMATCH",
+              steps: [{ step: "verify_data_tamper", status: "" }],
+            },
+          });
+        }
+        if (url === "/api/compile") {
+          return jsonRes(200, { ok: true, conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 } });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        if (url === "/api/verify") return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => {
+        const id = nextTimerId++;
+        pendingTimers.set(id, fn);
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        pendingTimers.delete(id);
+      },
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-w25-r1-hardening.js" });
+    await flushMicrotasks();
+
+    // 1. Launcher Col 2 local feedback when path inspection fails
+    const pathInp = dom.document.getElementById("launcher-path-input")!;
+    pathInp.value = "bad.csv";
+    dom.document.getElementById("launcher-inspect-btn")!.click();
+    await flushMicrotasks();
+    const col2Err = dom.document.getElementById("launcher-path-err");
+    assert.ok(col2Err && col2Err.textContent.includes("文件不存在：bad.csv"), "Launcher Col 2 must display local path inspect error");
+
+    // 2. Switch to redacted session via reload
+    hasSession = true;
+    dom.byId.get("alert-reload")!.click();
+    await flushMicrotasks();
+
+    // Negative health delta renders (-2.0), never (+-2.0)
+    const gateText = dom.byId.get("stage-gate-body")!.textContent;
+    assert.ok(gateText.includes("80.0 → 78.0 (-2.0)"), `Expected (-2.0), got: ${gateText}`);
+    assert.equal(gateText.includes("+-"), false, "Must never render +- for negative health delta");
+
+    // Step 2 in non-offline `redacted` mode fetches real /api/outbound bytes (412), NEVER hardcoded 0
+    dom.byId.get("stage-step-btn-2")!.click();
+    await flushMicrotasks();
+    const codeText = dom.byId.get("stage-code-body")!.textContent;
+    assert.ok(codeText.includes("outbound_bytes: 412 (redacted)"), `Expected real outbound bytes 412, got: ${codeText}`);
+    assert.equal(codeText.includes("outbound_bytes: 0"), false, "Non-offline mode must NEVER hardcode outbound_bytes: 0");
+    assert.ok(dom.byId.get("stage-telemetry-body")!.textContent.includes("412 B"));
+
+    // Empty tamper step status guard (never trailing "· ")
+    dom.byId.get("stage-step-btn-5")!.click();
+    dom.document.getElementById("stage-tamper-btn")!.click();
+    await flushMicrotasks();
+    const tamperText = dom.document.getElementById("stage-tamper-live-result")!.textContent;
+    assert.ok(tamperText.includes("SHA-256 瞬间拦截 · UNKNOWN"));
+    assert.equal(tamperText.endsWith("· "), false);
+
+    // Autoplay stops immediately when an interactive stage button (#stage-compile-btn) is clicked
+    dom.byId.get("stage-step-btn-3")!.click();
+    dom.byId.get("stage-autoplay-btn")!.click();
+    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "true");
+    dom.document.getElementById("stage-compile-btn")!.click();
+    assert.equal(dom.byId.get("stage-autoplay-btn")!.getAttribute("aria-pressed"), "false", "Clicking interactive stage button must stop autoplay");
+    await flushMicrotasks();
   });
 });
