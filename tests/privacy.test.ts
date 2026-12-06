@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
+import { assertSafeAgentQuerySql } from '../src/inspect/agent-scan.js';
 import { DetectionSchema, PlaceholderSchema } from '../src/contracts/privacy.js';
 import { ContractError } from '../src/contracts/envelope.js';
 import {
@@ -15,6 +16,7 @@ import {
   columnKind,
   columnRules,
   createAstrLinkRuntime,
+  isNonPiiColumn,
   KnownValues,
   loadOrCreateKey,
   mergeSpans,
@@ -907,6 +909,79 @@ test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, colum
   assert.equal(displayRows[0]['内部工号'], '[REDACTED]');
   assert.ok(!JSON.stringify(displayRows).includes('057188886666'));
   assert.ok(!JSON.stringify(displayRows).includes('13800138000'));
+
+  // 9. Round 1 review regressions:
+  // (a) stripSafeAggregateWrappers rejects scalar reconstruction via LENGTH(printf(..., unicode(substr(...))))
+  const sensitiveSet = new Set(['姓名', '手机号']);
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT LENGTH(printf('%.*c', unicode(substr("姓名", 1, 1)), 'x')) AS n FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT COUNT(CASE WHEN substr("姓名", 1, 1) = '张' THEN 1 END) AS c FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(
+      `SELECT COUNT(DISTINCT TRIM("手机号")) AS c, LENGTH("姓名") AS l, COUNT(NULLIF(TRIM("手机号"), '')) AS c2 FROM dataset`,
+      sensitiveSet,
+    ),
+  );
+
+  // (b) Expanded freeTextColumn covers 订单标题, 订单正文, 订单摘要, 流水text, 合同附言, 订单内容
+  for (const col of ['订单标题', '订单正文', '订单摘要', '流水text', '合同附言', '订单内容', 'order_memo', 'order_remark']) {
+    assert.equal(isNonPiiColumn(col), false, `${col} must not be exempted as nonPiiColumn`);
+    assert.equal(valueRules('联系 13800138000', col)[0]?.kind, 'PHONE', `valueRules must scan ${col}`);
+  }
+
+  // (c) __proto__ & constructor own keys preserved cleanly in redactReplayData without dropping fields
+  const protoInput = JSON.parse('{"__proto__":{"联系人":"张三丰","note":"13800138000"},"constructor":"safe"}') as Record<string, unknown>;
+  const protoRedacted = await redactReplayData(protoInput, { pseudonymKey: key });
+  assert.equal(Object.hasOwn(protoRedacted.data, '__proto__'), true, '__proto__ own property must be preserved');
+  assert.equal(Object.hasOwn(protoRedacted.data, 'constructor'), true);
+  const protoJson = JSON.stringify(protoRedacted.data);
+  assert.ok(protoJson.includes('"__proto__"'));
+  assert.ok(!protoJson.includes('张三丰'));
+  assert.ok(!protoJson.includes('13800138000'));
+
+  // (d) redactRowsForDisplay without profile still masks/pseudonymizes PII-named columns including malformed values & 传真
+  const noProfileRows = await redactRowsForDisplay(
+    [{ 姓名: '张三丰', 联系人: '李四', 手机号: '138-not-valid', 传真: '0571-88889999', 备注: '联系张三丰' }],
+    undefined,
+    { pseudonymKey: key },
+  );
+  const noProfileJson = JSON.stringify(noProfileRows);
+  assert.ok(!noProfileJson.includes('张三丰'));
+  assert.ok(!noProfileJson.includes('李四'));
+  assert.ok(!noProfileJson.includes('138-not-valid'));
+  assert.ok(!noProfileJson.includes('0571-88889999'));
+
+  // (e) O(n log n) mergeSpans handles 8,000 overlapping spans swiftly with exact non-overlapping union
+  const manySpans = Array.from({ length: 8000 }, (_, i) => ({
+    kind: 'PHONE' as const,
+    by: 'value-rules' as const,
+    column: 'c',
+    start: i * 3,
+    end: i * 3 + 5,
+    confidence: 1,
+  }));
+  const t0 = performance.now();
+  const mergedMany = mergeSpans(manySpans);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 250, `mergeSpans(8000) took ${elapsed.toFixed(1)}ms (expected O(n log n))`);
+  assert.equal(mergedMany[0].start, 0);
+  assert.equal(mergedMany[mergedMany.length - 1].end, 7999 * 3 + 5);
+  for (let i = 1; i < mergedMany.length; i += 1) {
+    assert.ok(mergedMany[i].start >= mergedMany[i - 1].end, 'merged spans must be non-overlapping');
+  }
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

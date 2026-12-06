@@ -269,9 +269,11 @@ function strings(archive: XlsxArchive, partPath: string): string[] {
 const MAX_XLSX_COLUMNS = 1024;
 const EXCEL_SERIAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
-function dateStyleKinds(archive: XlsxArchive, partPath: string): Map<number, "date" | "time"> {
+type ExcelStyleKind = "date" | "time_of_day" | "duration";
+
+function dateStyleKinds(archive: XlsxArchive, partPath: string): Map<number, ExcelStyleKind> {
   const xml = archive.xml(partPath);
-  const result = new Map<number, "date" | "time">();
+  const result = new Map<number, ExcelStyleKind>();
   if (!xml) return result;
   const formats = new Map<number, string>();
   const xfs: number[] = [];
@@ -281,9 +283,12 @@ function dateStyleKinds(archive: XlsxArchive, partPath: string): Map<number, "da
     if (name === "xf" && stack.at(-1)?.split(":").pop() === "cellXfs") xfs.push(Number(attrs.numFmtId ?? 0));
   });
   xfs.forEach((id, index) => {
-    const builtinTime = (id >= 18 && id <= 21) || (id >= 45 && id <= 47);
-    if (builtinTime) {
-      result.set(index, "time");
+    if (id >= 18 && id <= 21) {
+      result.set(index, "time_of_day");
+      return;
+    }
+    if (id >= 45 && id <= 47) {
+      result.set(index, "duration");
       return;
     }
     const builtinDate = (id >= 14 && id <= 17) || id === 22 || (id >= 27 && id <= 36) || (id >= 50 && id <= 58);
@@ -298,11 +303,13 @@ function dateStyleKinds(archive: XlsxArchive, partPath: string): Map<number, "da
   return result;
 }
 
-function excelTime(raw: string): string {
+function excelTime(raw: string, wallClock: boolean): string {
   if (!EXCEL_SERIAL_RE.test(raw)) return raw;
   const serial = Number(raw);
   if (!Number.isFinite(serial) || serial < 0 || serial > 2_958_465) return raw;
-  const totalSeconds = Math.round(serial * 86_400);
+  const totalSeconds = wallClock
+    ? Math.round((serial >= 1 ? ((serial % 1) + 1) % 1 : serial) * 86_400) % 86_400
+    : Math.round(serial * 86_400);
   const hours = Math.floor(totalSeconds / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
   const secs = totalSeconds % 60;
@@ -337,6 +344,8 @@ interface SparseXlsxRow {
   cells: Map<number, string>;
   nonEmptyCols: number[];
   maxNonEmptyCol: number;
+  maxDeclaredCol: number;
+  hasNonTextCell: boolean;
 }
 
 export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
@@ -348,13 +357,27 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     : book.sheets.find((s) => s.name === selector);
   if (!selected) throw new Error(`Invalid worksheet ${String(selector)}; available sheets: ${names.join(", ")}`);
   const shared = strings(archive, book.sharedStringsPath), styleKinds = dateStyleKinds(archive, book.stylesPath);
+  const sheetXml = archive.xml(selected.target, true)!;
+  const mergedBannerRows = new Set<number>();
+  for (const m of sheetXml.matchAll(/<mergeCell\b[^>]*\bref="([A-Za-z]+)(\d+):([A-Za-z]+)(\d+)"/gi)) {
+    const startCol = columnIndex(`${m[1]}${m[2]}`);
+    const endCol = columnIndex(`${m[3]}${m[4]}`);
+    const startRow = Number(m[2]);
+    if (startCol === 0 && endCol >= 1 && startRow > 0) {
+      mergedBannerRows.add(startRow);
+    }
+  }
   const rows: (string | null)[][] = [], malformed: ParsedTable["malformed"] = [];
   const usedMalformedLineNos = new Set<number>();
   let headers: string[] | undefined;
   let candidateBanner: SparseXlsxRow | undefined;
   let blankRowsAfterBanner = 0;
+  let candidateHeaderRow: SparseXlsxRow | undefined;
+  let blankRowsAfterCandidateHeader = 0;
   let pendingBlankRows = 0;
   let rowCells: Map<number, string> | undefined;
+  let rowMaxDeclaredCol = -1;
+  let rowHasNonTextCell = false;
   let rowNo = 0, nextColumn = 0;
   let cell: { col: number; type: string; style: number; value: string; inline: string; hasValue: boolean; hasInline: boolean } | undefined;
 
@@ -395,16 +418,19 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     }
   };
 
-  readXml(archive.xml(selected.target, true)!, (event, name, attrs, stack) => {
+  readXml(sheetXml, (event, name, attrs, stack) => {
     const parent = stack.at(-1)?.split(":").pop();
     if (event === "start" && name === "row" && parent === "sheetData") {
       rowCells = new Map();
+      rowMaxDeclaredCol = -1;
+      rowHasNonTextCell = false;
       nextColumn = 0;
       const parsedR = attrs.r !== undefined && /^\d+$/.test(attrs.r) ? Number(attrs.r) : 0;
       rowNo = parsedR > 0 ? parsedR : rowNo + 1;
     } else if (event === "start" && name === "c" && rowCells) {
       const col = attrs.r ? columnIndex(attrs.r) : nextColumn;
       if (col < nextColumn || col >= 16_384) throw new Error("Invalid XLSX: duplicate or out-of-order cell");
+      if (col > rowMaxDeclaredCol) rowMaxDeclaredCol = col;
       nextColumn = col + 1;
       cell = { col, type: attrs.t ?? "n", style: Number(attrs.s ?? 0), value: "", inline: "", hasValue: false, hasInline: false };
     } else if (event === "start" && cell && name === "v" && parent === "c") {
@@ -417,53 +443,87 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     } else if (event === "end" && name === "c" && cell && rowCells) {
       if (!cell.hasValue && !cell.hasInline) { cell = undefined; return; }
       let value = cell.value;
+      let isNonText = false;
       if (cell.type === "s") {
         const i = Number(value);
         if (!/^\d+$/.test(value) || i >= shared.length) throw new Error("Invalid XLSX shared string index");
         value = shared[i];
       } else if (cell.type === "inlineStr") value = excelText(cell.inline);
       else if (cell.type === "str") value = excelText(value);
-      else if (cell.type === "b") value = value === "1" ? "true" : value === "0" ? "false" : value;
-      else if ((cell.type === "n" || cell.type === "") && value) {
+      else if (cell.type === "b") {
+        value = value === "1" ? "true" : value === "0" ? "false" : value;
+        isNonText = true;
+      } else if ((cell.type === "n" || cell.type === "") && value) {
+        isNonText = true;
         const kind = styleKinds.get(cell.style);
-        if (kind === "time") value = excelTime(value);
+        if (kind === "time_of_day") value = excelTime(value, true);
+        else if (kind === "duration") value = excelTime(value, false);
         else if (kind === "date") value = excelDate(value, book.date1904);
       }
       const cleaned = value.replaceAll("\0", "");
       if (cleaned !== "") {
         rowCells.set(cell.col, cleaned);
+        if (isNonText || EXCEL_SERIAL_RE.test(cleaned.trim())) {
+          rowHasNonTextCell = true;
+        }
       }
       cell = undefined;
     } else if (event === "end" && name === "row" && rowCells) {
       const nonEmptyCols = [...rowCells.keys()].sort((a, b) => a - b);
       const maxNonEmptyCol = nonEmptyCols.length > 0 ? nonEmptyCols[nonEmptyCols.length - 1] : -1;
-      const sparse: SparseXlsxRow = { rowNo, cells: rowCells, nonEmptyCols, maxNonEmptyCol };
+      const sparse: SparseXlsxRow = {
+        rowNo,
+        cells: rowCells,
+        nonEmptyCols,
+        maxNonEmptyCol,
+        maxDeclaredCol: rowMaxDeclaredCol,
+        hasNonTextCell: rowHasNonTextCell,
+      };
 
       if (!headers) {
         if (nonEmptyCols.length === 0) {
-          if (candidateBanner) blankRowsAfterBanner += 1;
+          if (candidateHeaderRow) blankRowsAfterCandidateHeader += 1;
+          else if (candidateBanner) blankRowsAfterBanner += 1;
         } else if (!candidateBanner) {
-          // If the very first non-empty row has only a single cell in column A (col 0),
-          // buffer it as a potential title banner until we inspect the next non-empty row.
-          if (nonEmptyCols.length === 1 && nonEmptyCols[0] === 0) {
+          // Only buffer A1 as a potential title banner when row 1 has a single non-empty cell in col 0
+          // AND either A1 participates in a horizontal merge (>=2 cols) or row 1 declared no trailing empty <c> cells.
+          if (
+            nonEmptyCols.length === 1 &&
+            nonEmptyCols[0] === 0 &&
+            (mergedBannerRows.has(sparse.rowNo) || sparse.maxDeclaredCol === 0)
+          ) {
             candidateBanner = sparse;
           } else {
             lockHeaders(sparse);
           }
-        } else {
-          // Second non-empty row: if it has >= 2 header columns, the A1 row was a title banner -> skip it.
-          if (nonEmptyCols.length >= 2) {
+        } else if (!candidateHeaderRow) {
+          if (mergedBannerRows.has(candidateBanner.rowNo) && nonEmptyCols.length >= 2) {
+            // Merged title banner spanning >= 2 columns: skip row 1 and lock row 2 as headers.
             candidateBanner = undefined;
             blankRowsAfterBanner = 0;
             lockHeaders(sparse);
+          } else if (nonEmptyCols.length >= 2 && !sparse.hasNonTextCell) {
+            // Unmerged A1 followed by an all-text multi-column row: wait for a 3rd non-empty row
+            // so a 2-row table like ['name', ''] + ['Alice', 'extra'] is never misread as banner + 0 rows.
+            candidateHeaderRow = sparse;
           } else {
-            // Genuine 1-column sheet: promote A1 row as header and ingest any blank rows + current row.
+            // Genuine 1-column sheet or row 2 contains numeric/date/boolean data -> row 1 is the header.
             lockHeaders(candidateBanner);
             candidateBanner = undefined;
             pendingBlankRows += blankRowsAfterBanner;
             blankRowsAfterBanner = 0;
             ingestDataRow(sparse);
           }
+        } else {
+          // A 3rd non-empty row arrived beneath an unmerged A1 + all-text multi-column row 2:
+          // row 1 was a title banner, row 2 is the real header, and this row is the first data row.
+          candidateBanner = undefined;
+          blankRowsAfterBanner = 0;
+          lockHeaders(candidateHeaderRow);
+          candidateHeaderRow = undefined;
+          pendingBlankRows += blankRowsAfterCandidateHeader;
+          blankRowsAfterCandidateHeader = 0;
+          ingestDataRow(sparse);
         }
       } else {
         ingestDataRow(sparse);
@@ -471,7 +531,12 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
       rowCells = undefined;
     }
   });
-  if (!headers && candidateBanner) {
+  if (!headers && candidateBanner && candidateHeaderRow) {
+    // Only 2 non-empty rows existed (no data rows after row 2): treat row 1 as header and row 2 as data.
+    lockHeaders(candidateBanner);
+    pendingBlankRows += blankRowsAfterBanner;
+    ingestDataRow(candidateHeaderRow);
+  } else if (!headers && candidateBanner) {
     lockHeaders(candidateBanner);
   }
   if (!headers?.length) throw new Error(`XLSX sheet '${selected.name}' is empty`);

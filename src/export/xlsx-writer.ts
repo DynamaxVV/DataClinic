@@ -15,7 +15,7 @@ export interface WriteXlsxOptions {
   escapeFormulas?: boolean;
 }
 
-const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+const FORMULA_TRIGGER_RE = /^[\s\u00A0]*[=+\-@\t\r]/;
 const XML_INVALID_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 
 /**
@@ -191,11 +191,10 @@ export function buildXlsxBuffer(
   for (let sIdx = 0; sIdx < sheets.length; sIdx += 1) {
     const sheet = sheets[sIdx];
     const escapeFormulas = sheet.escapeFormulas ?? defaultEscape;
-    const colCount = Math.max(
-      sheet.headers.length,
-      ...sheet.rows.map((r) => r.length),
-      1,
-    );
+    let colCount = Math.max(sheet.headers.length, 1);
+    for (const r of sheet.rows) {
+      if (r.length > colCount) colCount = r.length;
+    }
     const colWidths = new Array<number>(colCount).fill(12);
     const rowXmlParts: string[] = [];
 

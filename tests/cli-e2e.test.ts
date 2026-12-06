@@ -473,9 +473,21 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     assert.notEqual(badFlag.status, 0);
     assert.equal(fs.existsSync(path.join(isolatedCwd, 'runs', 'engine_audit.jsonl')), false);
 
-    // 3. gate writes <outDir>/engine_audit.jsonl, redacted trialDiffs in cases_manifest.json, and 4 dimensions + sheet/dedup metadata in gate_summary.json
+    // 3. gate writes <outDir>/engine_audit.jsonl (with ok=true, command='compile', no errorCode),
+    //    redacted trialDiffs in cases_manifest.json, and 4 dimensions + sheet/dedup metadata in gate_summary.json
     cli('gate', source, '--out', out);
-    assert.ok(fs.existsSync(path.join(out, 'engine_audit.jsonl')), 'gate must mirror engine_audit.jsonl into outDir');
+    const runAuditPath = path.join(out, 'engine_audit.jsonl');
+    assert.ok(fs.existsSync(runAuditPath), 'gate must mirror engine_audit.jsonl into outDir');
+    const runAuditLines = fs
+      .readFileSync(runAuditPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { ok?: boolean; command?: string; errorCode?: string });
+    assert.ok(runAuditLines.length >= 1);
+    const compileAudit = runAuditLines[runAuditLines.length - 1];
+    assert.equal(compileAudit.ok, true);
+    assert.equal(compileAudit.command, 'compile');
+    assert.equal(compileAudit.errorCode, undefined);
     const summary = JSON.parse(fs.readFileSync(path.join(out, 'gate_summary.json'), 'utf8')) as {
       dimensions: Array<{ label: string; score: number }>;
       healthIndex: { dimensions: Array<{ label: string; score: number }> };
@@ -503,6 +515,77 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     assert.equal(deliverJson.ok, true);
     assert.ok(fs.existsSync(deliverJson.xlsxPath));
     assert.ok(fs.existsSync(deliverJson.csvPath));
+
+    // 5. Multi-sheet XLSX cross-sheet guard: Sheet A --report / --decisions MUST NOT apply to Sheet B
+    const { buildXlsxBuffer } = await import('../src/export/xlsx-writer.js');
+    const multiXlsx = path.join(dir, 'multi.xlsx');
+    fs.writeFileSync(
+      multiXlsx,
+      buildXlsxBuffer([
+        {
+          name: 'SheetA',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['1', '东湖', '暂无'],
+            ['2', '西湖', '暂无'],
+            ['3', '钱塘', '正常'],
+          ],
+        },
+        {
+          name: 'SheetB',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['10', '南湖', '暂无'],
+            ['20', '北湖', '暂无'],
+            ['30', '运河', '正常'],
+          ],
+        },
+      ]),
+    );
+    const sheetAOut = path.join(dir, 'sheetA-gate');
+    cli('gate', multiXlsx, '--sheet', 'SheetA', '--out', sheetAOut);
+
+    const crossReport = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        '--import',
+        'tsx/esm',
+        'src/cli.ts',
+        'gate',
+        multiXlsx,
+        '--sheet',
+        'SheetB',
+        '--report',
+        path.join(sheetAOut, 'report.json'),
+        '--out',
+        path.join(dir, 'sheetB-bad-report'),
+      ],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(crossReport.status, 0);
+    assert.match(crossReport.stderr + crossReport.stdout, /SHEET_MISMATCH|SOURCE_HASH_DRIFT/);
+
+    const crossDecisions = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        '--import',
+        'tsx/esm',
+        'src/cli.ts',
+        'gate',
+        multiXlsx,
+        '--sheet',
+        'SheetB',
+        '--decisions',
+        path.join(sheetAOut, 'cases_manifest.json'),
+        '--out',
+        path.join(dir, 'sheetB-bad-decisions'),
+      ],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(crossDecisions.status, 0);
+    assert.match(crossDecisions.stderr + crossDecisions.stdout, /SHEET_MISMATCH|SOURCE_HASH_DRIFT/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

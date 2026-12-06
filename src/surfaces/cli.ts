@@ -35,6 +35,7 @@ import { createSingleAgentStrategy } from "../strategies/single-agent.js";
 import { readOutboundPayloadHash } from "../strategies/shared.js";
 import { createJsonlTraceWriter } from "../trace.js";
 import type {
+  DataGateMeta,
   DiagnosticPlugin,
   DiagnosticReport,
   DiagnosticStrategy,
@@ -148,6 +149,9 @@ async function ensureRunAuditEntry(params: {
   outDir: string;
   sourcePath: string;
   sourceSha256: string;
+  meta: DataGateMeta;
+  cleanViewDdl: string;
+  dryRun: Record<string, unknown>;
   duckdbPath: string;
   chainHeadHash: string;
   conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
@@ -157,13 +161,16 @@ async function ensureRunAuditEntry(params: {
     auditPath: runAuditPath,
     handlers: {
       compile: async () => ({
+        meta: params.meta,
+        cleanViewDdl: params.cleanViewDdl,
+        dryRun: params.dryRun,
         duckdbPath: path.basename(params.duckdbPath),
         chainHeadHash: params.chainHeadHash,
         conservation: params.conservation,
       }),
     },
   });
-  await runEngine.execute(
+  const execResult = await runEngine.execute(
     {
       type: "compile",
       sourcePath: path.resolve(params.sourcePath),
@@ -173,6 +180,11 @@ async function ensureRunAuditEntry(params: {
     },
     "human-operator",
   );
+  if (!execResult.ok) {
+    throw new Error(
+      `Failed to write run audit entry (${execResult.error?.code ?? "UNKNOWN"}): ${execResult.error?.message ?? "unknown error"}`,
+    );
+  }
 }
 
 function defaultRunDir(sourcePath: string, strategyId: string): string {
@@ -215,6 +227,8 @@ async function resolveStrategy(
 
 function parseHumanDecisionsFile(filePath: string): {
   pinnedSha256?: string;
+  datasetKey?: string;
+  sheetName?: string;
   decisions: HumanCaseDecisionInput[];
   studioCases?: Case[];
 } {
@@ -223,16 +237,46 @@ function parseHumanDecisionsFile(filePath: string): {
     if (raw.length && raw.every((c) => Value.Check(CaseSchema, c))) {
       const cases = raw as Case[];
       if (new Set(cases.map((c) => c.sourceSha256)).size !== 1) throw new Error('Manifest contains multiple source hashes');
-      return {pinnedSha256: cases[0].sourceSha256, decisions: [], studioCases: cases};
+      const datasetKeys = new Set(
+        cases
+          .map((c) => {
+            const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
+            return typeof dk === "string" && dk.trim() ? dk.trim() : "";
+          })
+          .filter(Boolean),
+      );
+      if (datasetKeys.size > 1) throw new Error("Manifest contains multiple dataset keys");
+      const sheetNames = new Set(
+        cases
+          .map((c) => {
+            const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
+            return typeof sn === "string" && sn.trim() ? sn.trim() : "";
+          })
+          .filter(Boolean),
+      );
+      if (sheetNames.size > 1) throw new Error("Manifest contains multiple sheet names");
+      return {
+        pinnedSha256: cases[0].sourceSha256,
+        datasetKey: [...datasetKeys][0],
+        sheetName: [...sheetNames][0],
+        decisions: [],
+        studioCases: cases,
+      };
     }
     return { decisions: raw as HumanCaseDecisionInput[] };
   }
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
+    const datasetKey =
+      typeof obj.datasetKey === "string" && obj.datasetKey.trim() ? obj.datasetKey.trim() : undefined;
+    const sheetName =
+      typeof obj.sheetName === "string" && obj.sheetName.trim() ? obj.sheetName.trim() : undefined;
     if (Array.isArray(obj.decisions)) {
       return {
         pinnedSha256:
           typeof obj.sourceSha256 === "string" ? obj.sourceSha256 : undefined,
+        datasetKey,
+        sheetName,
         decisions: obj.decisions as HumanCaseDecisionInput[],
       };
     }
@@ -240,6 +284,8 @@ function parseHumanDecisionsFile(filePath: string): {
       const manifest = raw as GateDecisionManifest;
       return {
         pinnedSha256: manifest.sourceSha256,
+        datasetKey,
+        sheetName,
         decisions: manifest.cases
           .filter((c) => c.selectedOptionKey !== null)
           .map((c) => ({
@@ -501,14 +547,33 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
 
   try {
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
+    const expectedDatasetKey = computeDatasetKey(ws.profile);
     let findings: VerifiedFinding[];
     if (values.report) {
       const existingReport = JSON.parse(
         fs.readFileSync(path.resolve(values.report), "utf8"),
-      ) as DiagnosticReport;
+      ) as DiagnosticReport & { datasetKey?: string; sheetName?: string | null };
       if (existingReport.sourceHash !== ws.profile.sourceHash) {
         throw new Error(
           `SOURCE_HASH_DRIFT: --report hash (${existingReport.sourceHash.slice(0, 12)}) does not match dataset (${ws.profile.sourceHash.slice(0, 12)}).`,
+        );
+      }
+      if (
+        typeof existingReport.datasetKey === "string" &&
+        existingReport.datasetKey.trim() &&
+        existingReport.datasetKey !== expectedDatasetKey
+      ) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report datasetKey (${existingReport.datasetKey}) does not match current sheet (${expectedDatasetKey}).`,
+        );
+      }
+      const reportSheet =
+        typeof existingReport.sheetName === "string" && existingReport.sheetName.trim()
+          ? existingReport.sheetName.trim()
+          : existingReport.profile?.sheetName;
+      if (reportSheet && reportSheet !== ws.profile.sheetName) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report sheet '${reportSheet}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
         );
       }
       if (existingReport.outboundPayloadHash) {
@@ -588,6 +653,16 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     if (values.decisions) {
       const parsedDec = parseHumanDecisionsFile(path.resolve(values.decisions));
       if (parsedDec.studioCases && parsedDec.pinnedSha256 !== ws.profile.sourceHash) throw new Error('SOURCE_HASH_DRIFT: decision manifest does not match source');
+      if (parsedDec.datasetKey && parsedDec.datasetKey !== expectedDatasetKey) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions datasetKey (${parsedDec.datasetKey}) does not match current sheet (${expectedDatasetKey}).`,
+        );
+      }
+      if (parsedDec.sheetName && parsedDec.sheetName !== ws.profile.sheetName) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions sheet '${parsedDec.sheetName}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
+        );
+      }
       cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
         ws.profile,
         cases,
@@ -715,6 +790,9 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         outDir,
         sourcePath: filePath,
         sourceSha256: ws.profile.sourceHash,
+        meta: gateResult.meta,
+        cleanViewDdl: gateResult.cleanViewDdl,
+        dryRun: gateResult.dryRun as unknown as Record<string, unknown>,
         duckdbPath,
         chainHeadHash: gateResult.chainHeadHash,
         conservation: {
@@ -1173,19 +1251,19 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
     duckdbPath?: string;
     chainHeadHash?: string;
     deduplicatedRows?: number;
-    meta?: {
-     raw_row_count: number;
-     clean_row_count: number;
-     quarantined_conflict_rows: number;
-     deduplicated_rows?: number;
-    };
+    cleanViewDdl?: string;
+    dryRun?: Record<string, unknown>;
+    meta?: DataGateMeta & { deduplicated_rows?: number };
    } | undefined;
-   if(gateData?.duckdbPath && gateData.meta) {
+   if(gateData?.duckdbPath && gateData.meta && typeof gateData.cleanViewDdl === 'string' && gateData.dryRun) {
     const outDir = path.dirname(gateData.duckdbPath);
     await ensureRunAuditEntry({
      outDir,
      sourcePath,
      sourceSha256: resolvedSourceSha256,
+     meta: gateData.meta,
+     cleanViewDdl: gateData.cleanViewDdl,
+     dryRun: gateData.dryRun,
      duckdbPath: gateData.duckdbPath,
      chainHeadHash: gateData.chainHeadHash ?? '',
      conservation: {

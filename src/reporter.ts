@@ -1,6 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { columnKind, mergeSpans, valueRules } from "./privacy/index.js";
+import {
+  PLACEHOLDER_EXACT_RE,
+  columnKind,
+  isMaskedValue,
+  isPrivacySentinel,
+  mergeSpans,
+  valueRules,
+} from "./privacy/index.js";
 import { detectSensitiveColumns, redactRows, scrubInlinePii } from "./redaction.js";
 import type {
   DiagnosticReport,
@@ -159,7 +166,91 @@ export async function compareWithBaseline(
   return { schemaDrift, comparisons };
 }
 
-function scrubReportText(text: string, column = ""): string {
+const ASCII_WORD_RE = /^[A-Za-z0-9_.-]+$/;
+const ASCII_WORD_CHAR_RE = /[A-Za-z0-9_]/;
+
+function collectKnownSensitiveValues(
+  report: DiagnosticReport,
+  sensitiveCols: ReadonlySet<string>,
+): string[] {
+  const lowerSensitive = new Set([...sensitiveCols].map((c) => c.toLowerCase()));
+  const values = new Set<string>();
+  const addCandidate = (raw: unknown): void => {
+    if (typeof raw !== "string" && typeof raw !== "number") return;
+    const v = String(raw).trim();
+    if (v.length < 2) return;
+    if (v === "[REDACTED]" || PLACEHOLDER_EXACT_RE.test(v) || isPrivacySentinel(v) || isMaskedValue(v)) {
+      return;
+    }
+    values.add(v);
+  };
+
+  for (const col of report.profile.columns) {
+    if (!lowerSensitive.has(col.name.toLowerCase())) continue;
+    for (const tv of col.topValues) addCandidate(tv.value);
+    for (const pb of col.patternSketch) {
+      for (const ex of pb.examples) addCandidate(ex);
+    }
+  }
+
+  const scanRows = (rows?: readonly Record<string, unknown>[]): void => {
+    if (!rows) return;
+    for (const row of rows) {
+      for (const [k, v] of Object.entries(row)) {
+        if (lowerSensitive.has(k.toLowerCase()) || columnKind(k)) {
+          addCandidate(v);
+        }
+      }
+    }
+  };
+
+  scanRows(report.profile.sampleRows);
+  for (const f of report.findings) {
+    scanRows(f.sampleRows);
+    scanRows(f.counterExampleRows);
+  }
+
+  return [...values].sort((a, b) => b.length - a.length);
+}
+
+function scrubKnownValues(text: string, knownValues: readonly string[]): string {
+  if (!text || knownValues.length === 0) return text;
+  let out = text;
+  for (const needle of knownValues) {
+    if (!out.includes(needle)) continue;
+    const asciiBoundary = ASCII_WORD_RE.test(needle);
+    let idx = 0;
+    let next = "";
+    while (idx < out.length) {
+      const pos = out.indexOf(needle, idx);
+      if (pos === -1) {
+        next += out.slice(idx);
+        break;
+      }
+      const before = pos > 0 ? out[pos - 1] : "";
+      const after = pos + needle.length < out.length ? out[pos + needle.length] : "";
+      const boundaryOk =
+        !asciiBoundary ||
+        ((!before || !ASCII_WORD_CHAR_RE.test(before)) &&
+          (!after || !ASCII_WORD_CHAR_RE.test(after)));
+      if (boundaryOk) {
+        next += out.slice(idx, pos) + "[REDACTED]";
+        idx = pos + needle.length;
+      } else {
+        next += out.slice(idx, pos + 1);
+        idx = pos + 1;
+      }
+    }
+    out = next;
+  }
+  return out;
+}
+
+function scrubReportText(
+  text: string,
+  column = "",
+  knownValues: readonly string[] = [],
+): string {
   if (!text) return text;
   const spans = mergeSpans(valueRules(text, column));
   let out = text;
@@ -169,11 +260,15 @@ function scrubReportText(text: string, column = ""): string {
       out = out.slice(0, s.start) + "[REDACTED]" + out.slice(s.end);
     }
   }
+  out = scrubKnownValues(out, knownValues);
   return scrubInlinePii(out);
 }
 
 function resolveReportSensitiveColumns(profile: TableProfile): Set<string> {
   const sensitive = detectSensitiveColumns(profile);
+  if (profile.primaryKey && columnKind(profile.primaryKey)) {
+    sensitive.add(profile.primaryKey);
+  }
   for (const col of profile.columns) {
     if (columnKind(col.name)) {
       sensitive.add(col.name);
@@ -193,6 +288,7 @@ function renderSampleTable(
   primaryKey: string,
   focusCols: string[],
   sensitiveCols: Set<string>,
+  knownValues: readonly string[] = [],
 ): string {
   if (rows.length === 0) return "_（无样本行）_";
   const redacted = redactRows(rows, sensitiveCols);
@@ -212,7 +308,7 @@ function renderSampleTable(
         .map((k) => {
           const val = r[k];
           if (typeof val === "string" && val !== "[REDACTED]") {
-            return escapeCell(scrubReportText(val, k));
+            return escapeCell(scrubReportText(val, k, knownValues));
           }
           return escapeCell(val);
         })
@@ -225,6 +321,7 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
   const lines: string[] = [];
   const { profile, metrics, findings } = report;
   const sensitiveCols = resolveReportSensitiveColumns(profile);
+  const knownSensitiveValues = collectKnownSensitiveValues(report, sensitiveCols);
   const sevCounts = {
     high: findings.filter((f) => f.severity === "high").length,
     medium: findings.filter((f) => f.severity === "medium").length,
@@ -246,7 +343,7 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
   );
   lines.push(`| 策略与插件 | \`${report.strategyId}\` ｜ 插件 \`${report.pluginName ?? "none"}\` |`);
   if (report.taskGoal) {
-    lines.push(`| 诊断目标 | ${escapeCell(scrubReportText(report.taskGoal))} |`);
+    lines.push(`| 诊断目标 | ${escapeCell(scrubReportText(report.taskGoal, "", knownSensitiveValues))} |`);
   }
   lines.push(
     `| 运行成本 | 耗时 ${(metrics.wallTimeMs / 1000).toFixed(2)}s ｜ LLM ${metrics.llmCalls} 次 (${metrics.inputTokens.toLocaleString()} in / ${metrics.outputTokens.toLocaleString()} out) ｜ \$${metrics.costUsd.toFixed(4)} |`,
@@ -279,7 +376,7 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
             ? "ERR"
             : `${c.delta >= 0 ? "+" : ""}${c.delta.toLocaleString()}`;
         lines.push(
-          `| ${escapeCell(scrubReportText(c.previousTitle))} | ${c.previousCount.toLocaleString()} | ${c.currentCount >= 0 ? c.currentCount.toLocaleString() : "N/A"} | ${deltaStr} | ${c.status} |`,
+          `| ${escapeCell(scrubReportText(c.previousTitle, "", knownSensitiveValues))} | ${c.previousCount.toLocaleString()} | ${c.currentCount >= 0 ? c.currentCount.toLocaleString() : "N/A"} | ${deltaStr} | ${c.status} |`,
         );
       }
     }
@@ -313,32 +410,32 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
     const pct = (f.affectedRatio * 100).toFixed(2);
     const criticBadge = f.criticAction ? ` ｜ Critic: ${f.criticAction}` : "";
     lines.push(
-      `### ${idx + 1}. [${f.severity.toUpperCase()} | ${f.tier} | ${f.kind}] ${scrubReportText(f.title)}`,
+      `### ${idx + 1}. [${f.severity.toUpperCase()} | ${f.tier} | ${f.kind}] ${scrubReportText(f.title, "", knownSensitiveValues)}`,
     );
     lines.push("");
     lines.push(
       `- **位置与实测规模**：列 \`${f.columns.join(", ") || "表级"}\` ｜ 命中 **${f.affectedCount.toLocaleString()}** 行 (${pct}%) ｜ 来源: ${(f.sourceRoles ?? []).join(", ")}${criticBadge}`,
     );
-    lines.push(`- **根因与影响**：${scrubReportText(f.rootCause)}`);
+    lines.push(`- **根因与影响**：${scrubReportText(f.rootCause, "", knownSensitiveValues)}`);
     if (f.externalRef) {
-      lines.push(`- **外部参考佐证**（${f.externalRef.source}）：${scrubReportText(f.externalRef.detail)}`);
+      lines.push(`- **外部参考佐证**（${f.externalRef.source}）：${scrubReportText(f.externalRef.detail, "", knownSensitiveValues)}`);
     }
     if (f.criticNote) {
-      lines.push(`- **证伪复核说明**：${scrubReportText(f.criticNote)}`);
+      lines.push(`- **证伪复核说明**：${scrubReportText(f.criticNote, "", knownSensitiveValues)}`);
     }
-    lines.push(`- **建议排查方向**：${scrubReportText(f.suggestion)}`);
+    lines.push(`- **建议排查方向**：${scrubReportText(f.suggestion, "", knownSensitiveValues)}`);
     if (f.selector.type === "sql") {
-      lines.push(`- **可复现定位 SQL**：\`${scrubReportText(f.selector.query.replace(/\s+/g, " "))}\``);
+      lines.push(`- **可复现定位 SQL**：\`${scrubReportText(f.selector.query.replace(/\s+/g, " "), "", knownSensitiveValues)}\``);
     }
     lines.push("");
     lines.push("**典型样本：**");
     lines.push("");
-    lines.push(renderSampleTable(f.sampleRows, profile.primaryKey, f.columns, sensitiveCols));
+    lines.push(renderSampleTable(f.sampleRows, profile.primaryKey, f.columns, sensitiveCols, knownSensitiveValues));
     if (f.counterExampleRows && f.counterExampleRows.length > 0) {
       lines.push("");
       lines.push("**边界反例样本：**");
       lines.push("");
-      lines.push(renderSampleTable(f.counterExampleRows, profile.primaryKey, f.columns, sensitiveCols));
+      lines.push(renderSampleTable(f.counterExampleRows, profile.primaryKey, f.columns, sensitiveCols, knownSensitiveValues));
     }
     lines.push("");
   });

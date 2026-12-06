@@ -577,6 +577,9 @@ export async function runDeterministicProbes(
     };
     const verified = await ws.verifyDraft(draft);
     verified.routingGate = hasActiveRisk ? "hold_for_human" : "auto_recommend";
+    if (hasActiveRisk) {
+      verified.sourceRoles = [...(verified.sourceRoles ?? []), "route:hold_for_human"];
+    }
     findings.push(verified);
   }
 

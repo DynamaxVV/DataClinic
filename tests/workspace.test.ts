@@ -396,30 +396,42 @@ describe("Stage 1 core workspace, guards, merger, and baseline", () => {
         await wsSensPk.close();
       }
 
-      // 7. report.md masks sensitive columns and inline PII while preserving headings
-      const verified = await ws.verifyDraft({
-        id: "test-pii-report",
-        kind: "field_pollution",
-        tier: "deterministic",
-        severity: "low",
-        columns: ["note"],
-        title: "备注含电话 13800138000",
-        selector: { type: "sql", query: "SELECT tid FROM dataset" },
-        rootCause: "联系 0571-88886666 泄露",
-        suggestion: "脱敏",
-      });
-      const md = renderMarkdownReport({
-        generatedAt: "2026-12-06T00:00:00.000Z",
-        strategyId: "non-ai",
-        sourcePath: specialCsv,
-        sourceHash: ws.profile.sourceHash,
-        profile: ws.profile,
-        metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
-        findings: [verified],
-      });
-      assert.ok(md.includes("# DataClinic 数据质量诊断报告"));
-      assert.ok(!md.includes("13800138000"));
-      assert.ok(!md.includes("0571-88886666"));
+      // 7. report.md masks sensitive columns, inline PII, AND known PII names appearing in free-text columns
+      const nameLeakCsv = path.join(testRoot, "report-name-leak.csv");
+      fs.writeFileSync(
+        nameLeakCsv,
+        "id,姓名,备注\n1,张三丰,请联系张三丰核对 13800138000\n2,李四光,无异常\n",
+        "utf8",
+      );
+      const wsName = await createWorkspace({ sourcePath: nameLeakCsv, cacheDir: path.join(testRoot, "c-name") });
+      try {
+        const verified = await wsName.verifyDraft({
+          id: "test-pii-report",
+          kind: "field_pollution",
+          tier: "deterministic",
+          severity: "low",
+          columns: ["备注"],
+          title: "备注含联系人张三丰和电话 13800138000",
+          selector: { type: "sql", query: "SELECT id FROM dataset" },
+          rootCause: "联系张三丰 0571-88886666 泄露",
+          suggestion: "脱敏",
+        });
+        const md = renderMarkdownReport({
+          generatedAt: "2026-12-06T00:00:00.000Z",
+          strategyId: "non-ai",
+          sourcePath: nameLeakCsv,
+          sourceHash: wsName.profile.sourceHash,
+          profile: wsName.profile,
+          metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+          findings: [verified],
+        });
+        assert.ok(md.includes("# DataClinic 数据质量诊断报告"));
+        assert.ok(!md.includes("13800138000"));
+        assert.ok(!md.includes("0571-88886666"));
+        assert.ok(!md.includes("张三丰"), "known PII name from 姓名 column must be scrubbed from free-text 备注 and cards");
+      } finally {
+        await wsName.close();
+      }
     } finally {
       await ws.close();
     }
@@ -482,11 +494,20 @@ describe("Stage 1 core workspace, guards, merger, and baseline", () => {
 
       // 1:N FK dept_id skipped because 唯一主键 is unique
       assert.ok(!byId.has("nonai-dup-pk-dept_id"));
-      // CDC has active is_deleted='1' -> hold_for_human; cdc_empty NOT double-reported in CDC finding
+      // CDC has active is_deleted='1' -> hold_for_human + sourceRoles route:hold_for_human so Tier 1A cannot auto_recommend
       const cdc = byId.get("nonai-exposed-cdc-cols");
       assert.ok(cdc);
       assert.equal(cdc.routingGate, "hold_for_human");
+      assert.ok(cdc.sourceRoles?.includes("route:hold_for_human"));
       assert.deepEqual(cdc.columns, ["is_deleted"]);
+      const { buildGateCaseFiles, toStudioCases } = await import("../src/state-machine.js");
+      const builtCases = buildGateCaseFiles(wsProbe.profile, res.findings, { autoApproveDeterministic: true });
+      const cdcCase = builtCases.find((c) => c.findingId === "nonai-exposed-cdc-cols");
+      assert.ok(cdcCase);
+      assert.equal(cdcCase.routingGate, "hold_for_human");
+      assert.equal(cdcCase.status, "pending_review");
+      const studioCdc = toStudioCases(builtCases).find((c) => c.findingId === "nonai-exposed-cdc-cols");
+      assert.equal(studioCdc?.status, "AWAITING_HUMAN");
       // Time inversion pairs 项目开始时间 with 项目结束时间 (NOT 合同结束时间!) and catches 10/13-digit Epoch inversions
       const projTime = byId.get("nonai-time-inversion-项目开始时间");
       assert.ok(projTime);

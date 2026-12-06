@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { HEALTH_INDEX_COMPLIANCE_NOTICE, computeDataHealthIndex } from "../health-index.js";
-import type { LocalNerBackend } from "../privacy/index.js";
+import { PrivacyChain, columnKind, type LocalNerBackend } from "../privacy/index.js";
 import { redactRowsForDisplay } from "../replay/builder.js";
 import { RuleStore } from "../rules/store.js";
-import type { DataGateMeta, DiagnosticReport } from "../types.js";
+import type { DataGateMeta, DiagnosticReport, TableProfile } from "../types.js";
 import { buildXlsxBuffer, escapeFormulaCell, type XlsxSheetInput } from "./xlsx-writer.js";
 
 export type DeliveryExportFormat = "xlsx" | "csv" | "both";
@@ -243,6 +243,95 @@ export async function exportDeliveryPack(
   const excludedSensitiveCols = [...(meta.excluded_sensitive_columns ?? [])];
   const excludedLower = new Set(excludedSensitiveCols.map((c) => c.toLowerCase()));
   const pseudonymKey = options.pseudonymKey ?? randomBytes(32);
+  const sharedChain = new PrivacyChain(options.nerBackend);
+
+  // Parse raw quarantine records BEFORE dropping excludedSensitiveCols so the shared PrivacyChain
+  // learns all known PII values (names, phones, IDs, etc.) across Sheet 1 and Sheet 2.
+  const quarantinedFindingIds = new Set<string>();
+  const rawUnfilteredQuarantineRecords: Record<string, unknown>[] = [];
+  const quarantineParsedRecords: Record<string, unknown>[] = [];
+  const quarantineMetaRows: Array<{
+    rowId: string;
+    pkVal: string;
+    findingId: string;
+    conflictKind: string;
+    reason: string;
+    quarantinedAt: string;
+  }> = [];
+
+  for (const q of rawQuarantineRows) {
+    const findingId = String(q.finding_id ?? "");
+    if (findingId) quarantinedFindingIds.add(findingId);
+    let rawRec: Record<string, unknown> = {};
+    const parsedRec: Record<string, unknown> = {};
+    try {
+      const rawJson = JSON.parse(String(q.raw_record_json ?? "{}")) as unknown;
+      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson)) {
+        rawRec = rawJson as Record<string, unknown>;
+        for (const [k, v] of Object.entries(rawRec)) {
+          if (k === "_source_sha256") continue;
+          if (excludedLower.has(k.toLowerCase())) continue;
+          parsedRec[k] = v;
+        }
+      }
+    } catch {
+      rawRec = {};
+    }
+    rawUnfilteredQuarantineRecords.push(rawRec);
+    quarantineParsedRecords.push(parsedRec);
+    quarantineMetaRows.push({
+      rowId: String(q._row_id ?? ""),
+      pkVal: String(q.primary_key_value ?? ""),
+      findingId,
+      conflictKind: String(q.conflict_kind ?? ""),
+      reason: String(q.quarantine_reason ?? ""),
+      quarantinedAt: String(q.quarantined_at ?? ""),
+    });
+  }
+
+  // Synthesize minimal TableProfile when report.json is absent so sensitive-column detection stays active.
+  const effectiveProfile: Pick<TableProfile, "columns" | "primaryKey" | "sampleRows"> =
+    report?.profile ?? {
+      primaryKey: meta.primary_key,
+      columns: [
+        ...new Set([
+          ...cleanCols,
+          ...(meta.primary_key ? [meta.primary_key] : []),
+          ...excludedSensitiveCols,
+          ...rawUnfilteredQuarantineRecords.flatMap((r) => Object.keys(r)),
+        ]),
+      ].map((name) => ({
+        name,
+        inferredType: "text" as const,
+        nullCount: 0,
+        emptyCount: 0,
+        distinctCount: 0,
+        uniqueRatio: 0,
+        topValues: [],
+        patternSketch: [],
+      })),
+      sampleRows: [],
+    };
+
+  // Pre-seed shared PrivacyChain from raw clean rows, raw unfiltered quarantine records,
+  // quarantine PK values under meta.primary_key, and report sampleRows.
+  const seedRow = async (row: Record<string, unknown>): Promise<void> => {
+    for (const [k, v] of Object.entries(row)) {
+      if (typeof v === "string" || typeof v === "number") {
+        await sharedChain.detect(String(v), k, false, true);
+      }
+    }
+  };
+  for (const r of rawCleanRows) await seedRow(r);
+  for (const r of rawUnfilteredQuarantineRecords) await seedRow(r);
+  if (meta.primary_key) {
+    for (const m of quarantineMetaRows) {
+      if (m.pkVal) await sharedChain.detect(m.pkVal, meta.primary_key, false, true);
+    }
+  }
+  if (report?.profile?.sampleRows) {
+    for (const r of report.profile.sampleRows) await seedRow(r);
+  }
 
   // Sheet 1: 洁净数据_已脱敏
   const visibleCleanHeaders = cleanCols.filter((c) => {
@@ -260,9 +349,10 @@ export async function exportDeliveryPack(
     return obj;
   });
 
-  // Defense-in-depth redaction on clean rows so no inline PII slips into exports
-  const safeCleanRows = await redactRowsForDisplay(cleanProjectionRows, report?.profile, {
+  // Defense-in-depth redaction on clean rows so no inline PII or PII-named PK slips into exports
+  const safeCleanRows = await redactRowsForDisplay(cleanProjectionRows, effectiveProfile, {
     pseudonymKey,
+    chain: sharedChain,
     nerBackend: options.nerBackend,
     extraSensitiveColumns: excludedSensitiveCols,
   });
@@ -274,63 +364,34 @@ export async function exportDeliveryPack(
   );
 
   // Sheet 2: 隔离冲突核查表 (strictly redacted; zero raw PII)
-  const quarantinedFindingIds = new Set<string>();
-  const quarantineParsedRecords: Record<string, unknown>[] = [];
-  const quarantineMetaRows: Array<{
-    rowId: string;
-    pkVal: string;
-    findingId: string;
-    conflictKind: string;
-    reason: string;
-    quarantinedAt: string;
-  }> = [];
-
-  for (const q of rawQuarantineRows) {
-    const findingId = String(q.finding_id ?? "");
-    if (findingId) quarantinedFindingIds.add(findingId);
-    let parsedRec: Record<string, unknown> = {};
-    try {
-      const rawJson = JSON.parse(String(q.raw_record_json ?? "{}")) as unknown;
-      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson)) {
-        for (const [k, v] of Object.entries(rawJson as Record<string, unknown>)) {
-          if (k === "_source_sha256") continue;
-          if (excludedLower.has(k.toLowerCase())) continue;
-          parsedRec[k] = v;
-        }
-      }
-    } catch {
-      parsedRec = {};
-    }
-    quarantineParsedRecords.push(parsedRec);
-    quarantineMetaRows.push({
-      rowId: String(q._row_id ?? ""),
-      pkVal: String(q.primary_key_value ?? ""),
-      findingId,
-      conflictKind: String(q.conflict_kind ?? ""),
-      reason: String(q.quarantine_reason ?? ""),
-      quarantinedAt: String(q.quarantined_at ?? ""),
-    });
-  }
-
   const redactedQuarantineRecords = await redactRowsForDisplay(
     quarantineParsedRecords,
-    report?.profile,
+    effectiveProfile,
     {
       pseudonymKey,
+      chain: sharedChain,
       nerBackend: options.nerBackend,
       extraSensitiveColumns: excludedSensitiveCols,
     },
   );
+  const pkIsSensitive =
+    Boolean(meta.primary_key) &&
+    (Boolean(columnKind(meta.primary_key)) || excludedLower.has(meta.primary_key.toLowerCase()));
+  const pkDisplayKey = pkIsSensitive ? meta.primary_key : "主键值";
+  const metaExtraSensitive = pkIsSensitive && columnKind(meta.primary_key)
+    ? excludedSensitiveCols.filter((c) => c.toLowerCase() !== meta.primary_key.toLowerCase())
+    : excludedSensitiveCols;
   const redactedQuarantineMeta = await redactRowsForDisplay(
     quarantineMetaRows.map((m) => ({
-      主键值: m.pkVal,
+      [pkDisplayKey]: m.pkVal,
       隔离原因: m.reason,
     })),
-    report?.profile,
+    effectiveProfile,
     {
       pseudonymKey,
+      chain: sharedChain,
       nerBackend: options.nerBackend,
-      extraSensitiveColumns: excludedSensitiveCols,
+      extraSensitiveColumns: metaExtraSensitive,
     },
   );
 
@@ -345,7 +406,7 @@ export async function exportDeliveryPack(
   ];
   const quarantineMatrix = quarantineMetaRows.map((m, idx) => [
     m.rowId,
-    String(redactedQuarantineMeta[idx]?.["主键值"] ?? m.pkVal),
+    String(redactedQuarantineMeta[idx]?.[pkDisplayKey] ?? (pkIsSensitive ? "[REDACTED]" : m.pkVal)),
     m.findingId,
     m.conflictKind,
     String(redactedQuarantineMeta[idx]?.["隔离原因"] ?? m.reason),

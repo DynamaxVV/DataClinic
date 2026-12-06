@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { Value } from "typebox/value";
 import { ClinicRuleSchema } from "../src/contracts/rule.js";
-import { exportDeliveryPack } from "../src/export/index.js";
+import { buildUtf8BomCsv, buildXlsxBuffer, escapeFormulaCell, exportDeliveryPack } from "../src/export/index.js";
 import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../src/health-index.js";
 import { readXlsx } from "../src/ingest/formats.js";
@@ -177,6 +177,92 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
       const byLocale = [...loaded.rules].sort((a, b) => a.id.localeCompare(b.id)).map((r) => r.id);
       const byCodePoint = [...loaded.rules].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((r) => r.id);
       assert.deepEqual(byLocale, byCodePoint);
+    }
+  });
+
+  it("redacts PII-named primaryKey in Sheet 1/2 even without report.json, escapes leading-space formulas, and builds 105k-row XLSX without stack overflow", async () => {
+    // 1. Leading-whitespace formula triggers escaped in both escapeFormulaCell and buildUtf8BomCsv
+    assert.equal(escapeFormulaCell("  =1+1"), "'  =1+1");
+    assert.equal(escapeFormulaCell("\u00A0+cmd"), "'\u00A0+cmd");
+    assert.equal(escapeFormulaCell(" -2+3"), "' -2+3");
+    assert.equal(escapeFormulaCell(" @SUM(A1)"), "' @SUM(A1)");
+    const bomCsv = buildUtf8BomCsv(["备注"], [["  =1+1"], ["正常文本"]]).subarray(3).toString("utf8");
+    assert.ok(bomCsv.includes("'  =1+1"));
+
+    // 2. 105k-row XLSX must not throw RangeError: Maximum call stack size exceeded
+    const largeRows = Array.from({ length: 105_000 }, (_, i) => [i + 1, "ok"]);
+    const largeBuf = buildXlsxBuffer([{ name: "Big", headers: ["id", "v"], rows: largeRows }]);
+    assert.ok(largeBuf.length > 1000);
+
+    // 3. PII-named primaryKey (姓名) + missing report.json: zero raw leak in Sheet 1, Sheet 2 (主键值/隔离原因/摘要), or CSV
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-delivery-pii-pk-"));
+    const source = path.join(dir, "pii-pk.csv");
+    const runDir = path.join(dir, "gate-run");
+    const outDir = path.join(dir, "delivery");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      source,
+      [
+        "姓名,部门,备注",
+        "张三丰,研发部,请联系张三丰",
+        "李四光,产品部,由李四光跟进",
+        "王五明,财务部,联系张三丰复核",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({
+      sourcePath: source,
+      preferredPk: "姓名",
+      cacheDir: path.join(dir, "cache"),
+    });
+    try {
+      assert.equal(ws.profile.primaryKey, "姓名");
+      const quarantineFinding = await ws.verifyDraft({
+        id: "test-pii-pk-quarantine",
+        kind: "entity_topology",
+        tier: "deterministic",
+        severity: "high",
+        columns: ["姓名", "备注"],
+        title: "联系人记录冲突需隔离",
+        selector: { type: "sql", query: "SELECT 姓名 FROM dataset WHERE 姓名 = '张三丰'" },
+        rootCause: "张三丰记录存在归属冲突",
+        suggestion: "隔离复核",
+      });
+      const findings = [quarantineFinding];
+      const healthIndex = computeDataHealthIndex(ws.profile, findings);
+      const cases = buildGateCaseFiles(ws.profile, findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex,
+        cases,
+        privacyMode: "offline",
+        duckdbPath: path.join(runDir, "verified_gate.duckdb"),
+        findings,
+      });
+      // Intentionally do NOT write report.json to verify synthetic profile + shared PrivacyChain seeding
+      const delivered = await exportDeliveryPack({ runDir, format: "both", out: outDir });
+      assert.ok(delivered.xlsxPath && delivered.csvPath);
+
+      const xlsxBuf = fs.readFileSync(delivered.xlsxPath);
+      const cleanSheet = readXlsx(xlsxBuf, "洁净数据_已脱敏");
+      const quarantineSheet = readXlsx(xlsxBuf, "隔离冲突核查表");
+      const csvText = fs.readFileSync(delivered.csvPath).subarray(3).toString("utf8");
+
+      const allOutputs = JSON.stringify(cleanSheet.rows) + JSON.stringify(quarantineSheet.rows) + csvText;
+      assert.equal(allOutputs.includes("张三丰"), false, "PII primaryKey 张三丰 leaked into delivery pack");
+      assert.equal(allOutputs.includes("李四光"), false, "PII primaryKey 李四光 leaked into delivery pack");
+      assert.equal(allOutputs.includes("王五明"), false, "PII primaryKey 王五明 leaked into delivery pack");
+      assert.equal(cleanSheet.rows.length, 2);
+      assert.equal(quarantineSheet.rows.length, 1);
+      assert.match(String(quarantineSheet.rows[0][1]), /^\{\{NAME_[a-z2-7]{8}\}\}$/);
+    } finally {
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

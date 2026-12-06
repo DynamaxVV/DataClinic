@@ -14,10 +14,13 @@ import {
   type Replay,
 } from "../contracts/index.js";
 import {
+  PLACEHOLDER_EXACT_RE,
   PrivacyChain,
   columnKind,
+  columnRules,
   isNonPiiColumn,
   isNonPiiScalarValue,
+  isPrivacySentinel,
   mergeSpans,
   pseudonymWithDigest,
   valueRules,
@@ -214,7 +217,7 @@ export function buildAuditChain(entries: readonly AuditEntry[]): AuditChain {
 }
 
 export const FREE_TEXT_COL_RE =
-  /备注|说明|办理记录|理由|标题|摘要|正文|详情|描述|title|reason|rationale|excerpt|text|detail|note|comment|summary|description|message|sourceFile|source_file|uiHints|mapping|selector|evidence/i;
+  /备注|说明|办理记录|理由|标题|摘要|正文|详情|描述|附言|留言|内容|title|reason|rationale|excerpt|text|detail|note|comment|summary|description|body|content|msg|message|memo|remark|sourceFile|source_file|uiHints|mapping|selector|evidence/i;
 
 function isStructuralHashField(key: string, value?: string): boolean {
   const isHashKey =
@@ -418,7 +421,13 @@ export async function redactReplayData<T>(
         if (Object.hasOwn(out, safeKey)) {
           throw new Error("Redacted key collision");
         }
-        out[safeKey] = await visit(v, k, transform, childForceFreeText);
+        const safeVal = await visit(v, k, transform, childForceFreeText);
+        Object.defineProperty(out, safeKey, {
+          value: safeVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     };
@@ -631,18 +640,41 @@ export async function redactRowsForDisplay(
   const allowedLower = new Set((options.allowedExposedColumns ?? []).map((c) => c.toLowerCase()));
   const extraLower = new Set((options.extraSensitiveColumns ?? []).map((c) => c.toLowerCase()));
   const profileSensitiveLower = new Set<string>();
-  if (profile) {
-    const detected = detectSensitiveColumns(profile as TableProfile, [...rows]);
-    for (const col of detected) {
-      if (!allowedLower.has(col.toLowerCase())) {
-        profileSensitiveLower.add(col.toLowerCase());
-      }
+  const effectiveProfile: TableProfile = profile
+    ? (profile as TableProfile)
+    : {
+        sourcePath: "",
+        sourceHash: "",
+        tableName: "dataset",
+        rowCount: rows.length,
+        malformedRowCount: 0,
+        primaryKey: "",
+        columns: [...new Set(rows.flatMap((r) => Object.keys(r)))].map((name) => ({
+          name,
+          inferredType: "text" as const,
+          nullCount: 0,
+          emptyCount: 0,
+          distinctCount: 0,
+          uniqueRatio: 0,
+          topValues: [],
+          patternSketch: [],
+        })),
+        sampleRows: [...rows],
+      };
+
+  const detected = detectSensitiveColumns(effectiveProfile, [...rows]);
+  for (const col of detected) {
+    if (!allowedLower.has(col.toLowerCase())) {
+      profileSensitiveLower.add(col.toLowerCase());
     }
-    for (const col of profile.columns) {
-      if (columnKind(col.name) && !allowedLower.has(col.name.toLowerCase())) {
-        profileSensitiveLower.add(col.name.toLowerCase());
-      }
+  }
+  for (const col of effectiveProfile.columns) {
+    if (columnKind(col.name) && !allowedLower.has(col.name.toLowerCase())) {
+      profileSensitiveLower.add(col.name.toLowerCase());
     }
+  }
+  if (profile?.primaryKey && columnKind(profile.primaryKey) && !allowedLower.has(profile.primaryKey.toLowerCase())) {
+    profileSensitiveLower.add(profile.primaryKey.toLowerCase());
   }
 
   const key = options.pseudonymKey ?? randomBytes(32);
@@ -662,14 +694,33 @@ export async function redactRowsForDisplay(
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(row)) {
       const lower = k.toLowerCase();
-      const forceMask =
-        extraLower.has(lower) ||
-        (profileSensitiveLower.has(lower) && !columnKind(k));
-      if (forceMask && v !== null && v !== undefined && v !== "") {
-        out[k] = "[REDACTED]";
-      } else {
-        out[k] = v;
+      const kind = columnKind(k);
+      let nextVal: unknown = v;
+      if (v !== null && v !== undefined && v !== "") {
+        if (extraLower.has(lower)) {
+          nextVal = "[REDACTED]";
+        } else if (kind && !allowedLower.has(lower)) {
+          const rawStr = String(v);
+          const trimmed = rawStr.trim();
+          if (
+            trimmed &&
+            !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+            !isPrivacySentinel(trimmed) &&
+            columnRules(rawStr, k).length === 0
+          ) {
+            // Even when a PII-named column holds malformed/non-checksum values, never leave raw text unmasked.
+            nextVal = pseudonymWithDigest(kind, trimmed, key).placeholder;
+          }
+        } else if (profileSensitiveLower.has(lower)) {
+          nextVal = "[REDACTED]";
+        }
       }
+      Object.defineProperty(out, k, {
+        value: nextVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   });

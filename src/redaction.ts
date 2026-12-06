@@ -239,7 +239,48 @@ export function redactProfileForPrompt(profile: TableProfile): {
   };
 }
 
-/** Strip balanced `COUNT(...)` and `LENGTH(...)` calls that contain no nested `SELECT`. */
+const SIMPLE_IDENT_PART =
+  `(?:"(?:""|[^"])+"|` + "`(?:``|[^`])+`" + `|\\[[^\\]]+\\]|[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff]*)`;
+const SIMPLE_COL_REF_RE = new RegExp(`^${SIMPLE_IDENT_PART}(?:\\.${SIMPLE_IDENT_PART})?$`);
+const UNSAFE_AGG_INNER_RE =
+  /\b(?:SELECT|CASE|WHEN|THEN|ELSE|PRINTF|UNICODE|SUBSTR|SUBSTRING|HEX|CHAR|INSTR|REPLACE|LOWER|UPPER|QUOTE|ABS|LENGTH|COUNT|CAST|LIKE|GLOB|IIF|TYPEOF|ZEROBLOB|GROUP_CONCAT)\b/i;
+
+function isSafeAggregateInner(fnName: string, rawInner: string): boolean {
+  let expr = rawInner.trim();
+  if (!expr) return false;
+
+  const isCount = fnName.toUpperCase() === "COUNT";
+  if (isCount) {
+    if (expr === "*" || /^\d+$/.test(expr)) return true;
+    expr = expr.replace(/^DISTINCT\s+/i, "").trim();
+  }
+  if (SIMPLE_COL_REF_RE.test(expr)) return true;
+  if (UNSAFE_AGG_INNER_RE.test(expr)) return false;
+
+  // Allow at most 2 layers of harmless whitespace/null wrappers (TRIM, NULLIF(..., ''), COALESCE(..., ''))
+  for (let layer = 0; layer < 2; layer += 1) {
+    const trimMatch = /^TRIM\s*\(([\s\S]*)\)$/i.exec(expr);
+    if (trimMatch) {
+      expr = trimMatch[1].trim();
+      continue;
+    }
+    const nullifMatch = /^NULLIF\s*\(([\s\S]*),\s*(?:''|' '|NULL)\s*\)$/i.exec(expr);
+    if (nullifMatch) {
+      expr = nullifMatch[1].trim();
+      continue;
+    }
+    const coalesceMatch = /^COALESCE\s*\(([\s\S]*),\s*(?:''|' '|0)\s*\)$/i.exec(expr);
+    if (coalesceMatch) {
+      expr = coalesceMatch[1].trim();
+      continue;
+    }
+    break;
+  }
+
+  return SIMPLE_COL_REF_RE.test(expr);
+}
+
+/** Strip balanced `COUNT(...)` and `LENGTH(...)` calls only when their argument is a safe column/wildcard wrapper. */
 export function stripSafeAggregateWrappers(projection: string): string {
   let out = "";
   let i = 0;
@@ -269,7 +310,7 @@ export function stripSafeAggregateWrappers(projection: string): string {
     const prev = i > 0 ? projection[i - 1] : "";
     const fnMatch =
       (!prev || !/[\w\u4e00-\u9fff]/.test(prev))
-        ? /^(?:COUNT|LENGTH)\s*\(/i.exec(projection.slice(i))
+        ? /^(COUNT|LENGTH)\s*\(/i.exec(projection.slice(i))
         : null;
     if (fnMatch) {
       let j = i + fnMatch[0].length;
@@ -296,7 +337,7 @@ export function stripSafeAggregateWrappers(projection: string): string {
         j += 1;
       }
       const inner = projection.slice(i + fnMatch[0].length, j - 1);
-      if (depth === 0 && !/\bSELECT\b/i.test(inner)) {
+      if (depth === 0 && isSafeAggregateInner(fnMatch[1], inner)) {
         out += " ";
         i = j;
         continue;

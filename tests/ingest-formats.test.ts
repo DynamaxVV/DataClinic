@@ -326,9 +326,9 @@ describe("multi-format ingestion", () => {
     const timeStyles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="21"/><xf numFmtId="46"/><xf numFmtId="14"/></cellXfs></styleSheet>`;
     const bannerSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
       <row r="1"><c r="A1" t="inlineStr"><is><t>2026年数据汇总表</t></is></c></row>
-      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>时刻</t></is></c><c r="C2" t="inlineStr"><is><t>时长</t></is></c><c r="D2" t="inlineStr"><is><t>日期</t></is></c></row>
-      <row r="3"><c r="A3"><v>1</v></c><c r="B3" s="1"><v>5e-1</v></c><c r="C3" s="2"><v>1.25</v></c><c r="D3" s="3"><v>4.52925e4</v></c></row>
-      <row r="4"><c r="A4"><v>2</v></c><c r="E4" t="inlineStr"><is><t>overflow1</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>时刻</t></is></c><c r="C2" t="inlineStr"><is><t>时长</t></is></c><c r="D2" t="inlineStr"><is><t>日期</t></is></c><c r="E2" t="inlineStr"><is><t>带日期时刻</t></is></c></row>
+      <row r="3"><c r="A3"><v>1</v></c><c r="B3" s="1"><v>5e-1</v></c><c r="C3" s="2"><v>1.25</v></c><c r="D3" s="3"><v>4.52925e4</v></c><c r="E3" s="1"><v>45292.5</v></c></row>
+      <row r="4"><c r="A4"><v>2</v></c><c r="F4" t="inlineStr"><is><t>overflow1</t></is></c></row>
       <row r="4"><c r="A4"><v>3</v></c><c r="XFD4" t="inlineStr"><is><t>overflow2</t></is></c></row>
     </sheetData></worksheet>`;
     const bannerPath = path.join(root, "banner-time.xlsx");
@@ -348,7 +348,7 @@ describe("multi-format ingestion", () => {
     try {
       assert.deepEqual(
         wsBanner.profile.columns.map((c) => c.name),
-        ["编号", "时刻", "时长", "日期"],
+        ["编号", "时刻", "时长", "日期", "带日期时刻"],
       );
       assert.equal(wsBanner.profile.rowCount, 1);
       assert.equal(wsBanner.profile.malformedRowCount, 2);
@@ -356,9 +356,43 @@ describe("multi-format ingestion", () => {
       assert.equal(r0["时刻"], "12:00:00");
       assert.equal(r0["时长"], "30:00:00");
       assert.equal(r0["日期"], "2024-01-01 12:00:00");
+      assert.equal(r0["带日期时刻"], "12:00:00");
     } finally {
       await wsBanner.close();
     }
+
+    // 2b. Blank 2nd header cell ['name', ''] followed by ['Alice', 'extra'] must NOT drop row 1 as a title banner,
+    //     while an explicit <mergeCell ref="A1:B1"/> banner IS skipped cleanly.
+    const blankSecondHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1"/></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedBlank2 = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: blankSecondHeaderSheet } : e))),
+    );
+    assert.deepEqual(parsedBlank2.headers, ["name"]);
+    assert.equal(parsedBlank2.malformed.length, 1);
+
+    const twoRowNoB1Sheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedTwoRow = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: twoRowNoB1Sheet } : e))),
+    );
+    assert.deepEqual(parsedTwoRow.headers, ["name"]);
+    assert.equal(parsedTwoRow.malformed.length, 1);
+
+    const mergedBannerSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>汇总表标题</t></is></c><c r="B1"/></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>名称</t></is></c></row>
+      <row r="3"><c r="A3"><v>1</v></c><c r="B3" t="inlineStr"><is><t>东湖</t></is></c></row>
+    </sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`;
+    const parsedMerged = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: mergedBannerSheet } : e))),
+    );
+    assert.deepEqual(parsedMerged.headers, ["编号", "名称"]);
+    assert.equal(parsedMerged.rows.length, 1);
 
     // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
     const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
