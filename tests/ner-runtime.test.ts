@@ -343,6 +343,71 @@ test('copyAstrLinkModelFromLocal verifies source and target without network call
   }
 });
 
+test('NerCache uses HMAC-SHA256 keying with 0700/0600 permissions, rejects symlinks, and runtime guards BIO/window bounds', async () => {
+  const { stat } = await import('node:fs/promises');
+  const { aggregateBio } = await import('../src/privacy/index.js');
+  const cacheDir = await temp();
+  try {
+    const cache = new NerCache(cacheDir, 'hmac-ns');
+    const text = '联系人：王建国';
+    await cache.set(text, [{ kind: 'NAME', start: 4, end: 7, confidence: 0.94 }]);
+    const hit = await cache.get(text);
+    assert.deepEqual(hit, [{ kind: 'NAME', start: 4, end: 7, confidence: 0.94 }]);
+
+    // Verify 0700 cache dir & 0600 HMAC key file
+    assert.equal((await stat(cacheDir)).mode & 0o777, 0o700);
+    const keyDir = join(cacheDir, '.key');
+    const keyFile = join(keyDir, 'hmac.key');
+    assert.equal((await stat(keyDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(keyFile)).mode & 0o7777, 0o600);
+
+    // Cache filename must NOT equal plain unsalted SHA-256 of text
+    const plainHash = createHash('sha256').update(text).digest('hex');
+    const entries = await readdir(cacheDir);
+    const nsDir = entries.find((e) => e !== '.key')!;
+    assert.ok(nsDir);
+    const files = await readdir(join(cacheDir, nsDir));
+    assert.equal(files.length, 1);
+    assert.notEqual(files[0], `${plainHash}.json`);
+
+    // Replace cache file with symlink -> get() must fail closed (O_NOFOLLOW)
+    const targetFile = join(cacheDir, nsDir, files[0]);
+    const decoy = join(cacheDir, 'decoy.json');
+    await writeFile(decoy, '[]', 'utf8');
+    await rm(targetFile);
+    await symlink(decoy, targetFile);
+    await assert.rejects(() => cache.get(text), /Invalid local NER cache/);
+
+    // aggregateBio preserves Math.max(active.span.end, t.end) on non-monotonic token offsets
+    const logits = Array(42).fill(-20);
+    logits[19] = 20; // B-private_person on token [2, 6)
+    logits[21 + 20] = 20; // I-private_person on token [3, 5)
+    const spans = aggregateBio(
+      [
+        { id: 1, start: 2, end: 6 },
+        { id: 2, start: 3, end: 5 },
+      ],
+      logits,
+    );
+    assert.deepEqual(
+      spans.map((s) => [s.start, s.end]),
+      [[2, 6]],
+    );
+
+    // runSlidingWindowInference rejects non-positive windowSize / stride
+    await assert.rejects(
+      () => runSlidingWindowInference([{ id: 1, start: 0, end: 1 }], async () => [], 0.8, 0, 10),
+      /Invalid NER sliding window/,
+    );
+    await assert.rejects(
+      () => runSlidingWindowInference([{ id: 1, start: 0, end: 1 }], async () => [], 0.8, 10, 0),
+      /Invalid NER sliding window/,
+    );
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
 test('NerCache prevents plaintext leakage and serves hits without invoking backend', async () => {
   const cacheDir = await temp();
   let calls = 0;

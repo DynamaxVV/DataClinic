@@ -1,0 +1,111 @@
+{
+  "schemaVersion": "1.0",
+  "version": 6,
+  "updatedAt": "2026-12-06T00:00:00.000Z",
+  "rules_sha256": "41994a73fbd976e84f006b0eea8e11445ce3e23d6048f8f307cdc3ff3ef1f27d",
+  "rules": [
+    {
+      "id": "rule-clinical-01-sentinel-allergy",
+      "type": "sentinel_override",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "临床过敏史列中的「无」「无记录」代表明确无已知过敏史的有效阴性结论，禁止按伪空值转 NULL。",
+      "sourceCaseId": "preset-clinical-01",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "过敏史",
+      "excludeTokens": [
+        "无",
+        "无记录"
+      ]
+    },
+    {
+      "id": "rule-clinical-02-numeric-age",
+      "type": "numeric_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "受试者年龄必须在 [0, 130] 合理医学区间内且禁止科学计数法截断，越界记录隔离复核。",
+      "sourceCaseId": "preset-clinical-02",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "年龄",
+      "min": 0,
+      "max": 130,
+      "disallowSciNotation": true,
+      "action": "quarantine"
+    },
+    {
+      "id": "rule-clinical-03-privacy-patient-name",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "科研脱敏出库前必须物理剥离患者姓名，遵守医疗隐私最小化原则。",
+      "sourceCaseId": "preset-clinical-03",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "患者姓名",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-clinical-04-privacy-idcard",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "身份证号属于强标识个人敏感信息，严禁暴露给下游分析模型。",
+      "sourceCaseId": "preset-clinical-04",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "身份证号",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-clinical-05-conflict-subject-pk",
+      "type": "conflict_routing_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "同一受试者编号出现基线属性冲突时严禁猜值覆盖，强制路由至物理隔离表。",
+      "sourceCaseId": "preset-clinical-05",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "findingPattern": "nonai-dup-pk-",
+      "route": "quarantine"
+    },
+    {
+      "id": "rule-clinical-06-metric-lab",
+      "type": "metric_mix_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "检验结果列混放不同检验项目量纲（如 mmol/L 与 %），聚合前必须按检验项目过滤或分组。",
+      "sourceCaseId": "preset-clinical-06",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "valueColumn": "检验结果",
+      "dimensionColumn": "检验项目",
+      "requireFilterOnAggregate": true
+    }
+  ]
+}

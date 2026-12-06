@@ -433,3 +433,623 @@ test('single-agent findings survive gate --report and Studio recompile with mand
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI security & handoff: blocks plugin path traversal, writes run audit/trialDiffs/dimensions, rejects bad flags cleanly, and runs deliver subcommand', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-cli-w1b-'));
+  const source = path.join(dir, 'sample.csv');
+  const out = path.join(dir, 'gate-out');
+  const deliveryOut = path.join(dir, 'delivery');
+  fs.writeFileSync(
+    source,
+    [
+      'id,名称,泊位数,联系电话,备注',
+      '1,东湖停车场,120.0,13800138000,正常',
+      '1,东湖停车场,120.0,13800138000,正常',
+      '2,西湖停车场,80,13900139000,暂无',
+      '3,南湖停车场,60,13700137000,暂无',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  try {
+    // 1. Plugin path traversal RCE blocked
+    const evilPlugin = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'diagnose', source, '--plugin', '../package', '--out', path.join(dir, 'bad-plug')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(evilPlugin.status, 0);
+    assert.match(evilPlugin.stderr + evilPlugin.stdout, /Invalid plugin name/);
+
+    // 2. CLI unknown flag fails cleanly without writing bogus "invalid" audit entry in fresh cwd
+    const isolatedCwd = path.join(dir, 'isolated-cwd');
+    fs.mkdirSync(isolatedCwd, { recursive: true });
+    const cliEntry = path.resolve('src/cli.ts');
+    const badFlag = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', cliEntry, 'gate', source, '--unknown-bogus-flag'],
+      { cwd: isolatedCwd, encoding: 'utf8' },
+    );
+    assert.notEqual(badFlag.status, 0);
+    assert.equal(fs.existsSync(path.join(isolatedCwd, 'runs', 'engine_audit.jsonl')), false);
+
+    // 3. gate writes <outDir>/engine_audit.jsonl (with ok=true, command='compile', no errorCode),
+    //    redacted trialDiffs in cases_manifest.json, and 4 dimensions + sheet/dedup metadata in gate_summary.json
+    cli('gate', source, '--out', out);
+    const runAuditPath = path.join(out, 'engine_audit.jsonl');
+    assert.ok(fs.existsSync(runAuditPath), 'gate must mirror engine_audit.jsonl into outDir');
+    const runAuditLines = fs
+      .readFileSync(runAuditPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { ok?: boolean; command?: string; errorCode?: string });
+    assert.ok(runAuditLines.length >= 1);
+    const compileAudit = runAuditLines[runAuditLines.length - 1];
+    assert.equal(compileAudit.ok, true);
+    assert.equal(compileAudit.command, 'compile');
+    assert.equal(compileAudit.errorCode, undefined);
+    const summary = JSON.parse(fs.readFileSync(path.join(out, 'gate_summary.json'), 'utf8')) as {
+      dimensions: Array<{ label: string; score: number }>;
+      healthIndex: { dimensions: Array<{ label: string; score: number }> };
+      sheetName: string | null;
+      availableSheets: string[];
+      datasetKey: string;
+      meta: { deduplicated_rows: number };
+    };
+    assert.equal(summary.dimensions.length, 4);
+    assert.equal(summary.healthIndex.dimensions.length, 4);
+    assert.equal(summary.sheetName, null);
+    assert.deepEqual(summary.availableSheets, []);
+    assert.equal(typeof summary.datasetKey, 'string');
+    assert.equal(summary.meta.deduplicated_rows, 1);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(out, 'cases_manifest.json'), 'utf8')) as Case[];
+    const sentinelCase = manifest.find((c) => c.findingId === 'nonai-sentinel-备注');
+    assert.ok(sentinelCase);
+    assert.ok(Array.isArray(sentinelCase.uiHints?.trialDiffs) && sentinelCase.uiHints.trialDiffs.length > 0);
+    assert.ok(!JSON.stringify(manifest).includes('13800138000'));
+
+    // 4. deliver CLI subcommand generates both .xlsx and UTF-8 BOM .csv, and refuses clobbering explicit existing file without --force
+    const deliverStdout = cli('deliver', '--run', out, '--format', 'both', '--out', deliveryOut);
+    const deliverJson = JSON.parse(deliverStdout) as { ok: boolean; xlsxPath: string; csvPath: string };
+    assert.equal(deliverJson.ok, true);
+    assert.ok(fs.existsSync(deliverJson.xlsxPath));
+    assert.ok(fs.existsSync(deliverJson.csvPath));
+
+    const explicitExisting = path.join(dir, 'existing-export.xlsx');
+    fs.writeFileSync(explicitExisting, 'sentinel-content', 'utf8');
+    const noForce = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'deliver', '--run', out, '--format', 'xlsx', '--out', explicitExisting],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(noForce.status, 0);
+    assert.match(noForce.stderr + noForce.stdout, /Refusing to overwrite existing file/);
+    assert.equal(fs.readFileSync(explicitExisting, 'utf8'), 'sentinel-content');
+    cli('deliver', '--run', out, '--format', 'xlsx', '--out', explicitExisting, '--force');
+    assert.notEqual(fs.readFileSync(explicitExisting, 'utf8'), 'sentinel-content');
+
+    // 4b. --no-auto-approve succeeds by default with pendingCaseCount/hasPendingReviews in gate_summary.json,
+    //     while --fail-on-pending fails closed cleanly
+    const pendingOut = path.join(dir, 'gate-pending');
+    cli('gate', source, '--no-auto-approve', '--out', pendingOut);
+    const pendingSummary = JSON.parse(fs.readFileSync(path.join(pendingOut, 'gate_summary.json'), 'utf8')) as {
+      pendingCaseCount: number;
+      pendingCaseIds: string[];
+      hasPendingReviews: boolean;
+    };
+    assert.ok(pendingSummary.pendingCaseCount > 0);
+    assert.equal(pendingSummary.hasPendingReviews, true);
+    assert.equal(pendingSummary.pendingCaseIds.length, pendingSummary.pendingCaseCount);
+
+    const failOnPending = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', source, '--no-auto-approve', '--fail-on-pending', '--out', path.join(dir, 'gate-strict')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failOnPending.status, 0);
+    assert.match(failOnPending.stderr + failOnPending.stdout, /ILLEGAL_TRANSITION/);
+    assert.match(failOnPending.stderr + failOnPending.stdout, /PENDING_REVIEWS/);
+
+    // 4c. Studio Case[] passed to --decisions enforces assertCompileReadiness (rejects STALE/REJECTED)
+    const staleManifest = JSON.parse(fs.readFileSync(path.join(out, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(staleManifest.length > 0);
+    const stalePath = path.join(dir, 'stale-manifest.json');
+    fs.writeFileSync(
+      stalePath,
+      JSON.stringify(staleManifest.map((c, idx) => (idx === 0 ? { ...c, status: 'STALE' } : c))),
+      'utf8',
+    );
+    const staleRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', source, '--decisions', stalePath, '--out', path.join(dir, 'gate-stale')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(staleRun.status, 0);
+    assert.match(staleRun.stderr + staleRun.stdout, /ILLEGAL_TRANSITION|not ready for compilation/);
+
+    // 5. Multi-sheet XLSX cross-sheet guard: Sheet A --report / --decisions MUST NOT apply to Sheet B
+    const { buildXlsxBuffer } = await import('../src/export/xlsx-writer.js');
+    const multiXlsx = path.join(dir, 'multi.xlsx');
+    fs.writeFileSync(
+      multiXlsx,
+      buildXlsxBuffer([
+        {
+          name: 'SheetA',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['1', '东湖', '暂无'],
+            ['2', '西湖', '暂无'],
+            ['3', '钱塘', '正常'],
+          ],
+        },
+        {
+          name: 'SheetB',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['10', '南湖', '暂无'],
+            ['20', '北湖', '暂无'],
+            ['30', '运河', '正常'],
+          ],
+        },
+      ]),
+    );
+    const sheetAOut = path.join(dir, 'sheetA-gate');
+    cli('gate', multiXlsx, '--sheet', 'SheetA', '--out', sheetAOut);
+
+    const crossReport = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        '--import',
+        'tsx/esm',
+        'src/cli.ts',
+        'gate',
+        multiXlsx,
+        '--sheet',
+        'SheetB',
+        '--report',
+        path.join(sheetAOut, 'report.json'),
+        '--out',
+        path.join(dir, 'sheetB-bad-report'),
+      ],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(crossReport.status, 0);
+    assert.match(crossReport.stderr + crossReport.stdout, /SHEET_MISMATCH|SOURCE_HASH_DRIFT/);
+
+    const crossDecisions = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        '--import',
+        'tsx/esm',
+        'src/cli.ts',
+        'gate',
+        multiXlsx,
+        '--sheet',
+        'SheetB',
+        '--decisions',
+        path.join(sheetAOut, 'cases_manifest.json'),
+        '--out',
+        path.join(dir, 'sheetB-bad-decisions'),
+      ],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(crossDecisions.status, 0);
+    assert.match(crossDecisions.stderr + crossDecisions.stdout, /SHEET_MISMATCH|SOURCE_HASH_DRIFT/);
+
+    // 5b. Unlabelled legacy --report / --decisions (missing sheetName & datasetKey) are REJECTED on multi-sheet XLSX
+    const rawSheetAReport = JSON.parse(fs.readFileSync(path.join(sheetAOut, 'report.json'), 'utf8')) as Record<string, unknown>;
+    delete rawSheetAReport.datasetKey;
+    delete rawSheetAReport.sheetName;
+    if (rawSheetAReport.profile && typeof rawSheetAReport.profile === 'object') {
+      delete (rawSheetAReport.profile as Record<string, unknown>).sheetName;
+    }
+    const unlabelledReportPath = path.join(dir, 'unlabelled-report.json');
+    fs.writeFileSync(unlabelledReportPath, JSON.stringify(rawSheetAReport), 'utf8');
+    const unlabelledReportRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetB', '--report', unlabelledReportPath, '--out', path.join(dir, 'sheetB-unlabelled-r')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(unlabelledReportRun.status, 0);
+    assert.match(unlabelledReportRun.stderr + unlabelledReportRun.stdout, /SHEET_MISMATCH/);
+
+    const unlabelledDecPath = path.join(dir, 'unlabelled-decisions.json');
+    fs.writeFileSync(unlabelledDecPath, JSON.stringify([]), 'utf8');
+    const unlabelledDecRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetB', '--decisions', unlabelledDecPath, '--out', path.join(dir, 'sheetB-unlabelled-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(unlabelledDecRun.status, 0);
+    assert.match(unlabelledDecRun.stderr + unlabelledDecRun.stdout, /SHEET_MISMATCH/);
+
+    // 5c. Mixed Studio Case[] on multi-sheet XLSX where one case is tagged and another is untagged MUST fail with SHEET_MISMATCH
+    const sheetAManifest = JSON.parse(fs.readFileSync(path.join(sheetAOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(sheetAManifest.length > 0);
+    const untaggedClone: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-untagged`,
+      uiHints: {},
+    };
+    const mixedDecPath = path.join(dir, 'mixed-decisions.json');
+    fs.writeFileSync(mixedDecPath, JSON.stringify([sheetAManifest[0], untaggedClone]), 'utf8');
+    const mixedDecRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetA', '--decisions', mixedDecPath, '--out', path.join(dir, 'sheetA-mixed-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(mixedDecRun.status, 0);
+    assert.match(mixedDecRun.stderr + mixedDecRun.stdout, /SHEET_MISMATCH/);
+
+    // 5d. Mixed Studio Case[] where case 1 has only datasetKey and case 2 has only sheetName MUST fail with SHEET_MISMATCH
+    const onlyDkCase: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-only-dk`,
+      uiHints: { datasetKey: (sheetAManifest[0].uiHints as Record<string, unknown>)?.datasetKey },
+    };
+    const onlySnCase: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-only-sn`,
+      uiHints: { sheetName: 'SheetA' },
+    };
+    const partialTagPath = path.join(dir, 'partial-tag-decisions.json');
+    fs.writeFileSync(partialTagPath, JSON.stringify([onlyDkCase, onlySnCase]), 'utf8');
+    const partialTagRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetA', '--decisions', partialTagPath, '--out', path.join(dir, 'sheetA-partial-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(partialTagRun.status, 0);
+    assert.match(partialTagRun.stderr + partialTagRun.stdout, /SHEET_MISMATCH/);
+
+    // 6. All-deleted (is_deleted=1 on 100% of rows) CSV fails closed unconditionally in cli gate,
+    //    while partial soft-delete quarantines deleted rows and produces clean live rows
+    const allDelCsv = path.join(dir, 'all-deleted.csv');
+    fs.writeFileSync(allDelCsv, 'id,is_deleted,val\n1,1,a\n2,1,b\n', 'utf8');
+    const allDelRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', allDelCsv, '--out', path.join(dir, 'all-del-out')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(allDelRun.status, 0);
+    assert.match(allDelRun.stderr + allDelRun.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+
+    const partialDelCsv = path.join(dir, 'partial-deleted.csv');
+    fs.writeFileSync(partialDelCsv, 'id,is_deleted,val\n1,0,live1\n2,1,dead\n3,0,live2\n', 'utf8');
+    const partialDelOut = path.join(dir, 'partial-del-out');
+    cli('gate', partialDelCsv, '--out', partialDelOut);
+    const partialReceipt = JSON.parse(fs.readFileSync(path.join(partialDelOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(partialReceipt.row_conservation, { raw: 3, clean: 2, quarantined: 1, deduplicated: 0, balanced: true });
+
+    // 7. R5 regressions:
+    // (a) Custom QuarantineRows targeting wrong row fails closed post-compile and deletes invalid duckdb artifact
+    const wrongQOut = path.join(dir, 'wrong-q-out');
+    const wrongQDecPath = path.join(dir, 'wrong-q-decisions.json');
+    const partialManifest = JSON.parse(fs.readFileSync(path.join(partialDelOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    const softDelStudioCase = partialManifest.find((c) => c.findingId === 'nonai-cdc-active-soft-delete')!;
+    assert.ok(softDelStudioCase);
+    const wrongCustomCases = partialManifest.map((c) =>
+      c.findingId === 'nonai-cdc-active-soft-delete'
+        ? {
+            ...c,
+            status: 'QUARANTINED' as const,
+            uiHints: {
+              ...(c.uiHints ?? {}),
+              selectedOptionKey: 'CUSTOM',
+              approvedOps: [
+                {
+                  op: 'QuarantineRows',
+                  findingId: 'nonai-cdc-active-soft-delete',
+                  conflictKind: 'constraint_ref',
+                  selector: { type: 'sql', query: "SELECT id FROM dataset WHERE id = '1'" },
+                  reason: 'wrong row',
+                },
+              ],
+            },
+          }
+        : c,
+    );
+    fs.writeFileSync(wrongQDecPath, JSON.stringify(wrongCustomCases), 'utf8');
+    const wrongQRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', wrongQDecPath, '--out', wrongQOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(wrongQRun.status, 0);
+    assert.match(wrongQRun.stderr + wrongQRun.stdout, /ILLEGAL_TRANSITION|escaped/);
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'verified_gate.duckdb')), false, 'pre-compile CDC check must never write verified_gate.duckdb');
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'gate_receipt.json')), false, 'pre-compile CDC check must never write gate_receipt.json');
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'clinic.semantic.yaml')), false, 'pre-compile CDC check must never write clinic.semantic.yaml');
+
+    // (b) conflict_routing_policy `skip` rule CANNOT bypass active soft-delete isolation
+    const { computeRulesetSha256, createRuleDraft } = await import('../src/rules/schema.js');
+    const skipRuleDir = path.join(dir, 'skip-cdc-rules');
+    fs.mkdirSync(skipRuleDir, { recursive: true });
+    const skipCdcRule = {
+      ...createRuleDraft({
+        id: 'rule-try-skip-cdc-soft-del',
+        type: 'conflict_routing_policy',
+        findingPattern: 'nonai-cdc-active-soft-delete',
+        route: 'skip',
+        rationale: '试图跳过软删除隔离',
+      }),
+      stage: 'enforced' as const,
+    };
+    fs.writeFileSync(
+      path.join(skipRuleDir, 'clinic.rules.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        rules_sha256: computeRulesetSha256([skipCdcRule]),
+        rules: [skipCdcRule],
+      }),
+      'utf8',
+    );
+    const skipCdcNoAutoOut = path.join(dir, 'skip-cdc-no-auto');
+    const skipCdcNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--rules', skipRuleDir, '--no-auto-approve', '--out', skipCdcNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(skipCdcNoAuto.status, 0);
+    assert.match(skipCdcNoAuto.stderr + skipCdcNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+
+    // (c) Sheet name with trailing space ("Sheet A ") preserved without .trim() corruption across gate + --decisions
+    const spacedXlsx = path.join(dir, 'spaced-sheet.xlsx');
+    fs.writeFileSync(
+      spacedXlsx,
+      buildXlsxBuffer([
+        {
+          name: 'Sheet A ',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['1', '东湖', '暂无'],
+            ['2', '西湖', '暂无'],
+            ['3', '钱塘', '正常'],
+          ],
+        },
+        {
+          name: 'Sheet B',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['10', '南湖', '正常'],
+          ],
+        },
+      ]),
+    );
+    const spacedOut1 = path.join(dir, 'spaced-out-1');
+    const spacedOut2 = path.join(dir, 'spaced-out-2');
+    cli('gate', spacedXlsx, '--sheet', 'Sheet A ', '--out', spacedOut1);
+    const spacedSummary = JSON.parse(fs.readFileSync(path.join(spacedOut1, 'gate_summary.json'), 'utf8')) as {
+      sheetName: string;
+      datasetKey: string;
+    };
+    assert.equal(spacedSummary.sheetName, 'Sheet A ');
+    assert.ok(spacedSummary.datasetKey.endsWith(':sheet:Sheet A '));
+    cli('gate', spacedXlsx, '--sheet', 'Sheet A ', '--decisions', path.join(spacedOut1, 'cases_manifest.json'), '--out', spacedOut2);
+
+    // 8. R6 regressions:
+    // (a) Active CDC soft-delete detection works even when `--pk is_deleted` actually becomes profile.primaryKey (unique 0/1)
+    const pkIsDelCsv = path.join(dir, 'pk-is-deleted.csv');
+    fs.writeFileSync(pkIsDelCsv, 'id,is_deleted,val\n1,0,live1\n2,1,dead\n', 'utf8');
+    const pkDelNoAutoOut = path.join(dir, 'pk-is-deleted-no-auto');
+    const pkDelNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', pkIsDelCsv, '--pk', 'is_deleted', '--no-auto-approve', '--out', pkDelNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(pkDelNoAuto.status, 0);
+    assert.match(pkDelNoAuto.stderr + pkDelNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(pkDelNoAutoOut, 'verified_gate.duckdb')), false);
+    assert.equal(fs.existsSync(path.join(pkDelNoAutoOut, 'gate_receipt.json')), false);
+
+    const pkDelOut = path.join(dir, 'pk-is-deleted-out');
+    cli('gate', pkIsDelCsv, '--pk', 'is_deleted', '--out', pkDelOut);
+    const pkDelReport = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'report.json'), 'utf8')) as {
+      profile: { primaryKey: string };
+    };
+    assert.equal(pkDelReport.profile.primaryKey, 'is_deleted', 'test fixture must actually bind primaryKey=is_deleted');
+    const pkDelReceipt = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(pkDelReceipt.row_conservation, { raw: 2, clean: 1, quarantined: 1, deduplicated: 0, balanced: true });
+    const pkDelManifest = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(
+      pkDelManifest.some((c) => c.findingId === 'nonai-cdc-active-soft-delete' && c.status === 'QUARANTINED'),
+      'is_deleted=1 must be detected and quarantined even when --pk is_deleted',
+    );
+    assert.ok(
+      !pkDelManifest.some((c) => c.findingId === 'nonai-exposed-cdc-cols'),
+      'primary key column is_deleted must remain exempted from nonai-exposed-cdc-cols column-drop',
+    );
+
+    // 9. R7 regressions:
+    // (a) Major #1: Column matching multiple CDC regexes (`cdc_op_更新前数据`) applies BOTH op-type and mirror predicates
+    const multiCdcPartialCsv = path.join(dir, 'multi-cdc-partial.csv');
+    fs.writeFileSync(multiCdcPartialCsv, 'id,cdc_op_更新前数据,val\n1,old-a,dirty\n2,,clean\n', 'utf8');
+    const multiCdcNoAutoOut = path.join(dir, 'multi-cdc-no-auto');
+    const multiCdcNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiCdcPartialCsv, '--pk', 'cdc_op_更新前数据', '--no-auto-approve', '--out', multiCdcNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(multiCdcNoAuto.status, 0);
+    assert.match(multiCdcNoAuto.stderr + multiCdcNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(multiCdcNoAutoOut, 'verified_gate.duckdb')), false);
+
+    const multiCdcAutoOut = path.join(dir, 'multi-cdc-auto');
+    cli('gate', multiCdcPartialCsv, '--pk', 'cdc_op_更新前数据', '--out', multiCdcAutoOut);
+    const multiCdcReceipt = JSON.parse(fs.readFileSync(path.join(multiCdcAutoOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(multiCdcReceipt.row_conservation, { raw: 2, clean: 1, quarantined: 1, deduplicated: 0, balanced: true });
+
+    // Also verify when `cdc_op_更新前数据` is unique non-empty and literally binds as profile.primaryKey
+    const multiCdcPkCsv = path.join(dir, 'multi-cdc-pk.csv');
+    fs.writeFileSync(multiCdcPkCsv, 'id,cdc_op_更新前数据,val\n1,old-a,dirty1\n2,old-b,dirty2\n', 'utf8');
+    const multiCdcPkNoAutoOut = path.join(dir, 'multi-cdc-pk-no-auto');
+    const multiCdcPkNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiCdcPkCsv, '--pk', 'cdc_op_更新前数据', '--no-auto-approve', '--out', multiCdcPkNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(multiCdcPkNoAuto.status, 0);
+    assert.match(multiCdcPkNoAuto.stderr + multiCdcPkNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(multiCdcPkNoAutoOut, 'report.json')), false);
+
+    // (b) Major #5: Failing compile targeting an existing --out directory never overwrites prior report.json or gate artifacts
+    const reusedOut = path.join(dir, 'reused-out');
+    cli('gate', partialDelCsv, '--out', reusedOut);
+    const priorReportBytes = fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8');
+    const priorReceiptBytes = fs.readFileSync(path.join(reusedOut, 'gate_receipt.json'), 'utf8');
+    const priorReportObj = JSON.parse(priorReportBytes) as { sourceHash: string };
+
+    // Re-run with a DIFFERENT dataset that fails pre-compile CDC isolation against the SAME --out
+    const failDiffDataset = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', allDelCsv, '--out', reusedOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failDiffDataset.status, 0);
+    assert.equal(
+      fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8'),
+      priorReportBytes,
+      'failed compile must leave prior report.json byte-for-byte untouched',
+    );
+    assert.equal(
+      (JSON.parse(fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8')) as { sourceHash: string }).sourceHash,
+      priorReportObj.sourceHash,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(reusedOut, 'gate_receipt.json'), 'utf8'),
+      priorReceiptBytes,
+      'failed compile must leave prior gate_receipt.json untouched',
+    );
+
+    // Also verify failing with wrong-quarantine --decisions against reusedOut leaves report.json & golden_regression.jsonl untouched
+    const failWrongDec = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', wrongQDecPath, '--out', reusedOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failWrongDec.status, 0);
+    assert.equal(fs.readFileSync(path.join(reusedOut, 'report.json'), 'utf8'), priorReportBytes);
+    assert.equal(fs.existsSync(path.join(reusedOut, 'golden_regression.jsonl')), false);
+
+    // 10. R8 regressions:
+    // (a) [P1] Corrupt golden_regression.jsonl during re-compile with --decisions aborts BEFORE atomic publish
+    //     so ALL prior outDir artifacts remain byte-for-byte unchanged and mutually consistent.
+    const corruptRegOut = path.join(dir, 'corrupt-reg-out');
+    cli('gate', partialDelCsv, '--out', corruptRegOut);
+    const snapDuckdb = fs.readFileSync(path.join(corruptRegOut, 'verified_gate.duckdb'));
+    const snapReceipt = fs.readFileSync(path.join(corruptRegOut, 'gate_receipt.json'), 'utf8');
+    const snapReport = fs.readFileSync(path.join(corruptRegOut, 'report.json'), 'utf8');
+    const snapManifest = fs.readFileSync(path.join(corruptRegOut, 'cases_manifest.json'), 'utf8');
+    const snapSummary = fs.readFileSync(path.join(corruptRegOut, 'gate_summary.json'), 'utf8');
+
+    // Corrupt golden_regression.jsonl and pass a valid human decision so appendHumanGoldenRegression runs
+    fs.writeFileSync(path.join(corruptRegOut, 'golden_regression.jsonl'), '{corrupt json line\n', 'utf8');
+    const validHumanDecPath = path.join(dir, 'valid-human-dec.json');
+    const validHumanCases = (JSON.parse(snapManifest) as Case[]).map((c) =>
+      c.findingId === 'nonai-exposed-cdc-cols'
+        ? {
+            ...c,
+            status: 'SKIPPED' as const,
+            uiHints: {
+              ...(c.uiHints ?? {}),
+              actor: 'human-operator',
+              selectedOptionKey: 'SKIP',
+              note: '保留技术列待核查',
+              approvedOps: [],
+            },
+          }
+        : c,
+    );
+    fs.writeFileSync(validHumanDecPath, JSON.stringify(validHumanCases), 'utf8');
+    const corruptRegRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', validHumanDecPath, '--out', corruptRegOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(corruptRegRun.status, 0);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(corruptRegOut, 'verified_gate.duckdb')), snapDuckdb), 0);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'gate_receipt.json'), 'utf8'), snapReceipt);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'report.json'), 'utf8'), snapReport);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'cases_manifest.json'), 'utf8'), snapManifest);
+    assert.equal(fs.readFileSync(path.join(corruptRegOut, 'gate_summary.json'), 'utf8'), snapSummary);
+    assert.equal(
+      fs.readdirSync(corruptRegOut).some((n) => n.startsWith('.compile-stage-')),
+      false,
+      'staging directory must be cleaned up on failure',
+    );
+
+    // (b) [P1] Failed `--strategy single` compile preserves actually-dispatched outbound audit to
+    //     `outbound_payload.failed-*.json` without overwriting prior `outbound_payload.json` or `verified_gate.duckdb`.
+    const http = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const mockLlmServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.end(
+        'data: {"id":"cmpl-r8","object":"chat.completion.chunk","created":1,"model":"local-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}\n\n' +
+          'data: [DONE]\n\n',
+      );
+    });
+    await new Promise<void>((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = mockLlmServer.address() as { port: number };
+      const mockBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+      const runCliAsync = (args: string[], extraEnv: Record<string, string>) =>
+        new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', ...args],
+            { cwd: process.cwd(), env: { ...process.env, ...extraEnv } },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (d) => { stdout += String(d); });
+          child.stderr.on('data', (d) => { stderr += String(d); });
+          child.on('error', reject);
+          child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+        });
+
+      const singleOut = path.join(dir, 'single-audit-out');
+      const okSingle = await runCliAsync(
+        ['gate', partialDelCsv, '--mode', 'local-llm', '--strategy', 'single', '--model', 'local-test', '--out', singleOut],
+        { DATACLINIC_BASE_URL: mockBaseUrl, DATACLINIC_API_KEY: 'test-key' },
+      );
+      assert.equal(okSingle.status, 0, okSingle.stderr || okSingle.stdout);
+      const priorOutboundBytes = fs.readFileSync(path.join(singleOut, 'outbound_payload.json'), 'utf8');
+      const priorSingleDuckdb = fs.readFileSync(path.join(singleOut, 'verified_gate.duckdb'));
+
+      const failedSingle = await runCliAsync(
+        ['gate', allDelCsv, '--mode', 'local-llm', '--strategy', 'single', '--model', 'local-test', '--out', singleOut],
+        { DATACLINIC_BASE_URL: mockBaseUrl, DATACLINIC_API_KEY: 'test-key' },
+      );
+      assert.notEqual(failedSingle.status, 0);
+      assert.match(failedSingle.stderr + failedSingle.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+      const failedAuditFiles = fs
+        .readdirSync(singleOut)
+        .filter((f) => f.startsWith('outbound_payload.failed-') && f.endsWith('.json'));
+      assert.equal(failedAuditFiles.length, 1, 'failed single-agent compile must preserve outbound_payload.failed-*.json');
+      const failedAuditJson = JSON.parse(
+        fs.readFileSync(path.join(singleOut, failedAuditFiles[0]), 'utf8'),
+      ) as { source_sha256?: string };
+      assert.ok(typeof failedAuditJson.source_sha256 === 'string' && failedAuditJson.source_sha256.length === 64);
+      assert.equal(
+        fs.readFileSync(path.join(singleOut, 'outbound_payload.json'), 'utf8'),
+        priorOutboundBytes,
+        'failed compile must never overwrite prior successful outbound_payload.json',
+      );
+      assert.equal(
+        Buffer.compare(fs.readFileSync(path.join(singleOut, 'verified_gate.duckdb')), priorSingleDuckdb),
+        0,
+        'failed compile must never overwrite prior verified_gate.duckdb',
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockLlmServer.close(() => resolve()));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

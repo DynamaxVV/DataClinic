@@ -97,6 +97,8 @@ function buildSciNotationWhere(colId: string): string {
     `AND ${t} GLOB '*[0-9]' ` +
     `AND ${t} NOT GLOB '*[^0-9.+e-]*' ` +
     `AND ${t} NOT GLOB '*e*e*' ` +
+    `AND substr(${t}, 1, instr(${t}, 'e') - 1) NOT GLOB '*.*.*' ` +
+    `AND substr(${t}, 2, CASE WHEN instr(${t}, 'e') > 2 THEN instr(${t}, 'e') - 2 ELSE 0 END) NOT GLOB '*[+-]*' ` +
     `AND substr(${t}, instr(${t}, 'e') + 1) NOT GLOB '*.*' ` +
     `AND substr(${t}, instr(${t}, 'e') + 2) NOT GLOB '*[+-]*'`
   );
@@ -129,6 +131,18 @@ function buildSepDateBranches(t: string, sep: string): string {
   );
 }
 
+function buildEpochMsExpr(colId: string): string {
+  const t = trimWsExpr(colId);
+  return (
+    `CASE ` +
+    `WHEN length(${t}) = 10 AND ${t} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ` +
+    `AND CAST(${t} AS INTEGER) BETWEEN 100000000 AND 4102444800 THEN CAST(${t} AS INTEGER) * 1000 ` +
+    `WHEN length(${t}) = 13 AND ${t} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ` +
+    `AND CAST(${t} AS INTEGER) BETWEEN 100000000000 AND 4102444800000 THEN CAST(${t} AS INTEGER) ` +
+    `ELSE NULL END`
+  );
+}
+
 function buildNormalizedDateExpr(colId: string): string {
   const t = trimWsExpr(colId);
   return (
@@ -141,8 +155,29 @@ function buildNormalizedDateExpr(colId: string): string {
     `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[1-9]月[0-3][0-9]日*' THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-' || substr(${t}, 8, 2) ` +
     `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[1-9]月[1-9]日*' THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-0' || substr(${t}, 8, 1) ` +
     `WHEN length(${t}) = 8 AND ${t} GLOB '[12][0-9][0-9][0-9][01][0-9][0-3][0-9]' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 5, 2) || '-' || substr(${t}, 7, 2) ` +
+    `WHEN length(${t}) = 10 AND ${t} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' AND CAST(${t} AS INTEGER) BETWEEN 100000000 AND 4102444800 THEN strftime('%Y-%m-%d', CAST(${t} AS INTEGER), 'unixepoch') ` +
+    `WHEN length(${t}) = 13 AND ${t} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' AND CAST(${t} AS INTEGER) BETWEEN 100000000000 AND 4102444800000 THEN strftime('%Y-%m-%d', CAST(${t} AS INTEGER) / 1000, 'unixepoch') ` +
     `ELSE NULL END`
   );
+}
+
+function buildChunkedRowSignatureExpr(cols: readonly string[], chunkSize = 50): string {
+  const chunks: string[] = [];
+  for (let i = 0; i < cols.length; i += chunkSize) {
+    const slice = cols.slice(i, i + chunkSize);
+    chunks.push(`json_array(${slice.map(quoteIdent).join(", ")})`);
+  }
+  return chunks.length === 1 ? chunks[0] : chunks.join(" || '|' || ");
+}
+
+function extractTimeBusinessPrefix(colName: string, keywordRe: RegExp): string {
+  const m = keywordRe.exec(colName);
+  if (!m) return "";
+  return colName
+    .slice(0, m.index)
+    .replace(/[\s_\-.]+$/g, "")
+    .trim()
+    .toLowerCase();
 }
 
 interface EffectiveSentinelSpec {
@@ -151,6 +186,68 @@ interface EffectiveSentinelSpec {
   appliedRuleIds: string[];
   hasAnySentinel: boolean;
   excludedTokens: Set<string>;
+}
+
+const CDC_TECH_COL_RE =
+  /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i;
+const CDC_SOFT_DELETE_COL_RE = /^(?:is_deleted|del_flag)$/i;
+const CDC_OP_TYPE_COL_RE = /(?:^cdc_op|^cd_operation$|^_?op_type$|插入.*更新.*删除)/i;
+const CDC_MIRROR_COL_RE = /(?:更新前数据|更新后数据)/i;
+const CDC_ACTIVE_SOFT_DELETE_VALS = [
+  "1",
+  "y",
+  "yes",
+  "true",
+  "t",
+  "d",
+  "del",
+  "delete",
+  "deleted",
+  "是",
+  "已删除",
+  "删除",
+] as const;
+const CDC_ACTIVE_OP_DELETE_VALS = ["d", "del", "delete", "deleted", "删除"] as const;
+const CDC_SOFT_DEL_IN_SQL = CDC_ACTIVE_SOFT_DELETE_VALS.map(sqlLiteral).join(", ");
+const CDC_OP_DEL_IN_SQL = CDC_ACTIVE_OP_DELETE_VALS.map(sqlLiteral).join(", ");
+
+/**
+ * Build all active CDC risk SQL predicates for a single column using three independent checks
+ * (soft-delete flag, op-type code, mirror payload) so a column matching multiple CDC patterns
+ * (e.g. `cdc_op_更新前数据`) emits every applicable predicate. Excludes only `_row_id`.
+ */
+function buildColumnActiveCdcPredicates(colName: string): string[] {
+  if (colName === "_row_id") return [];
+  const colId = quoteIdent(colName);
+  const predicates: string[] = [];
+  if (CDC_SOFT_DELETE_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${CDC_SOFT_DEL_IN_SQL}))`);
+  }
+  if (CDC_OP_TYPE_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${CDC_OP_DEL_IN_SQL}))`);
+  }
+  if (CDC_MIRROR_COL_RE.test(colName)) {
+    predicates.push(`(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`);
+  }
+  return predicates;
+}
+
+/**
+ * Directly query `_row_id`s of all rows carrying active soft-delete flags (`is_deleted`/`del_flag`/`op_type`)
+ * or non-empty CDC mirror payloads (`更新前数据`/`更新后数据`), independent of `conflict_routing_policy` rules.
+ */
+export async function queryActiveCdcRiskRowIds(ws: Workspace): Promise<number[]> {
+  const { profile } = ws;
+  if (profile.rowCount <= 0) return [];
+  const predicates = profile.columns.flatMap((col) => buildColumnActiveCdcPredicates(col.name));
+  if (predicates.length === 0) return [];
+  const res = await ws.query(
+    `SELECT _row_id FROM dataset WHERE ${predicates.join(" OR ")} ORDER BY _row_id ASC`,
+    profile.rowCount + 1,
+  );
+  return res.rows
+    .map((r) => Number(r._row_id))
+    .filter((id) => Number.isInteger(id) && id > 0);
 }
 
 function buildEffectiveSentinelSpec(
@@ -169,8 +266,16 @@ function buildEffectiveSentinelSpec(
     for (const raw of rule.excludeTokens ?? []) {
       const tok = raw.trim().toLowerCase();
       if (!tok) continue;
-      effectiveTokens.delete(tok);
-      excluded.add(tok);
+      if (tok === "暂无" || tok === "暂无*") {
+        excluded.add("暂无");
+        excluded.add("暂无*");
+        for (const existing of [...effectiveTokens]) {
+          if (existing.startsWith("暂无")) effectiveTokens.delete(existing);
+        }
+      } else {
+        effectiveTokens.delete(tok);
+        excluded.add(tok);
+      }
     }
     for (const raw of rule.includeTokens ?? []) {
       const tok = raw.trim().toLowerCase();
@@ -181,7 +286,7 @@ function buildEffectiveSentinelSpec(
     }
   }
 
-  const allowZanwuPrefix = !excluded.has("暂无");
+  const allowZanwuPrefix = !excluded.has("暂无") && !excluded.has("暂无*");
   const conds: string[] = [];
   if (allowZanwuPrefix) {
     conds.push(`TRIM(${colId}) LIKE '暂无%'`);
@@ -201,9 +306,10 @@ function buildEffectiveSentinelSpec(
     };
   }
 
+  const exactExcluded = [...excluded].filter((t) => t !== "暂无*");
   const exclClause =
-    excluded.size > 0
-      ? ` AND LOWER(TRIM(${colId})) NOT IN (${[...excluded].map(sqlLiteral).join(", ")})`
+    exactExcluded.length > 0
+      ? ` AND LOWER(TRIM(${colId})) NOT IN (${exactExcluded.map(sqlLiteral).join(", ")})`
       : "";
 
   return {
@@ -268,26 +374,34 @@ function routeToRecommendedOp(
 
 /**
  * Resolve conflict routing override for a given finding id from active conflict_routing_policy rules.
- * Exact pattern matches take precedence over prefix matches (longest prefix wins).
+ * Enforced rules ALWAYS take stage precedence over canary rules before exact/longest-prefix tie-breaking.
  */
 export function resolveConflictRouting(
   findingId: string,
   activeRules: readonly ClinicRule[],
 ): ConflictRoutingOverlay | null {
-  let best: { rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>; exact: boolean; len: number } | null =
-    null;
+  const stageRank = (stage: ClinicRule["stage"]): number =>
+    stage === "enforced" ? 2 : stage === "canary" ? 1 : 0;
+  let best: {
+    rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>;
+    rank: number;
+    exact: boolean;
+    len: number;
+  } | null = null;
   for (const rule of activeRules) {
     if (rule.type !== "conflict_routing_policy") continue;
     const pat = rule.findingPattern.trim();
     const exact = findingId === pat;
     const prefix = !exact && findingId.startsWith(pat);
     if (!exact && !prefix) continue;
+    const rank = stageRank(rule.stage);
     if (
       !best ||
-      (exact && !best.exact) ||
-      (exact === best.exact && pat.length > best.len)
+      rank > best.rank ||
+      (rank === best.rank && exact && !best.exact) ||
+      (rank === best.rank && exact === best.exact && pat.length > best.len)
     ) {
-      best = { rule, exact, len: pat.length };
+      best = { rule, rank, exact, len: pat.length };
     }
   }
   if (!best) return null;
@@ -482,30 +596,94 @@ export async function runDeterministicProbes(
     findings.push(verified);
   }
 
-  // 3. Exposed CDC / internal database sync technical columns (never include primary key or _row_id)
+  const allSentinelSet = new Set(allSentinelCols);
+  const trulyEmptySet = new Set(trulyEmptyCols);
+
+  // 3. Exposed CDC / internal database sync technical columns.
+  // Column-drop finding (`nonai-exposed-cdc-cols`) exempts primary key, _row_id, and already-caught empty/all-sentinel columns,
+  // whereas active soft-delete / mirror row isolation scans ALL CDC columns excluding only `_row_id` (even when selected as `--pk`).
   const cdcCols = profile.columns.filter(
     (c) =>
       c.name !== pk &&
       c.name !== "_row_id" &&
-      /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
-        c.name,
-      ),
+      !trulyEmptySet.has(c.name) &&
+      !allSentinelSet.has(c.name) &&
+      CDC_TECH_COL_RE.test(c.name),
   );
+  const activeRiskCols: string[] = [];
+  const softDeleteActiveCols: string[] = [];
+  const softDeleteRowPredicates: string[] = [];
+
+  if (profile.rowCount > 0) {
+    for (const c of profile.columns) {
+      const colPreds = buildColumnActiveCdcPredicates(c.name);
+      if (colPreds.length === 0) continue;
+      const combined = colPreds.length === 1 ? colPreds[0] : `(${colPreds.join(" OR ")})`;
+      const hitRes = await ws.query(`SELECT 1 AS hit FROM dataset WHERE ${combined} LIMIT 1`, 1);
+      if (hitRes.rows.length > 0) {
+        activeRiskCols.push(c.name);
+        softDeleteActiveCols.push(c.name);
+        softDeleteRowPredicates.push(combined);
+      }
+    }
+  }
+
   if (cdcCols.length > 0 && profile.rowCount > 0) {
+    const hasActiveRisk = activeRiskCols.length > 0;
     const draft: FindingDraft = {
       id: "nonai-exposed-cdc-cols",
       kind: "schema_slice",
       tier: "deterministic",
-      severity: "medium",
+      severity: hasActiveRisk ? "high" : "medium",
       columns: cdcCols.map((c) => c.name),
       title: `表结构裸露 ${cdcCols.length} 列底层数据同步/CDC 技术字段 (${cdcCols.map((c) => c.name).slice(0, 4).join(", ")})`,
       selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
-      rootCause: "上游数据库增量同步（CDC/CDS）日志字段未在出库视图层剥离，直接混入对外业务表头。",
-      suggestion: "在输出干净视图前剔除 CDC/同步状态技术列，避免下游模型误读。",
+      rootCause: hasActiveRisk
+        ? `检测到包含有效软删除/镜像语义的 CDC 字段 (${activeRiskCols.join(", ")})，直接静默删列会导致已删除记录或更新前镜像混入洁净表。`
+        : "上游数据库增量同步（CDC/CDS）日志字段未在出库视图层剥离，直接混入对外业务表头。",
+      suggestion: hasActiveRisk
+        ? "交由人工复核软删除/变更标志取值，先按业务语义过滤或隔离失效行，再决定是否剥离 CDC 技术列。"
+        : "在输出干净视图前剔除 CDC/同步状态技术列，避免下游模型误读。",
     };
     const verified = await ws.verifyDraft(draft);
-    verified.routingGate = "auto_recommend";
+    verified.routingGate = hasActiveRisk ? "hold_for_human" : "auto_recommend";
+    if (hasActiveRisk) {
+      verified.sourceRoles = [...(verified.sourceRoles ?? []), "route:hold_for_human"];
+    }
     findings.push(verified);
+  }
+
+  // Emit a dedicated row-level finding for active soft-delete / mirror rows (immune to conflict_routing_policy `skip`,
+  // and independent of whether the CDC column itself was chosen as `--pk`) so they are quarantined out of clean_verified_view.
+  if (softDeleteRowPredicates.length > 0 && profile.rowCount > 0) {
+    const softDelFindingId = "nonai-cdc-active-soft-delete";
+    const softDelRoute = resolveConflictRouting(softDelFindingId, activeRules);
+    if (softDelRoute && softDelRoute.route !== "skip") {
+      appliedRuleIds.add(softDelRoute.ruleId);
+      policyOverlays.conflictRouting[softDelFindingId] = softDelRoute;
+    }
+    const softDelDraft: FindingDraft = {
+      id: softDelFindingId,
+      kind: "constraint_ref",
+      tier: "deterministic",
+      severity: "high",
+      columns: softDeleteActiveCols,
+      title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
+      selector: {
+        type: "sql",
+        query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
+      },
+      rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记或镜像负载记录，若不隔离将导致失效业务行混入下游洁净表。`,
+      suggestion: "将命中软删除/镜像标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
+    };
+    const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
+    const holdByRule = softDelRoute?.route === "hold_for_human";
+    verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
+    verifiedSoftDel.sourceRoles = [
+      ...(verifiedSoftDel.sourceRoles ?? []),
+      holdByRule ? "route:hold_for_human" : "route:quarantine",
+    ];
+    findings.push(verifiedSoftDel);
   }
 
   // 4. Exact full-row duplicates (separated from conflicting primary-key duplicates)
@@ -543,25 +721,50 @@ export async function runDeterministicProbes(
     }
   }
 
-  const allSentinelSet = new Set(allSentinelCols);
-  const trulyEmptySet = new Set(trulyEmptyCols);
-
   // 5. Primary-key / identifier columns with blank keys or conflicting cross-row attributes
+  const hasTrueUniquePk =
+    pk !== "_row_id" &&
+    profile.columns.some(
+      (c) => c.name === pk && c.nullCount === 0 && c.emptyCount === 0 && c.uniqueRatio >= 0.99,
+    );
+  const secondaryFkNameRe =
+    /(?:^fk_|_fk$|外键|父级?|上级|所属|关联|主体|企业|公司|单位|机构|部门|项目|区域|地区|分类|类别|用户|客户|订单|parent|dept|department|org|company|unit|user|customer|client|group|category|type|region|area|project|owner|tenant|account)[\w\u4e00-\u9fff]*(?:_id|编号|主键)$/i;
+
   for (const col of profile.columns) {
     if (col.name === pk || profile.rowCount === 0) continue;
     if (col.inferredType === "empty" || trulyEmptySet.has(col.name) || allSentinelSet.has(col.name)) {
       continue;
     }
-    const looksLikeUniqueId =
-      (/(?:主键|primary_?key|^id$|^tid$)/i.test(col.name) && !/ids$/i.test(col.name)) ||
-      (/(?:编号|_id)$/i.test(col.name) && col.distinctCount >= 2 && col.uniqueRatio >= 0.5);
+    const isPkNamed =
+      /(?:主键|primary_?key|^id$|^tid$)/i.test(col.name) && !/ids$/i.test(col.name);
+    const isCodeOrFkId = /(?:编号|_id)$/i.test(col.name);
+
+    let looksLikeUniqueId = false;
+    if (isPkNamed) {
+      looksLikeUniqueId = col.distinctCount >= 2 && col.uniqueRatio >= 0.85;
+    } else if (isCodeOrFkId) {
+      if (hasTrueUniquePk) {
+        // When a table already has a true unique PK (>=0.99), skip 1:N foreign-key columns.
+        if (
+          secondaryFkNameRe.test(col.name) ||
+          col.uniqueRatio < 0.7 ||
+          (/_id$/i.test(col.name) && col.uniqueRatio < 0.85)
+        ) {
+          looksLikeUniqueId = false;
+        } else {
+          looksLikeUniqueId = col.distinctCount >= 2;
+        }
+      } else {
+        looksLikeUniqueId = col.distinctCount >= 2 && col.uniqueRatio >= 0.5;
+      }
+    }
     if (!looksLikeUniqueId) continue;
 
     const colId = quoteIdent(col.name);
     const otherCols = bizCols.filter((c) => c !== col.name);
     let conflictSql: string;
     if (otherCols.length > 0) {
-      const otherJsonExpr = `json_array(${otherCols.map(quoteIdent).join(", ")})`;
+      const otherJsonExpr = buildChunkedRowSignatureExpr(otherCols, 50);
       conflictSql =
         `WITH marked AS (` +
         `SELECT ${pkId}, ${colId} AS _k, ` +
@@ -676,7 +879,7 @@ export async function runDeterministicProbes(
       const plainDec = buildPlainDecimalWhere(colId);
       const dotZeroWhere = `(${plainDec}) AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00' OR TRIM(${colId}) GLOB '*[0-9].000')`;
       const dotOneZeroWhere = `(${plainDec}) AND TRIM(${colId}) GLOB '*[0-9].0'`;
-      const realFractionWhere = `(${plainDec}) AND TRIM(${colId}) GLOB '*[0-9].*[1-9]*'`;
+      const realFractionWhere = `(${plainDec}) AND TRIM(${colId}) GLOB '*.*[1-9]*'`;
       const [dotZeroCnt, dotOneZeroCnt, realFractionCnt] = await Promise.all([
         ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)
           .then((r) => Number(r.rows[0]?.cnt ?? 0)),
@@ -718,9 +921,12 @@ export async function runDeterministicProbes(
         verified.routingGate = "auto_recommend";
         findings.push(verified);
         floatDriftFired = true;
-      } else if (col.inferredType === "float" && intBucket) {
+      } else if (
+        col.inferredType === "float" ||
+        (col.inferredType === "text" && numericRatio >= 0.5)
+      ) {
         const zeroSpec = buildEffectiveSentinelSpec(col.name, colId, activeRules);
-        const zeroLiterals = ["0", "0.0", "0.00"].filter(
+        const zeroLiterals = ["0", "0.0", "0.00", "0.000"].filter(
           (lit) => !zeroSpec.excludedTokens.has(lit) && !zeroSpec.excludedTokens.has("0"),
         );
         if (zeroLiterals.length > 0) {
@@ -732,7 +938,7 @@ export async function runDeterministicProbes(
           if (
             zeroCnt >= minZeroCnt &&
             zeroCnt / profile.rowCount >= 0.1 &&
-            (realFractionCnt > 0 || floatBucket.ratio >= 0.1)
+            (realFractionCnt > 0 || (col.inferredType === "float" && Boolean(intBucket) && floatBucket.ratio >= 0.1))
           ) {
             const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
             const draft: FindingDraft = {
@@ -800,40 +1006,58 @@ export async function runDeterministicProbes(
     }
   }
 
-  // 8. Multi-format same-row start/end time inversion (YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, YYYYMMDD)
+  // 8. Multi-format same-row start/end time inversion (YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, YYYYMMDD, 10/13-digit Epoch)
   const dateCols = profile.columns.filter(
     (c) =>
       c.patternSketch.some(
         (b) =>
           /^\\d\+[-/.]\\d\+[-/.]\\d\+/.test(b.pattern) ||
           (b.pattern === "<int>" &&
-            b.examples.some((ex) => /^[12]\d{3}[01]\d[0-3]\d$/.test(ex.trim()))),
+            b.examples.some((ex) => {
+              const trimmed = ex.trim();
+              return (
+                /^[12]\d{3}[01]\d[0-3]\d$/.test(trimmed) ||
+                /^\d{10}$/.test(trimmed) ||
+                /^\d{13}$/.test(trimmed)
+              );
+            })),
       ) ||
-      (/(?:日期|时间|有效期|截止|开始|结束|发证|签发|起$|止$|date|time)/i.test(c.name) &&
+      (/(?:日期|时间|有效期|截止|开始|结束|发证|签发|起$|止$|date|time|timestamp|epoch)/i.test(c.name) &&
         c.inferredType !== "empty"),
   );
-  const timePairRules: [RegExp, RegExp][] = [
-    [/(?:公示开始)/i, /(?:公示截止|公示结束)/i],
-    [/(?:开始|起始|start|begin)/i, /(?:结束|终止|截止|完成|end|finish|close)/i],
-    [/(?:签发|发证|批准|核准)/i, /(?:到期|有效期|终止|截止|失效|过期|废止|结束)/i],
-    [/(?:创建|立案|受理|发出|开标)/i, /(?:送达|办结|结案|到期|有效期)/i],
-    [/起$/, /止$/],
+  const timePairRules: Array<{ startRe: RegExp; endRe: RegExp; strictPrefix: boolean }> = [
+    { startRe: /(?:公示开始)/i, endRe: /(?:公示截止|公示结束)/i, strictPrefix: true },
+    { startRe: /(?:开始|起始|start|begin)/i, endRe: /(?:结束|终止|截止|完成|end|finish|close)/i, strictPrefix: true },
+    { startRe: /(?:签发|发证|批准|核准)/i, endRe: /(?:到期|有效期|终止|截止|失效|过期|废止|结束)/i, strictPrefix: false },
+    { startRe: /(?:创建|立案|受理|发出|开标)/i, endRe: /(?:送达|办结|结案|到期|有效期)/i, strictPrefix: false },
+    { startRe: /起$/, endRe: /止$/, strictPrefix: true },
   ];
   const checkedPairs = new Set<string>();
   const usedTimeFindingIds = new Set<string>();
-  for (const [startRe, endRe] of timePairRules) {
+  for (const { startRe, endRe, strictPrefix } of timePairRules) {
     const startCols = dateCols.filter((c) => startRe.test(c.name));
     const endCols = dateCols.filter((c) => endRe.test(c.name));
     for (const startCol of startCols) {
+      const startPrefix = extractTimeBusinessPrefix(startCol.name, startRe);
       for (const endCol of endCols) {
         if (startCol.name === endCol.name) continue;
+        const endPrefix = extractTimeBusinessPrefix(endCol.name, endRe);
+        if (strictPrefix) {
+          if (startPrefix !== endPrefix) continue;
+        } else if (startPrefix && endPrefix && startPrefix !== endPrefix) {
+          continue;
+        }
         const pairKey = `${startCol.name}::${endCol.name}`;
         if (checkedPairs.has(pairKey)) continue;
         checkedPairs.add(pairKey);
 
         const sExpr = buildNormalizedDateExpr(quoteIdent(startCol.name));
         const eExpr = buildNormalizedDateExpr(quoteIdent(endCol.name));
-        const whereSql = `(${sExpr}) IS NOT NULL AND (${eExpr}) IS NOT NULL AND (${sExpr}) > (${eExpr})`;
+        const sEpoch = buildEpochMsExpr(quoteIdent(startCol.name));
+        const eEpoch = buildEpochMsExpr(quoteIdent(endCol.name));
+        const whereSql =
+          `(((${sExpr}) IS NOT NULL AND (${eExpr}) IS NOT NULL AND (${sExpr}) > (${eExpr})) ` +
+          `OR ((${sEpoch}) IS NOT NULL AND (${eEpoch}) IS NOT NULL AND (${sEpoch}) > (${eEpoch})))`;
         const cnt = Number(
           (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
             0,
@@ -957,7 +1181,12 @@ export async function runDeterministicProbes(
   }
 
   // 10. Single-column mixed-metric detection (cross-unit values sharing one numeric column)
-  const detectedMetricMixValCols = new Set<string>();
+  // Pre-seed valueColumns explicitly exempted by `metric_mix_guard` with `requireFilterOnAggregate === false`.
+  const detectedMetricMixValCols = new Set<string>(
+    policyOverlays.metricMixGuards
+      .filter((g) => g.requireFilterOnAggregate === false)
+      .map((g) => g.valueColumn),
+  );
   if (profile.rowCount >= 2) {
     const pickMetricValueCol = (dimColName: string, dimIdx: number) => {
       const valCandidates = profile.columns
@@ -1193,6 +1422,7 @@ export async function runDeterministicProbes(
 
   // 12. Active `metric_mix_guard` rules not already covered by heuristic detection
   for (const guard of policyOverlays.metricMixGuards) {
+    if (!guard.requireFilterOnAggregate) continue;
     if (detectedMetricMixValCols.has(guard.valueColumn) || profile.rowCount === 0) continue;
     const valId = quoteIdent(guard.valueColumn);
     const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;

@@ -18,9 +18,12 @@ import {
 } from "./csv-loader.js";
 import { readRegularFile } from "./formats.js";
 import {
+  assertSafeAgentQuerySql,
+  assertSafeWherePredicate,
+} from "../inspect/agent-scan.js";
+import {
   compactRowsForPrompt,
   detectSensitiveColumns,
-  findProjectedSensitiveColumns,
   redactRows,
 } from "../redaction.js";
 import type {
@@ -262,9 +265,16 @@ export interface CreateWorkspaceOptions {
 export async function createWorkspace(options: CreateWorkspaceOptions): Promise<Workspace> {
   const absSource = path.resolve(options.sourcePath);
   const cacheRoot = resolveCacheRoot(options.cacheDir);
-  const sourceHash = createHash("sha256").update(readRegularFile(absSource)).digest("hex");
+  const rawBuffer = readRegularFile(absSource);
+  const sourceHash = createHash("sha256").update(rawBuffer).digest("hex");
   const selector = options.sheet === undefined ? null : [typeof options.sheet, String(options.sheet)];
-  const pluginSalt = JSON.stringify([options.preferredPk ?? null, selector, sourceHash, "formats-v2"]);
+  const pluginSalt = JSON.stringify([
+    options.preferredPk ?? null,
+    options.plugin?.name ?? null,
+    selector,
+    sourceHash,
+    "formats-v3",
+  ]);
   const cachePaths = getSnapshotCachePaths(cacheRoot, absSource, pluginSalt);
 
   let profile = readCachedSnapshot(cachePaths);
@@ -275,6 +285,7 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
       profilePath: cachePaths.profilePath,
       preferredPk: options.preferredPk,
       sheet: options.sheet,
+      rawBuffer,
     });
   }
 
@@ -356,6 +367,17 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
         `SELECT * FROM dataset WHERE ${quoteIdent(pk)} IN (${literals}) LIMIT ${limit}`,
         limit,
       );
+      if (
+        res.rows.length === 0 &&
+        pk !== "_row_id" &&
+        slice.every((id) => typeof id === "number" && Number.isInteger(id))
+      ) {
+        const rowIdFallback = await ws.query(
+          `SELECT * FROM dataset WHERE _row_id IN (${slice.map(String).join(", ")}) LIMIT ${limit}`,
+          limit,
+        );
+        return rowIdFallback.rows;
+      }
       return res.rows;
     },
 
@@ -439,12 +461,7 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
         parameters: queryParams,
         execute: async (_id, params) => {
           if (shouldRedact) {
-            const blockedCols = findProjectedSensitiveColumns(params.sql, sensitiveCols);
-            if (blockedCols.length > 0) {
-              throw new Error(
-                `Redaction guard: cannot project sensitive PII column(s) [${blockedCols.join(", ")}] directly in query_sql. Use COUNT(*) or IS NULL checks instead.`,
-              );
-            }
+            assertSafeAgentQuerySql(params.sql, sensitiveCols);
           }
           const res = await ws.query(params.sql, 20);
           const previewRows = shouldRedact ? redactRows(res.rows, sensitiveCols) : res.rows;
@@ -501,9 +518,11 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
         parameters: sampleParams,
         execute: async (_id, params) => {
           const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
-          const whereClause = params.whereSql?.trim()
-            ? `WHERE (${params.whereSql.trim()})`
-            : "";
+          const trimmedWhere = params.whereSql?.trim() ?? "";
+          if (trimmedWhere) {
+            assertSafeWherePredicate(trimmedWhere, shouldRedact ? sensitiveCols : undefined);
+          }
+          const whereClause = trimmedWhere ? `WHERE (${trimmedWhere})` : "";
           const res = await ws.query(`SELECT * FROM dataset ${whereClause} LIMIT ${limit}`, limit);
           const rows = shouldRedact ? redactRows(res.rows, sensitiveCols) : res.rows;
           const compacted = compactRowsForPrompt(rows, {

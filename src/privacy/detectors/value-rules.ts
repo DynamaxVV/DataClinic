@@ -1,6 +1,14 @@
 import type { Detection, PiiKind } from '../../contracts/privacy.js';
 import { mergeSpans } from '../merge.js';
-import { isNonPiiColumn, validPhone, validIdCard, validBankCard } from './column-rules.js';
+import {
+  columnKind,
+  isNonPiiColumn,
+  isNonPiiScalarValue,
+  normalizeFullwidthPii,
+  validPhone,
+  validIdCard,
+  validBankCard,
+} from './column-rules.js';
 
 export interface ValueRule {
   kind: PiiKind;
@@ -11,7 +19,7 @@ export interface ValueRule {
   bound?: boolean;
   skipNonPiiColumn?: boolean;
   ok?: (value: string) => boolean;
-  at?: (text: string, start: number, end: number) => boolean;
+  at?: (text: string, start: number, end: number, colKind?: PiiKind) => boolean;
 }
 
 export const quantityUnits =
@@ -21,7 +29,7 @@ const explicitPiiPrefix =
   /(?:手机|电话|固话|座机|身份证|银行卡|银行账号|卡号|(?<![A-Za-z])(?:phone|tel|telephone|mobile|cell|id[_\s]?card|bank[_\s]?(?:card|account|acct))(?![A-Za-z]))[\s:：=\-._]*(?:编号|号码?|id|no\.?|number|#)?[\s:：=]*$/i;
 
 const nonPiiPrefix =
-  /(?:(?:订单号?|证书号?|编号|单号|流水号|工单号?|金额|数量|哈希)|(?<![A-Za-z])(?:order|trace|req|request|id|no\.|amount|certificate|hash)(?![A-Za-z])|#)[\s:：=]*$/i;
+  /(?:(?:订单号?|证书号?|编号|单号|流水号|工单号?|金额|数量|哈希)|(?<![A-Za-z])(?:order|trace|req|request|id|no\.|amount|certificate|hash|issue|ticket|invoice|batch|ref)(?![A-Za-z])(?:\s*#)?)(?:[\s:：=]*)$/i;
 
 const urlPathPrefix =
   /(?:https?:\/\/[^\s"'<>]+|(?:^|[\s"'(=,:])(?:\/[A-Za-z0-9._~%-]+)+)\/$/i;
@@ -65,18 +73,24 @@ function isDecimalFloatSpan(t: string, s: number, e: number, before: string): bo
   return false;
 }
 
-function contextOK(t: string, s: number, e: number): boolean {
+function contextOK(t: string, s: number, e: number, colKind?: PiiKind): boolean {
+  if (isInsideUuid(t, s, e)) return false;
+  // Inside explicit PII columns (e.g. `手机号`, `联系电话`, `银行卡号`), annotated values like
+  // `"13800138000.00"` or `"4111111111111111 (工行)"` must never be suppressed by neutral-text heuristics.
+  if (colKind === 'PHONE' || colKind === 'BANK_CARD' || colKind === 'ID_CARD') {
+    return true;
+  }
   const before = t.slice(Math.max(0, s - 32), s);
   if (!explicitPiiPrefix.test(before) && nonPiiPrefix.test(before)) return false;
   if (quantityUnits.test(t.slice(e))) return false;
   if (isUrlPath(t, s)) return false;
-  if (isInsideUuid(t, s, e)) return false;
   if (isDecimalFloatSpan(t, s, e, before)) return false;
   return true;
 }
 
-function landlineContextOK(t: string, s: number, e: number): boolean {
-  if (!contextOK(t, s, e)) return false;
+function landlineContextOK(t: string, s: number, e: number, colKind?: PiiKind): boolean {
+  if (!contextOK(t, s, e, colKind)) return false;
+  if (colKind === 'PHONE') return true;
   const val = t.slice(s, e);
   // Hyphenated landlines carry structural cues; bare 0-prefixed 10-12 digit numbers in neutral
   // columns (e.g. print serials or device IDs) require an explicit phone/tel prefix.
@@ -114,10 +128,10 @@ export const defaultValueRules: ValueRule[] = [
   },
   {
     kind: 'PHONE',
-    re: /(?:\+86[ -]?|86-)1\d{2}(?:([ -])\d{4}\1\d{4}|\d{8})/g,
-    markers: ['+86', '86-'],
+    re: /(?:\+86[ -]?|0086[ -]?|86[ -])1\d{2}(?:([ -])\d{4}\1\d{4}|\d{8})/g,
+    markers: ['+86', '0086', '86-', '86 '],
     back: 0,
-    ahead: 16,
+    ahead: 18,
     bound: true,
     skipNonPiiColumn: false,
     ok: validPhone,
@@ -136,7 +150,7 @@ export const defaultValueRules: ValueRule[] = [
   },
   {
     kind: 'BANK_CARD',
-    re: /\d(?: ?\d){15,18}/g,
+    re: /\d(?:[ -]?\d){15,18}/g,
     markers: ['银行卡', '银行账号', '卡号', 'bank', 'card'],
     back: 40,
     ahead: 80,
@@ -160,13 +174,44 @@ export const defaultValueRules: ValueRule[] = [
 export function valueRules(text: string, column = '', rules = defaultValueRules): Detection[] {
   const out: Detection[] = [];
   const seen = new Set<string>();
-  const lower = toAsciiLower(text);
-  const nonPii = isNonPiiColumn(column);
+  const norm = normalizeFullwidthPii(text);
+  const lower = toAsciiLower(norm);
+  const colKind = columnKind(column);
+  const nonPii = isNonPiiColumn(column) && isNonPiiScalarValue(norm);
+
+  const scanWindow = (rule: ValueRule, re: RegExp, lo: number, hi: number): void => {
+    re.lastIndex = 0;
+    for (const m of norm.slice(lo, hi).matchAll(re)) {
+      const val = m[0];
+      if (!val) continue;
+      const start = lo + m.index!;
+      const end = start + val.length;
+      const key = `${rule.kind}:${start}:${end}`;
+      if (seen.has(key)) continue;
+      if (
+        rule.bound &&
+        ((wordChar.test(val[0]) && wordChar.test(norm[start - 1] ?? '')) ||
+          (wordChar.test(val[val.length - 1]) && wordChar.test(norm[end] ?? '')))
+      ) {
+        continue;
+      }
+      if ((rule.ok && !rule.ok(val)) || (rule.at && !rule.at(norm, start, end, colKind))) continue;
+      seen.add(key);
+      out.push({ kind: rule.kind, by: 'value-rules', column, start, end, confidence: 1 });
+    }
+  };
 
   for (const rule of rules) {
     const skip = rule.skipNonPiiColumn ?? (rule.kind !== 'EMAIL' && rule.kind !== 'ID_CARD');
     if (nonPii && skip) continue;
     const re = new RegExp(rule.re.source, rule.re.flags.replace(/[gy]/g, '') + 'g');
+
+    // Inside an explicit BANK_CARD column, annotated cells like "4111111111111111 (工行)"
+    // lack inline "银行卡" text markers, so scan the cell directly.
+    if (rule.kind === 'BANK_CARD' && colKind === 'BANK_CARD') {
+      scanWindow(rule, re, 0, norm.length);
+      continue;
+    }
 
     for (const rawMarker of rule.markers) {
       if (!rawMarker) throw new Error('Empty value rule marker');
@@ -174,26 +219,8 @@ export function valueRules(text: string, column = '', rules = defaultValueRules)
       let at = lower.indexOf(marker);
       while (at >= 0) {
         const lo = Math.max(0, at - rule.back);
-        const hi = Math.min(text.length, at + marker.length + rule.ahead);
-        re.lastIndex = 0;
-        for (const m of text.slice(lo, hi).matchAll(re)) {
-          const val = m[0];
-          if (!val) continue;
-          const start = lo + m.index!;
-          const end = start + val.length;
-          const key = `${rule.kind}:${start}:${end}`;
-          if (seen.has(key)) continue;
-          if (
-            rule.bound &&
-            ((wordChar.test(val[0]) && wordChar.test(text[start - 1] ?? '')) ||
-              (wordChar.test(val[val.length - 1]) && wordChar.test(text[end] ?? '')))
-          ) {
-            continue;
-          }
-          if ((rule.ok && !rule.ok(val)) || (rule.at && !rule.at(text, start, end))) continue;
-          seen.add(key);
-          out.push({ kind: rule.kind, by: 'value-rules', column, start, end, confidence: 1 });
-        }
+        const hi = Math.min(norm.length, at + marker.length + rule.ahead);
+        scanWindow(rule, re, lo, hi);
         at = lower.indexOf(marker, at + marker.length);
       }
     }

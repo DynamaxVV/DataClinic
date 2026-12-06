@@ -113,7 +113,7 @@ export function aggregateBio(tokens: Token[], logits: ArrayLike<number>, thresho
       return;
     }
     if (label[0] === 'I' && active?.rawLabel === rawLabel) {
-      active.span.end = t.end;
+      active.span.end = Math.max(active.span.end, t.end);
       active.span.confidence = Math.min(active.span.confidence, confidence);
     } else {
       const span: NerSpan = { kind, start: t.start, end: t.end, confidence };
@@ -220,6 +220,9 @@ export async function runSlidingWindowInference(
   windowSize = 510,
   stride = 448,
 ): Promise<NerSpan[]> {
+  if (!Number.isInteger(windowSize) || windowSize <= 0 || !Number.isInteger(stride) || stride <= 0) {
+    throw new Error('Invalid NER sliding window parameters');
+  }
   const out: NerSpan[] = [];
   for (let offset = 0; offset < tokens.length; offset += stride) {
     const part = tokens.slice(offset, offset + windowSize);

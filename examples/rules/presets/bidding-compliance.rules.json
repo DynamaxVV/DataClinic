@@ -1,0 +1,111 @@
+{
+  "schemaVersion": "1.0",
+  "version": 6,
+  "updatedAt": "2026-12-06T00:00:00.000Z",
+  "rules_sha256": "4b6846ad82c89dc2756042dafb8674de3c8b075511f511d0cc01e8ce616011a5",
+  "rules": [
+    {
+      "id": "rule-bidding-01-sentinel-joint",
+      "type": "sentinel_override",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "联合体投标列中的「无」「否」代表独立投标的有效业务口径，不按缺失值转 NULL。",
+      "sourceCaseId": "preset-bidding-01",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "联合体投标",
+      "excludeTokens": [
+        "无",
+        "否"
+      ]
+    },
+    {
+      "id": "rule-bidding-02-numeric-budget",
+      "type": "numeric_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "招标预算金额必须大于 0 且不允许科学计数法截断，异常公告记录隔离核验。",
+      "sourceCaseId": "preset-bidding-02",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "预算金额",
+      "min": 0,
+      "disallowZero": true,
+      "disallowSciNotation": true,
+      "action": "quarantine"
+    },
+    {
+      "id": "rule-bidding-03-privacy-contact",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "招标公告中的联系人电话属于个人敏感联系方式，出域分析前强制物理剥离。",
+      "sourceCaseId": "preset-bidding-03",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "联系人电话",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-bidding-04-privacy-expert",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "评标专家姓名受招投标保密规范保护，强制从下游供数视图移除。",
+      "sourceCaseId": "preset-bidding-04",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "评标专家姓名",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-bidding-05-conflict-time",
+      "type": "conflict_routing_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "公示开始/结束或开标/截标时间倒挂属于招投标合规硬红线，直接隔离核查。",
+      "sourceCaseId": "preset-bidding-05",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "findingPattern": "nonai-time-inversion-",
+      "route": "quarantine"
+    },
+    {
+      "id": "rule-bidding-06-metric-bid",
+      "type": "metric_mix_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "招投标统计表混排金额与中标率指标，下游聚合前必须按指标名称过滤或分组。",
+      "sourceCaseId": "preset-bidding-06",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "valueColumn": "指标值",
+      "dimensionColumn": "指标名称",
+      "requireFilterOnAggregate": true
+    }
+  ]
+}

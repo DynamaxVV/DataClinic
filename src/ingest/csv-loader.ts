@@ -12,6 +12,18 @@ export interface LoadOptions {
   profilePath: string;
   preferredPk?: string;
   sheet?: string | number;
+  /** Optional pre-read source bytes to avoid double-reading the file from disk. */
+  rawBuffer?: Buffer;
+}
+
+/**
+ * Compute a sheet-aware dataset key for isolating multi-sheet `.xlsx` rules/backtests
+ * while preserving `profile.sourceHash` as the exact raw file SHA-256.
+ */
+export function computeDatasetKey(
+  profile: Pick<TableProfile, "sourceHash" | "sheetName">,
+): string {
+  return profile.sheetName ? `${profile.sourceHash}:sheet:${profile.sheetName}` : profile.sourceHash;
 }
 
 const MAX_MULTILINE_RECORD_LINES = 20;
@@ -300,7 +312,21 @@ function parseCsvRecords(
   if (lines.length === 0) {
     throw new Error("Input CSV is empty");
   }
-  const headerParsed = parseCsvLineFields(lines[0], delimiter);
+  let headerCombined = lines[0];
+  let headerParsed = parseCsvLineFields(headerCombined, delimiter);
+  let headerSpanned = 1;
+  let i = 1;
+  while (
+    headerParsed.unclosedQuote &&
+    i < lines.length &&
+    headerSpanned < MAX_MULTILINE_RECORD_LINES &&
+    headerCombined.length < MAX_MULTILINE_RECORD_BYTES
+  ) {
+    headerCombined += `\n${lines[i]}`;
+    i += 1;
+    headerSpanned += 1;
+    headerParsed = parseCsvLineFields(headerCombined, delimiter);
+  }
   if (headerParsed.unclosedQuote) {
     throw new Error("CSV header contains an unclosed quote");
   }
@@ -309,7 +335,6 @@ function parseCsvRecords(
   const rows: string[][] = [];
   const malformed: { lineNo: number; rawLine: string; error: string }[] = [];
 
-  let i = 1;
   while (i < lines.length) {
     const startIdx = i;
     let combined = lines[i];
@@ -411,7 +436,7 @@ function parseSynchronous(rawBuffer: Buffer, format: TableFormat, sheet?: string
 
 export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
   const absSource = path.resolve(options.sourcePath);
-  const raw = readRegularFile(absSource);
+  const raw = options.rawBuffer ?? readRegularFile(absSource);
   const format = validateTableSource(raw, absSource);
   const table = parseSynchronous(raw, format, options.sheet);
   return writeSnapshot(options, absSource, raw, format, table);
@@ -419,7 +444,7 @@ export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
 
 export async function buildSqliteSnapshotAsync(options: LoadOptions): Promise<TableProfile> {
   const absSource = path.resolve(options.sourcePath);
-  const raw = readRegularFile(absSource);
+  const raw = options.rawBuffer ?? readRegularFile(absSource);
   const format = validateTableSource(raw, absSource);
   if (format !== "parquet") return writeSnapshot(options, absSource, raw, format, parseSynchronous(raw, format, options.sheet));
   const table = await readParquet(raw);
@@ -466,8 +491,12 @@ function writeSnapshot(options: LoadOptions, absSource: string, rawBuffer: Buffe
         }
         insertRow.run(...params);
       }
+      const seenMalformedLines = new Set<number>();
       for (const bad of malformed) {
-        insertMalformed.run(bad.lineNo, bad.rawLine, bad.error);
+        let lineNo = Number.isInteger(bad.lineNo) && bad.lineNo > 0 ? bad.lineNo : 1;
+        while (seenMalformedLines.has(lineNo)) lineNo += 1;
+        seenMalformedLines.add(lineNo);
+        insertMalformed.run(lineNo, bad.rawLine, bad.error);
       }
       db.exec("COMMIT;");
 

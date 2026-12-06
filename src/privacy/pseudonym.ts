@@ -47,7 +47,7 @@ export async function loadOrCreateKey(path: string): Promise<Buffer> {
   return readVerifiedKey(path);
 }
 
-function pseudonymWithDigest(kind: PiiKind, value: string, key: Buffer): { placeholder: string; digest: string } {
+export function pseudonymWithDigest(kind: PiiKind, value: string, key: Buffer): { placeholder: string; digest: string } {
   if (key.length < 32) throw new Error('Privacy key must contain at least 32 bytes');
   const bytes = createHmac('sha256', key).update(kind).update(Buffer.from([0])).update(value).digest();
   let bits = 0;

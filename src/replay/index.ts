@@ -5,11 +5,13 @@ export {
   buildReplayPayload,
   computeAuditEntryHash,
   redactReplayData,
+  redactRowsForDisplay,
   verifyAuditChain,
   type AuditChainVerificationResult,
   type BuildReplayInput,
   type BuildReplayOptions,
   type BuildReplayResult,
+  type RedactRowsForDisplayOptions,
 } from "./builder.js";
 
 export {

@@ -25,7 +25,14 @@ function openReadOnlyConnection(
   attachedDbs: { alias: string; dbPath: string }[],
 ): DatabaseSync {
   const db = new DatabaseSync(":memory:");
-  const esc = (p: string): string => `file:${p.replaceAll("'", "''")}?mode=ro`;
+  const esc = (p: string): string => {
+    const uriPath = p
+      .replaceAll("%", "%25")
+      .replaceAll("?", "%3F")
+      .replaceAll("#", "%23")
+      .replaceAll("'", "''");
+    return `file:${uriPath}?mode=ro`;
+  };
   db.exec(`ATTACH DATABASE '${esc(snapshotPath)}' AS snap;`);
   for (const item of attachedDbs) {
     const safeAlias = item.alias.replaceAll('"', '""');
@@ -99,7 +106,10 @@ function validateReadOnlySql(rawSql: string): string {
   if (!/^(?:SELECT|WITH)\b/i.test(stripped)) {
     throw new Error("Only read-only SELECT or WITH queries are permitted.");
   }
-  if (/\b(?:ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b/i.test(stripped)) {
+  if (
+    /\b(?:ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE)\b/i.test(stripped) ||
+    /\bREPLACE\s+INTO\b|\bOR\s+REPLACE\b|\bREPLACE\b(?!\s*\()/i.test(stripped)
+  ) {
     throw new Error("Mutating or administrative SQL keywords are forbidden.");
   }
   return trimmed;
@@ -282,6 +292,31 @@ parentPort?.on("message", (msg: WorkerRequest) => {
             seen.add(String(val));
           }
         }
+      }
+      // If selector projected `_row_id` while the table declares a business primaryKey,
+      // translate `_row_id` -> `pkCol` so `queryIds` and `fetchRowsByIds` always share the same key space.
+      if (idKey === "_row_id" && pkCol !== "_row_id" && seen.size > 0) {
+        const rowIds = [...seen].filter((v) => Number.isInteger(Number(v))).map((v) => Number(v));
+        const quotedPk = `"${pkCol.replaceAll('"', '""')}"`;
+        const mapped = new Set<string | number>();
+        for (let i = 0; i < rowIds.length; i += 400) {
+          const chunk = rowIds.slice(i, i + 400);
+          const mapStmt = db.prepare(
+            `SELECT ${quotedPk} AS _pk FROM dataset WHERE _row_id IN (${chunk.join(", ")})`,
+          );
+          for (const r of mapStmt.iterate()) {
+            const pkVal = (r as Record<string, unknown>)._pk;
+            if (pkVal !== null && pkVal !== undefined && pkVal !== "") {
+              mapped.add(typeof pkVal === "number" || typeof pkVal === "string" ? pkVal : String(pkVal));
+            }
+          }
+        }
+        parentPort?.postMessage({
+          reqId: msg.reqId,
+          ok: true,
+          result: [...mapped],
+        });
+        return;
       }
       parentPort?.postMessage({
         reqId: msg.reqId,

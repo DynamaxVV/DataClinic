@@ -2,30 +2,39 @@ import { execFile } from "node:child_process";
 import {createHash} from 'node:crypto';
 import {DataClinicEngine} from '../engine.js';
 import {caseVersion} from '../contracts/index.js';
+import { ContractError } from '../contracts/envelope.js';
 import type { Case } from '../contracts/case.js';
 import { Value } from 'typebox/value';
 import { CaseSchema } from '../contracts/case.js';
+import { assertCompileReadiness } from '../cases/state-machine.js';
 import { writeManifest } from '../cases/store.js';
 import { RuleStore } from '../rules/store.js';
 import { computeRulesetSha256 } from '../rules/schema.js';
 import { isDeterministicProbeFinding } from '../inspect/agent-scan.js';
-import { runDeterministicProbes, type ProbePolicyOverlays } from '../inspect/probes.js';
+import {
+  queryActiveCdcRiskRowIds,
+  runDeterministicProbes,
+  type ProbePolicyOverlays,
+} from '../inspect/probes.js';
 import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { runBenchmark } from "../bench.js";
+import { previewRepairOpsWithSavepoint } from "../dsl.js";
 import { compileVerifiedDuckDbGate, sanitizeAuditOpAndDiffs } from "../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../health-index.js";
 import { buildReadyMcpConfigSnippet } from "../mcp/config-snippet.js";
 import { runStdioGateMcpServer } from "../mcp/read-only-server.js";
 import { mergeFindings } from "../merger.js";
-import { writeReportArtifacts } from "../reporter.js";
+import { buildReportArtifact, renderMarkdownReport, writeReportArtifacts } from "../reporter.js";
 import {
   appendHumanGoldenRegression,
   applyHumanDecisions,
   buildGateCaseFiles,
+  collectApprovedRepairOps,
   createDecisionManifest,
   toStudioCases,
   reconcileStudioCases,
@@ -35,15 +44,19 @@ import { createSingleAgentStrategy } from "../strategies/single-agent.js";
 import { readOutboundPayloadHash } from "../strategies/shared.js";
 import { createJsonlTraceWriter } from "../trace.js";
 import type {
+  DataGateMeta,
   DiagnosticPlugin,
   DiagnosticReport,
   DiagnosticStrategy,
+  GateCaseFile,
   GateDecisionManifest,
   HumanCaseDecisionInput,
   PrivacyMode,
   StrategyContext,
   VerifiedFinding,
 } from "../types.js";
+import { computeDatasetKey } from "../ingest/csv-loader.js";
+import { exportDeliveryPack, type DeliveryExportFormat } from "../export/index.js";
 import { createWorkspace } from "../workspace.js";
 import { verifyGateSafe, verifyExportFile, ExportVerifyError } from "../verify/index.js";
 import { createLocalAstrLinkNer, resolveAstrLinkModelDir, type LocalNerRuntime } from "../privacy/index.js";
@@ -84,6 +97,7 @@ const COMPILE_OPTIONS = {
       "regression-out": { type: "string" },
       "sensitive-cols": { type: "string" },
       "no-auto-approve": { type: "boolean", default: false },
+      "fail-on-pending": { type: "boolean", default: false },
       "max-turns": { type: "string", default: "10" },
       "cache-dir": { type: "string" },
       rules: { type: "string" },
@@ -91,10 +105,22 @@ const COMPILE_OPTIONS = {
       sheet: { type: "string" },
     } as const;
 
+const SAFE_PLUGIN_NAME_RE = /^[A-Za-z0-9_-]+$/;
+
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
   if (!name || name === "none") return undefined;
-  const candidateTs = path.resolve("plugins", name, "index.ts");
-  const candidateJs = path.resolve("plugins", name, "index.js");
+  if (!SAFE_PLUGIN_NAME_RE.test(name)) {
+    throw new Error(
+      `Invalid plugin name '${name}': only alphanumeric, hyphen, and underscore characters are allowed`,
+    );
+  }
+  const pluginsRoot = path.resolve("plugins");
+  const pluginsPrefix = pluginsRoot.endsWith(path.sep) ? pluginsRoot : `${pluginsRoot}${path.sep}`;
+  const candidateTs = path.resolve(pluginsRoot, name, "index.ts");
+  const candidateJs = path.resolve(pluginsRoot, name, "index.js");
+  if (!candidateTs.startsWith(pluginsPrefix) || !candidateJs.startsWith(pluginsPrefix)) {
+    throw new Error(`Invalid plugin path for '${name}': path escapes plugins directory`);
+  }
   const target = fs.existsSync(candidateTs)
     ? candidateTs
     : fs.existsSync(candidateJs)
@@ -103,7 +129,13 @@ async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> 
   if (!target) {
     throw new Error(`Unknown plugin '${name}': missing plugins/${name}/index.ts`);
   }
-  const mod = (await import(pathToFileURL(target).href)) as Record<string, unknown>;
+  const realRoot = fs.realpathSync(pluginsRoot);
+  const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  const realTarget = fs.realpathSync(target);
+  if (!realTarget.startsWith(realRootPrefix)) {
+    throw new Error(`Invalid plugin path for '${name}': symlink target escapes plugins directory`);
+  }
+  const mod = (await import(pathToFileURL(realTarget).href)) as Record<string, unknown>;
   const plugin = (mod.default ?? mod[`${name}Plugin`] ?? Object.values(mod)[0]) as
     | DiagnosticPlugin
     | undefined;
@@ -111,6 +143,59 @@ async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> 
     throw new Error(`Invalid plugin module: ${target}`);
   }
   return plugin;
+}
+
+function deriveHealthDimensions(
+  healthIndex: ReturnType<typeof computeDataHealthIndex>,
+): Array<{ key: string; label: string; score: number }> {
+  return [
+    { key: "metadata_alignment", label: "元数据规范", score: healthIndex.sub_metrics.metadata_alignment },
+    { key: "schema_completeness", label: "结构完整度", score: healthIndex.sub_metrics.schema_completeness },
+    { key: "format_consistency", label: "格式一致性", score: healthIndex.sub_metrics.format_consistency },
+    { key: "topology_integrity", label: "拓扑与约束", score: healthIndex.sub_metrics.topology_integrity },
+  ];
+}
+
+async function ensureRunAuditEntry(params: {
+  outDir: string;
+  sourcePath: string;
+  sourceSha256: string;
+  meta: DataGateMeta;
+  cleanViewDdl: string;
+  dryRun: Record<string, unknown>;
+  duckdbPath: string;
+  chainHeadHash: string;
+  conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
+}): Promise<void> {
+  const runAuditPath = path.join(params.outDir, "engine_audit.jsonl");
+  const runEngine = new DataClinicEngine({
+    auditPath: runAuditPath,
+    handlers: {
+      compile: async () => ({
+        meta: params.meta,
+        cleanViewDdl: params.cleanViewDdl,
+        dryRun: params.dryRun,
+        duckdbPath: path.basename(params.duckdbPath),
+        chainHeadHash: params.chainHeadHash,
+        conservation: params.conservation,
+      }),
+    },
+  });
+  const execResult = await runEngine.execute(
+    {
+      type: "compile",
+      sourcePath: path.resolve(params.sourcePath),
+      caseId: "cli-gate",
+      sourceSha256: params.sourceSha256,
+      caseVersion: caseVersion({ sourceSha256: params.sourceSha256 }),
+    },
+    "human-operator",
+  );
+  if (!execResult.ok) {
+    throw new Error(
+      `Failed to write run audit entry (${execResult.error?.code ?? "UNKNOWN"}): ${execResult.error?.message ?? "unknown error"}`,
+    );
+  }
 }
 
 function defaultRunDir(sourcePath: string, strategyId: string): string {
@@ -153,6 +238,10 @@ async function resolveStrategy(
 
 function parseHumanDecisionsFile(filePath: string): {
   pinnedSha256?: string;
+  datasetKey?: string;
+  sheetName?: string;
+  hasMissingDatasetKey?: boolean;
+  hasMissingSheetName?: boolean;
   decisions: HumanCaseDecisionInput[];
   studioCases?: Case[];
 } {
@@ -161,16 +250,56 @@ function parseHumanDecisionsFile(filePath: string): {
     if (raw.length && raw.every((c) => Value.Check(CaseSchema, c))) {
       const cases = raw as Case[];
       if (new Set(cases.map((c) => c.sourceSha256)).size !== 1) throw new Error('Manifest contains multiple source hashes');
-      return {pinnedSha256: cases[0].sourceSha256, decisions: [], studioCases: cases};
+      const datasetKeys = new Set(
+        cases
+          .map((c) => {
+            const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
+            return typeof dk === "string" && dk.length > 0 ? dk : "";
+          })
+          .filter(Boolean),
+      );
+      if (datasetKeys.size > 1) throw new Error("Manifest contains multiple dataset keys");
+      const sheetNames = new Set(
+        cases
+          .map((c) => {
+            const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
+            return typeof sn === "string" && sn.length > 0 ? sn : "";
+          })
+          .filter(Boolean),
+      );
+      if (sheetNames.size > 1) throw new Error("Manifest contains multiple sheet names");
+      const hasMissingDatasetKey = cases.some((c) => {
+        const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
+        return typeof dk !== "string" || dk.length === 0;
+      });
+      const hasMissingSheetName = cases.some((c) => {
+        const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
+        return typeof sn !== "string" || sn.length === 0;
+      });
+      return {
+        pinnedSha256: cases[0].sourceSha256,
+        datasetKey: [...datasetKeys][0],
+        sheetName: [...sheetNames][0],
+        hasMissingDatasetKey,
+        hasMissingSheetName,
+        decisions: [],
+        studioCases: cases,
+      };
     }
     return { decisions: raw as HumanCaseDecisionInput[] };
   }
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
+    const datasetKey =
+      typeof obj.datasetKey === "string" && obj.datasetKey.length > 0 ? obj.datasetKey : undefined;
+    const sheetName =
+      typeof obj.sheetName === "string" && obj.sheetName.length > 0 ? obj.sheetName : undefined;
     if (Array.isArray(obj.decisions)) {
       return {
         pinnedSha256:
           typeof obj.sourceSha256 === "string" ? obj.sourceSha256 : undefined,
+        datasetKey,
+        sheetName,
         decisions: obj.decisions as HumanCaseDecisionInput[],
       };
     }
@@ -178,6 +307,8 @@ function parseHumanDecisionsFile(filePath: string): {
       const manifest = raw as GateDecisionManifest;
       return {
         pinnedSha256: manifest.sourceSha256,
+        datasetKey,
+        sheetName,
         decisions: manifest.cases
           .filter((c) => c.selectedOptionKey !== null)
           .map((c) => ({
@@ -315,7 +446,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
-    sheet: values.sheet?.trim() || undefined,
+    sheet: values.sheet !== undefined && values.sheet.length > 0 ? values.sheet : undefined,
   });
 
   const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, values.strategy);
@@ -378,7 +509,13 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
       report.findings,
       values.catalog,
     );
-    fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), "utf8");
+    const enrichedScanReport = {
+      ...report,
+      datasetKey: computeDatasetKey(ws.profile),
+      sheetName: ws.profile.sheetName ?? null,
+      availableSheets: ws.profile.availableSheets ?? [],
+    };
+    fs.writeFileSync(jsonPath, JSON.stringify(enrichedScanReport, null, 2), "utf8");
 
     if(!quiet) console.log(
       `Done [${report.strategyId} | health=${report.healthIndex.data_health_index} (${report.healthIndex.grade})]: ${report.findings.length} findings -> ${mdPath} & ${jsonPath}`,
@@ -420,34 +557,67 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
-    sheet: values.sheet?.trim() || undefined,
+    sheet: values.sheet !== undefined && values.sheet.length > 0 ? values.sheet : undefined,
   });
 
   const outDir = values.out
     ? path.resolve(values.out)
     : defaultRunDir(filePath, `gate-${values.strategy}`);
-  fs.mkdirSync(outDir, { recursive: true });
   const rules = activeRules(values.rules, values['include-canary']);
   let policyOverlays: ProbePolicyOverlays | undefined;
   let outboundPayloadHash: string | undefined;
+  let stageOutDir: string | undefined;
+  let stageCompileDir: string | undefined;
+  let singleAgentOutboundPath: string | undefined;
+  let stagedOutboundPath: string | undefined;
+  let publishedOutbound = false;
 
   try {
     const setupRes = (await plugin?.setup?.(ws)) ?? {};
+    const expectedDatasetKey = computeDatasetKey(ws.profile);
     let findings: VerifiedFinding[];
+    let reportToPersist: DiagnosticReport & {
+      datasetKey?: string;
+      sheetName?: string | null;
+      availableSheets?: string[];
+    };
+    let shouldWriteReportMd = false;
     if (values.report) {
       const existingReport = JSON.parse(
         fs.readFileSync(path.resolve(values.report), "utf8"),
-      ) as DiagnosticReport;
+      ) as DiagnosticReport & { datasetKey?: string; sheetName?: string | null; availableSheets?: string[] };
       if (existingReport.sourceHash !== ws.profile.sourceHash) {
         throw new Error(
           `SOURCE_HASH_DRIFT: --report hash (${existingReport.sourceHash.slice(0, 12)}) does not match dataset (${ws.profile.sourceHash.slice(0, 12)}).`,
         );
       }
+      const reportDatasetKey =
+        typeof existingReport.datasetKey === "string" && existingReport.datasetKey.length > 0
+          ? existingReport.datasetKey
+          : undefined;
+      if (reportDatasetKey && reportDatasetKey !== expectedDatasetKey) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report datasetKey (${reportDatasetKey}) does not match current sheet (${expectedDatasetKey}).`,
+        );
+      }
+      const reportSheet =
+        typeof existingReport.sheetName === "string" && existingReport.sheetName.length > 0
+          ? existingReport.sheetName
+          : existingReport.profile?.sheetName;
+      if (reportSheet && reportSheet !== ws.profile.sheetName) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report sheet '${reportSheet}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
+        );
+      }
+      if (ws.profile.sheetName && !reportDatasetKey && !reportSheet) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
+        );
+      }
       if (existingReport.outboundPayloadHash) {
         const auditPath = path.join(path.dirname(path.resolve(values.report)), 'outbound_payload.json');
         outboundPayloadHash = readOutboundPayloadHash(auditPath, ws.profile.sourceHash, existingReport.outboundPayloadHash);
-        const target = path.join(outDir, 'outbound_payload.json');
-        if (auditPath !== target) fs.copyFileSync(auditPath, target);
+        stagedOutboundPath = auditPath;
       }
       const probes = await runDeterministicProbes(ws, {plugin, rules, includeCanary: values['include-canary']});
       const probeIds = new Set(probes.findings.map((f) => f.id));
@@ -456,12 +626,19 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         ...existingReport.findings.filter((f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id)),
       ];
       policyOverlays = probes.policyOverlays;
+      reportToPersist = { ...existingReport };
     } else {
       const pluginTools = setupRes.tools ?? [];
+      if (values.strategy === "single") {
+        stageOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-compile-stage-"));
+        singleAgentOutboundPath = path.join(stageOutDir, "outbound_payload.json");
+      }
       const strategy = await resolveStrategy(values.strategy, {
         plugin,
         model: values.model,
-        rules, includeCanary: values['include-canary'], outDir,
+        rules,
+        includeCanary: values['include-canary'],
+        outDir: stageOutDir ?? outDir,
       });
       const baseTools = ws.createBaseTools(() => {}, {
         redactSensitive: privacyMode !== "local-llm",
@@ -478,11 +655,14 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       if (values.strategy === 'single') {
         policyOverlays = (res as AgentScanResult).policyOverlays;
         outboundPayloadHash = (res as AgentScanResult).outboundAudit.payloadSha256;
+        if (singleAgentOutboundPath && fs.existsSync(singleAgentOutboundPath)) {
+          stagedOutboundPath = singleAgentOutboundPath;
+        }
       } else {
         policyOverlays = (res as typeof res & {policyOverlays: ProbePolicyOverlays}).policyOverlays;
       }
 
-      await writeReportArtifacts(outDir, {
+      reportToPersist = await buildReportArtifact({
         ws,
         strategyId: strategy.id,
         pluginName: plugin?.name,
@@ -490,42 +670,160 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         metrics: res.metrics,
         findings,
       });
+      shouldWriteReportMd = true;
     }
 
     const healthIndex = computeDataHealthIndex(ws.profile, findings, values.catalog);
-    const reportPath = path.join(outDir, 'report.json');
-    if (values.report && path.resolve(values.report) !== reportPath) fs.copyFileSync(path.resolve(values.report), reportPath);
-    const persistedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport;
-    persistedReport.sourcePath = path.resolve(filePath);
-    persistedReport.findings = findings;
-    persistedReport.privacyMode = privacyMode;
-    if (outboundPayloadHash) persistedReport.outboundPayloadHash = outboundPayloadHash;
-    persistedReport.healthIndex = healthIndex;
-    fs.writeFileSync(reportPath, JSON.stringify(persistedReport, null, 2));
+    const dimensions = deriveHealthDimensions(healthIndex);
+    const datasetKey = computeDatasetKey(ws.profile);
+    reportToPersist.sourcePath = path.resolve(filePath);
+    reportToPersist.findings = findings;
+    reportToPersist.privacyMode = privacyMode;
+    if (outboundPayloadHash) reportToPersist.outboundPayloadHash = outboundPayloadHash;
+    reportToPersist.healthIndex = healthIndex;
+    reportToPersist.datasetKey = datasetKey;
+    reportToPersist.sheetName = ws.profile.sheetName ?? null;
+    reportToPersist.availableSheets = ws.profile.availableSheets ?? [];
     let cases = buildGateCaseFiles(ws.profile, findings, {
       autoApproveDeterministic: !values["no-auto-approve"],
       autoQuarantineConflicts: !values["no-auto-approve"],
       rules,
     });
 
+    let deferredRegressionTarget: string | undefined;
     if (values.decisions) {
       const parsedDec = parseHumanDecisionsFile(path.resolve(values.decisions));
       if (parsedDec.studioCases && parsedDec.pinnedSha256 !== ws.profile.sourceHash) throw new Error('SOURCE_HASH_DRIFT: decision manifest does not match source');
+      if (parsedDec.datasetKey && parsedDec.datasetKey !== expectedDatasetKey) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions datasetKey (${parsedDec.datasetKey}) does not match current sheet (${expectedDatasetKey}).`,
+        );
+      }
+      if (parsedDec.sheetName && parsedDec.sheetName !== ws.profile.sheetName) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions sheet '${parsedDec.sheetName}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
+        );
+      }
+      if (ws.profile.sheetName) {
+        if (parsedDec.studioCases) {
+          if (
+            parsedDec.hasMissingDatasetKey ||
+            parsedDec.hasMissingSheetName ||
+            parsedDec.datasetKey !== expectedDatasetKey ||
+            parsedDec.sheetName !== ws.profile.sheetName
+          ) {
+            throw new Error(
+              `SOURCE_HASH_DRIFT: SHEET_MISMATCH: every case in --decisions must carry matching datasetKey (${expectedDatasetKey}) and sheetName ('${ws.profile.sheetName}').`,
+            );
+          }
+        } else if (!parsedDec.datasetKey && !parsedDec.sheetName) {
+          throw new Error(
+            `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
+          );
+        }
+      }
+      if (parsedDec.studioCases) {
+        const readinessCases: Case[] = parsedDec.studioCases.map((c): Case => {
+          if (c.status !== "COMPILED") return c;
+          const transition = [...(c.evidence ?? [])]
+            .reverse()
+            .find(
+              (entry) =>
+                entry &&
+                typeof entry === "object" &&
+                (entry as { transition?: unknown }).transition === "COMPILED",
+            ) as { from?: unknown } | undefined;
+          const hints = c.uiHints as Record<string, unknown> | undefined;
+          const prior = hints?.actor;
+          const selected = hints?.selectedOptionKey;
+          if (
+            transition?.from === "AUTO_APPROVED" ||
+            transition?.from === "APPROVED" ||
+            transition?.from === "QUARANTINED"
+          ) {
+            return { ...c, status: transition.from };
+          }
+          if (prior === "deterministic-auto" && typeof selected === "string") {
+            return { ...c, status: "AUTO_APPROVED" as const };
+          }
+          if (prior === "human-operator" && typeof selected === "string") {
+            const ops = hints?.approvedOps as Array<{ op?: string }> | undefined;
+            return {
+              ...c,
+              status: ops?.some((op) => op.op === "QuarantineRows")
+                ? ("QUARANTINED" as const)
+                : ("APPROVED" as const),
+            };
+          }
+          return c;
+        });
+        assertCompileReadiness(readinessCases, {
+          allowPending: !values["fail-on-pending"],
+          actualSourceSha256: ws.profile.sourceHash,
+        });
+      }
       cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
         ws.profile,
         cases,
         parsedDec.decisions,
         parsedDec.pinnedSha256,
       );
-      const regTarget = values["regression-out"]
+      deferredRegressionTarget = values["regression-out"]
         ? path.resolve(values["regression-out"])
         : path.join(outDir, "golden_regression.jsonl");
-      appendHumanGoldenRegression(regTarget, cases);
+    }
+
+    // Directly query active soft-delete / mirror CDC risk rows on ws independent of conflict_routing_policy rules.
+    const activeCdcRiskRowIds = await queryActiveCdcRiskRowIds(ws);
+
+    // Pre-compile fail-closed SAVEPOINT guard: verify EVERY active soft-deleted/mirror CDC row is isolated
+    // BEFORE invoking compileVerifiedDuckDbGate so failing runs never write verified_gate.duckdb or gate_receipt.json.
+    if (activeCdcRiskRowIds.length > 0) {
+      const approvedOps = collectApprovedRepairOps(cases);
+      const hasAnyQuarantineOp = approvedOps.some((op) => op.op === "QuarantineRows");
+      if (!hasAnyQuarantineOp) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows (${activeCdcRiskRowIds.length}) cannot enter clean_verified_view unquarantined.`,
+          { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
+        );
+      }
+      const preCheckDryRun = previewRepairOpsWithSavepoint(ws.sqlitePath, ws.profile, approvedOps);
+      if (!preCheckDryRun.ok) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Pre-compile SAVEPOINT check failed while verifying active CDC isolation: ${preCheckDryRun.error ?? "unknown error"}`,
+          { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
+        );
+      }
+      const preIsolatedRowIds = new Set<number>([
+        ...preCheckDryRun.quarantineEntries.map((e) => e.rowId),
+        ...preCheckDryRun.deduplicatedRowIds,
+      ]);
+      const preEscapedRowIds = activeCdcRiskRowIds.filter((rid) => !preIsolatedRowIds.has(rid));
+      if (preEscapedRowIds.length > 0) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${preEscapedRowIds.length} row(s) escaped).`,
+          { escapedRowCount: preEscapedRowIds.length },
+        );
+      }
+    }
+
+    const pendingCaseIds = cases
+      .filter((c) => c.status === "pending_review")
+      .map((c) => c.caseId);
+    const pendingCaseCount = pendingCaseIds.length;
+    const hasPendingReviews = pendingCaseCount > 0;
+    if (values["fail-on-pending"] && hasPendingReviews) {
+      throw new ContractError(
+        "ILLEGAL_TRANSITION",
+        `PENDING_REVIEWS: ${pendingCaseCount} case(s) remain pending_review under --fail-on-pending: [${pendingCaseIds.join(", ")}].`,
+        { caseIds: pendingCaseIds },
+      );
     }
 
     const manifest = createDecisionManifest(ws.profile, privacyMode, cases);
-    const manifestPath = path.join(outDir, "cases_manifest.json");
-    writeManifest(manifestPath, toStudioCases(cases));
 
     const extraSensitiveColumns = values["sensitive-cols"]
       ? values["sensitive-cols"]
@@ -534,38 +832,147 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           .filter(Boolean)
       : [];
 
-    const duckdbPath = path.join(outDir, "verified_gate.duckdb");
-    const gateResult = await compileVerifiedDuckDbGate({
+    // Stage DuckDB compilation and all derived artifacts inside a same-FS temp directory under `outDir`
+    // so any compilation, CDC verification, or regression-ledger failure leaves existing `outDir` files untouched.
+    fs.mkdirSync(outDir, { recursive: true });
+    stageCompileDir = fs.mkdtempSync(path.join(outDir, ".compile-stage-"));
+    const existingSemanticPath = path.join(outDir, "clinic.semantic.yaml");
+    if (fs.existsSync(existingSemanticPath)) {
+      fs.copyFileSync(existingSemanticPath, path.join(stageCompileDir, "clinic.semantic.yaml"));
+    }
+
+    const finalDuckdbPath = path.join(outDir, "verified_gate.duckdb");
+    const finalReceiptPath = path.join(outDir, "gate_receipt.json");
+    const finalMcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
+    const stagedDuckdbPath = path.join(stageCompileDir, "verified_gate.duckdb");
+
+    const rawGateResult = await compileVerifiedDuckDbGate({
       sqlitePath: ws.sqlitePath,
       profile: ws.profile,
       healthIndex,
       cases,
       privacyMode,
-      duckdbPath,
+      duckdbPath: stagedDuckdbPath,
       extraSensitiveColumns,
-      findings, policyOverlays, outboundPayloadHash, rulesSha256: computeRulesetSha256(rules),
+      findings,
+      policyOverlays,
+      outboundPayloadHash,
+      rulesSha256: computeRulesetSha256(rules),
     });
 
-    const mcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
+    // Post-compile verification in stageCompileDir: confirm EVERY active soft-deleted/mirror CDC row was isolated.
+    if (activeCdcRiskRowIds.length > 0) {
+      const isolatedRowIds = new Set<number>([
+        ...rawGateResult.dryRun.quarantineEntries.map((e) => e.rowId),
+        ...rawGateResult.dryRun.deduplicatedRowIds,
+      ]);
+      const escapedRowIds = activeCdcRiskRowIds.filter((rid) => !isolatedRowIds.has(rid));
+      if (escapedRowIds.length > 0) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${escapedRowIds.length} row(s) escaped).`,
+          { escapedRowCount: escapedRowIds.length },
+        );
+      }
+    }
+
+    const gateResult = {
+      ...rawGateResult,
+      duckdbPath: finalDuckdbPath,
+      receiptPath: finalReceiptPath,
+    };
+
+    // Stage all metadata & manifest artifacts into stageCompileDir before validating/appending regression ledger.
+    const finalOutboundPath = path.join(outDir, "outbound_payload.json");
+    if (stagedOutboundPath && path.resolve(stagedOutboundPath) !== finalOutboundPath) {
+      fs.copyFileSync(stagedOutboundPath, path.join(stageCompileDir, "outbound_payload.json"));
+    }
+    fs.writeFileSync(
+      path.join(stageCompileDir, "report.json"),
+      JSON.stringify(reportToPersist, null, 2),
+      "utf8",
+    );
+    if (shouldWriteReportMd) {
+      fs.writeFileSync(
+        path.join(stageCompileDir, "report.md"),
+        renderMarkdownReport(reportToPersist),
+        "utf8",
+      );
+    }
+
+    // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
+    const excludedSensitiveSet = new Set(gateResult.meta.excluded_sensitive_columns);
+    const trialDiffsByFinding = new Map<
+      string,
+      Array<{ rowId: string | number; column: string; before: unknown; after: unknown }>
+    >();
+    for (const preview of gateResult.dryRun.opPreviews) {
+      if (preview.cellDiffSamples.length === 0) continue;
+      const sanitized = sanitizeAuditOpAndDiffs(
+        preview.op,
+        preview.cellDiffSamples,
+        excludedSensitiveSet,
+        gateResult.meta.primary_key,
+      );
+      const list = trialDiffsByFinding.get(preview.op.findingId) ?? [];
+      for (const s of sanitized.sampleDiffs) {
+        list.push({
+          rowId: s.primaryKeyValue,
+          column: s.column,
+          before: s.before,
+          after: s.after,
+        });
+      }
+      trialDiffsByFinding.set(preview.op.findingId, list);
+    }
+    const studioCases = toStudioCases(cases).map((c) => {
+      const diffs = c.findingId ? trialDiffsByFinding.get(c.findingId) : undefined;
+      const nextHints: Record<string, unknown> = {
+        ...(c.uiHints ?? {}),
+        datasetKey,
+        ...(ws.profile.sheetName !== undefined ? { sheetName: ws.profile.sheetName } : {}),
+        ...(diffs && diffs.length > 0 ? { trialDiffs: diffs } : {}),
+      };
+      return { ...c, uiHints: nextHints };
+    });
+    writeManifest(path.join(stageCompileDir, "cases_manifest.json"), studioCases);
+
     const mcpSnippet = buildReadyMcpConfigSnippet({
       sourceFile: filePath,
-      duckdbPath,
+      duckdbPath: finalDuckdbPath,
     });
-    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpSnippet, null, 2), "utf8");
-
-    const gateSummaryJsonPath = path.join(outDir, "gate_summary.json");
     fs.writeFileSync(
-      gateSummaryJsonPath,
+      path.join(stageCompileDir, "mcp_config.snippet.json"),
+      JSON.stringify(mcpSnippet, null, 2),
+      "utf8",
+    );
+
+    const deduplicatedRows = gateResult.meta.deduplicated_rows ?? gateResult.deduplicatedRows ?? 0;
+    fs.writeFileSync(
+      path.join(stageCompileDir, "gate_summary.json"),
       JSON.stringify(
         {
-          meta: gateResult.meta,
-          healthIndex,
+          meta: {
+            ...gateResult.meta,
+            deduplicated_rows: deduplicatedRows,
+          },
+          healthIndex: {
+            ...healthIndex,
+            dimensions,
+          },
+          dimensions,
+          datasetKey,
+          sheetName: ws.profile.sheetName ?? null,
+          availableSheets: ws.profile.availableSheets ?? [],
+          pendingCaseCount,
+          pendingCaseIds,
+          hasPendingReviews,
           extraSensitiveColumns,
           ...(values.rules ? {rulesPath: new RuleStore(values.rules).rulesPath} : {}),
           includeCanary: values['include-canary'],
           cleanViewDdl: gateResult.cleanViewDdl,
-          duckdbPath,
-          mcpConfigPath,
+          duckdbPath: finalDuckdbPath,
+          mcpConfigPath: finalMcpConfigPath,
         },
         null,
         2,
@@ -573,24 +980,106 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       "utf8",
     );
 
-    const gateSummaryMdPath = path.join(outDir, "gate_summary.md");
     fs.writeFileSync(
-      gateSummaryMdPath,
+      path.join(stageCompileDir, "gate_summary.md"),
       renderGateSummaryMarkdown({
         sourcePath: filePath,
-        duckdbPath,
-        mcpConfigPath,
+        duckdbPath: finalDuckdbPath,
+        mcpConfigPath: finalMcpConfigPath,
         manifest,
         gateResult,
       }),
       "utf8",
     );
 
+    // Validate/append human golden regression ledger BEFORE atomically publishing staged files into `outDir`
+    // so a corrupt/malformed `golden_regression.jsonl` aborts without modifying any existing file in `outDir`.
+    if (deferredRegressionTarget) {
+      (
+        appendHumanGoldenRegression as (
+          filePath: string,
+          cases: GateCaseFile[],
+          opts?: { datasetKey?: string },
+        ) => number
+      )(deferredRegressionTarget, cases, { datasetKey });
+    }
+
+    // Atomically publish staged artifacts into `outDir` (same filesystem).
+    fs.rmSync(`${finalDuckdbPath}.wal`, { force: true });
+    for (const name of [
+      "verified_gate.duckdb",
+      "gate_receipt.json",
+      "clinic.semantic.yaml",
+      "outbound_payload.json",
+      "report.json",
+      "report.md",
+      "cases_manifest.json",
+      "mcp_config.snippet.json",
+      "gate_summary.json",
+      "gate_summary.md",
+    ]) {
+      const stagedFile = path.join(stageCompileDir, name);
+      const finalFile = path.join(outDir, name);
+      if (fs.existsSync(stagedFile)) {
+        fs.renameSync(stagedFile, finalFile);
+        if (name === "outbound_payload.json") publishedOutbound = true;
+      } else if (name === "clinic.semantic.yaml") {
+        fs.rmSync(finalFile, { force: true });
+      }
+    }
+    if (!stagedOutboundPath || path.resolve(stagedOutboundPath) === finalOutboundPath) {
+      publishedOutbound = true;
+    }
+
+    if (!quiet) {
+      await ensureRunAuditEntry({
+        outDir,
+        sourcePath: filePath,
+        sourceSha256: ws.profile.sourceHash,
+        meta: gateResult.meta,
+        cleanViewDdl: gateResult.cleanViewDdl,
+        dryRun: gateResult.dryRun as unknown as Record<string, unknown>,
+        duckdbPath: finalDuckdbPath,
+        chainHeadHash: gateResult.chainHeadHash,
+        conservation: {
+          raw: gateResult.meta.raw_row_count,
+          clean: gateResult.meta.clean_row_count,
+          quarantined: gateResult.meta.quarantined_conflict_rows,
+          deduplicated: deduplicatedRows,
+        },
+      });
+    }
+
     if(!quiet) console.log(
-      `Gate ready [health=${gateResult.meta.data_health_index} (${gateResult.meta.health_grade}) | clean=${gateResult.meta.clean_row_count}/${gateResult.meta.raw_row_count} | quarantined=${gateResult.meta.quarantined_conflict_rows}] -> ${duckdbPath}`,
+      `Gate ready [health=${gateResult.meta.data_health_index} (${gateResult.meta.health_grade}) | clean=${gateResult.meta.clean_row_count}/${gateResult.meta.raw_row_count} | quarantined=${gateResult.meta.quarantined_conflict_rows}] -> ${finalDuckdbPath}`,
     );
     return gateResult;
+  } catch (err) {
+    // Preserve actually-dispatched single-agent outbound audit to a non-destructive timestamped file
+    // when compile fails, without overwriting any previous successful run's outbound_payload.json.
+    if (!publishedOutbound && singleAgentOutboundPath && fs.existsSync(singleAgentOutboundPath)) {
+      try {
+        fs.mkdirSync(outDir, { recursive: true });
+        const ts = new Date().toISOString().replace(/[:.]/g, "-");
+        let seq = 0;
+        let failedAuditPath = path.join(outDir, `outbound_payload.failed-${ts}.json`);
+        while (fs.existsSync(failedAuditPath)) {
+          seq += 1;
+          failedAuditPath = path.join(outDir, `outbound_payload.failed-${ts}-${seq}.json`);
+        }
+        fs.copyFileSync(singleAgentOutboundPath, failedAuditPath);
+      } catch {
+        // Best-effort audit preservation; never mask the original compile error.
+      }
+    }
+    throw err;
   } finally {
+    if (stageCompileDir) {
+      fs.rmSync(stageCompileDir, { recursive: true, force: true });
+    }
+    if (stageOutDir) {
+      fs.rmSync(stageOutDir, { recursive: true, force: true });
+    }
     await ws.close();
   }
 }
@@ -879,18 +1368,22 @@ async function cmdStudio(argv: string[]): Promise<void> {
       const sourcePath = source ? path.resolve(source) : undefined;
       const pinnedSourceSha256 = report?.profile?.sourceHash ?? report?.sourceHash;
       const reportSheet =
-        typeof report?.sheetName === "string" && report.sheetName.trim()
-          ? report.sheetName.trim()
+        typeof report?.sheetName === "string" && report.sheetName.length > 0
+          ? report.sheetName
           : report?.profile?.sheetName;
       const plugin = await loadPlugin(report?.pluginName);
-      ws = sourcePath
-        ? await createWorkspace({
-            sourcePath,
-            preferredPk: report?.profile?.primaryKey,
-            plugin,
-            sheet: reportSheet,
-          })
-        : undefined;
+      const sourceExistsOnDisk = Boolean(
+        sourcePath && fs.existsSync(sourcePath) && fs.statSync(sourcePath).isFile(),
+      );
+      ws =
+        sourcePath && sourceExistsOnDisk
+          ? await createWorkspace({
+              sourcePath,
+              preferredPk: report?.profile?.primaryKey,
+              plugin,
+              sheet: reportSheet,
+            })
+          : undefined;
       if (ws) await plugin?.setup?.(ws);
 
       handle = await startStudioWithPortFallback(
@@ -900,13 +1393,18 @@ async function cmdStudio(argv: string[]): Promise<void> {
           runsDir,
           sourcePath,
           sourceSha256: pinnedSourceSha256,
+          profile: ws?.profile ?? report?.profile,
           runbooksDir,
           ws,
           ownsInitialWorkspace: Boolean(ws),
           plugin,
           findings: report?.findings,
           healthIndex: report?.healthIndex
-            ? { score: report.healthIndex.data_health_index, grade: report.healthIndex.grade }
+            ? {
+                score: report.healthIndex.data_health_index,
+                grade: report.healthIndex.grade,
+                dimensions: deriveHealthDimensions(report.healthIndex),
+              }
             : undefined,
           excludedColumns: summary?.meta?.excluded_sensitive_columns,
           extraSensitiveColumns: summary?.extraSensitiveColumns,
@@ -915,7 +1413,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
                 raw: summary.meta.raw_row_count,
                 clean: summary.meta.clean_row_count,
                 quarantined: summary.meta.quarantined_conflict_rows,
-                deduplicated: summary.meta.deduplicated_rows,
+                deduplicated: summary.meta.deduplicated_rows ?? 0,
               }
             : undefined,
           outDir,
@@ -951,38 +1449,135 @@ async function cmdStudio(argv: string[]): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
 }
 
+async function cmdDeliver(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      run: { type: "string" },
+      format: { type: "string", default: "both" },
+      out: { type: "string" },
+      force: { type: "boolean", default: false },
+      ner: { type: "boolean", default: false },
+      "ner-model-dir": { type: "string" },
+      "no-escape-formulas": { type: "boolean", default: false },
+    },
+  });
+  if (!values.run) {
+    throw new Error(
+      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--ner] [--ner-model-dir <dir>] [--no-escape-formulas]",
+    );
+  }
+  const fmt = (values.format ?? "both").trim().toLowerCase();
+  if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "both") {
+    throw new Error(`Invalid --format '${values.format}'. Expected one of: xlsx, csv, both`);
+  }
+  let nerRuntime: LocalNerRuntime | undefined;
+  if (values.ner || values["ner-model-dir"]) {
+    const resolvedNerDir = values["ner-model-dir"]
+      ? path.resolve(values["ner-model-dir"])
+      : resolveAstrLinkModelDir();
+    if (!resolvedNerDir) {
+      throw new Error(
+        "Local NER requested (--ner), but no verified AstrLink Guard model directory was found. Pass --ner-model-dir or run scripts/pull-ner-model.ts first.",
+      );
+    }
+    nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" });
+  }
+  try {
+    const result = await exportDeliveryPack({
+      runDir: values.run,
+      format: fmt as DeliveryExportFormat,
+      out: values.out,
+      overwrite: values.force,
+      escapeFormulas: !values["no-escape-formulas"],
+      nerBackend: nerRuntime,
+    });
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+  } finally {
+    await nerRuntime?.close();
+  }
+}
+
 export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
- // Read-only MCP, verify and benchmark processes must not need a writable current directory.
+ // Read-only MCP, verify, deliver and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
  if(cmd==='bench'){await cmdBench(rest);return;}
  if(cmd==='verify'){await cmdVerify(rest);return;}
  if(cmd==='verify-export'){await cmdVerifyExport(rest);return;}
  if(cmd==='studio'){await cmdStudio(rest);return;}
+ if(cmd==='deliver'){await cmdDeliver(rest);return;}
  if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
-  console.error('Usage: tsx src/cli.ts <diagnose|gate|verify|verify-export|studio|mcp|bench|execute> ...');
+  console.error('Usage: tsx src/cli.ts <diagnose|gate|deliver|verify|verify-export|studio|mcp|bench|execute> ...');
   process.exitCode=1;return;
+ }
+ if(cmd==='diagnose' || cmd==='gate') {
+  let parsedArgs: { sourcePath: string | undefined; args: string[] };
+  try {
+   parsedArgs = parseLegacyIngestArgs(cmd, rest);
+  } catch (err) {
+   console.error(err instanceof Error ? err.message : String(err));
+   process.exitCode = 1;
+   return;
+  }
+  fs.mkdirSync('runs',{recursive:true});
+  const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+  const {sourcePath,args}=parsedArgs;
+  let command:unknown;
+  let resolvedSourceSha256: string | undefined;
+  const isRegularSource = Boolean(
+   sourcePath && fs.existsSync(sourcePath) && fs.statSync(sourcePath).isFile(),
+  );
+  if(!isRegularSource) {
+   command = { type: cmd === 'diagnose' ? 'scan' : 'compile', ...(sourcePath ? { sourcePath } : {}), args };
+  } else if(cmd==='diagnose') {
+   command={type:'scan',sourcePath,args};
+  } else {
+   resolvedSourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath!)).digest('hex');
+   command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256:resolvedSourceSha256,caseVersion:caseVersion({sourceSha256:resolvedSourceSha256}),allowPending:!args.includes('--fail-on-pending')};
+  }
+  const result=await executeCliCommand(engine,command);
+  if(cmd==='gate' && result.ok && sourcePath && resolvedSourceSha256) {
+   const gateData = result.data as {
+    duckdbPath?: string;
+    chainHeadHash?: string;
+    deduplicatedRows?: number;
+    cleanViewDdl?: string;
+    dryRun?: Record<string, unknown>;
+    meta?: DataGateMeta & { deduplicated_rows?: number };
+   } | undefined;
+   if(gateData?.duckdbPath && gateData.meta && typeof gateData.cleanViewDdl === 'string' && gateData.dryRun) {
+    const outDir = path.dirname(gateData.duckdbPath);
+    await ensureRunAuditEntry({
+     outDir,
+     sourcePath,
+     sourceSha256: resolvedSourceSha256,
+     meta: gateData.meta,
+     cleanViewDdl: gateData.cleanViewDdl,
+     dryRun: gateData.dryRun,
+     duckdbPath: gateData.duckdbPath,
+     chainHeadHash: gateData.chainHeadHash ?? '',
+     conservation: {
+      raw: gateData.meta.raw_row_count,
+      clean: gateData.meta.clean_row_count,
+      quarantined: gateData.meta.quarantined_conflict_rows,
+      deduplicated: gateData.meta.deduplicated_rows ?? gateData.deduplicatedRows ?? 0,
+     },
+    });
+   }
+  }
+  if(result.ok) console.log(JSON.stringify(result));
+  else console.error(JSON.stringify(result));
+  if(!result.ok) process.exitCode=1;
+  return;
  }
  fs.mkdirSync('runs',{recursive:true});
  const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+ const raw=rest.join(' ');
  let command:unknown;
- if(cmd==='execute') {
-  const raw=rest.join(' ');
-  try {command=JSON.parse(raw);} catch {command=raw;}
- } else {
-  try {
-   const {sourcePath,args}=parseLegacyIngestArgs(cmd,rest);
-   if(!sourcePath || !fs.statSync(sourcePath).isFile()) throw new Error('Expected an input file');
-   if(cmd==='diagnose') {
-    command={type:'scan',sourcePath,args};
-   } else {
-    const sourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
-    command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
-   }
-  } catch {command=null;}
- }
+ try {command=JSON.parse(raw);} catch {command=raw;}
  const result=await executeCliCommand(engine,command);
- if(cmd==='execute'||result.ok) console.log(JSON.stringify(result));
- else console.error(JSON.stringify(result));
+ console.log(JSON.stringify(result));
  if(!result.ok) process.exitCode=1;
 }

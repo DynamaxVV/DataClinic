@@ -14,16 +14,24 @@ import {
   type Replay,
 } from "../contracts/index.js";
 import {
+  PLACEHOLDER_EXACT_RE,
   PrivacyChain,
+  columnKind,
+  columnRules,
+  freeTextColumn,
   isNonPiiColumn,
+  isNonPiiScalarValue,
+  isPrivacySentinel,
   mergeSpans,
-  pseudonym,
+  pseudonymWithDigest,
   valueRules,
   type LocalNerBackend,
   type OutboundDetector,
   type PrivacyAudit,
   type RuntimeDetection,
 } from "../privacy/index.js";
+import { detectSensitiveColumns } from "../redaction.js";
+import type { TableProfile } from "../types.js";
 
 export const AUDIT_CHAIN_ZERO_HASH = "0".repeat(64);
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -209,8 +217,10 @@ export function buildAuditChain(entries: readonly AuditEntry[]): AuditChain {
   return chain;
 }
 
-export const FREE_TEXT_COL_RE =
-  /备注|说明|办理记录|理由|标题|摘要|正文|详情|描述|title|reason|rationale|excerpt|text|detail|note|comment|summary|description|message/i;
+export const FREE_TEXT_COL_RE = new RegExp(
+  `${freeTextColumn.source}|excerpt|description|sourceFile|source_file|uiHints|mapping|selector|evidence`,
+  "i",
+);
 
 function isStructuralHashField(key: string, value?: string): boolean {
   const isHashKey =
@@ -323,6 +333,108 @@ function collectJsonScalarRanges(json: string): ScalarRange[] {
   return ranges;
 }
 
+function createTrackedPseudonymizer(
+  key: Buffer,
+  fingerprints: Map<string, string> = new Map<string, string>(),
+): (kind: RuntimeDetection["kind"], raw: string) => string {
+  return (kind, raw) => {
+    const { placeholder, digest } = pseudonymWithDigest(kind, raw, key);
+    const existing = fingerprints.get(placeholder);
+    if (existing !== undefined && existing !== digest) {
+      throw new ContractError("OUTBOUND_BLOCKED", "Pseudonym collision");
+    }
+    fingerprints.set(placeholder, digest);
+    return placeholder;
+  };
+}
+
+function applyRedactionSpans(
+  text: string,
+  spans: readonly RuntimeDetection[],
+  pseudonymize: (kind: RuntimeDetection["kind"], raw: string) => string,
+  audit?: PrivacyAudit[],
+): string {
+  if (spans.length === 0) return text;
+  let out = text;
+  for (const span of [...spans].reverse()) {
+    if (span.end > text.length || span.start < 0 || span.start > span.end) {
+      throw new Error("Invalid detector span");
+    }
+    const placeholder = pseudonymize(span.kind, text.slice(span.start, span.end));
+    audit?.push({
+      kind: span.kind,
+      by: span.by,
+      placeholder,
+      len: span.end - span.start,
+    });
+    out = out.slice(0, span.start) + placeholder + out.slice(span.end);
+  }
+  return out;
+}
+
+export interface RedactStringValueOptions {
+  /** Ephemeral 32+ byte key for deterministic HMAC pseudonyms. */
+  pseudonymKey: Buffer;
+  /** Detector chain (typically a pre-seeded PrivacyChain). */
+  chain: OutboundDetector;
+  /** Optional business column name for structured/non-PII context. */
+  column?: string;
+  /** Force free-text NER scanning even when `column` does not match FREE_TEXT_COL_RE. */
+  freeText?: boolean;
+  /** Optional collision-tracking map shared across a batch of redactions. */
+  fingerprints?: Map<string, string>;
+}
+
+/**
+ * Redact a single scalar string directly through `chain` without wrapping it in a container object
+ * (avoiding object-key mutation or key collisions), followed by fail-closed Pass-3 and un-columned Pass-4 checks.
+ */
+export async function redactStringValue(
+  text: string,
+  options: RedactStringValueOptions,
+): Promise<string> {
+  try {
+    if (options.pseudonymKey.length < 32) {
+      throw new Error("Pseudonym key must contain at least 32 bytes");
+    }
+    const col = options.column ?? "";
+    if (isStructuralHashField(col, text)) return text;
+    const freeText = Boolean(options.freeText) || FREE_TEXT_COL_RE.test(col);
+    const pseudonymize = createTrackedPseudonymizer(options.pseudonymKey, options.fingerprints);
+    const spans = mergeSpans(await options.chain.detect(text, col, freeText, false));
+    const out = applyRedactionSpans(text, spans, pseudonymize);
+
+    // Pass 3 (Fail-Closed): verify zero residual PII in the column/free-text context.
+    if ((await options.chain.detect(out, col, freeText, false)).length > 0) {
+      throw new Error("Residual PII detected after string redaction");
+    }
+
+    // Pass 4 (Fail-Closed): un-columned deterministic + known-value recheck.
+    const uncolHits = await options.chain.detect(out, "", false, false);
+    if (uncolHits.length > 0) {
+      for (const hit of uncolHits) {
+        if (hit.by !== "value-rules" || hit.kind === "ID_CARD" || hit.kind === "EMAIL") {
+          throw new Error("Residual PII detected in redacted string");
+        }
+        const allowedNonPii =
+          isStructuralHashField(col, out) ||
+          (isNonPiiColumn(col) && isNonPiiScalarValue(out) && valueRules(out, col).length === 0);
+        if (!allowedNonPii) {
+          throw new Error("Residual PII detected in redacted string");
+        }
+      }
+    }
+
+    return out;
+  } catch (err) {
+    if (err instanceof ContractError) throw err;
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      err instanceof Error ? `Replay privacy check failed: ${err.message}` : "Replay privacy check failed",
+    );
+  }
+}
+
 /**
  * Redact arbitrary JSON data via `src/privacy/` layered PrivacyChain (column-rules + value-rules +
  * known-values + optional local NER) with HMAC pseudonyms, then perform a Fail-Closed residual PII recheck.
@@ -343,13 +455,19 @@ export async function redactReplayData<T>(
     const audit: PrivacyAudit[] = [];
     const snapshot = JSON.parse(JSON.stringify(input)) as JsonValue;
 
+    const pseudonymizeTracked = createTrackedPseudonymizer(key);
+
     const scan = async (
       text: string,
       column: string,
       registerKnown = true,
+      forceFreeText = false,
     ): Promise<RuntimeDetection[]> => {
       if (isStructuralHashField(column, text)) return [];
-      const freeText = options.freeTextColumns?.has(column) ?? FREE_TEXT_COL_RE.test(column);
+      const freeText =
+        forceFreeText ||
+        Boolean(options.freeTextColumns?.has(column)) ||
+        FREE_TEXT_COL_RE.test(column);
       return chain.detect(text, column, freeText, registerKnown);
     };
 
@@ -357,43 +475,55 @@ export async function redactReplayData<T>(
       value: JsonValue,
       column: string,
       transform: boolean,
+      forceFreeText = false,
     ): Promise<JsonValue> => {
       if (value === null || typeof value === "boolean") return value;
       if (typeof value === "string" || typeof value === "number") {
         const text = String(value);
-        const spans = mergeSpans(await scan(text, column, true));
-        if (!transform) return value;
-        if (spans.length === 0) return value;
-        let out = text;
-        for (const span of [...spans].reverse()) {
-          if (span.end > text.length || span.start < 0 || span.start > span.end) {
-            throw new Error("Invalid detector span");
+        if (!transform) {
+          if (chain instanceof PrivacyChain) {
+            if (!isStructuralHashField(column, text)) {
+              for (const s of columnRules(text, column)) {
+                chain.known.add(text.slice(s.start, s.end), s.kind);
+              }
+              for (const s of valueRules(text, column)) {
+                chain.known.add(text.slice(s.start, s.end), s.kind);
+              }
+            }
+          } else {
+            await scan(text, column, true, forceFreeText);
           }
-          const placeholder = pseudonym(span.kind, text.slice(span.start, span.end), key);
-          audit.push({
-            kind: span.kind,
-            by: span.by,
-            placeholder,
-            len: span.end - span.start,
-          });
-          out = out.slice(0, span.start) + placeholder + out.slice(span.end);
+          return value;
         }
-        return out;
+        const spans = mergeSpans(await scan(text, column, false, forceFreeText));
+        if (spans.length === 0) return value;
+        return applyRedactionSpans(text, spans, pseudonymizeTracked, audit);
       }
       if (Array.isArray(value)) {
         const mapped: JsonValue[] = [];
         for (const item of value) {
-          mapped.push(await visit(item, column, transform));
+          mapped.push(await visit(item, column, transform, forceFreeText));
         }
         return mapped;
       }
       const out: Record<string, JsonValue> = {};
+      const keyFreeText = column === "mapping" || column === "meteringSummary";
+      const childForceFreeText =
+        forceFreeText || column === "mapping" || column === "selector" || column === "uiHints";
       for (const [k, v] of Object.entries(value)) {
-        const safeKey = isStructuralHashField(k) ? k : String(await visit(k, "", transform));
+        const safeKey = isStructuralHashField(k)
+          ? k
+          : String(await visit(k, "", transform, keyFreeText));
         if (Object.hasOwn(out, safeKey)) {
           throw new Error("Redacted key collision");
         }
-        out[safeKey] = await visit(v, k, transform);
+        const safeVal = await visit(v, k, transform, childForceFreeText);
+        Object.defineProperty(out, safeKey, {
+          value: safeVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     };
@@ -405,21 +535,28 @@ export async function redactReplayData<T>(
     const serialized = JSON.stringify(transformed);
 
     // Pass 3 (Fail-Closed): verify zero residual PII on every scalar field.
-    const verify = async (value: JsonValue, column = ""): Promise<void> => {
+    const verify = async (
+      value: JsonValue,
+      column = "",
+      forceFreeText = false,
+    ): Promise<void> => {
       if (typeof value === "string" || typeof value === "number") {
-        if ((await scan(String(value), column, false)).length > 0) {
+        if ((await scan(String(value), column, false, forceFreeText)).length > 0) {
           throw new Error("Residual PII detected after redaction");
         }
       } else if (Array.isArray(value)) {
         for (const item of value) {
-          await verify(item, column);
+          await verify(item, column, forceFreeText);
         }
       } else if (value && typeof value === "object") {
+        const keyFreeText = column === "mapping" || column === "meteringSummary";
+        const childForceFreeText =
+          forceFreeText || column === "mapping" || column === "selector" || column === "uiHints";
         for (const [k, v] of Object.entries(value)) {
           if (!isStructuralHashField(k)) {
-            await verify(k, "");
+            await verify(k, "", keyFreeText);
           }
-          await verify(v, k);
+          await verify(v, k, childForceFreeText);
         }
       }
     };
@@ -437,7 +574,8 @@ export async function redactReplayData<T>(
           (r) =>
             hit.start >= r.start &&
             hit.end <= r.end &&
-            (isNonPiiColumn(r.column) || isStructuralHashField(r.column, r.rawValue)),
+            (isStructuralHashField(r.column, r.rawValue) ||
+              (isNonPiiColumn(r.column) && isNonPiiScalarValue(r.rawValue))),
         );
         if (
           !owner ||
@@ -503,6 +641,13 @@ export async function buildReplayPayload(
   const key = options.pseudonymKey ?? randomBytes(32);
   const chain = options.chain ?? new PrivacyChain(options.nerBackend);
 
+  const rawMeteringEntries: Array<[string, number]> = [];
+  for (const [k, v] of Object.entries(input.meteringSummary ?? {})) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      rawMeteringEntries.push([k, v]);
+    }
+  }
+
   const redactTarget = {
     cases: rawCases.map((c) => ({
       caseId: c.caseId,
@@ -514,6 +659,7 @@ export async function buildReplayPayload(
       ...(c.uiHints !== undefined ? { uiHints: c.uiHints } : {}),
     })),
     excludedColumns: [...(input.excludedColumns ?? [])],
+    meteringSummary: Object.fromEntries(rawMeteringEntries.map(([k]) => [k, ""])),
   };
 
   const { data: redacted, audit: privacyAudit } = await redactReplayData(redactTarget, {
@@ -522,11 +668,13 @@ export async function buildReplayPayload(
     chain,
   });
 
+  const redactedMeteringKeys = Object.keys(redacted.meteringSummary);
+  if (redactedMeteringKeys.length !== rawMeteringEntries.length) {
+    throw new ContractError("OUTBOUND_BLOCKED", "Metering summary key collision after redaction");
+  }
   const meteringSummary: Record<string, number> = {};
-  for (const [k, v] of Object.entries(input.meteringSummary ?? {})) {
-    if (typeof v === "number" && Number.isFinite(v)) {
-      meteringSummary[k] = v;
-    }
+  for (let idx = 0; idx < rawMeteringEntries.length; idx += 1) {
+    meteringSummary[redactedMeteringKeys[idx]] = rawMeteringEntries[idx][1];
   }
 
   const payload: Replay = {
@@ -554,6 +702,142 @@ export async function buildReplayPayload(
     );
   }
 
-  const payloadSha256 = createHash("sha256").update(canonicalJson(payload)).digest("hex");
+  const payloadSha256 = createHash("sha256")
+    .update(
+      canonicalJson({
+        schema: payload.schema,
+        cases: payload.cases,
+        conservation: payload.conservation,
+        excludedColumns: payload.excludedColumns,
+        meteringSummary: payload.meteringSummary,
+      }),
+    )
+    .digest("hex");
   return { payload, privacyAudit, chainVerification, payloadSha256, nerEnabled, privacyWarnings };
+}
+
+export interface RedactRowsForDisplayOptions extends BuildReplayOptions {
+  /** Additional column names that must always be masked even if not recognized by structured column rules. */
+  extraSensitiveColumns?: readonly string[];
+  /** Enforced allow_expose columns that should not be forced-masked (extraSensitiveColumns still wins). */
+  allowedExposedColumns?: readonly string[];
+}
+
+/**
+ * Redact row objects (such as Studio `conflictSamples`, `trialDiffs`, `evidence`, or delivery-pack quarantine rows)
+ * through the layered `PrivacyChain` + Fail-Closed verifier so zero raw PII leaks to UI or exports.
+ */
+export async function redactRowsForDisplay(
+  rows: readonly Record<string, unknown>[],
+  profile?: Pick<TableProfile, "columns" | "primaryKey" | "sampleRows">,
+  options: RedactRowsForDisplayOptions = {},
+): Promise<Record<string, unknown>[]> {
+  if (rows.length === 0) return [];
+  const allowedLower = new Set((options.allowedExposedColumns ?? []).map((c) => c.toLowerCase()));
+  const extraLower = new Set((options.extraSensitiveColumns ?? []).map((c) => c.toLowerCase()));
+  const profileSensitiveLower = new Set<string>();
+  const effectiveProfile: TableProfile = profile
+    ? (profile as TableProfile)
+    : {
+        sourcePath: "",
+        sourceHash: "",
+        tableName: "dataset",
+        rowCount: rows.length,
+        malformedRowCount: 0,
+        primaryKey: "",
+        columns: [...new Set(rows.flatMap((r) => Object.keys(r)))].map((name) => ({
+          name,
+          inferredType: "text" as const,
+          nullCount: 0,
+          emptyCount: 0,
+          distinctCount: 0,
+          uniqueRatio: 0,
+          topValues: [],
+          patternSketch: [],
+        })),
+        sampleRows: [...rows],
+      };
+
+  const detected = detectSensitiveColumns(effectiveProfile, [...rows]);
+  for (const col of detected) {
+    if (!allowedLower.has(col.toLowerCase())) {
+      profileSensitiveLower.add(col.toLowerCase());
+    }
+  }
+  for (const col of effectiveProfile.columns) {
+    if (columnKind(col.name) && !allowedLower.has(col.name.toLowerCase())) {
+      profileSensitiveLower.add(col.name.toLowerCase());
+    }
+  }
+  if (profile?.primaryKey && columnKind(profile.primaryKey) && !allowedLower.has(profile.primaryKey.toLowerCase())) {
+    profileSensitiveLower.add(profile.primaryKey.toLowerCase());
+  }
+
+  const key = options.pseudonymKey ?? randomBytes(32);
+  const chain = options.chain ?? new PrivacyChain(options.nerBackend);
+
+  // Pre-seed chain known values from raw rows before masking custom extraSensitiveColumns
+  // so any PII appearing in both a masked column and a free-text column is still caught.
+  for (const row of rows) {
+    for (const [k, v] of Object.entries(row)) {
+      if (typeof v === "string" || typeof v === "number") {
+        const text = String(v);
+        if (chain instanceof PrivacyChain) {
+          for (const s of columnRules(text, k)) {
+            chain.known.add(text.slice(s.start, s.end), s.kind);
+          }
+          for (const s of valueRules(text, k)) {
+            chain.known.add(text.slice(s.start, s.end), s.kind);
+          }
+          if (extraLower.has(k.toLowerCase())) {
+            chain.known.addExplicit(text, columnKind(k) ?? "NAME");
+          }
+        } else {
+          await chain.detect(text, k, false, true);
+        }
+      }
+    }
+  }
+
+  const prepared: Record<string, unknown>[] = rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) {
+      const lower = k.toLowerCase();
+      const kind = columnKind(k);
+      let nextVal: unknown = v;
+      if (v !== null && v !== undefined && v !== "") {
+        if (extraLower.has(lower)) {
+          nextVal = "[REDACTED]";
+        } else if (kind && !allowedLower.has(lower)) {
+          const rawStr = String(v);
+          const trimmed = rawStr.trim();
+          if (
+            trimmed &&
+            !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+            !isPrivacySentinel(trimmed) &&
+            columnRules(rawStr, k).length === 0
+          ) {
+            // Even when a PII-named column holds malformed/non-checksum values, never leave raw text unmasked.
+            nextVal = pseudonymWithDigest(kind, trimmed, key).placeholder;
+          }
+        } else if (profileSensitiveLower.has(lower)) {
+          nextVal = "[REDACTED]";
+        }
+      }
+      Object.defineProperty(out, k, {
+        value: nextVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  });
+
+  const { data } = await redactReplayData(prepared, {
+    ...options,
+    pseudonymKey: key,
+    chain,
+  });
+  return data;
 }

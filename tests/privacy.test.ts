@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
+import { assertSafeAgentQuerySql, assertSafeWherePredicate } from '../src/inspect/agent-scan.js';
 import { DetectionSchema, PlaceholderSchema } from '../src/contracts/privacy.js';
 import { ContractError } from '../src/contracts/envelope.js';
 import {
@@ -15,6 +16,7 @@ import {
   columnKind,
   columnRules,
   createAstrLinkRuntime,
+  isNonPiiColumn,
   KnownValues,
   loadOrCreateKey,
   mergeSpans,
@@ -290,7 +292,7 @@ test('M3: negative columns do not self-block outbound; landline area code tighte
   assert.equal(valueRules('卡号：4111111111111111')[0]?.kind, 'BANK_CARD');
 });
 
-test('span merge earliest start wins, ties longest', () => {
+test('span merge earliest start wins, ties longest, retains uncovered overlap tail', () => {
   const base = { kind: 'PHONE' as const, by: 'value-rules' as const, column: '', confidence: 1 };
   assert.deepEqual(
     mergeSpans([
@@ -301,6 +303,7 @@ test('span merge earliest start wins, ties longest', () => {
     ]).map((s) => [s.start, s.end]),
     [
       [0, 5],
+      [5, 8],
       [8, 10],
     ],
   );
@@ -776,6 +779,378 @@ test('real-world false-positive guards: sentinel/masked KnownValues isolation & 
   assert.equal(valueRules('固话057188886666', '说明')[0]?.kind, 'PHONE');
   assert.equal(columnRules('057188886666', '联系电话')[0]?.kind, 'PHONE');
   assert.equal(valueRules('330726197808164922', '食堂食品经营许可证编号')[0]?.kind, 'ID_CARD');
+});
+
+test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, columnKind valueRules, fullwidth/prefixes, KnownValues trim, collision & replay', async () => {
+  const { buildReplayPayload, redactReplayData, redactRowsForDisplay } = await import('../src/replay/builder.js');
+  const { DataClinicEngine } = await import('../src/engine.js');
+  const { canonicalJson } = await import('../src/contracts/case.js');
+
+  // 1. Overlapping phone + email spans retain email tail (zero leaked "@qq.com")
+  const overlapText = '+86 13800138000@qq.com';
+  const overlapSpans = valueRules(overlapText);
+  const covered = new Set<number>();
+  for (const s of overlapSpans) {
+    for (let i = s.start; i < s.end; i += 1) covered.add(i);
+  }
+  assert.equal(covered.size, overlapText.length, '100% of +86 13800138000@qq.com must be covered');
+  const overlapDir = await temp();
+  const overlapOut = await buildRedactedOutboundPayload({ 备注: overlapText }, { key, outDir: overlapDir });
+  assert.ok(!overlapOut.json.includes('13800138000'));
+  assert.ok(!overlapOut.json.includes('@qq.com'));
+
+  // 2. Free-text columns containing nonPiiColumn substrings are NEVER exempted
+  for (const col of ['订单备注', '流水说明', '订单详情', '证书备注', 'order_note', 'amount_comment', 'order_desc', 'order_detail']) {
+    const hits = valueRules('客户13800138000', col);
+    assert.equal(hits.length, 1, `expected PHONE hit in free-text column ${col}`);
+    assert.equal(hits[0].kind, 'PHONE');
+  }
+  // Non-scalar text inside a nonPiiColumn like 订单号 is NOT exempted
+  const nonScalarDir = await temp();
+  const nonScalarOut = await buildRedactedOutboundPayload(
+    { 订单号: '请联系 13800138000', 金额: '13900139000' },
+    { key, outDir: nonScalarDir },
+  );
+  assert.ok(!nonScalarOut.json.includes('13800138000'));
+  assert.equal(JSON.parse(nonScalarOut.json)['金额'], '13900139000');
+
+  // 3. Annotated PII inside explicit PII columns is never suppressed
+  assert.equal(valueRules('057188886666 (张)', '联系电话')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('4111111111111111 (工行)', '银行卡号')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('4111-1111-1111-1111 (工行)', '银行卡号')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('13800138000.00', '手机号')[0]?.kind, 'PHONE');
+
+  // 4. Fullwidth digits/hyphens, hyphenated bank cards, 86 /0086- prefixes, and narrowed '#'
+  assert.equal(valueRules('联系 １３８－００１３－８０００')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('固话 ０５７１－８８８８６６６６')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('身份证 １１０１０５１９４９１２３１００２Ｘ')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('银行卡：4111-1111-1111-1111')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('联系 86 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('联系 0086-13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('#13800138000')[0]?.kind, 'PHONE');
+  assert.deepEqual(valueRules('order #13800138000'), []);
+
+  // 5. KnownValues trims before checking >= 8 bytes and storing
+  const kv = new KnownValues();
+  kv.add('  张三  ', 'NAME'); // trimmed is 6 UTF-8 bytes (< 8)
+  kv.add('  张三丰  ', 'NAME'); // trimmed is 9 UTF-8 bytes (>= 8)
+  assert.deepEqual(kv.detect('请联系 张三'), []);
+  assert.equal(kv.detect('请联系张三丰')[0]?.kind, 'NAME');
+
+  // 6. 40-bit pseudonym collision tracking in outbound.ts and replay/builder.ts
+  const collisionDir = await temp();
+  await assert.rejects(
+    buildRedactedOutboundPayload({ 账号: ['v1740020', 'v1881249'] }, { key, outDir: collisionDir }),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED',
+  );
+  await assert.rejects(
+    redactReplayData({ 账号: ['v1740020', 'v1881249'] }, { pseudonymKey: key }),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED',
+  );
+
+  // 7. Replay builder: merges freeTextColumns with FREE_TEXT_COL_RE, redacts meteringSummary/sourceFile/mapping/selector, computes payloadSha256 without auditChain
+  const engine = new DataClinicEngine({ handlers: { query: () => ({ rows: [] }) } });
+  await engine.execute({ type: 'query', sql: 'SELECT 1' }, 'human-operator');
+  const nerBackend = {
+    async infer(text: string) {
+      const idx = text.indexOf('陈志明');
+      return idx >= 0 ? [{ kind: 'NAME' as const, start: idx, end: idx + 3, confidence: 0.95 }] : [];
+    },
+  };
+  const built = await buildReplayPayload(
+    {
+      cases: [
+        {
+          caseId: 'case-1',
+          sourceSha256: 'a'.repeat(64),
+          status: 'APPROVED',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          evidence: [{ 备注: '联系人陈志明', custom_free: '陈志明' }],
+          uiHints: {
+            sourceFile: '陈志明_导出.csv',
+            mapping: { 陈志明: '匿名' },
+            selector: { query: "SELECT id FROM dataset WHERE name = '陈志明'" },
+          },
+        },
+      ],
+      auditEntries: engine.auditEntries,
+      conservation: { raw: 2, clean: 2, quarantined: 0, deduplicated: 0 },
+      excludedColumns: ['手机号'],
+      meteringSummary: { '用户13800138000查询': 3, total_queries: 3 },
+    },
+    {
+      pseudonymKey: key,
+      nerBackend,
+      freeTextColumns: new Set(['custom_free']),
+    },
+  );
+  const replayJson = JSON.stringify(built.payload);
+  assert.ok(!replayJson.includes('陈志明'), 'NER must redact both default FREE_TEXT_COL_RE and extra freeTextColumns');
+  assert.ok(!replayJson.includes('13800138000'), 'meteringSummary keys must be redacted');
+  const expectedPayloadHash = createHash('sha256')
+    .update(
+      canonicalJson({
+        schema: built.payload.schema,
+        cases: built.payload.cases,
+        conservation: built.payload.conservation,
+        excludedColumns: built.payload.excludedColumns,
+        meteringSummary: built.payload.meteringSummary,
+      }),
+    )
+    .digest('hex');
+  assert.equal(built.payloadSha256, expectedPayloadHash);
+
+  // 8. redactRowsForDisplay helper
+  const displayRows = await redactRowsForDisplay(
+    [{ id: '1', 联系电话: '057188886666 (张)', 备注: '请联系13800138000', 内部工号: 'EMP-9' }],
+    undefined,
+    { pseudonymKey: key, extraSensitiveColumns: ['内部工号'] },
+  );
+  assert.equal(displayRows[0]['内部工号'], '[REDACTED]');
+  assert.ok(!JSON.stringify(displayRows).includes('057188886666'));
+  assert.ok(!JSON.stringify(displayRows).includes('13800138000'));
+
+  // 9. Round 1 review regressions:
+  // (a) stripSafeAggregateWrappers rejects scalar reconstruction via LENGTH(printf(..., unicode(substr(...))))
+  const sensitiveSet = new Set(['姓名', '手机号']);
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT LENGTH(printf('%.*c', unicode(substr("姓名", 1, 1)), 'x')) AS n FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT COUNT(CASE WHEN substr("姓名", 1, 1) = '张' THEN 1 END) AS c FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(
+      `SELECT COUNT(DISTINCT TRIM("手机号")) AS c, LENGTH("姓名") AS l, COUNT(NULLIF(TRIM("手机号"), '')) AS c2 FROM dataset`,
+      sensitiveSet,
+    ),
+  );
+
+  // (b) Expanded freeTextColumn covers 订单标题, 订单正文, 订单摘要, 流水text, 合同附言, 订单内容
+  for (const col of ['订单标题', '订单正文', '订单摘要', '流水text', '合同附言', '订单内容', 'order_memo', 'order_remark']) {
+    assert.equal(isNonPiiColumn(col), false, `${col} must not be exempted as nonPiiColumn`);
+    assert.equal(valueRules('联系 13800138000', col)[0]?.kind, 'PHONE', `valueRules must scan ${col}`);
+  }
+
+  // (c) __proto__ & constructor own keys preserved cleanly in redactReplayData without dropping fields
+  const protoInput = JSON.parse('{"__proto__":{"联系人":"张三丰","note":"13800138000"},"constructor":"safe"}') as Record<string, unknown>;
+  const protoRedacted = await redactReplayData(protoInput, { pseudonymKey: key });
+  assert.equal(Object.hasOwn(protoRedacted.data, '__proto__'), true, '__proto__ own property must be preserved');
+  assert.equal(Object.hasOwn(protoRedacted.data, 'constructor'), true);
+  const protoJson = JSON.stringify(protoRedacted.data);
+  assert.ok(protoJson.includes('"__proto__"'));
+  assert.ok(!protoJson.includes('张三丰'));
+  assert.ok(!protoJson.includes('13800138000'));
+
+  // (d) redactRowsForDisplay without profile still masks/pseudonymizes PII-named columns including malformed values & 传真
+  const noProfileRows = await redactRowsForDisplay(
+    [{ 姓名: '张三丰', 联系人: '李四', 手机号: '138-not-valid', 传真: '0571-88889999', 备注: '联系张三丰' }],
+    undefined,
+    { pseudonymKey: key },
+  );
+  const noProfileJson = JSON.stringify(noProfileRows);
+  assert.ok(!noProfileJson.includes('张三丰'));
+  assert.ok(!noProfileJson.includes('李四'));
+  assert.ok(!noProfileJson.includes('138-not-valid'));
+  assert.ok(!noProfileJson.includes('0571-88889999'));
+
+  // (e) O(n log n) mergeSpans handles 8,000 overlapping spans swiftly with exact non-overlapping union
+  const manySpans = Array.from({ length: 8000 }, (_, i) => ({
+    kind: 'PHONE' as const,
+    by: 'value-rules' as const,
+    column: 'c',
+    start: i * 3,
+    end: i * 3 + 5,
+    confidence: 1,
+  }));
+  const t0 = performance.now();
+  const mergedMany = mergeSpans(manySpans);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 250, `mergeSpans(8000) took ${elapsed.toFixed(1)}ms (expected O(n log n))`);
+  assert.equal(mergedMany[0].start, 0);
+  assert.equal(mergedMany[mergedMany.length - 1].end, 7999 * 3 + 5);
+  for (let i = 1; i < mergedMany.length; i += 1) {
+    assert.ok(mergedMany[i].start >= mergedMany[i - 1].end, 'merged spans must be non-overlapping');
+  }
+
+  // 10. Round 2 cross-family review regressions:
+  // (a) Table-valued functions (`json_each`), JOIN/FROM, GROUP BY, ORDER BY sensitive column bypasses blocked
+  for (const evilSql of [
+    `SELECT j.value FROM dataset d, json_each(json_array(d."姓名")) j`,
+    `SELECT j.value FROM dataset JOIN json_tree(dataset."姓名") j`,
+    `SELECT id FROM dataset ORDER BY "姓名"`,
+    `SELECT COUNT(*) FROM dataset GROUP BY "姓名"`,
+    `SELECT d.id FROM dataset d JOIN dataset d2 ON d."姓名" = d2."姓名"`,
+  ]) {
+    assert.throws(
+      () => assertSafeAgentQuerySql(evilSql, sensitiveSet),
+      /Redaction guard/,
+      `must reject non-SELECT sensitive bypass: ${evilSql}`,
+    );
+  }
+  // (b) Tight CASE WHEN stripping rejects comparison + 1 IS NOT NULL smuggling while keeping pure IS [NOT] NULL
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT CASE WHEN "姓名" = '张三丰' AND 1 IS NOT NULL THEN 1 ELSE 0 END AS flag FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT CASE WHEN "姓名" IN ('张三丰') THEN 1 ELSE 0 END AS flag FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(
+      `SELECT CASE WHEN ("姓名" IS NULL OR "手机号" IS NOT NULL) THEN 1 ELSE 0 END AS flag FROM dataset`,
+      sensitiveSet,
+    ),
+  );
+
+  // (c) outbound.ts reuses expanded freeTextColumn for NER scanning (`订单标题`, `订单正文`, `订单摘要`, `流水text`)
+  const outFreeDir = await temp();
+  const outFreeRes = await buildRedactedOutboundPayload(
+    { 订单标题: '关于陈志明的订单', 订单正文: '陈志明已确认', 订单摘要: '联系人陈志明', 流水text: '陈志明收款' },
+    { key, outDir: outFreeDir, chain: new PrivacyChain(nerBackend) },
+  );
+  assert.ok(!outFreeRes.json.includes('陈志明'), 'outbound NER must cover expanded freeTextColumn');
+
+  // (d) KnownValues Aho-Corasick trie matches 3,000 known values across 3,000 cells in O(N) time (< 250ms)
+  const kvAc = new KnownValues();
+  for (let i = 0; i < 3000; i += 1) {
+    kvAc.add(`测试人名_${String(i).padStart(4, '0')}`, 'NAME');
+  }
+  const acStart = performance.now();
+  let acHits = 0;
+  for (let i = 0; i < 3000; i += 1) {
+    const h = kvAc.detect(`记录备注：请联系测试人名_${String(i).padStart(4, '0')}核对`, '备注');
+    acHits += h.length;
+  }
+  const acElapsed = performance.now() - acStart;
+  assert.equal(acHits, 3000);
+  assert.ok(acElapsed < 500, `KnownValues AC trie took ${acElapsed.toFixed(1)}ms for 3000x3000`);
+
+  // 11. Round 3 cross-family review regressions:
+  // (a) WHERE & sample_rows.whereSql sensitive-column boolean oracle guard
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT _row_id FROM dataset WHERE unicode(substr("姓名",1,1))=24352`,
+        sensitiveSet,
+      ),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE "姓名" = '张三丰'`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeWherePredicate(`unicode(substr("姓名",1,1))=24352`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE age > 10 AND "姓名" IS NOT NULL`, sensitiveSet),
+  );
+  assert.doesNotThrow(() => assertSafeWherePredicate(`"姓名" IS NOT NULL`, sensitiveSet));
+
+  // (b) Expanded freeTextColumn covers reason, rationale, 理由, feedback, opinion in outbound NER
+  const outReasonDir = await temp();
+  const outReasonRes = await buildRedactedOutboundPayload(
+    { reason: '审核陈志明', rationale: '陈志明提交', 理由: '由陈志明经手', feedback: '陈志明反馈', opinion: '陈志明意见' },
+    { key, outDir: outReasonDir, chain: new PrivacyChain(nerBackend) },
+  );
+  assert.ok(!outReasonRes.json.includes('陈志明'), 'outbound NER must cover reason/rationale/理由/feedback/opinion');
+
+  // (c) PrivacyChain.seed O(M) performance: 2,000 unique PII values in outbound payload completes < 1,500ms
+  const perfDir = await temp();
+  const perfRows = Array.from({ length: 2000 }, (_, i) => {
+    const nm = `王测试_${String(i).padStart(4, '0')}`;
+    return { 姓名: nm, 备注: `跟进${nm}进度` };
+  });
+  const seedStart = performance.now();
+  const perfOut = await buildRedactedOutboundPayload(perfRows, { key, outDir: perfDir });
+  const seedElapsed = performance.now() - seedStart;
+  assert.ok(seedElapsed < 1500, `buildRedactedOutboundPayload(2000 unique PII) took ${seedElapsed.toFixed(0)}ms`);
+  assert.equal(perfOut.json.includes('王测试_0000'), false);
+  assert.equal(perfOut.json.includes('王测试_1999'), false);
+
+  // 12. Round 4 cross-family review regressions:
+  // (a) Whole-query SQL allowlist scrubbing blocks WINDOW/OVER/FILTER & bare WHERE col = '' while allowing COUNT(col) & WHERE col IS NOT NULL
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT COUNT(*) OVER w FROM dataset WINDOW w AS (PARTITION BY CASE WHEN _row_id=1 AND unicode(substr("姓名",1,1))=24352 THEN 0 ELSE 1 END)`,
+        sensitiveSet,
+      ),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE "姓名" = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT COUNT(*) FILTER (WHERE "姓名" = '张三丰') FROM dataset`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeWherePredicate(`"姓名" = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(`SELECT COUNT("姓名") AS c FROM dataset WHERE "姓名" IS NOT NULL`, sensitiveSet),
+  );
+
+  // (b) replay/builder.ts reuses freeTextColumn so redactRowsForDisplay triggers NER on 意见 & feedback
+  const opinionRows = await redactRowsForDisplay(
+    [{ 意见: '建议联系陈志明', feedback: '陈志明已复核' }],
+    undefined,
+    { pseudonymKey: key, nerBackend },
+  );
+  assert.equal(JSON.stringify(opinionRows).includes('陈志明'), false);
+
+  // (c) outbound.ts Pass 2 registerKnown=false avoids AC trie dirtying when 2,000 values appear in both 姓名 and 账号
+  const dualDir = await temp();
+  const dualRows = Array.from({ length: 2000 }, (_, i) => {
+    const val = `user_alias_${String(i).padStart(4, '0')}`;
+    return { 姓名: val, 账号: val, 备注: `核对 ${val}` };
+  });
+  const dualStart = performance.now();
+  const dualOut = await buildRedactedOutboundPayload(dualRows, { key, outDir: dualDir });
+  const dualElapsed = performance.now() - dualStart;
+  assert.ok(dualElapsed < 1500, `outbound dual-kind 2,000 rows took ${dualElapsed.toFixed(0)}ms`);
+  assert.equal(dualOut.json.includes('user_alias_0000'), false);
+  assert.equal(dualOut.json.includes('user_alias_1999'), false);
+
+  // 13. Round 5 cross-family review regressions:
+  // (a) TRIM("姓名") = '' is strictly rejected in WHERE clause
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE TRIM("姓名") = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+
+  // (b) redactRowsForDisplay calls addExplicit for extraSensitiveColumns so AliceSmith is masked in free-text 备注
+  const aliasDisplayRows = await redactRowsForDisplay(
+    [{ patient_alias: 'AliceSmith', 备注: '联系 AliceSmith 确认' }],
+    undefined,
+    { pseudonymKey: key, extraSensitiveColumns: ['patient_alias'] },
+  );
+  assert.equal(aliasDisplayRows[0]['patient_alias'], '[REDACTED]');
+  assert.equal(String(aliasDisplayRows[0]['备注']).includes('AliceSmith'), false);
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

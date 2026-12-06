@@ -2,6 +2,11 @@ import type { Detection, PiiKind } from '../../contracts/privacy.js';
 
 export const nonPiiColumn = /订单|证书|编号|流水|金额|数量|哈希|hash|order|amount|certificate/i;
 
+export const freeTextColumn =
+  /备注|说明|详情|描述|办理记录|标题|正文|摘要|附言|留言|内容|理由|原因|意见|反馈|note|comment|desc|detail|title|body|summary|content|text|msg|message|memo|remark|reason|rationale|feedback|opinion/i;
+
+const nonPiiScalarShapeRe = /^[A-Za-z0-9_.:/+-]+$/;
+
 const nonPiiSuffix =
   /(?:类型|类别|状态|数量|数目|总数|人数|次数|方式|标准|时间|日期|金额|率|数|量|(?:_|-)type|(?:_|-)status|(?:_|-)count|(?:_|-)rate|(?:_|-)date|(?:_|-)time|(?:_|-)amount)$/i;
 
@@ -20,6 +25,24 @@ const privacySentinelRe =
 
 const maskedValueRe = /^(?:\*+|[^*\s]{1,4}\*+[^*\s]{0,4}|.*\*{3,}.*)$/;
 
+/** Strict 1:1 UTF-16 length-preserving normalization for fullwidth digits, hyphens, plus, space, and X. */
+export function normalizeFullwidthPii(s: string): string {
+  return s.replace(/[\uFF10-\uFF19\uFF0D\uFF0B\u3000\uFF38\uFF58]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code >= 0xff10 && code <= 0xff19) return String.fromCharCode(code - 0xff10 + 0x30);
+    if (code === 0xff0d) return '-';
+    if (code === 0xff0b) return '+';
+    if (code === 0x3000) return ' ';
+    if (code === 0xff38) return 'X';
+    return 'x';
+  });
+}
+
+export function isNonPiiScalarValue(value: string): boolean {
+  const v = value.trim();
+  return Boolean(v) && nonPiiScalarShapeRe.test(v);
+}
+
 export function isPrivacySentinel(value: string): boolean {
   const v = value.trim();
   return !v || privacySentinelRe.test(v);
@@ -31,7 +54,8 @@ export function isMaskedValue(value: string): boolean {
 }
 
 export function validPhone(s: string): boolean {
-  const stripped = s.replace(/^(?:\+86[ -]?|86-)/, '');
+  const norm = normalizeFullwidthPii(s);
+  const stripped = norm.replace(/^(?:(?:\+|00)86[ -]?|86[ -])/, '');
   if (/^1\d{2}([ -])\d{4}\1\d{4}$/.test(stripped)) {
     return cnMobileCore.test(stripped.replace(/[ -]/g, ''));
   }
@@ -39,25 +63,28 @@ export function validPhone(s: string): boolean {
 }
 
 export function validLandline(s: string): boolean {
-  return landlineRe.test(s);
+  return landlineRe.test(normalizeFullwidthPii(s));
 }
 
 export function validIdCard(s: string): boolean {
-  if (!/^[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]$/.test(s)) return false;
-  const y = +s.slice(6, 10);
-  const m = +s.slice(10, 12);
-  const d = +s.slice(12, 14);
+  const norm = normalizeFullwidthPii(s);
+  if (!/^[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]$/.test(norm)) return false;
+  const y = +norm.slice(6, 10);
+  const m = +norm.slice(10, 12);
+  const d = +norm.slice(12, 14);
   const date = new Date(Date.UTC(y, m - 1, d));
   if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return false;
   const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
-  return '10X98765432'[[...s.slice(0, 17)].reduce((n, c, i) => n + +c * weights[i], 0) % 11] === s[17].toUpperCase();
+  return '10X98765432'[[...norm.slice(0, 17)].reduce((n, c, i) => n + +c * weights[i], 0) % 11] === norm[17].toUpperCase();
 }
 
 export function validBankCard(s: string): boolean {
-  s = s.replace(/ /g, '');
-  if (!/^\d{16,19}$/.test(s) || /^0+$/.test(s)) return false;
+  const norm = normalizeFullwidthPii(s);
+  if (!/^\d(?:[ -]?\d){15,18}$/.test(norm)) return false;
+  const digits = norm.replace(/[ -]/g, '');
+  if (!/^\d{16,19}$/.test(digits) || /^0+$/.test(digits)) return false;
   return (
-    [...s]
+    [...digits]
       .reverse()
       .reduce((sum, c, i) => {
         let n = +c;
@@ -101,6 +128,7 @@ export function columnKind(column: string): PiiKind | undefined {
 }
 
 export function isNonPiiColumn(column: string): boolean {
+  if (freeTextColumn.test(column)) return false;
   return nonPiiColumn.test(column) && !columnKind(column);
 }
 

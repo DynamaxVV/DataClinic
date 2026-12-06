@@ -4,10 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { deflateRawSync } from "node:zlib";
-import { DuckDBInstance } from "@duckdb/node-api";
+import { DuckDBInstance, DuckDBUnionValue, DuckDBVariantValue } from "@duckdb/node-api";
 import { resolveCacheRoot } from "../src/cache.js";
-import { buildSqliteSnapshot, buildSqliteSnapshotAsync } from "../src/ingest/csv-loader.js";
-import { inspectTableSource } from "../src/ingest/formats.js";
+import { buildSqliteSnapshot, buildSqliteSnapshotAsync, computeDatasetKey } from "../src/ingest/csv-loader.js";
+import { formatParquetValue, inspectTableSource, readXlsx } from "../src/ingest/formats.js";
 import { createWorkspace } from "../src/ingest/workspace.js";
 
 const root = path.join(resolveCacheRoot(), `ingest-formats-${process.pid}-${Date.now()}`);
@@ -306,5 +306,194 @@ describe("multi-format ingestion", () => {
     await bad("traversal.xlsx", zip([...workbookEntries(), { name: "../escape.xml", data: "<x/>" }]), /path traversal/);
     const huge = Buffer.alloc(64 * 1024 * 1024 + 1, 65);
     await bad("bomb.xlsx", zip([{ name: "xl/workbook.xml", data: huge, descriptor: true, reportedSize: 1 }]), /oversized|limit/);
+    await bad("parq.csv", Buffer.from("PAR1fakePAR1"), /Parquet \(PAR1\)/);
+  });
+
+  it("hardens XLSX sparse bounds, time/duration numFmts, sci serials, title banners, duplicate malformed row r, Parquet Union/NaN, multiline CSV headers, and computeDatasetKey", async () => {
+    // 1. computeDatasetKey isolates multi-sheet XLSX sheets while preserving raw file sourceHash
+    const s1 = await createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: "停车&数据" });
+    const s2 = await createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: "第二表" });
+    try {
+      assert.equal(s1.profile.sourceHash, s2.profile.sourceHash);
+      assert.notEqual(computeDatasetKey(s1.profile), computeDatasetKey(s2.profile));
+      assert.ok(computeDatasetKey(s1.profile).endsWith(":sheet:停车&数据"));
+      assert.ok(computeDatasetKey(s2.profile).endsWith(":sheet:第二表"));
+    } finally {
+      await Promise.all([s1.close(), s2.close()]);
+    }
+
+    // 2. Time/duration numFmts (18..21, 45..47) + scientific-notation Excel serials + A1 title banner + duplicate malformed <row r>
+    const timeStyles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="21"/><xf numFmtId="46"/><xf numFmtId="14"/></cellXfs></styleSheet>`;
+    const bannerSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>2026年数据汇总表</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>时刻</t></is></c><c r="C2" t="inlineStr"><is><t>时长</t></is></c><c r="D2" t="inlineStr"><is><t>日期</t></is></c><c r="E2" t="inlineStr"><is><t>带日期时刻</t></is></c></row>
+      <row r="3"><c r="A3"><v>1</v></c><c r="B3" s="1"><v>5e-1</v></c><c r="C3" s="2"><v>1.25</v></c><c r="D3" s="3"><v>4.52925e4</v></c><c r="E3" s="1"><v>45292.5</v></c></row>
+      <row r="4"><c r="A4"><v>2</v></c><c r="F4" t="inlineStr"><is><t>overflow1</t></is></c></row>
+      <row r="4"><c r="A4"><v>3</v></c><c r="XFD4" t="inlineStr"><is><t>overflow2</t></is></c></row>
+    </sheetData></worksheet>`;
+    const bannerPath = path.join(root, "banner-time.xlsx");
+    fs.writeFileSync(
+      bannerPath,
+      zip(
+        workbookEntries().map((e) =>
+          e.name === "xl/styles.xml"
+            ? { ...e, data: timeStyles }
+            : e.name === "xl/worksheets/sheet1.xml"
+              ? { ...e, data: bannerSheet }
+              : e,
+        ),
+      ),
+    );
+    const wsBanner = await createWorkspace({ sourcePath: bannerPath, cacheDir });
+    try {
+      assert.deepEqual(
+        wsBanner.profile.columns.map((c) => c.name),
+        ["编号", "时刻", "时长", "日期", "带日期时刻"],
+      );
+      assert.equal(wsBanner.profile.rowCount, 1);
+      assert.equal(wsBanner.profile.malformedRowCount, 2);
+      const r0 = wsBanner.profile.sampleRows[0];
+      assert.equal(r0["时刻"], "12:00:00");
+      assert.equal(r0["时长"], "30:00:00");
+      assert.equal(r0["日期"], "2024-01-01 12:00:00");
+      assert.equal(r0["带日期时刻"], "12:00:00");
+    } finally {
+      await wsBanner.close();
+    }
+
+    // 2b. Blank 2nd header cell ['name', ''] followed by ['Alice', 'extra'] must NOT drop row 1 as a title banner,
+    //     while an explicit <mergeCell ref="A1:B1"/> banner IS skipped cleanly.
+    const blankSecondHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1"/></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedBlank2 = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: blankSecondHeaderSheet } : e))),
+    );
+    assert.deepEqual(parsedBlank2.headers, ["name"]);
+    assert.equal(parsedBlank2.malformed.length, 1);
+
+    const twoRowNoB1Sheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedTwoRow = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: twoRowNoB1Sheet } : e))),
+    );
+    assert.deepEqual(parsedTwoRow.headers, ["name"]);
+    assert.equal(parsedTwoRow.malformed.length, 1);
+
+    const mergedBannerSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>汇总表标题</t></is></c><c r="B1"/></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>名称</t></is></c></row>
+      <row r="3"><c r="A3"><v>1</v></c><c r="B3" t="inlineStr"><is><t>东湖</t></is></c></row>
+    </sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`;
+    const parsedMerged = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: mergedBannerSheet } : e))),
+    );
+    assert.deepEqual(parsedMerged.headers, ["编号", "名称"]);
+    assert.equal(parsedMerged.rows.length, 1);
+
+    // 2c. Unmerged single-cell row 1 ['name'] followed by 2 multi-column text data rows ['Alice','extra'], ['Bob','more']
+    //     must NOT drop 'name' as a title banner because 'name' has no title-banner evidence.
+    const threeRowUnmergedSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="inlineStr"><is><t>more</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedThreeRow = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: threeRowUnmergedSheet } : e))),
+    );
+    assert.deepEqual(parsedThreeRow.headers, ["name"]);
+    assert.equal(parsedThreeRow.malformed.length, 2);
+
+    // 2d. Multi-word English header ["Account ID"] followed by multi-column text rows must NOT be dropped as a banner
+    const accountIdSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>Account ID</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="inlineStr"><is><t>more</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedAccountId = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: accountIdSheet } : e))),
+    );
+    assert.deepEqual(parsedAccountId.headers, ["Account ID"]);
+    assert.equal(parsedAccountId.malformed.length, 2);
+
+    // 2e. English multi-word header ending in "Summary" (["Account Summary"]) must NOT be dropped as an unmerged banner
+    const accountSummarySheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>Account Summary</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="inlineStr"><is><t>more</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedAccountSummary = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: accountSummarySheet } : e))),
+    );
+    assert.deepEqual(parsedAccountSummary.headers, ["Account Summary"]);
+    assert.equal(parsedAccountSummary.malformed.length, 2);
+
+    // 2f. Standalone "2024年" header without >= 2 non-year CJK chars must NOT be misclassified as a banner
+    const yearOnlyHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>2024年</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>东湖</t></is></c><c r="B2" t="inlineStr"><is><t>100</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>西湖</t></is></c><c r="B3" t="inlineStr"><is><t>200</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedYearOnly = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: yearOnlyHeaderSheet } : e))),
+    );
+    assert.deepEqual(parsedYearOnly.headers, ["2024年"]);
+    assert.equal(parsedYearOnly.malformed.length, 2);
+
+    // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
+    const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
+    const sparseBuf = zip(
+      workbookEntries().map((e) =>
+        e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: sparseHeaderSheet } : e,
+      ),
+    );
+    assert.throws(() => readXlsx(sparseBuf), /sparse column span|column limit/i);
+
+    // 4. Multiline quoted CSV header
+    const multiHeaderCsv = path.join(root, "multiline-header.csv");
+    fs.writeFileSync(multiHeaderCsv, '"编号","项目\n名称","金额\r\n(元)"\n1,东湖,100\n', "utf8");
+    const wsMulti = await createWorkspace({ sourcePath: multiHeaderCsv, cacheDir });
+    try {
+      assert.deepEqual(
+        wsMulti.profile.columns.map((c) => c.name),
+        ["编号", "项目 名称", "金额 (元)"],
+      );
+      assert.equal(wsMulti.profile.rowCount, 1);
+    } finally {
+      await wsMulti.close();
+    }
+
+    // 5. Parquet NaN/Infinity floats preserved as raw strings ("NaN"/"Infinity"/"-Infinity") for CSV parity while Union/Variant nulls stay SQL NULL
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", null)), null);
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", 42)), "42");
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", Number.NaN)), "NaN");
+    assert.equal(formatParquetValue(new DuckDBVariantValue(null)), null);
+    assert.equal(formatParquetValue(Number.POSITIVE_INFINITY), "Infinity");
+    assert.equal(formatParquetValue(Number.NEGATIVE_INFINITY), "-Infinity");
+
+    const specialParq = path.join(root, "union-nan.parquet");
+    const inst = await DuckDBInstance.create(":memory:");
+    const conn = await inst.connect();
+    try {
+      await conn.run(
+        `COPY (SELECT 1 AS id, 'NaN'::DOUBLE AS score UNION ALL SELECT 2, 'Infinity'::DOUBLE UNION ALL SELECT 3, '-Infinity'::DOUBLE UNION ALL SELECT 4, 12.5::DOUBLE) TO '${specialParq.replaceAll("'", "''")}' (FORMAT PARQUET)`,
+      );
+    } finally {
+      conn.closeSync();
+      inst.closeSync();
+    }
+    const wsParq = await createWorkspace({ sourcePath: specialParq, cacheDir });
+    try {
+      const q = await wsParq.query("SELECT * FROM dataset ORDER BY _row_id");
+      assert.equal(q.rows[0].score, "NaN");
+      assert.equal(q.rows[1].score, "Infinity");
+      assert.equal(q.rows[2].score, "-Infinity");
+      assert.equal(q.rows[3].score, "12.5");
+    } finally {
+      await wsParq.close();
+    }
   });
 });
