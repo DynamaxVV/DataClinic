@@ -44,6 +44,8 @@ import type {
   StrategyContext,
   VerifiedFinding,
 } from "../types.js";
+import { computeDatasetKey } from "../ingest/csv-loader.js";
+import { exportDeliveryPack, type DeliveryExportFormat } from "../export/index.js";
 import { createWorkspace } from "../workspace.js";
 import { verifyGateSafe, verifyExportFile, ExportVerifyError } from "../verify/index.js";
 import { createLocalAstrLinkNer, resolveAstrLinkModelDir, type LocalNerRuntime } from "../privacy/index.js";
@@ -91,10 +93,22 @@ const COMPILE_OPTIONS = {
       sheet: { type: "string" },
     } as const;
 
+const SAFE_PLUGIN_NAME_RE = /^[A-Za-z0-9_-]+$/;
+
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
   if (!name || name === "none") return undefined;
-  const candidateTs = path.resolve("plugins", name, "index.ts");
-  const candidateJs = path.resolve("plugins", name, "index.js");
+  if (!SAFE_PLUGIN_NAME_RE.test(name)) {
+    throw new Error(
+      `Invalid plugin name '${name}': only alphanumeric, hyphen, and underscore characters are allowed`,
+    );
+  }
+  const pluginsRoot = path.resolve("plugins");
+  const pluginsPrefix = pluginsRoot.endsWith(path.sep) ? pluginsRoot : `${pluginsRoot}${path.sep}`;
+  const candidateTs = path.resolve(pluginsRoot, name, "index.ts");
+  const candidateJs = path.resolve(pluginsRoot, name, "index.js");
+  if (!candidateTs.startsWith(pluginsPrefix) || !candidateJs.startsWith(pluginsPrefix)) {
+    throw new Error(`Invalid plugin path for '${name}': path escapes plugins directory`);
+  }
   const target = fs.existsSync(candidateTs)
     ? candidateTs
     : fs.existsSync(candidateJs)
@@ -103,7 +117,13 @@ async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> 
   if (!target) {
     throw new Error(`Unknown plugin '${name}': missing plugins/${name}/index.ts`);
   }
-  const mod = (await import(pathToFileURL(target).href)) as Record<string, unknown>;
+  const realRoot = fs.realpathSync(pluginsRoot);
+  const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  const realTarget = fs.realpathSync(target);
+  if (!realTarget.startsWith(realRootPrefix)) {
+    throw new Error(`Invalid plugin path for '${name}': symlink target escapes plugins directory`);
+  }
+  const mod = (await import(pathToFileURL(realTarget).href)) as Record<string, unknown>;
   const plugin = (mod.default ?? mod[`${name}Plugin`] ?? Object.values(mod)[0]) as
     | DiagnosticPlugin
     | undefined;
@@ -111,6 +131,48 @@ async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> 
     throw new Error(`Invalid plugin module: ${target}`);
   }
   return plugin;
+}
+
+function deriveHealthDimensions(
+  healthIndex: ReturnType<typeof computeDataHealthIndex>,
+): Array<{ key: string; label: string; score: number }> {
+  return [
+    { key: "metadata_alignment", label: "元数据规范", score: healthIndex.sub_metrics.metadata_alignment },
+    { key: "schema_completeness", label: "结构完整度", score: healthIndex.sub_metrics.schema_completeness },
+    { key: "format_consistency", label: "格式一致性", score: healthIndex.sub_metrics.format_consistency },
+    { key: "topology_integrity", label: "拓扑与约束", score: healthIndex.sub_metrics.topology_integrity },
+  ];
+}
+
+async function ensureRunAuditEntry(params: {
+  outDir: string;
+  sourcePath: string;
+  sourceSha256: string;
+  duckdbPath: string;
+  chainHeadHash: string;
+  conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
+}): Promise<void> {
+  const runAuditPath = path.join(params.outDir, "engine_audit.jsonl");
+  const runEngine = new DataClinicEngine({
+    auditPath: runAuditPath,
+    handlers: {
+      compile: async () => ({
+        duckdbPath: path.basename(params.duckdbPath),
+        chainHeadHash: params.chainHeadHash,
+        conservation: params.conservation,
+      }),
+    },
+  });
+  await runEngine.execute(
+    {
+      type: "compile",
+      sourcePath: path.resolve(params.sourcePath),
+      caseId: "cli-gate",
+      sourceSha256: params.sourceSha256,
+      caseVersion: caseVersion({ sourceSha256: params.sourceSha256 }),
+    },
+    "human-operator",
+  );
 }
 
 function defaultRunDir(sourcePath: string, strategyId: string): string {
@@ -378,7 +440,13 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
       report.findings,
       values.catalog,
     );
-    fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), "utf8");
+    const enrichedScanReport = {
+      ...report,
+      datasetKey: computeDatasetKey(ws.profile),
+      sheetName: ws.profile.sheetName ?? null,
+      availableSheets: ws.profile.availableSheets ?? [],
+    };
+    fs.writeFileSync(jsonPath, JSON.stringify(enrichedScanReport, null, 2), "utf8");
 
     if(!quiet) console.log(
       `Done [${report.strategyId} | health=${report.healthIndex.data_health_index} (${report.healthIndex.grade})]: ${report.findings.length} findings -> ${mdPath} & ${jsonPath}`,
@@ -493,14 +561,23 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     }
 
     const healthIndex = computeDataHealthIndex(ws.profile, findings, values.catalog);
+    const dimensions = deriveHealthDimensions(healthIndex);
+    const datasetKey = computeDatasetKey(ws.profile);
     const reportPath = path.join(outDir, 'report.json');
     if (values.report && path.resolve(values.report) !== reportPath) fs.copyFileSync(path.resolve(values.report), reportPath);
-    const persistedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport;
+    const persistedReport = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport & {
+      datasetKey?: string;
+      sheetName?: string | null;
+      availableSheets?: string[];
+    };
     persistedReport.sourcePath = path.resolve(filePath);
     persistedReport.findings = findings;
     persistedReport.privacyMode = privacyMode;
     if (outboundPayloadHash) persistedReport.outboundPayloadHash = outboundPayloadHash;
     persistedReport.healthIndex = healthIndex;
+    persistedReport.datasetKey = datasetKey;
+    persistedReport.sheetName = ws.profile.sheetName ?? null;
+    persistedReport.availableSheets = ws.profile.availableSheets ?? [];
     fs.writeFileSync(reportPath, JSON.stringify(persistedReport, null, 2));
     let cases = buildGateCaseFiles(ws.profile, findings, {
       autoApproveDeterministic: !values["no-auto-approve"],
@@ -525,7 +602,6 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
 
     const manifest = createDecisionManifest(ws.profile, privacyMode, cases);
     const manifestPath = path.join(outDir, "cases_manifest.json");
-    writeManifest(manifestPath, toStudioCases(cases));
 
     const extraSensitiveColumns = values["sensitive-cols"]
       ? values["sensitive-cols"]
@@ -546,6 +622,43 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       findings, policyOverlays, outboundPayloadHash, rulesSha256: computeRulesetSha256(rules),
     });
 
+    // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
+    const excludedSensitiveSet = new Set(gateResult.meta.excluded_sensitive_columns);
+    const trialDiffsByFinding = new Map<
+      string,
+      Array<{ rowId: string | number; column: string; before: unknown; after: unknown }>
+    >();
+    for (const preview of gateResult.dryRun.opPreviews) {
+      if (preview.cellDiffSamples.length === 0) continue;
+      const sanitized = sanitizeAuditOpAndDiffs(
+        preview.op,
+        preview.cellDiffSamples,
+        excludedSensitiveSet,
+        gateResult.meta.primary_key,
+      );
+      const list = trialDiffsByFinding.get(preview.op.findingId) ?? [];
+      for (const s of sanitized.sampleDiffs) {
+        list.push({
+          rowId: s.primaryKeyValue,
+          column: s.column,
+          before: s.before,
+          after: s.after,
+        });
+      }
+      trialDiffsByFinding.set(preview.op.findingId, list);
+    }
+    const studioCases = toStudioCases(cases).map((c) => {
+      const diffs = c.findingId ? trialDiffsByFinding.get(c.findingId) : undefined;
+      const nextHints: Record<string, unknown> = {
+        ...(c.uiHints ?? {}),
+        datasetKey,
+        ...(ws.profile.sheetName !== undefined ? { sheetName: ws.profile.sheetName } : {}),
+        ...(diffs && diffs.length > 0 ? { trialDiffs: diffs } : {}),
+      };
+      return { ...c, uiHints: nextHints };
+    });
+    writeManifest(manifestPath, studioCases);
+
     const mcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
     const mcpSnippet = buildReadyMcpConfigSnippet({
       sourceFile: filePath,
@@ -553,13 +666,24 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     });
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpSnippet, null, 2), "utf8");
 
+    const deduplicatedRows = gateResult.meta.deduplicated_rows ?? gateResult.deduplicatedRows ?? 0;
     const gateSummaryJsonPath = path.join(outDir, "gate_summary.json");
     fs.writeFileSync(
       gateSummaryJsonPath,
       JSON.stringify(
         {
-          meta: gateResult.meta,
-          healthIndex,
+          meta: {
+            ...gateResult.meta,
+            deduplicated_rows: deduplicatedRows,
+          },
+          healthIndex: {
+            ...healthIndex,
+            dimensions,
+          },
+          dimensions,
+          datasetKey,
+          sheetName: ws.profile.sheetName ?? null,
+          availableSheets: ws.profile.availableSheets ?? [],
           extraSensitiveColumns,
           ...(values.rules ? {rulesPath: new RuleStore(values.rules).rulesPath} : {}),
           includeCanary: values['include-canary'],
@@ -585,6 +709,22 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       }),
       "utf8",
     );
+
+    if (!quiet) {
+      await ensureRunAuditEntry({
+        outDir,
+        sourcePath: filePath,
+        sourceSha256: ws.profile.sourceHash,
+        duckdbPath,
+        chainHeadHash: gateResult.chainHeadHash,
+        conservation: {
+          raw: gateResult.meta.raw_row_count,
+          clean: gateResult.meta.clean_row_count,
+          quarantined: gateResult.meta.quarantined_conflict_rows,
+          deduplicated: deduplicatedRows,
+        },
+      });
+    }
 
     if(!quiet) console.log(
       `Gate ready [health=${gateResult.meta.data_health_index} (${gateResult.meta.health_grade}) | clean=${gateResult.meta.clean_row_count}/${gateResult.meta.raw_row_count} | quarantined=${gateResult.meta.quarantined_conflict_rows}] -> ${duckdbPath}`,
@@ -883,14 +1023,18 @@ async function cmdStudio(argv: string[]): Promise<void> {
           ? report.sheetName.trim()
           : report?.profile?.sheetName;
       const plugin = await loadPlugin(report?.pluginName);
-      ws = sourcePath
-        ? await createWorkspace({
-            sourcePath,
-            preferredPk: report?.profile?.primaryKey,
-            plugin,
-            sheet: reportSheet,
-          })
-        : undefined;
+      const sourceExistsOnDisk = Boolean(
+        sourcePath && fs.existsSync(sourcePath) && fs.statSync(sourcePath).isFile(),
+      );
+      ws =
+        sourcePath && sourceExistsOnDisk
+          ? await createWorkspace({
+              sourcePath,
+              preferredPk: report?.profile?.primaryKey,
+              plugin,
+              sheet: reportSheet,
+            })
+          : undefined;
       if (ws) await plugin?.setup?.(ws);
 
       handle = await startStudioWithPortFallback(
@@ -900,13 +1044,18 @@ async function cmdStudio(argv: string[]): Promise<void> {
           runsDir,
           sourcePath,
           sourceSha256: pinnedSourceSha256,
+          profile: ws?.profile ?? report?.profile,
           runbooksDir,
           ws,
           ownsInitialWorkspace: Boolean(ws),
           plugin,
           findings: report?.findings,
           healthIndex: report?.healthIndex
-            ? { score: report.healthIndex.data_health_index, grade: report.healthIndex.grade }
+            ? {
+                score: report.healthIndex.data_health_index,
+                grade: report.healthIndex.grade,
+                dimensions: deriveHealthDimensions(report.healthIndex),
+              }
             : undefined,
           excludedColumns: summary?.meta?.excluded_sensitive_columns,
           extraSensitiveColumns: summary?.extraSensitiveColumns,
@@ -915,7 +1064,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
                 raw: summary.meta.raw_row_count,
                 clean: summary.meta.clean_row_count,
                 quarantined: summary.meta.quarantined_conflict_rows,
-                deduplicated: summary.meta.deduplicated_rows,
+                deduplicated: summary.meta.deduplicated_rows ?? 0,
               }
             : undefined,
           outDir,
@@ -951,38 +1100,114 @@ async function cmdStudio(argv: string[]): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
 }
 
+async function cmdDeliver(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      run: { type: "string" },
+      format: { type: "string", default: "both" },
+      out: { type: "string" },
+      "no-escape-formulas": { type: "boolean", default: false },
+    },
+  });
+  if (!values.run) {
+    throw new Error(
+      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--no-escape-formulas]",
+    );
+  }
+  const fmt = (values.format ?? "both").trim().toLowerCase();
+  if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "both") {
+    throw new Error(`Invalid --format '${values.format}'. Expected one of: xlsx, csv, both`);
+  }
+  const result = await exportDeliveryPack({
+    runDir: values.run,
+    format: fmt as DeliveryExportFormat,
+    out: values.out,
+    escapeFormulas: !values["no-escape-formulas"],
+  });
+  console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+}
+
 export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
- // Read-only MCP, verify and benchmark processes must not need a writable current directory.
+ // Read-only MCP, verify, deliver and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
  if(cmd==='bench'){await cmdBench(rest);return;}
  if(cmd==='verify'){await cmdVerify(rest);return;}
  if(cmd==='verify-export'){await cmdVerifyExport(rest);return;}
  if(cmd==='studio'){await cmdStudio(rest);return;}
+ if(cmd==='deliver'){await cmdDeliver(rest);return;}
  if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
-  console.error('Usage: tsx src/cli.ts <diagnose|gate|verify|verify-export|studio|mcp|bench|execute> ...');
+  console.error('Usage: tsx src/cli.ts <diagnose|gate|deliver|verify|verify-export|studio|mcp|bench|execute> ...');
   process.exitCode=1;return;
+ }
+ if(cmd==='diagnose' || cmd==='gate') {
+  let parsedArgs: { sourcePath: string | undefined; args: string[] };
+  try {
+   parsedArgs = parseLegacyIngestArgs(cmd, rest);
+  } catch (err) {
+   console.error(err instanceof Error ? err.message : String(err));
+   process.exitCode = 1;
+   return;
+  }
+  fs.mkdirSync('runs',{recursive:true});
+  const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+  const {sourcePath,args}=parsedArgs;
+  let command:unknown;
+  let resolvedSourceSha256: string | undefined;
+  const isRegularSource = Boolean(
+   sourcePath && fs.existsSync(sourcePath) && fs.statSync(sourcePath).isFile(),
+  );
+  if(!isRegularSource) {
+   command = { type: cmd === 'diagnose' ? 'scan' : 'compile', ...(sourcePath ? { sourcePath } : {}), args };
+  } else if(cmd==='diagnose') {
+   command={type:'scan',sourcePath,args};
+  } else {
+   resolvedSourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath!)).digest('hex');
+   command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256:resolvedSourceSha256,caseVersion:caseVersion({sourceSha256:resolvedSourceSha256})};
+  }
+  const result=await executeCliCommand(engine,command);
+  if(cmd==='gate' && result.ok && sourcePath && resolvedSourceSha256) {
+   const gateData = result.data as {
+    duckdbPath?: string;
+    chainHeadHash?: string;
+    deduplicatedRows?: number;
+    meta?: {
+     raw_row_count: number;
+     clean_row_count: number;
+     quarantined_conflict_rows: number;
+     deduplicated_rows?: number;
+    };
+   } | undefined;
+   if(gateData?.duckdbPath && gateData.meta) {
+    const outDir = path.dirname(gateData.duckdbPath);
+    await ensureRunAuditEntry({
+     outDir,
+     sourcePath,
+     sourceSha256: resolvedSourceSha256,
+     duckdbPath: gateData.duckdbPath,
+     chainHeadHash: gateData.chainHeadHash ?? '',
+     conservation: {
+      raw: gateData.meta.raw_row_count,
+      clean: gateData.meta.clean_row_count,
+      quarantined: gateData.meta.quarantined_conflict_rows,
+      deduplicated: gateData.meta.deduplicated_rows ?? gateData.deduplicatedRows ?? 0,
+     },
+    });
+   }
+  }
+  if(result.ok) console.log(JSON.stringify(result));
+  else console.error(JSON.stringify(result));
+  if(!result.ok) process.exitCode=1;
+  return;
  }
  fs.mkdirSync('runs',{recursive:true});
  const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+ const raw=rest.join(' ');
  let command:unknown;
- if(cmd==='execute') {
-  const raw=rest.join(' ');
-  try {command=JSON.parse(raw);} catch {command=raw;}
- } else {
-  try {
-   const {sourcePath,args}=parseLegacyIngestArgs(cmd,rest);
-   if(!sourcePath || !fs.statSync(sourcePath).isFile()) throw new Error('Expected an input file');
-   if(cmd==='diagnose') {
-    command={type:'scan',sourcePath,args};
-   } else {
-    const sourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
-    command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256,caseVersion:caseVersion({sourceSha256})};
-   }
-  } catch {command=null;}
- }
+ try {command=JSON.parse(raw);} catch {command=raw;}
  const result=await executeCliCommand(engine,command);
- if(cmd==='execute'||result.ok) console.log(JSON.stringify(result));
- else console.error(JSON.stringify(result));
+ console.log(JSON.stringify(result));
  if(!result.ok) process.exitCode=1;
 }

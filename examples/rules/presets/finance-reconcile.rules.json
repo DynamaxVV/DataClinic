@@ -1,0 +1,107 @@
+{
+  "schemaVersion": "1.0",
+  "version": 6,
+  "updatedAt": "2026-12-06T00:00:00.000Z",
+  "rules_sha256": "83eb28025b01643c0764a2f24b398fb2cb752d3c4aed0f36b7f31e5391089ca5",
+  "rules": [
+    {
+      "id": "rule-finance-01-numeric-amount",
+      "type": "numeric_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "资金流水交易金额不允许 0 元占位或科学计数法截断，异常流水隔离对账。",
+      "sourceCaseId": "preset-finance-01",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "交易金额",
+      "disallowZero": true,
+      "disallowSciNotation": true,
+      "action": "quarantine"
+    },
+    {
+      "id": "rule-finance-02-privacy-card",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "银行卡号必须从洁净供数视图物理剥离，禁止向外部模型泄露金融账号。",
+      "sourceCaseId": "preset-finance-02",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "银行卡号",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-finance-03-privacy-account",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "收款人账号涉及资金敏感信息，强制剥离出下游分析视图。",
+      "sourceCaseId": "preset-finance-03",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "收款人账号",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-finance-04-conflict-exact-dup",
+      "type": "conflict_routing_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "财务流水全行一致可能是同秒同额的真实两笔交易，禁止自动去重，必须交人工复核。",
+      "sourceCaseId": "preset-finance-04",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "findingPattern": "nonai-exact-dup-rows",
+      "route": "hold_for_human"
+    },
+    {
+      "id": "rule-finance-05-conflict-voucher",
+      "type": "conflict_routing_policy",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "同一凭证号/流水号对应不同金额或对手方时强制隔离核查。",
+      "sourceCaseId": "preset-finance-05",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "findingPattern": "nonai-dup-pk-",
+      "route": "quarantine"
+    },
+    {
+      "id": "rule-finance-06-metric-ledger",
+      "type": "metric_mix_guard",
+      "enabled": true,
+      "createdAt": "2026-12-06T00:00:00.000Z",
+      "rationale": "多币种对账表禁止跨币种直接汇总发生额，聚合前必须按币种过滤或分组。",
+      "sourceCaseId": "preset-finance-06",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "valueColumn": "发生额",
+      "dimensionColumn": "币种",
+      "requireFilterOnAggregate": true
+    }
+  ]
+}

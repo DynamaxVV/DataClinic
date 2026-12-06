@@ -4,10 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { deflateRawSync } from "node:zlib";
-import { DuckDBInstance } from "@duckdb/node-api";
+import { DuckDBInstance, DuckDBUnionValue, DuckDBVariantValue } from "@duckdb/node-api";
 import { resolveCacheRoot } from "../src/cache.js";
-import { buildSqliteSnapshot, buildSqliteSnapshotAsync } from "../src/ingest/csv-loader.js";
-import { inspectTableSource } from "../src/ingest/formats.js";
+import { buildSqliteSnapshot, buildSqliteSnapshotAsync, computeDatasetKey } from "../src/ingest/csv-loader.js";
+import { formatParquetValue, inspectTableSource, readXlsx } from "../src/ingest/formats.js";
 import { createWorkspace } from "../src/ingest/workspace.js";
 
 const root = path.join(resolveCacheRoot(), `ingest-formats-${process.pid}-${Date.now()}`);
@@ -306,5 +306,110 @@ describe("multi-format ingestion", () => {
     await bad("traversal.xlsx", zip([...workbookEntries(), { name: "../escape.xml", data: "<x/>" }]), /path traversal/);
     const huge = Buffer.alloc(64 * 1024 * 1024 + 1, 65);
     await bad("bomb.xlsx", zip([{ name: "xl/workbook.xml", data: huge, descriptor: true, reportedSize: 1 }]), /oversized|limit/);
+    await bad("parq.csv", Buffer.from("PAR1fakePAR1"), /Parquet \(PAR1\)/);
+  });
+
+  it("hardens XLSX sparse bounds, time/duration numFmts, sci serials, title banners, duplicate malformed row r, Parquet Union/NaN, multiline CSV headers, and computeDatasetKey", async () => {
+    // 1. computeDatasetKey isolates multi-sheet XLSX sheets while preserving raw file sourceHash
+    const s1 = await createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: "停车&数据" });
+    const s2 = await createWorkspace({ sourcePath: xlsxPath, cacheDir, sheet: "第二表" });
+    try {
+      assert.equal(s1.profile.sourceHash, s2.profile.sourceHash);
+      assert.notEqual(computeDatasetKey(s1.profile), computeDatasetKey(s2.profile));
+      assert.ok(computeDatasetKey(s1.profile).endsWith(":sheet:停车&数据"));
+      assert.ok(computeDatasetKey(s2.profile).endsWith(":sheet:第二表"));
+    } finally {
+      await Promise.all([s1.close(), s2.close()]);
+    }
+
+    // 2. Time/duration numFmts (18..21, 45..47) + scientific-notation Excel serials + A1 title banner + duplicate malformed <row r>
+    const timeStyles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="21"/><xf numFmtId="46"/><xf numFmtId="14"/></cellXfs></styleSheet>`;
+    const bannerSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>2026年数据汇总表</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>编号</t></is></c><c r="B2" t="inlineStr"><is><t>时刻</t></is></c><c r="C2" t="inlineStr"><is><t>时长</t></is></c><c r="D2" t="inlineStr"><is><t>日期</t></is></c></row>
+      <row r="3"><c r="A3"><v>1</v></c><c r="B3" s="1"><v>5e-1</v></c><c r="C3" s="2"><v>1.25</v></c><c r="D3" s="3"><v>4.52925e4</v></c></row>
+      <row r="4"><c r="A4"><v>2</v></c><c r="E4" t="inlineStr"><is><t>overflow1</t></is></c></row>
+      <row r="4"><c r="A4"><v>3</v></c><c r="XFD4" t="inlineStr"><is><t>overflow2</t></is></c></row>
+    </sheetData></worksheet>`;
+    const bannerPath = path.join(root, "banner-time.xlsx");
+    fs.writeFileSync(
+      bannerPath,
+      zip(
+        workbookEntries().map((e) =>
+          e.name === "xl/styles.xml"
+            ? { ...e, data: timeStyles }
+            : e.name === "xl/worksheets/sheet1.xml"
+              ? { ...e, data: bannerSheet }
+              : e,
+        ),
+      ),
+    );
+    const wsBanner = await createWorkspace({ sourcePath: bannerPath, cacheDir });
+    try {
+      assert.deepEqual(
+        wsBanner.profile.columns.map((c) => c.name),
+        ["编号", "时刻", "时长", "日期"],
+      );
+      assert.equal(wsBanner.profile.rowCount, 1);
+      assert.equal(wsBanner.profile.malformedRowCount, 2);
+      const r0 = wsBanner.profile.sampleRows[0];
+      assert.equal(r0["时刻"], "12:00:00");
+      assert.equal(r0["时长"], "30:00:00");
+      assert.equal(r0["日期"], "2024-01-01 12:00:00");
+    } finally {
+      await wsBanner.close();
+    }
+
+    // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
+    const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
+    const sparseBuf = zip(
+      workbookEntries().map((e) =>
+        e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: sparseHeaderSheet } : e,
+      ),
+    );
+    assert.throws(() => readXlsx(sparseBuf), /sparse column span|column limit/i);
+
+    // 4. Multiline quoted CSV header
+    const multiHeaderCsv = path.join(root, "multiline-header.csv");
+    fs.writeFileSync(multiHeaderCsv, '"编号","项目\n名称","金额\r\n(元)"\n1,东湖,100\n', "utf8");
+    const wsMulti = await createWorkspace({ sourcePath: multiHeaderCsv, cacheDir });
+    try {
+      assert.deepEqual(
+        wsMulti.profile.columns.map((c) => c.name),
+        ["编号", "项目 名称", "金额 (元)"],
+      );
+      assert.equal(wsMulti.profile.rowCount, 1);
+    } finally {
+      await wsMulti.close();
+    }
+
+    // 5. Parquet NaN/Infinity floats & DuckDBUnionValue/DuckDBVariantValue nulls normalize cleanly to SQL NULL
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", null)), null);
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", 42)), "42");
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", Number.NaN)), null);
+    assert.equal(formatParquetValue(new DuckDBVariantValue(null)), null);
+    assert.equal(formatParquetValue(Number.POSITIVE_INFINITY), null);
+    assert.equal(formatParquetValue(Number.NEGATIVE_INFINITY), null);
+
+    const specialParq = path.join(root, "union-nan.parquet");
+    const inst = await DuckDBInstance.create(":memory:");
+    const conn = await inst.connect();
+    try {
+      await conn.run(
+        `COPY (SELECT 1 AS id, 'NaN'::DOUBLE AS score UNION ALL SELECT 2, 'Infinity'::DOUBLE UNION ALL SELECT 3, 12.5::DOUBLE) TO '${specialParq.replaceAll("'", "''")}' (FORMAT PARQUET)`,
+      );
+    } finally {
+      conn.closeSync();
+      inst.closeSync();
+    }
+    const wsParq = await createWorkspace({ sourcePath: specialParq, cacheDir });
+    try {
+      const q = await wsParq.query("SELECT * FROM dataset ORDER BY _row_id");
+      assert.equal(q.rows[0].score, null);
+      assert.equal(q.rows[1].score, null);
+      assert.equal(q.rows[2].score, "12.5");
+    } finally {
+      await wsParq.close();
+    }
   });
 });

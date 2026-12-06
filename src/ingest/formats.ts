@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { crc32, inflateRawSync } from "node:zlib";
-import { DuckDBInstance } from "@duckdb/node-api";
+import { DuckDBInstance, DuckDBUnionValue, DuckDBVariantValue } from "@duckdb/node-api";
 import type { TableFormat, TableSourceInspection } from "../types.js";
 
 export const SUPPORTED_TABLE_EXTENSIONS = [".csv", ".tsv", ".jsonl", ".ndjson", ".xlsx", ".parquet"] as const;
@@ -28,6 +28,9 @@ export function assertTextTableBuffer(raw: Buffer, sourcePath: string): void {
   if (raw.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
     throw new Error(`Disguised binary format: '${fileName}' is a ZIP/XLSX binary archive masquerading as a text table; export as UTF-8 CSV first.`);
   }
+  if (raw.subarray(0, 4).toString("ascii") === "PAR1") {
+    throw new Error(`Disguised binary format: '${fileName}' is a Parquet (PAR1) binary file masquerading as a text table; rename to .parquet or export as UTF-8 CSV.`);
+  }
   if (raw.subarray(0, 5).toString("ascii") === "%PDF-") {
     throw new Error(`Disguised binary format: '${fileName}' is a PDF file, not a CSV/JSONL table.`);
   }
@@ -40,7 +43,7 @@ export function assertTextTableBuffer(raw: Buffer, sourcePath: string): void {
 export function sanitizeHeaders(rawHeaders: string[]): string[] {
   const used = new Set<string>();
   return rawHeaders.map((raw, idx) => {
-    let base = raw.replaceAll("\0", "").trim() || `Unnamed_${idx + 1}`;
+    let base = raw.replaceAll("\0", "").replace(/\s*\r?\n\s*/g, " ").trim() || `Unnamed_${idx + 1}`;
     if (base.toLowerCase() === "_row_id") base = "_row_id_orig";
     let candidate = base;
     let suffix = 2;
@@ -263,9 +266,12 @@ function strings(archive: XlsxArchive, partPath: string): string[] {
   return result;
 }
 
-function dateStyleIds(archive: XlsxArchive, partPath: string): Set<number> {
+const MAX_XLSX_COLUMNS = 1024;
+const EXCEL_SERIAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function dateStyleKinds(archive: XlsxArchive, partPath: string): Map<number, "date" | "time"> {
   const xml = archive.xml(partPath);
-  const result = new Set<number>();
+  const result = new Map<number, "date" | "time">();
   if (!xml) return result;
   const formats = new Map<number, string>();
   const xfs: number[] = [];
@@ -275,20 +281,36 @@ function dateStyleIds(archive: XlsxArchive, partPath: string): Set<number> {
     if (name === "xf" && stack.at(-1)?.split(":").pop() === "cellXfs") xfs.push(Number(attrs.numFmtId ?? 0));
   });
   xfs.forEach((id, index) => {
-    const builtin = (id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58);
+    const builtinTime = (id >= 18 && id <= 21) || (id >= 45 && id <= 47);
+    if (builtinTime) {
+      result.set(index, "time");
+      return;
+    }
+    const builtinDate = (id >= 14 && id <= 17) || id === 22 || (id >= 27 && id <= 36) || (id >= 50 && id <= 58);
     const fmt = (formats.get(id) ?? "").replace(/"[^"]*"|\\.|\[[^\]]*\]|_.|\*./g, "");
     const withoutFractionalSeconds = fmt.replace(/ss\.0+/gi, "ss.");
     const numeric = /[0#]/.test(withoutFractionalSeconds);
     const dateTokens = /(?<![a-z])(?:[ymdhs]*(?:yy|dd|hh|ss)[ymdhs]*|am\/pm)(?![a-z])/i.test(withoutFractionalSeconds)
       || /(?:(?<![a-z])[ymdhs]+\s*[-/:年月日时分秒]|[-/:年月日时分秒]\s*[ymdhs]+(?![a-z]))/i.test(withoutFractionalSeconds);
     const namedNumeric = /^(?:general|standard)$/i.test(fmt.trim());
-    if (builtin || (!namedNumeric && !numeric && dateTokens)) result.add(index);
+    if (builtinDate || (!namedNumeric && !numeric && dateTokens)) result.set(index, "date");
   });
   return result;
 }
 
+function excelTime(raw: string): string {
+  if (!EXCEL_SERIAL_RE.test(raw)) return raw;
+  const serial = Number(raw);
+  if (!Number.isFinite(serial) || serial < 0 || serial > 2_958_465) return raw;
+  const totalSeconds = Math.round(serial * 86_400);
+  const hours = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 function excelDate(raw: string, date1904: boolean): string {
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) return raw;
+  if (!EXCEL_SERIAL_RE.test(raw)) return raw;
   const serial = Number(raw);
   if (!Number.isFinite(serial) || serial < 0 || serial > 2_958_465) return raw;
   const days = Math.floor(serial);
@@ -310,6 +332,13 @@ function columnIndex(ref: string): number {
   return column - 1;
 }
 
+interface SparseXlsxRow {
+  rowNo: number;
+  cells: Map<number, string>;
+  nonEmptyCols: number[];
+  maxNonEmptyCol: number;
+}
+
 export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
   const archive = new XlsxArchive(raw);
   const book = workbook(archive);
@@ -318,19 +347,66 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     ? Number.isInteger(selector) && selector >= 0 ? book.sheets[selector] : undefined
     : book.sheets.find((s) => s.name === selector);
   if (!selected) throw new Error(`Invalid worksheet ${String(selector)}; available sheets: ${names.join(", ")}`);
-  const shared = strings(archive, book.sharedStringsPath), dateStyles = dateStyleIds(archive, book.stylesPath);
+  const shared = strings(archive, book.sharedStringsPath), styleKinds = dateStyleKinds(archive, book.stylesPath);
   const rows: (string | null)[][] = [], malformed: ParsedTable["malformed"] = [];
-  let headers: string[] | undefined, row: (string | null)[] | undefined, pending: (string | null)[][] = [];
+  const usedMalformedLineNos = new Set<number>();
+  let headers: string[] | undefined;
+  let candidateBanner: SparseXlsxRow | undefined;
+  let blankRowsAfterBanner = 0;
+  let pendingBlankRows = 0;
+  let rowCells: Map<number, string> | undefined;
   let rowNo = 0, nextColumn = 0;
   let cell: { col: number; type: string; style: number; value: string; inline: string; hasValue: boolean; hasInline: boolean } | undefined;
+
+  const allocMalformedLineNo = (desired: number): number => {
+    let n = Number.isInteger(desired) && desired > 0 ? desired : 1;
+    while (usedMalformedLineNos.has(n)) n += 1;
+    usedMalformedLineNos.add(n);
+    return n;
+  };
+
+  const lockHeaders = (src: SparseXlsxRow): void => {
+    if (src.maxNonEmptyCol >= MAX_XLSX_COLUMNS) {
+      throw new Error(`Invalid XLSX: sparse column span (${src.maxNonEmptyCol + 1}) exceeds maximum supported column limit (${MAX_XLSX_COLUMNS})`);
+    }
+    const headerCells = Array.from({ length: src.maxNonEmptyCol + 1 }, (_, i) => src.cells.get(i) ?? "");
+    headers = sanitizeHeaders(headerCells);
+  };
+
+  const ingestDataRow = (src: SparseXlsxRow): void => {
+    const expectedLen = headers!.length;
+    if (src.nonEmptyCols.length === 0) {
+      pendingBlankRows += 1;
+      return;
+    }
+    for (let k = 0; k < pendingBlankRows; k += 1) {
+      rows.push(headers!.map(() => null));
+    }
+    pendingBlankRows = 0;
+    if (src.maxNonEmptyCol >= expectedLen) {
+      const previewCols = src.nonEmptyCols.slice(0, 32).map((c) => [c + 1, src.cells.get(c) ?? ""]);
+      malformed.push({
+        lineNo: allocMalformedLineNo(src.rowNo),
+        rawLine: JSON.stringify(previewCols).slice(0, 1000),
+        error: `Column count mismatch: expected ${expectedLen}, got ${src.maxNonEmptyCol + 1}`,
+      });
+    } else {
+      rows.push(Array.from({ length: expectedLen }, (_, i) => src.cells.get(i) ?? null));
+    }
+  };
+
   readXml(archive.xml(selected.target, true)!, (event, name, attrs, stack) => {
     const parent = stack.at(-1)?.split(":").pop();
     if (event === "start" && name === "row" && parent === "sheetData") {
-      row = []; nextColumn = 0; rowNo = Number(attrs.r) || rowNo + 1;
-    } else if (event === "start" && name === "c" && row) {
+      rowCells = new Map();
+      nextColumn = 0;
+      const parsedR = attrs.r !== undefined && /^\d+$/.test(attrs.r) ? Number(attrs.r) : 0;
+      rowNo = parsedR > 0 ? parsedR : rowNo + 1;
+    } else if (event === "start" && name === "c" && rowCells) {
       const col = attrs.r ? columnIndex(attrs.r) : nextColumn;
       if (col < nextColumn || col >= 16_384) throw new Error("Invalid XLSX: duplicate or out-of-order cell");
-      nextColumn = col + 1; cell = { col, type: attrs.t ?? "n", style: Number(attrs.s ?? 0), value: "", inline: "", hasValue: false, hasInline: false };
+      nextColumn = col + 1;
+      cell = { col, type: attrs.t ?? "n", style: Number(attrs.s ?? 0), value: "", inline: "", hasValue: false, hasInline: false };
     } else if (event === "start" && cell && name === "v" && parent === "c") {
       cell.hasValue = true;
     } else if (event === "start" && cell && name === "is" && parent === "c") {
@@ -338,7 +414,7 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
     } else if (event === "text" && cell) {
       if (parent === "v") cell.value += name;
       if (parent === "t" && stack.some((s) => s.split(":").pop() === "is") && !stack.some((s) => s.split(":").pop() === "rPh")) cell.inline += name;
-    } else if (event === "end" && name === "c" && cell && row) {
+    } else if (event === "end" && name === "c" && cell && rowCells) {
       if (!cell.hasValue && !cell.hasInline) { cell = undefined; return; }
       let value = cell.value;
       if (cell.type === "s") {
@@ -348,26 +424,56 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
       } else if (cell.type === "inlineStr") value = excelText(cell.inline);
       else if (cell.type === "str") value = excelText(value);
       else if (cell.type === "b") value = value === "1" ? "true" : value === "0" ? "false" : value;
-      else if ((cell.type === "n" || cell.type === "") && value && dateStyles.has(cell.style)) value = excelDate(value, book.date1904);
-      row[cell.col] = value.replaceAll("\0", ""); cell = undefined;
-    } else if (event === "end" && name === "row" && row) {
-      const current = Array.from({ length: row.length }, (_, i) => row![i] ?? null);
-      const nonempty = current.some((v) => v !== null && v !== "");
-      if (!headers && nonempty) {
-        while (current.length && (current.at(-1) === null || current.at(-1) === "")) current.pop();
-        headers = sanitizeHeaders(current.map((v) => v ?? ""));
-      } else if (headers) {
-        if (!nonempty) pending.push(current);
-        else {
-          rows.push(...pending.map(() => headers!.map(() => null))); pending = [];
-          if (current.slice(headers.length).some((v) => v !== null && v !== "")) {
-            malformed.push({ lineNo: rowNo, rawLine: JSON.stringify(current).slice(0, 1000), error: `Column count mismatch: expected ${headers.length}, got ${current.length}` });
-          } else rows.push(headers.map((_, i) => current[i] ?? null));
-        }
+      else if ((cell.type === "n" || cell.type === "") && value) {
+        const kind = styleKinds.get(cell.style);
+        if (kind === "time") value = excelTime(value);
+        else if (kind === "date") value = excelDate(value, book.date1904);
       }
-      row = undefined;
+      const cleaned = value.replaceAll("\0", "");
+      if (cleaned !== "") {
+        rowCells.set(cell.col, cleaned);
+      }
+      cell = undefined;
+    } else if (event === "end" && name === "row" && rowCells) {
+      const nonEmptyCols = [...rowCells.keys()].sort((a, b) => a - b);
+      const maxNonEmptyCol = nonEmptyCols.length > 0 ? nonEmptyCols[nonEmptyCols.length - 1] : -1;
+      const sparse: SparseXlsxRow = { rowNo, cells: rowCells, nonEmptyCols, maxNonEmptyCol };
+
+      if (!headers) {
+        if (nonEmptyCols.length === 0) {
+          if (candidateBanner) blankRowsAfterBanner += 1;
+        } else if (!candidateBanner) {
+          // If the very first non-empty row has only a single cell in column A (col 0),
+          // buffer it as a potential title banner until we inspect the next non-empty row.
+          if (nonEmptyCols.length === 1 && nonEmptyCols[0] === 0) {
+            candidateBanner = sparse;
+          } else {
+            lockHeaders(sparse);
+          }
+        } else {
+          // Second non-empty row: if it has >= 2 header columns, the A1 row was a title banner -> skip it.
+          if (nonEmptyCols.length >= 2) {
+            candidateBanner = undefined;
+            blankRowsAfterBanner = 0;
+            lockHeaders(sparse);
+          } else {
+            // Genuine 1-column sheet: promote A1 row as header and ingest any blank rows + current row.
+            lockHeaders(candidateBanner);
+            candidateBanner = undefined;
+            pendingBlankRows += blankRowsAfterBanner;
+            blankRowsAfterBanner = 0;
+            ingestDataRow(sparse);
+          }
+        }
+      } else {
+        ingestDataRow(sparse);
+      }
+      rowCells = undefined;
     }
   });
+  if (!headers && candidateBanner) {
+    lockHeaders(candidateBanner);
+  }
   if (!headers?.length) throw new Error(`XLSX sheet '${selected.name}' is empty`);
   return { headers, rows, malformed, sheetName: selected.name, availableSheets: names };
 }
@@ -404,6 +510,18 @@ export async function inspectTableSource(sourcePath: string): Promise<TableSourc
   return { sourcePath: absSource, format, sheets, ...(sheets.length ? { defaultSheet: sheets[0] } : {}) };
 }
 
+export function formatParquetValue(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof DuckDBUnionValue || value instanceof DuckDBVariantValue) {
+    return formatParquetValue(value.value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    return String(value);
+  }
+  return String(value).replaceAll("\0", "");
+}
+
 export async function readParquet(raw: Buffer): Promise<ParsedTable> {
   // DuckDB interprets glob characters in paths. A private immutable copy ensures that
   // it reads exactly the bytes we hash, even for filenames containing glob syntax.
@@ -420,7 +538,7 @@ export async function readParquet(raw: Buffer): Promise<ParsedTable> {
         const reader = await conn.runAndReadAll(`SELECT * FROM read_parquet('${escaped}', hive_partitioning = false)`);
         try {
           const headers = sanitizeHeaders(reader.columnNames());
-          const rows = reader.getRows().map((row) => row.map((value) => value == null ? null : String(value).replaceAll("\0", "")));
+          const rows = reader.getRows().map((row) => row.map((value) => formatParquetValue(value)));
           return { headers, rows, malformed: [] };
         } finally { reader.closeSync(); }
       } finally { conn.closeSync(); }

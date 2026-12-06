@@ -15,12 +15,12 @@ export class KnownValues {
   add(value: string, kind: PiiKind): void {
     const trimmed = value.trim();
     if (
-      Buffer.byteLength(value, 'utf8') >= 8 &&
+      Buffer.byteLength(trimmed, 'utf8') >= 8 &&
       !PLACEHOLDER_EXACT_RE.test(trimmed) &&
       !isPrivacySentinel(trimmed) &&
       !isMaskedValue(trimmed)
     ) {
-      this.values.set(value, kind);
+      this.values.set(trimmed, kind);
     }
   }
 

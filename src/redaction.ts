@@ -165,12 +165,14 @@ export function compactRowsForPrompt(
 }
 
 /**
- * Redact sensitive columns and inline PII tokens from row objects before sending to an LLM.
+ * Redact sensitive columns (ASCII case-insensitively, matching SQLite identifier rules)
+ * and inline PII tokens from row objects before sending to an LLM.
  */
 export function redactRows(
   rows: Record<string, unknown>[],
   sensitiveCols: Set<string>,
 ): Record<string, unknown>[] {
+  const sensitiveLower = new Set([...sensitiveCols].map((c) => c.toLowerCase()));
   return rows.map((row) => {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(row)) {
@@ -178,7 +180,7 @@ export function redactRows(
         out[key] = val;
         continue;
       }
-      if (sensitiveCols.has(key)) {
+      if (sensitiveCols.has(key) || sensitiveLower.has(key.toLowerCase())) {
         out[key] = "[REDACTED]";
         continue;
       }
@@ -237,6 +239,199 @@ export function redactProfileForPrompt(profile: TableProfile): {
   };
 }
 
+/** Strip balanced `COUNT(...)` and `LENGTH(...)` calls that contain no nested `SELECT`. */
+export function stripSafeAggregateWrappers(projection: string): string {
+  let out = "";
+  let i = 0;
+  while (i < projection.length) {
+    const ch = projection[i];
+    // Skip quoted identifiers verbatim
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const endChar = ch === "[" ? "]" : ch;
+      out += ch;
+      i += 1;
+      while (i < projection.length) {
+        if (projection[i] === endChar && endChar !== "]" && projection[i + 1] === endChar) {
+          out += endChar + endChar;
+          i += 2;
+        } else if (projection[i] === endChar) {
+          out += endChar;
+          i += 1;
+          break;
+        } else {
+          out += projection[i];
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    const prev = i > 0 ? projection[i - 1] : "";
+    const fnMatch =
+      (!prev || !/[\w\u4e00-\u9fff]/.test(prev))
+        ? /^(?:COUNT|LENGTH)\s*\(/i.exec(projection.slice(i))
+        : null;
+    if (fnMatch) {
+      let j = i + fnMatch[0].length;
+      let depth = 1;
+      while (j < projection.length && depth > 0) {
+        const c = projection[j];
+        if (c === '"' || c === "`" || c === "[") {
+          const endChar = c === "[" ? "]" : c;
+          j += 1;
+          while (j < projection.length) {
+            if (projection[j] === endChar && endChar !== "]" && projection[j + 1] === endChar) {
+              j += 2;
+            } else if (projection[j] === endChar) {
+              j += 1;
+              break;
+            } else {
+              j += 1;
+            }
+          }
+          continue;
+        }
+        if (c === "(") depth += 1;
+        else if (c === ")") depth -= 1;
+        j += 1;
+      }
+      const inner = projection.slice(i + fnMatch[0].length, j - 1);
+      if (depth === 0 && !/\bSELECT\b/i.test(inner)) {
+        out += " ";
+        i = j;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Only strip a CASE WHEN ... END block if it is non-nested, checks IS [NOT] NULL without string-probing functions,
+  // and EVERY THEN and ELSE branch returns strictly a scalar literal (number, empty string '', or NULL).
+  const safeCaseBlockRe =
+    /^CASE(?:\s+WHEN\s+(?:[^()]|\([^()]*\))+?\s+THEN\s+(?:[+-]?\d+(?:\.\d+)?|''|NULL))+(?:\s+ELSE\s+(?:[+-]?\d+(?:\.\d+)?|''|NULL))?\s+END$/i;
+  return out.replace(/\bCASE\s+WHEN[\s\S]*?\bEND\b/gi, (block) => {
+    if (/\bCASE\b/i.test(block.slice(4))) return block;
+    if (!/\bIS\s+(?:NOT\s+)?NULL\b/i.test(block)) return block;
+    if (/\b(?:SELECT|LIKE|GLOB|SUBSTR|SUBSTRING|INSTR|UNICODE|HEX|PRINTF|CHAR|REPLACE)\b/i.test(block)) {
+      return block;
+    }
+    return safeCaseBlockRe.test(block.trim()) ? " " : block;
+  });
+}
+
+/**
+ * Depth-aware extractor for every SELECT projection clause in comment/literal-stripped SQL.
+ * Handles nested parentheses (e.g. `SELECT COALESCE(a, 1), phone FROM dataset`) and subqueries cleanly.
+ */
+export function extractSelectProjections(
+  codeOnly: string,
+): Array<{ projection: string; depth: number }> {
+  const results: Array<{ projection: string; depth: number }> = [];
+  const openSelects: Array<{ start: number; depth: number }> = [];
+  let depth = 0;
+  let i = 0;
+
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const endChar = ch === "[" ? "]" : ch;
+      i += 1;
+      while (i < codeOnly.length) {
+        if (codeOnly[i] === endChar && endChar !== "]" && codeOnly[i + 1] === endChar) {
+          i += 2;
+        } else if (codeOnly[i] === endChar) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < codeOnly.length) {
+        if (codeOnly[i] === "'" && codeOnly[i + 1] === "'") i += 2;
+        else if (codeOnly[i] === "'") {
+          i += 1;
+          break;
+        } else i += 1;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      while (openSelects.length > 0 && openSelects[openSelects.length - 1].depth >= depth) {
+        const closed = openSelects.pop()!;
+        results.push({
+          projection: codeOnly.slice(closed.start, i),
+          depth: closed.depth,
+        });
+      }
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+
+    const prev = i > 0 ? codeOnly[i - 1] : "";
+    if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+      if ((ch === "S" || ch === "s") && /^SELECT\b/i.test(codeOnly.slice(i))) {
+        openSelects.push({ start: i + 6, depth });
+        i += 6;
+        continue;
+      }
+      if (
+        openSelects.length > 0 &&
+        openSelects[openSelects.length - 1].depth === depth &&
+        (ch === "F" || ch === "f") &&
+        /^FROM\b/i.test(codeOnly.slice(i))
+      ) {
+        const closed = openSelects.pop()!;
+        results.push({
+          projection: codeOnly.slice(closed.start, i),
+          depth: closed.depth,
+        });
+        i += 4;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  while (openSelects.length > 0) {
+    const closed = openSelects.pop()!;
+    results.push({
+      projection: codeOnly.slice(closed.start),
+      depth: closed.depth,
+    });
+  }
+  return results;
+}
+
+const BARE_STAR_PROJECTION_RE =
+  /^(?:(?:DISTINCT|ALL)\s+)?(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\.\s*)?\*$/i;
+
+export function sqlMentionsColumnInsensitive(codeOnly: string, colName: string): boolean {
+  const lowerCode = codeOnly.toLowerCase();
+  const lowerCol = colName.toLowerCase();
+  const escaped = colName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const quoted = `"${lowerCol.replaceAll('"', '""')}"`;
+  const backtick = `\`${lowerCol.replaceAll("`", "``")}\``;
+  const bracket = `[${lowerCol}]`;
+  return (
+    lowerCode.includes(quoted) ||
+    lowerCode.includes(backtick) ||
+    lowerCode.includes(bracket) ||
+    new RegExp(`(?:^|[^\\w\u4e00-\u9fff])${escaped}(?:$|[^\\w\u4e00-\u9fff])`, "i").test(codeOnly)
+  );
+}
+
 /**
  * Check whether an agent SQL query explicitly projects a sensitive column outside aggregate/null-check wrappers.
  */
@@ -251,30 +446,15 @@ export function findProjectedSensitiveColumns(
     .replace(/'(?:''|[^'])*'/g, "''");
 
   const hits = new Set<string>();
-  const selectMatches = stripped.matchAll(/\bSELECT\s+([\s\S]*?)\bFROM\b/gi);
-  for (const match of selectMatches) {
-    let projection = match[1].trim();
-    if (projection === "*" || /^dataset\.\*$/i.test(projection)) {
+  for (const { projection: rawProj } of extractSelectProjections(stripped)) {
+    const trimmed = rawProj.trim();
+    if (BARE_STAR_PROJECTION_RE.test(trimmed)) {
       continue;
     }
 
-    // Strip safe aggregate / null-check wrappers before scanning column identifiers
-    projection = projection
-      .replace(/\bCOUNT\s*\([^)]*\)/gi, " ")
-      .replace(/\bLENGTH\s*\([^)]*\)/gi, " ")
-      .replace(/\bCASE\s+WHEN[\s\S]*?END\b/gi, (block) =>
-        /\bIS\s+(?:NOT\s+)?NULL\b/i.test(block) && !/\bTHEN\s+[^0-9'\s]/i.test(block)
-          ? " "
-          : block,
-      );
-
+    const projection = stripSafeAggregateWrappers(trimmed);
     for (const col of sensitiveCols) {
-      const escaped = col.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const quoted = `"${col.replaceAll('"', '""')}"`;
-      if (
-        projection.includes(quoted) ||
-        new RegExp(`(?:^|[^\\w\u4e00-\u9fff])${escaped}(?:$|[^\\w\u4e00-\u9fff])`).test(projection)
-      ) {
+      if (sqlMentionsColumnInsensitive(projection, col)) {
         hits.add(col);
       }
     }

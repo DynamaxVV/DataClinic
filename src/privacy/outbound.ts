@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import type { Detection } from '../contracts/privacy.js';
 import { ContractError } from '../contracts/envelope.js';
 import { PrivacyChain, type RuntimeDetection } from './index.js';
-import { isNonPiiColumn } from './detectors/column-rules.js';
+import { isNonPiiColumn, isNonPiiScalarValue } from './detectors/column-rules.js';
 import { valueRules } from './detectors/value-rules.js';
-import { pseudonym } from './pseudonym.js';
+import { pseudonymWithDigest } from './pseudonym.js';
 import { mergeSpans } from './merge.js';
 
 export type PrivacyAudit = Pick<Detection, 'kind' | 'by'> & { placeholder: string; len: number };
@@ -167,9 +167,11 @@ export async function buildRedactedOutboundPayload(
       chain.detect(
         text,
         column,
-        options.freeTextColumns?.has(column) ?? /备注|说明|办理记录/.test(column),
+        Boolean(options.freeTextColumns?.has(column)) || /备注|说明|详情|描述|办理记录|note|comment|desc|detail/i.test(column),
         registerKnown,
       );
+
+    const fingerprints = new Map<string, string>();
 
     const visit = async (v: JsonValue, column: string, transform: boolean): Promise<JsonValue> => {
       if (v === null || typeof v === 'boolean') return v;
@@ -180,7 +182,12 @@ export async function buildRedactedOutboundPayload(
         let out = text;
         for (const s of [...spans].reverse()) {
           if (s.end > text.length) throw new Error('Invalid detector offset');
-          const placeholder = pseudonym(s.kind, text.slice(s.start, s.end), options.key);
+          const { placeholder, digest } = pseudonymWithDigest(s.kind, text.slice(s.start, s.end), options.key);
+          const existing = fingerprints.get(placeholder);
+          if (existing !== undefined && existing !== digest) {
+            throw new ContractError('OUTBOUND_BLOCKED', 'Pseudonym collision');
+          }
+          fingerprints.set(placeholder, digest);
           audit.push({ kind: s.kind, by: s.by, placeholder, len: s.end - s.start });
           out = out.slice(0, s.start) + placeholder + out.slice(s.end);
         }
@@ -224,7 +231,13 @@ export async function buildRedactedOutboundPayload(
         if (hit.by !== 'value-rules' || hit.kind === 'ID_CARD' || hit.kind === 'EMAIL') {
           throw new Error('Residual PII');
         }
-        const owner = ranges.find((r) => hit.start >= r.start && hit.end <= r.end && isNonPiiColumn(r.column));
+        const owner = ranges.find(
+          (r) =>
+            hit.start >= r.start &&
+            hit.end <= r.end &&
+            isNonPiiColumn(r.column) &&
+            isNonPiiScalarValue(r.rawValue),
+        );
         if (!owner || valueRules(owner.rawValue, owner.column).length > 0) {
           throw new Error('Residual PII');
         }

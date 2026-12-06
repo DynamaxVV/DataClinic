@@ -290,7 +290,7 @@ test('M3: negative columns do not self-block outbound; landline area code tighte
   assert.equal(valueRules('卡号：4111111111111111')[0]?.kind, 'BANK_CARD');
 });
 
-test('span merge earliest start wins, ties longest', () => {
+test('span merge earliest start wins, ties longest, retains uncovered overlap tail', () => {
   const base = { kind: 'PHONE' as const, by: 'value-rules' as const, column: '', confidence: 1 };
   assert.deepEqual(
     mergeSpans([
@@ -301,6 +301,7 @@ test('span merge earliest start wins, ties longest', () => {
     ]).map((s) => [s.start, s.end]),
     [
       [0, 5],
+      [5, 8],
       [8, 10],
     ],
   );
@@ -776,6 +777,136 @@ test('real-world false-positive guards: sentinel/masked KnownValues isolation & 
   assert.equal(valueRules('固话057188886666', '说明')[0]?.kind, 'PHONE');
   assert.equal(columnRules('057188886666', '联系电话')[0]?.kind, 'PHONE');
   assert.equal(valueRules('330726197808164922', '食堂食品经营许可证编号')[0]?.kind, 'ID_CARD');
+});
+
+test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, columnKind valueRules, fullwidth/prefixes, KnownValues trim, collision & replay', async () => {
+  const { buildReplayPayload, redactReplayData, redactRowsForDisplay } = await import('../src/replay/builder.js');
+  const { DataClinicEngine } = await import('../src/engine.js');
+  const { canonicalJson } = await import('../src/contracts/case.js');
+
+  // 1. Overlapping phone + email spans retain email tail (zero leaked "@qq.com")
+  const overlapText = '+86 13800138000@qq.com';
+  const overlapSpans = valueRules(overlapText);
+  const covered = new Set<number>();
+  for (const s of overlapSpans) {
+    for (let i = s.start; i < s.end; i += 1) covered.add(i);
+  }
+  assert.equal(covered.size, overlapText.length, '100% of +86 13800138000@qq.com must be covered');
+  const overlapDir = await temp();
+  const overlapOut = await buildRedactedOutboundPayload({ 备注: overlapText }, { key, outDir: overlapDir });
+  assert.ok(!overlapOut.json.includes('13800138000'));
+  assert.ok(!overlapOut.json.includes('@qq.com'));
+
+  // 2. Free-text columns containing nonPiiColumn substrings are NEVER exempted
+  for (const col of ['订单备注', '流水说明', '订单详情', '证书备注', 'order_note', 'amount_comment', 'order_desc', 'order_detail']) {
+    const hits = valueRules('客户13800138000', col);
+    assert.equal(hits.length, 1, `expected PHONE hit in free-text column ${col}`);
+    assert.equal(hits[0].kind, 'PHONE');
+  }
+  // Non-scalar text inside a nonPiiColumn like 订单号 is NOT exempted
+  const nonScalarDir = await temp();
+  const nonScalarOut = await buildRedactedOutboundPayload(
+    { 订单号: '请联系 13800138000', 金额: '13900139000' },
+    { key, outDir: nonScalarDir },
+  );
+  assert.ok(!nonScalarOut.json.includes('13800138000'));
+  assert.equal(JSON.parse(nonScalarOut.json)['金额'], '13900139000');
+
+  // 3. Annotated PII inside explicit PII columns is never suppressed
+  assert.equal(valueRules('057188886666 (张)', '联系电话')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('4111111111111111 (工行)', '银行卡号')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('4111-1111-1111-1111 (工行)', '银行卡号')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('13800138000.00', '手机号')[0]?.kind, 'PHONE');
+
+  // 4. Fullwidth digits/hyphens, hyphenated bank cards, 86 /0086- prefixes, and narrowed '#'
+  assert.equal(valueRules('联系 １３８－００１３－８０００')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('固话 ０５７１－８８８８６６６６')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('身份证 １１０１０５１９４９１２３１００２Ｘ')[0]?.kind, 'ID_CARD');
+  assert.equal(valueRules('银行卡：4111-1111-1111-1111')[0]?.kind, 'BANK_CARD');
+  assert.equal(valueRules('联系 86 13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('联系 0086-13800138000')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('#13800138000')[0]?.kind, 'PHONE');
+  assert.deepEqual(valueRules('order #13800138000'), []);
+
+  // 5. KnownValues trims before checking >= 8 bytes and storing
+  const kv = new KnownValues();
+  kv.add('  张三  ', 'NAME'); // trimmed is 6 UTF-8 bytes (< 8)
+  kv.add('  张三丰  ', 'NAME'); // trimmed is 9 UTF-8 bytes (>= 8)
+  assert.deepEqual(kv.detect('请联系 张三'), []);
+  assert.equal(kv.detect('请联系张三丰')[0]?.kind, 'NAME');
+
+  // 6. 40-bit pseudonym collision tracking in outbound.ts and replay/builder.ts
+  const collisionDir = await temp();
+  await assert.rejects(
+    buildRedactedOutboundPayload({ 账号: ['v1740020', 'v1881249'] }, { key, outDir: collisionDir }),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED',
+  );
+  await assert.rejects(
+    redactReplayData({ 账号: ['v1740020', 'v1881249'] }, { pseudonymKey: key }),
+    (e) => e instanceof ContractError && e.code === 'OUTBOUND_BLOCKED',
+  );
+
+  // 7. Replay builder: merges freeTextColumns with FREE_TEXT_COL_RE, redacts meteringSummary/sourceFile/mapping/selector, computes payloadSha256 without auditChain
+  const engine = new DataClinicEngine({ handlers: { query: () => ({ rows: [] }) } });
+  await engine.execute({ type: 'query', sql: 'SELECT 1' }, 'human-operator');
+  const nerBackend = {
+    async infer(text: string) {
+      const idx = text.indexOf('陈志明');
+      return idx >= 0 ? [{ kind: 'NAME' as const, start: idx, end: idx + 3, confidence: 0.95 }] : [];
+    },
+  };
+  const built = await buildReplayPayload(
+    {
+      cases: [
+        {
+          caseId: 'case-1',
+          sourceSha256: 'a'.repeat(64),
+          status: 'APPROVED',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          evidence: [{ 备注: '联系人陈志明', custom_free: '陈志明' }],
+          uiHints: {
+            sourceFile: '陈志明_导出.csv',
+            mapping: { 陈志明: '匿名' },
+            selector: { query: "SELECT id FROM dataset WHERE name = '陈志明'" },
+          },
+        },
+      ],
+      auditEntries: engine.auditEntries,
+      conservation: { raw: 2, clean: 2, quarantined: 0, deduplicated: 0 },
+      excludedColumns: ['手机号'],
+      meteringSummary: { '用户13800138000查询': 3, total_queries: 3 },
+    },
+    {
+      pseudonymKey: key,
+      nerBackend,
+      freeTextColumns: new Set(['custom_free']),
+    },
+  );
+  const replayJson = JSON.stringify(built.payload);
+  assert.ok(!replayJson.includes('陈志明'), 'NER must redact both default FREE_TEXT_COL_RE and extra freeTextColumns');
+  assert.ok(!replayJson.includes('13800138000'), 'meteringSummary keys must be redacted');
+  const expectedPayloadHash = createHash('sha256')
+    .update(
+      canonicalJson({
+        schema: built.payload.schema,
+        cases: built.payload.cases,
+        conservation: built.payload.conservation,
+        excludedColumns: built.payload.excludedColumns,
+        meteringSummary: built.payload.meteringSummary,
+      }),
+    )
+    .digest('hex');
+  assert.equal(built.payloadSha256, expectedPayloadHash);
+
+  // 8. redactRowsForDisplay helper
+  const displayRows = await redactRowsForDisplay(
+    [{ id: '1', 联系电话: '057188886666 (张)', 备注: '请联系13800138000', 内部工号: 'EMP-9' }],
+    undefined,
+    { pseudonymKey: key, extraSensitiveColumns: ['内部工号'] },
+  );
+  assert.equal(displayRows[0]['内部工号'], '[REDACTED]');
+  assert.ok(!JSON.stringify(displayRows).includes('057188886666'));
+  assert.ok(!JSON.stringify(displayRows).includes('13800138000'));
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

@@ -433,3 +433,77 @@ test('single-agent findings survive gate --report and Studio recompile with mand
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI security & handoff: blocks plugin path traversal, writes run audit/trialDiffs/dimensions, rejects bad flags cleanly, and runs deliver subcommand', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-cli-w1b-'));
+  const source = path.join(dir, 'sample.csv');
+  const out = path.join(dir, 'gate-out');
+  const deliveryOut = path.join(dir, 'delivery');
+  fs.writeFileSync(
+    source,
+    [
+      'id,名称,泊位数,联系电话,备注',
+      '1,东湖停车场,120.0,13800138000,正常',
+      '1,东湖停车场,120.0,13800138000,正常',
+      '2,西湖停车场,80,13900139000,暂无',
+      '3,南湖停车场,60,13700137000,暂无',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  try {
+    // 1. Plugin path traversal RCE blocked
+    const evilPlugin = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'diagnose', source, '--plugin', '../package', '--out', path.join(dir, 'bad-plug')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(evilPlugin.status, 0);
+    assert.match(evilPlugin.stderr + evilPlugin.stdout, /Invalid plugin name/);
+
+    // 2. CLI unknown flag fails cleanly without writing bogus "invalid" audit entry in fresh cwd
+    const isolatedCwd = path.join(dir, 'isolated-cwd');
+    fs.mkdirSync(isolatedCwd, { recursive: true });
+    const cliEntry = path.resolve('src/cli.ts');
+    const badFlag = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', cliEntry, 'gate', source, '--unknown-bogus-flag'],
+      { cwd: isolatedCwd, encoding: 'utf8' },
+    );
+    assert.notEqual(badFlag.status, 0);
+    assert.equal(fs.existsSync(path.join(isolatedCwd, 'runs', 'engine_audit.jsonl')), false);
+
+    // 3. gate writes <outDir>/engine_audit.jsonl, redacted trialDiffs in cases_manifest.json, and 4 dimensions + sheet/dedup metadata in gate_summary.json
+    cli('gate', source, '--out', out);
+    assert.ok(fs.existsSync(path.join(out, 'engine_audit.jsonl')), 'gate must mirror engine_audit.jsonl into outDir');
+    const summary = JSON.parse(fs.readFileSync(path.join(out, 'gate_summary.json'), 'utf8')) as {
+      dimensions: Array<{ label: string; score: number }>;
+      healthIndex: { dimensions: Array<{ label: string; score: number }> };
+      sheetName: string | null;
+      availableSheets: string[];
+      datasetKey: string;
+      meta: { deduplicated_rows: number };
+    };
+    assert.equal(summary.dimensions.length, 4);
+    assert.equal(summary.healthIndex.dimensions.length, 4);
+    assert.equal(summary.sheetName, null);
+    assert.deepEqual(summary.availableSheets, []);
+    assert.equal(typeof summary.datasetKey, 'string');
+    assert.equal(summary.meta.deduplicated_rows, 1);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(out, 'cases_manifest.json'), 'utf8')) as Case[];
+    const sentinelCase = manifest.find((c) => c.findingId === 'nonai-sentinel-备注');
+    assert.ok(sentinelCase);
+    assert.ok(Array.isArray(sentinelCase.uiHints?.trialDiffs) && sentinelCase.uiHints.trialDiffs.length > 0);
+    assert.ok(!JSON.stringify(manifest).includes('13800138000'));
+
+    // 4. deliver CLI subcommand generates both .xlsx and UTF-8 BOM .csv
+    const deliverStdout = cli('deliver', '--run', out, '--format', 'both', '--out', deliveryOut);
+    const deliverJson = JSON.parse(deliverStdout) as { ok: boolean; xlsxPath: string; csvPath: string };
+    assert.equal(deliverJson.ok, true);
+    assert.ok(fs.existsSync(deliverJson.xlsxPath));
+    assert.ok(fs.existsSync(deliverJson.csvPath));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

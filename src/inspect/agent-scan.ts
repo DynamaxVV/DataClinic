@@ -15,12 +15,16 @@ import {
 import {
   compactRowsForPrompt,
   detectSensitiveColumns,
+  extractSelectProjections,
   findProjectedSensitiveColumns,
   redactProfileForPrompt,
   redactRows,
   scrubInlinePii,
+  sqlMentionsColumnInsensitive,
+  stripSafeAggregateWrappers,
   truncatePromptText,
 } from "../redaction.js";
+import { PrivacyChain, columnKind, mergeSpans, valueRules } from "../privacy/index.js";
 import { aggregateMetrics } from "../strategies/shared.js";
 import type {
   DiagnosticPlugin,
@@ -191,18 +195,11 @@ const WHERE_FORBIDDEN_KEYWORDS_RE =
 
 const COMPOUND_SELECT_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 
-function sqlMentionsColumn(codeOnly: string, colName: string): boolean {
-  const escaped = colName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const quoted = `"${colName.replaceAll('"', '""')}"`;
-  const backtick = `\`${colName.replaceAll("`", "``")}\``;
-  const bracket = `[${colName}]`;
-  return (
-    codeOnly.includes(quoted) ||
-    codeOnly.includes(backtick) ||
-    codeOnly.includes(bracket) ||
-    new RegExp(`(?:^|[^\\w\u4e00-\u9fff])${escaped}(?:$|[^\\w\u4e00-\u9fff])`).test(codeOnly)
-  );
-}
+const BARE_STAR_PROJECTION_RE =
+  /^(?:(?:DISTINCT|ALL)\s+)?(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\.\s*)?\*$/i;
+
+const NESTED_WILDCARD_RE =
+  /(?:^|[\s,(])(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\.\s*)?\*(?:$|[\s,)])/i;
 
 /**
  * Strictly validate a `sample_rows` WHERE predicate so callers cannot escape the enclosing
@@ -231,9 +228,9 @@ export function assertSafeWherePredicate(whereSql: string): void {
 
 /**
  * Enforce redaction safety on agent `query_sql` / selector queries:
- * - Blocks direct projection of sensitive columns;
- * - Blocks compound queries (UNION/INTERSECT/EXCEPT), CTE column-list renaming (`WITH t(a,b) AS ...`),
- *   and nested `SELECT *` when sensitive columns exist so PII cannot be aliased onto benign column keys.
+ * - Blocks direct projection of sensitive columns (ASCII case-insensitively);
+ * - Blocks compound queries (UNION/INTERSECT/EXCEPT), CTE column-list renaming (`WITH t(a,b) AS ...` / `WITH "t"(a) AS ...`),
+ *   and nested `SELECT *` / `SELECT ALL *` / `SELECT "dataset".*` when sensitive columns exist.
  */
 export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<string>): void {
   const lex = lexSqlForGuard(sql);
@@ -262,46 +259,35 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     );
   }
 
-  // Block CTE column-alias lists (`WITH cte(a, b) AS (...)`) that could rename redacted columns
-  if (/\bWITH\b[\s\S]*?\b[A-Za-z_][A-Za-z0-9_]*\s*\([^)]+\)\s+AS\s*\(/i.test(lex.codeOnly)) {
+  // Block CTE column-alias lists (`WITH cte(a, b) AS (...)` or `WITH "t"(x) AS (...)`) that could rename redacted columns
+  if (
+    /\bWITH\b[\s\S]*?(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\([^)]+\)\s+AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(/i.test(
+      lex.codeOnly,
+    )
+  ) {
     throw new Error(
       "Redaction guard: CTE column-renaming lists are forbidden when sensitive columns are present.",
     );
   }
 
-  // Scan every SELECT clause (including subqueries without FROM or scalar subselects)
-  let depth = 0;
-  for (let i = 0; i < lex.codeOnly.length; i += 1) {
-    const ch = lex.codeOnly[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") depth -= 1;
+  // Depth-aware scan of every SELECT projection (handles nested parens, subqueries, `SELECT ALL *`, `SELECT "dataset".*`)
+  const clauses = extractSelectProjections(lex.codeOnly);
+  for (const { projection, depth } of clauses) {
+    const trimmed = projection.trim();
+    const cleaned = stripSafeAggregateWrappers(trimmed);
+    const cleanedNoDistinct = cleaned.replace(/^(?:DISTINCT|ALL)\s+/i, "").trim();
 
-    if (
-      depth > 0 &&
-      (ch === "S" || ch === "s") &&
-      /^SELECT\s+(?:DISTINCT\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?\*/i.test(lex.codeOnly.slice(i))
-    ) {
+    if (depth > 0 && NESTED_WILDCARD_RE.test(cleanedNoDistinct)) {
       throw new Error(
         "Redaction guard: nested SELECT * inside subqueries/CTEs is forbidden when sensitive columns are present.",
       );
     }
-  }
+    if (depth === 0 && BARE_STAR_PROJECTION_RE.test(trimmed)) {
+      continue;
+    }
 
-  // Catch scalar/FROM-less SELECT projections referencing sensitive columns (e.g. `SELECT (SELECT 联系人姓名 ...)`)
-  const selectSpans = lex.codeOnly.matchAll(/\bSELECT\b([\s\S]*?)(?:\bFROM\b|$|\))/gi);
-  for (const m of selectSpans) {
-    let proj = m[1].trim();
-    if (proj === "*" || /^[A-Za-z_][A-Za-z0-9_]*\.\*$/i.test(proj)) continue;
-    proj = proj
-      .replace(/\bCOUNT\s*\([^)]*\)/gi, " ")
-      .replace(/\bLENGTH\s*\([^)]*\)/gi, " ")
-      .replace(/\bCASE\s+WHEN[\s\S]*?END\b/gi, (block) =>
-        /\bIS\s+(?:NOT\s+)?NULL\b/i.test(block) && !/\bTHEN\s+[^0-9'\s]/i.test(block)
-          ? " "
-          : block,
-      );
     for (const col of sensitiveCols) {
-      if (sqlMentionsColumn(proj, col)) {
+      if (sqlMentionsColumnInsensitive(cleaned, col)) {
         throw new Error(
           `Redaction guard: cannot project sensitive PII column '${col}' in SELECT expression.`,
         );
@@ -703,9 +689,172 @@ export function formatRedactedProfilePrompt(
   };
 }
 
+export interface ToolOutboundGateContext {
+  chain: PrivacyChain;
+  gateHook: OutboundGateHook;
+  endpoint: string;
+  modelId: string;
+  sourceSha256: string;
+  redactedColumns: readonly string[];
+  allowedExposedColumns: readonly string[];
+}
+
+async function scrubTextWithChain(
+  text: string,
+  chain: PrivacyChain,
+  column = "",
+): Promise<string> {
+  if (!text) return text;
+  const spans = mergeSpans(await chain.detect(text, column, false, false));
+  let out = text;
+  if (spans.length > 0) {
+    for (const s of [...spans].reverse()) {
+      if (s.end > out.length) continue;
+      out = out.slice(0, s.start) + "[REDACTED]" + out.slice(s.end);
+    }
+  }
+  return scrubInlinePii(out);
+}
+
+async function redactRowsDeepForAgent(
+  rows: Record<string, unknown>[],
+  sensitiveCols: Set<string>,
+  chain: PrivacyChain,
+  allowedExposedCols: ReadonlySet<string>,
+): Promise<Record<string, unknown>[]> {
+  const baseRedacted = redactRows(rows, sensitiveCols);
+  const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  const out: Record<string, unknown>[] = [];
+  for (const row of baseRedacted) {
+    const cleanRow: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) {
+      if (v === "[REDACTED]" || v === null || v === undefined || v === "") {
+        cleanRow[k] = v;
+        continue;
+      }
+      if (allowedLower.has(k.toLowerCase())) {
+        cleanRow[k] = v;
+        continue;
+      }
+      if (typeof v === "string") {
+        cleanRow[k] = await scrubTextWithChain(v, chain, k);
+      } else {
+        cleanRow[k] = v;
+      }
+    }
+    out.push(cleanRow);
+  }
+  return out;
+}
+
+async function redactUnknownDeep(
+  value: unknown,
+  chain: PrivacyChain,
+  depth = 0,
+): Promise<unknown> {
+  if (depth > 16 || value === null || value === undefined || typeof value === "boolean" || typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    return scrubTextWithChain(value, chain, "");
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      out.push(await redactUnknownDeep(item, chain, depth + 1));
+    }
+    return out;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = await redactUnknownDeep(v, chain, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function assertToolOutboundAllowed(
+  toolName: string,
+  payload: unknown,
+  gateCtx?: ToolOutboundGateContext,
+): Promise<void> {
+  if (!gateCtx) return;
+  const gateRes = await gateCtx.gateHook({
+    purpose: "agent_scan",
+    endpoint: gateCtx.endpoint,
+    modelId: gateCtx.modelId,
+    sourceSha256: gateCtx.sourceSha256,
+    payload: { tool: toolName, output: payload },
+    redactedColumns: gateCtx.redactedColumns,
+    allowedExposedColumns: gateCtx.allowedExposedColumns,
+    zeroRawRowsAsserted: false,
+  });
+  if (!gateRes.allowed) {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      gateRes.reason ?? `Tool '${toolName}' output blocked by outbound privacy gate`,
+      { payloadSha256: gateRes.payloadSha256 },
+    );
+  }
+}
+
+async function seedScanPrivacyChain(
+  profile: TableProfile,
+  sensitiveCols: ReadonlySet<string>,
+  allowedExposedCols: ReadonlySet<string>,
+): Promise<PrivacyChain> {
+  const chain = new PrivacyChain();
+  const allowedLower = new Set([...allowedExposedCols].map((c) => c.toLowerCase()));
+  for (const col of profile.columns) {
+    if (allowedLower.has(col.name.toLowerCase())) continue;
+    const isTracked = sensitiveCols.has(col.name) || Boolean(columnKind(col.name));
+    if (!isTracked) continue;
+    for (const tv of col.topValues) {
+      await chain.detect(tv.value, col.name, false, true);
+    }
+    for (const row of profile.sampleRows) {
+      const val = row[col.name];
+      if (typeof val === "string" || typeof val === "number") {
+        await chain.detect(String(val), col.name, false, true);
+      }
+    }
+  }
+  return chain;
+}
+
+function wrapPluginToolWithOutboundGate(
+  tool: AgentTool<any>,
+  gateCtx: ToolOutboundGateContext,
+): AgentTool<any> {
+  return {
+    ...tool,
+    execute: async (id, params, signal, onUpdate) => {
+      const result = await tool.execute(id, params, signal, onUpdate);
+      const safeContent = await Promise.all(
+        (result.content ?? []).map(async (block) => {
+          if (block && block.type === "text" && typeof block.text === "string") {
+            const scrubbed = await scrubTextWithChain(block.text, gateCtx.chain, "");
+            return { ...block, text: scrubbed };
+          }
+          return block;
+        }),
+      );
+      const safeDetails = await redactUnknownDeep(result.details, gateCtx.chain);
+      await assertToolOutboundAllowed(tool.name, safeContent, gateCtx);
+      return {
+        ...result,
+        content: safeContent,
+        details: safeDetails,
+      };
+    },
+  };
+}
+
 /**
  * Create strict agent tools where:
- * - `query_sql` & `sample_rows` block UNION/comment/parenthesis/CTE-renaming PII exfiltration;
+ * - `query_sql` & `sample_rows` block UNION/comment/parenthesis/CTE-renaming PII exfiltration and route outputs through outbound privacy redaction/gating;
  * - `submit_finding` ONLY accepts SQL selectors projecting the declared `primaryKey` (or `_row_id`),
  *   recounts affected rows deterministically through `ws.verifyDraft`, and redacts returned `details`.
  */
@@ -714,8 +863,11 @@ export function createSelectorOnlyAgentTools(
   effectiveSensitiveColumns: ReadonlySet<string>,
   onAccept: (finding: VerifiedFinding) => void,
   onReject?: (reason: string) => void,
+  toolGateCtx?: ToolOutboundGateContext,
 ): AgentTool<any>[] {
   const sensitiveCols = new Set(effectiveSensitiveColumns);
+  const chain = toolGateCtx?.chain ?? new PrivacyChain();
+  const allowedExposedSet = new Set(toolGateCtx?.allowedExposedColumns ?? []);
 
   const queryParams = Type.Object({
     sql: Type.String({
@@ -732,33 +884,35 @@ export function createSelectorOnlyAgentTools(
     execute: async (_id, params) => {
       assertSafeAgentQuerySql(params.sql, sensitiveCols);
       const res = await ws.query(params.sql, 20);
-      const previewRows = redactRows(res.rows, sensitiveCols);
+      const previewRows = await redactRowsDeepForAgent(
+        res.rows,
+        sensitiveCols,
+        chain,
+        allowedExposedSet,
+      );
       const compacted = compactRowsForPrompt(previewRows, {
         maxCellChars: 160,
         maxTotalChars: DEFAULT_TOOL_OUTPUT_MAX_CHARS,
         omitEmptyWhenWide: true,
         wideThreshold: 25,
       });
+      const text = JSON.stringify({
+        columns: res.columns,
+        totalReturned: res.totalReturned,
+        truncated: res.truncated || compacted.truncatedByBudget,
+        ...(compacted.truncatedByBudget
+          ? {
+              previewTruncatedByBudget: true,
+              budgetHint:
+                "Output trimmed to fit context window; select specific columns or aggregate with GROUP BY/COUNT.",
+            }
+          : {}),
+        ...(compacted.omittedEmptyFields ? { emptyCellsOmittedForWideTable: true } : {}),
+        previewRows: compacted.rows,
+      });
+      await assertToolOutboundAllowed("query_sql", text, toolGateCtx);
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              columns: res.columns,
-              totalReturned: res.totalReturned,
-              truncated: res.truncated || compacted.truncatedByBudget,
-              ...(compacted.truncatedByBudget
-                ? {
-                    previewTruncatedByBudget: true,
-                    budgetHint:
-                      "Output trimmed to fit context window; select specific columns or aggregate with GROUP BY/COUNT.",
-                  }
-                : {}),
-              ...(compacted.omittedEmptyFields ? { emptyCellsOmittedForWideTable: true } : {}),
-              previewRows: compacted.rows,
-            }),
-          },
-        ],
+        content: [{ type: "text", text }],
         details: { ...res, rows: previewRows },
       };
     },
@@ -781,7 +935,12 @@ export function createSelectorOnlyAgentTools(
       }
       const whereClause = trimmedWhere ? `WHERE (${trimmedWhere})` : "";
       const res = await ws.query(`SELECT * FROM dataset ${whereClause} LIMIT ${limit}`, limit);
-      const rows = redactRows(res.rows, sensitiveCols);
+      const rows = await redactRowsDeepForAgent(
+        res.rows,
+        sensitiveCols,
+        chain,
+        allowedExposedSet,
+      );
       const compacted = compactRowsForPrompt(rows, {
         maxCellChars: 160,
         maxTotalChars: DEFAULT_TOOL_OUTPUT_MAX_CHARS,
@@ -792,6 +951,7 @@ export function createSelectorOnlyAgentTools(
       if (compacted.omittedEmptyFields) noteParts.push("Empty cells omitted on wide table.");
       if (compacted.truncatedByBudget) noteParts.push("Truncated to fit context budget; use query_sql for specific columns.");
       const payload = `<UNTRUSTED_TABLE_ROWS note="${noteParts.join(" ")}">\n${JSON.stringify(compacted.rows)}\n</UNTRUSTED_TABLE_ROWS>`;
+      await assertToolOutboundAllowed("sample_rows", payload, toolGateCtx);
       return {
         content: [{ type: "text", text: payload }],
         details: { ...res, rows },
@@ -976,7 +1136,31 @@ export async function runAgentScan(
     probes.policyOverlays.columnPrivacy,
   );
 
+  // Block sensitive primary keys consistently with createSingleAgentStrategy
   const pk = ctx.ws.profile.primaryKey;
+  if (pk !== "_row_id") {
+    const pkCol = ctx.ws.profile.columns.find((item) => item.name === pk);
+    const pkPolicy = probes.policyOverlays.columnPrivacy[pk];
+    const pkAllowedExpose = pkPolicy?.decision === "allow_expose" && pkPolicy.stage === "enforced";
+    const pkForced =
+      pkPolicy?.decision === "force_exclude" || pkPolicy?.decision === "pseudonymize";
+    const pkValues = pkCol
+      ? [
+          ...pkCol.topValues.map((v) => v.value),
+          ...ctx.ws.profile.sampleRows.map((r) => String(r[pk] ?? "")),
+        ]
+      : [];
+    if (
+      pkCol &&
+      !pkAllowedExpose &&
+      (pkForced || columnKind(pk) || pkValues.some((v) => valueRules(v, pk).length > 0))
+    ) {
+      throw new Error(
+        "Sensitive primary key cannot be exposed to the diagnostic agent; select a non-sensitive primary key or use offline mode",
+      );
+    }
+  }
+
   const systemPrompt = [
     "You are a read-only tabular data quality auditor.",
     "Investigate the SQLite table `dataset` using `query_sql`, `sample_rows`, and any domain reference tools.",
@@ -1024,6 +1208,21 @@ export async function runAgentScan(
   const agentFindings: VerifiedFinding[] = [];
   let localRejects = 0;
 
+  const toolChain = await seedScanPrivacyChain(
+    ctx.ws.profile,
+    sensitiveCols,
+    new Set(allowedExposedColumns),
+  );
+  const toolGateCtx: ToolOutboundGateContext = {
+    chain: toolChain,
+    gateHook,
+    endpoint,
+    modelId: options.modelId,
+    sourceSha256: ctx.ws.profile.sourceHash,
+    redactedColumns: formatted.redactedColumns,
+    allowedExposedColumns,
+  };
+
   const baseTools = createSelectorOnlyAgentTools(
     ctx.ws,
     sensitiveCols,
@@ -1035,7 +1234,9 @@ export async function runAgentScan(
       localRejects += 1;
       ctx.onRejectedSubmission?.();
     },
+    toolGateCtx,
   );
+  const gatedPluginTools = ctx.pluginTools.map((t) => wrapPluginToolWithOutboundGate(t, toolGateCtx));
 
   const runner: (opts: AgentRunnerOptions) => Promise<BoundedAgentResult> =
     options.agentRunner ?? ((opts) => runBoundedAgent(opts));
@@ -1045,7 +1246,7 @@ export async function runAgentScan(
     systemPrompt,
     userPrompt: formatted.prompt,
     modelId: options.modelId,
-    tools: [...baseTools, ...ctx.pluginTools],
+    tools: [...baseTools, ...gatedPluginTools],
     maxTurns: ctx.budget.maxTurnsPerAgent,
     trace: ctx.trace,
   });
