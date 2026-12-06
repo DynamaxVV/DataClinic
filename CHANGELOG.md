@@ -2,6 +2,9 @@
 
 ## 待定版本
 
+- **Fix**：根据 186 张真表批洗沙箱压测回填 3 处通用边界缺陷：
+  - 案卷状态机（[state-machine.ts](src/state-machine.ts)）：混指标发现（`nonai-metric-mix-*` / `rule-metric-mix-*`）统一交由查询期 `clinic.semantic.yaml` 守护，未配置显式 `route:quarantine` 规则时不再因列内含空单元格而提供或自动执行 `QuarantineRows`（修复《第三产业行业分布信息》10,599 行自动隔离剩 17 行的缺陷）；同时在 `autoQuarantine` 分支严格尊重 `conflict_routing_policy` 的 `route:hold_for_human`，杜绝被自动隔离旁路。
+  - 隐私值规则（[value-rules.ts](src/privacy/detectors/value-rules.ts)）：`contextOK` 补齐高精度小数部分（如 `0.13800138000`、`POINT(120.13800138000 30.25)`）、多位/非零小数浮点数值（如 `13800138000.00`）与标准 UUID 区间的边界防护，消除经纬度、污染物浓度、金额浮点与 UUID 列的 `PHONE` 误报，同时保留句末句点、Excel `.0` 浮点化手机号与显式电话前缀的正向拦截；在 [privacy.test.ts](tests/privacy.test.ts) 与 [hardening.test.ts](tests/hardening.test.ts) 补齐回归测试。
 - **Improvement / Fix**：针对 141 张去重真实省/市开放表（覆盖 `data_b_to_a`、`data_incremental`、`data_extra`、`data_poster`、`data`）开展专项漏检审计并补齐 6 类召回盲区：
   - 隐私列名召回（[column-rules.ts](src/privacy/detectors/column-rules.ts)）：豁免 `联系方式` 免受通用 `方式` 非敏感后缀吞并，补齐 `主任`、`首席代表名称`、`contact_person`、`操作/审核/审批/申请/签发人` 及精确拼音列名（`xm`/`sfzh`/`sjhm`/`lxdh`/`lxfs`/`lxr`/`fddbr`/`jtzz` 等），保持企业主体与统计后缀零误杀。
   - 伪空值与 `.000` 浮点漂移（[dsl.ts](src/dsl.ts)、[probes.ts](src/inspect/probes.ts)）：`DEFAULT_SENTINEL_TOKENS` 补齐 `无记录`/`无数据`/`无信息`/`未填写`/`未提供`/`空值`/`-`/`/`（伪空值漏检 25 → 2）；`strip_dot_zero` 与 `nonai-float-drift` 同步支持 `.0`/`.00`/`.000` 及混入文本列的整型浮点漂移并收紧纯整型前缀校验（避免误伤 `v1.0` 与两位小数金额/坐标列，漂移漏检 45 → 6 且独立残差为 0）。

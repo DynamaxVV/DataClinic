@@ -26,9 +26,43 @@ const nonPiiPrefix =
 const urlPathPrefix =
   /(?:https?:\/\/[^\s"'<>]+|(?:^|[\s"'(=,:])(?:\/[A-Za-z0-9._~%-]+)+)\/$/i;
 
+const uuidRe =
+  /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/gi;
+
 function isUrlPath(t: string, s: number): boolean {
   if (t[s - 1] !== '/') return false;
   return urlPathPrefix.test(t.slice(Math.max(0, s - 256), s));
+}
+
+function isInsideUuid(t: string, s: number, e: number): boolean {
+  const lo = Math.max(0, s - 36);
+  const hi = Math.min(t.length, e + 36);
+  uuidRe.lastIndex = 0;
+  for (const m of t.slice(lo, hi).matchAll(uuidRe)) {
+    const us = lo + m.index!;
+    const ue = us + m[0].length;
+    if (s >= us && e <= ue) return true;
+  }
+  return false;
+}
+
+function isDecimalFloatSpan(t: string, s: number, e: number, before: string): boolean {
+  const val = t.slice(s, e);
+  // Fractional digits immediately after `<digit>.` (e.g. `0.13800138000`, `POINT(120.13800138000 30.25)`).
+  // Matches containing `-`/`－`/space (e.g. `1.0571-88886666`) are never numeric decimals.
+  if (s >= 2 && t[s - 1] === '.' && /\d/.test(t[s - 2] ?? '') && !/[-－\s]/.test(val)) {
+    return true;
+  }
+  // Multi-decimal or non-zero fractional float suffix (e.g. `13800138000.00`, `13800138000.57`)
+  // in neutral text; preserves sentence-ending `13800138000.`, Excel `.0` floatification, and explicit PII cues.
+  if (
+    t[e] === '.' &&
+    /^\.(?:\d{2,}|[1-9])/.test(t.slice(e)) &&
+    !explicitPiiPrefix.test(before)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function contextOK(t: string, s: number, e: number): boolean {
@@ -36,6 +70,8 @@ function contextOK(t: string, s: number, e: number): boolean {
   if (!explicitPiiPrefix.test(before) && nonPiiPrefix.test(before)) return false;
   if (quantityUnits.test(t.slice(e))) return false;
   if (isUrlPath(t, s)) return false;
+  if (isInsideUuid(t, s, e)) return false;
+  if (isDecimalFloatSpan(t, s, e, before)) return false;
   return true;
 }
 

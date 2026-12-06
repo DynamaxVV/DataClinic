@@ -191,8 +191,18 @@ export function buildGateCaseFiles(
 
     // Tier 3 (Mandatory safety fallback & primary action for all entity/constraint/PK conflicts):
     // Never guess external truth values — physically isolate conflicting rows into `quarantine_conflicts`!
+    // Mixed-metric findings are column-level aggregation guards enforced via `clinic.semantic.yaml` at query time,
+    // never row-level defects; do not offer or auto-apply QuarantineRows unless explicitly routed by a rule.
     const isMalformedPseudoIds = f.id === "nonai-malformed-rows";
-    if (!isMalformedPseudoIds && f.affectedCount < profile.rowCount) {
+    const isMetricMix =
+      f.id.startsWith("nonai-metric-mix-") || f.id.startsWith("rule-metric-mix-");
+    const explicitHold = Boolean(f.sourceRoles?.includes("route:hold_for_human"));
+    const explicitQuarantine = Boolean(f.sourceRoles?.includes("route:quarantine"));
+    if (
+      !isMalformedPseudoIds &&
+      (!isMetricMix || explicitQuarantine) &&
+      f.affectedCount < profile.rowCount
+    ) {
       const qKey = candidateOptions.length === 0 ? "Q" : "B";
       candidateOptions.push({
         key: qKey,
@@ -228,10 +238,13 @@ export function buildGateCaseFiles(
       actor = "deterministic-auto";
     } else if (
       autoQuarantine &&
+      !explicitHold &&
       isDeterministicProbe &&
-      (f.sourceRoles?.includes("route:quarantine") || f.kind === "entity_topology" ||
-        f.kind === "constraint_ref" ||
-        f.id.startsWith("nonai-dup-pk-")) &&
+      (explicitQuarantine ||
+        (!isMetricMix &&
+          (f.kind === "entity_topology" ||
+            f.kind === "constraint_ref" ||
+            f.id.startsWith("nonai-dup-pk-")))) &&
       f.affectedCount < profile.rowCount
     ) {
       const qOpt = candidateOptions.find((o) =>
