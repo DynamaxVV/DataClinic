@@ -2,6 +2,13 @@
 
 ## 待定版本
 
+- **Docs / Commercial**：新增中国政企商业化与物理断网交付手册 [CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md](docs/commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md)，同步更新 [submission-brief.md](docs/showcase/submission-brief.md) 与 [README.md](README.md) 中的桌面端入口、国产办公交付链路与实测回归口径。
+- **Feature / Desktop & Stage UI**：
+  - 新增零依赖原生 macOS 桌面应用 `dist/DataClinic.app`（[desktop/macos/DataClinicApp.swift](desktop/macos/DataClinicApp.swift)、[scripts/build-macos-app.sh](scripts/build-macos-app.sh)，Swift + AppKit + `WKWebView` + CoreGraphics 图标）及 Windows 零依赖启动器（[Launch-DataClinic.bat](desktop/windows/Launch-DataClinic.bat)、[launch-dataclinic.ps1](desktop/windows/launch-dataclinic.ps1)），强化独立 `-pgid` 进程组回收、数值 SemVer Node 查找、回环重定向限制与同步保存文件桥接（`npm run desktop:build` / `desktop:open`、[tests/desktop-app.test.ts](tests/desktop-app.test.ts)）。
+  - 升级 Local Studio 与离线签核 `replay.html` 为暖色绘图纸网格风格与三段式审查工作台（[src/surfaces/studio/template.ts](src/surfaces/studio/template.ts)、[src/replay/template.ts](src/replay/template.ts)），新增「一键载入现场演示病例」与默认五步「现场主舞台」（68% 3 节点真实流图与 32% 分步解说/SQL 审计回执），补充 R1 键盘 `tablist` 焦点隔离、NER `maskedToken` 实数对齐、真实 `/api/outbound` 字节展示及 390px 移动端 `minmax(0, 1fr)` 零溢出加固，并保存 7 张新增与 4 张刷新的视觉验收截图至 [docs/assets/](docs/assets/)。
+- **Feature / Hardening**：完成 Wave 1 与 Wave 2 核心加固与产品链路升级（[src/surfaces/studio/server.ts](src/surfaces/studio/server.ts)、[src/export/](src/export/)、[src/privacy/](src/privacy/)、[src/query-gate/](src/query-gate/)、[src/cases/](src/cases/)、[src/rules/](src/rules/)、[src/verify/](src/verify/)）：
+  - 新增国产办公交付包导出（`src/export/pack.ts`、`src/cli.ts deliver`）：纯 Node 生成 WPS/Excel 三表 `.xlsx`（自动切分超宽/超长工作表）、公式注入转义 `UTF-8-BOM .csv`、跨分片规则集完整性与 3 套行业预置规则模板（[examples/rules/presets/](examples/rules/presets/)）。
+  - 强化四层隐私链、跨表 CDC 软删除与主键打平保护、Studio 后端乐观锁/`ALLOWED_TRANSITIONS` 驳回原子性、`computeConservation` 去重口径与引擎错误路径脱敏。
 - **Fix**：根据 186 张真表批洗沙箱压测回填 3 处通用边界缺陷：
   - 案卷状态机（[state-machine.ts](src/state-machine.ts)）：混指标发现（`nonai-metric-mix-*` / `rule-metric-mix-*`）统一交由查询期 `clinic.semantic.yaml` 守护，未配置显式 `route:quarantine` 规则时不再因列内含空单元格而提供或自动执行 `QuarantineRows`（修复《第三产业行业分布信息》10,599 行自动隔离剩 17 行的缺陷）；同时在 `autoQuarantine` 分支严格尊重 `conflict_routing_policy` 的 `route:hold_for_human`，杜绝被自动隔离旁路。
   - 隐私值规则（[value-rules.ts](src/privacy/detectors/value-rules.ts)）：`contextOK` 补齐高精度小数部分（如 `0.13800138000`、`POINT(120.13800138000 30.25)`）、多位/非零小数浮点数值（如 `13800138000.00`）与标准 UUID 区间的边界防护，消除经纬度、污染物浓度、金额浮点与 UUID 列的 `PHONE` 误报，同时保留句末句点、Excel `.0` 浮点化手机号与显式电话前缀的正向拦截；在 [privacy.test.ts](tests/privacy.test.ts) 与 [hardening.test.ts](tests/hardening.test.ts) 补齐回归测试。
