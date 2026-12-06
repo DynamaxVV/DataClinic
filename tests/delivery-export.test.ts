@@ -7,6 +7,7 @@ import { Value } from "typebox/value";
 import { ClinicRuleSchema } from "../src/contracts/rule.js";
 import {
   EXCEL_MAX_COLS,
+  EXCEL_MAX_ROWS,
   buildUtf8BomCsv,
   buildXlsxBuffer,
   escapeFormulaCell,
@@ -550,6 +551,157 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
         catalogDelivered.afterHealthScore < unpenalizedPost.data_health_index,
         `expected catalog penalty preserved (${catalogDelivered.afterHealthScore} < ${unpenalizedPost.data_health_index})`,
       );
+
+      // 4. R4 regressions:
+      // (a) Invalid maxDataRowsPerSheet & row-width validation in xlsx-writer
+      for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 1.5, EXCEL_MAX_ROWS]) {
+        assert.throws(
+          () => buildXlsxBuffer([{ name: "S", headers: ["a"], rows: [["1"]] }], { maxDataRowsPerSheet: badMax }),
+          /Invalid maxDataRowsPerSheet/,
+        );
+      }
+      assert.throws(
+        () => buildXlsxBuffer([{ name: "WideRow", headers: ["a", "b"], rows: [["1", "2", "3"]] }]),
+        /exceeding header count/,
+      );
+
+      // (b) Explicit --sensitive-cols with ASCII alias ("AliceSmith") and 2-char CJK ("张三") echoed in free-text 备注
+      const aliasSource = path.join(dir, "alias-explicit.csv");
+      const aliasRunDir = path.join(dir, "alias-run");
+      fs.mkdirSync(aliasRunDir, { recursive: true });
+      fs.writeFileSync(
+        aliasSource,
+        ["id,patient_alias,备注", "1,AliceSmith,Please contact AliceSmith today", "2,张三,请联系张三确认"].join("\n") + "\n",
+        "utf8",
+      );
+      const wsAlias = await createWorkspace({ sourcePath: aliasSource, cacheDir: path.join(dir, "cache-alias") });
+      try {
+        const aliasProbes = await runDeterministicProbes(wsAlias);
+        const aliasHealth = computeDataHealthIndex(wsAlias.profile, aliasProbes.findings);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsAlias.sqlitePath,
+          profile: wsAlias.profile,
+          healthIndex: aliasHealth,
+          cases: [],
+          privacyMode: "offline",
+          duckdbPath: path.join(aliasRunDir, "verified_gate.duckdb"),
+          extraSensitiveColumns: ["patient_alias"],
+          findings: aliasProbes.findings,
+        });
+        const aliasDelivered = await exportDeliveryPack({
+          runDir: aliasRunDir,
+          format: "both",
+          out: path.join(dir, "alias-out"),
+        });
+        const aliasCsv = fs.readFileSync(aliasDelivered.csvPath!).subarray(3).toString("utf8");
+        const aliasXlsx = JSON.stringify(readXlsx(fs.readFileSync(aliasDelivered.xlsxPath!), "洁净数据_已脱敏").rows);
+        assert.equal(aliasCsv.includes("AliceSmith"), false, "ASCII explicit sensitive alias leaked into CSV");
+        assert.equal(aliasCsv.includes("张三"), false, "2-char CJK explicit sensitive alias leaked into CSV");
+        assert.equal(aliasXlsx.includes("AliceSmith"), false, "ASCII explicit sensitive alias leaked into XLSX");
+        assert.equal(aliasXlsx.includes("张三"), false, "2-char CJK explicit sensitive alias leaked into XLSX");
+      } finally {
+        await wsAlias.close();
+      }
+
+      // (c) Unclamped >= 55-point catalogPenalty (baseline metadata_alignment clamped to 0) + comma-separated finding_id
+      const heavyCatRunDir = path.join(dir, "heavy-catalog-run");
+      fs.mkdirSync(heavyCatRunDir, { recursive: true });
+      fs.copyFileSync(path.join(runDir, "verified_gate.duckdb"), path.join(heavyCatRunDir, "verified_gate.duckdb"));
+      const { DuckDBInstance } = await import("@duckdb/node-api");
+      const editInst = await DuckDBInstance.create(path.join(heavyCatRunDir, "verified_gate.duckdb"));
+      const editConn = await editInst.connect();
+      try {
+        await editConn.run(
+          "UPDATE quarantine_conflicts SET finding_id = 'nonai-cdc-active-soft-delete,extra-q-finding';",
+        );
+      } finally {
+        editConn.closeSync();
+        (editInst as unknown as { closeSync?: () => void }).closeSync?.();
+      }
+      const extraQFinding = {
+        ...probes.findings.find((f) => f.id === "nonai-cdc-active-soft-delete")!,
+        id: "extra-q-finding",
+      };
+      const heavyFindings = [...probes.findings, extraQFinding];
+      const heavyHealth = {
+        ...baseHealth,
+        sub_metrics: {
+          ...baseHealth.sub_metrics,
+          metadata_alignment: 0, // clamped to 0 at baseline
+        },
+        metadata_check: {
+          catalog_matched: true,
+          declared_row_count: 100,
+          actual_row_count: 3,
+          row_count_diff: -97, // >5% -> 15pt
+          header_mismatches: [
+            "缺失字典字段: 'f1'",
+            "缺失字典字段: 'f2'",
+            "缺失字典字段: 'f3'",
+            "缺失字典字段: 'f4'",
+            "缺失字典字段: 'f5'", // 5 * 6 = 30pt
+            "字典外溢空表头列: 'Unnamed_9'", // excluded from catalog header penalty
+          ],
+          stale_warning: "平台更新状态提示：停更", // 10pt -> total catalogPenalty = 55pt
+        },
+      };
+      fs.writeFileSync(
+        path.join(heavyCatRunDir, "report.json"),
+        JSON.stringify({
+          generatedAt: new Date().toISOString(),
+          strategyId: "non-ai",
+          sourcePath: source,
+          sourceHash: ws.profile.sourceHash,
+          profile: ws.profile,
+          metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+          findings: heavyFindings,
+          healthIndex: heavyHealth,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(heavyCatRunDir, "cases_manifest.json"),
+        JSON.stringify([
+          {
+            caseId: softDelCase.caseId,
+            findingId: "nonai-cdc-active-soft-delete",
+            sourceSha256: ws.profile.sourceHash,
+            status: "QUARANTINED",
+            updatedAt: new Date().toISOString(),
+            uiHints: { approvedOps: softDelCase.approvedOps },
+          },
+          {
+            caseId: "case-extra-q",
+            findingId: "extra-q-finding",
+            sourceSha256: ws.profile.sourceHash,
+            status: "QUARANTINED",
+            updatedAt: new Date().toISOString(),
+            uiHints: { approvedOps: softDelCase.approvedOps },
+          },
+        ]),
+        "utf8",
+      );
+      const heavyDelivered = await exportDeliveryPack({
+        runDir: heavyCatRunDir,
+        format: "csv",
+        out: path.join(dir, "heavy-cat-out"),
+      });
+      // Both comma-separated findings resolved; only nonai-exposed-cdc-cols remains (-6 meta).
+      // Unclamped catalogPenalty = 15 + 30 + 10 = 55 -> adjustedMeta = 94 - 55 = 39!
+      const rawPostHeavy = computeDataHealthIndex(
+        ws.profile,
+        heavyFindings.filter((f) => f.id !== "nonai-cdc-active-soft-delete" && f.id !== "extra-q-finding"),
+      );
+      const expectedHeavyMeta = Math.max(0, Number((rawPostHeavy.sub_metrics.metadata_alignment - 55).toFixed(1)));
+      const expectedHeavyComposite = Number(
+        (
+          expectedHeavyMeta * 0.2 +
+          rawPostHeavy.sub_metrics.schema_completeness * 0.25 +
+          rawPostHeavy.sub_metrics.format_consistency * 0.25 +
+          rawPostHeavy.sub_metrics.topology_integrity * 0.3
+        ).toFixed(1),
+      );
+      assert.equal(heavyDelivered.afterHealthScore, expectedHeavyComposite);
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });

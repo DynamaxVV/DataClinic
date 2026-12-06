@@ -348,12 +348,13 @@ interface SparseXlsxRow {
   hasNonTextCell: boolean;
 }
 
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
 const UNMERGED_BANNER_TEXT_RE =
-  /(?:表|清单|明细|统计|汇总|台账|台帐|报告|说明|一览|目录|报表)\s*$|\S+\s+(?:report|summary|statement|ledger|register|inventory|schedule)\s*$|(?:19|20)\d{2}\s*(?:年|[-/.])|[：:—–]/i;
+  /(?:(?:表|清单|明细|统计|汇总|台账|台帐|报告|报表)\s*$|(?:19|20)\d{2}\s*年)/;
 
 function looksLikeTitleBannerText(text: string): boolean {
   const t = text.trim();
-  if (t.length < 4) return false;
+  if (t.length < 4 || !CJK_CHAR_RE.test(t)) return false;
   return UNMERGED_BANNER_TEXT_RE.test(t);
 }
 

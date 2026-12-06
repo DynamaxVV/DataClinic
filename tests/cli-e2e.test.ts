@@ -683,6 +683,46 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     );
     assert.notEqual(mixedDecRun.status, 0);
     assert.match(mixedDecRun.stderr + mixedDecRun.stdout, /SHEET_MISMATCH/);
+
+    // 5d. Mixed Studio Case[] where case 1 has only datasetKey and case 2 has only sheetName MUST fail with SHEET_MISMATCH
+    const onlyDkCase: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-only-dk`,
+      uiHints: { datasetKey: (sheetAManifest[0].uiHints as Record<string, unknown>)?.datasetKey },
+    };
+    const onlySnCase: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-only-sn`,
+      uiHints: { sheetName: 'SheetA' },
+    };
+    const partialTagPath = path.join(dir, 'partial-tag-decisions.json');
+    fs.writeFileSync(partialTagPath, JSON.stringify([onlyDkCase, onlySnCase]), 'utf8');
+    const partialTagRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetA', '--decisions', partialTagPath, '--out', path.join(dir, 'sheetA-partial-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(partialTagRun.status, 0);
+    assert.match(partialTagRun.stderr + partialTagRun.stdout, /SHEET_MISMATCH/);
+
+    // 6. All-deleted (is_deleted=1 on 100% of rows) CSV fails closed unconditionally in cli gate,
+    //    while partial soft-delete quarantines deleted rows and produces clean live rows
+    const allDelCsv = path.join(dir, 'all-deleted.csv');
+    fs.writeFileSync(allDelCsv, 'id,is_deleted,val\n1,1,a\n2,1,b\n', 'utf8');
+    const allDelRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', allDelCsv, '--out', path.join(dir, 'all-del-out')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(allDelRun.status, 0);
+    assert.match(allDelRun.stderr + allDelRun.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+
+    const partialDelCsv = path.join(dir, 'partial-deleted.csv');
+    fs.writeFileSync(partialDelCsv, 'id,is_deleted,val\n1,0,live1\n2,1,dead\n3,0,live2\n', 'utf8');
+    const partialDelOut = path.join(dir, 'partial-del-out');
+    cli('gate', partialDelCsv, '--out', partialDelOut);
+    const partialReceipt = JSON.parse(fs.readFileSync(path.join(partialDelOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(partialReceipt.row_conservation, { raw: 3, clean: 2, quarantined: 1, deduplicated: 0, balanced: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

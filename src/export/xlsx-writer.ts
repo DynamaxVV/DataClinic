@@ -176,18 +176,37 @@ export function buildXlsxBuffer(
     throw new Error("XLSX workbook requires at least one sheet");
   }
   const defaultEscape = options.escapeFormulas !== false;
-  const maxDataRows =
-    options.maxDataRowsPerSheet !== undefined
-      ? Math.max(1, Math.min(EXCEL_MAX_ROWS - 1, Math.floor(options.maxDataRowsPerSheet)))
-      : EXCEL_MAX_ROWS - 1;
+  let maxDataRows = EXCEL_MAX_ROWS - 1;
+  if (options.maxDataRowsPerSheet !== undefined) {
+    const rawMax = options.maxDataRowsPerSheet;
+    if (!Number.isInteger(rawMax) || rawMax < 1 || rawMax > EXCEL_MAX_ROWS - 1) {
+      throw new Error(
+        `Invalid maxDataRowsPerSheet (${String(rawMax)}): expected an integer in [1, ${EXCEL_MAX_ROWS - 1}].`,
+      );
+    }
+    maxDataRows = rawMax;
+  }
 
-  // Enforce Excel column cap and auto-split sheets exceeding maxDataRows so row numbers never exceed EXCEL_MAX_ROWS.
+  // Enforce Excel column cap, validate every data row width, and auto-split sheets exceeding maxDataRows.
   const expandedSheets: XlsxSheetInput[] = [];
   for (const sheet of sheets) {
     if (sheet.headers.length > EXCEL_MAX_COLS) {
       throw new Error(
         `XLSX sheet '${sheet.name}' has ${sheet.headers.length} columns, exceeding Excel limit (${EXCEL_MAX_COLS})`,
       );
+    }
+    for (let rIdx = 0; rIdx < sheet.rows.length; rIdx += 1) {
+      const r = sheet.rows[rIdx];
+      if (r.length > EXCEL_MAX_COLS) {
+        throw new Error(
+          `XLSX sheet '${sheet.name}' row ${rIdx + 2} has ${r.length} columns, exceeding Excel limit (${EXCEL_MAX_COLS})`,
+        );
+      }
+      if (sheet.headers.length > 0 && r.length > sheet.headers.length) {
+        throw new Error(
+          `XLSX sheet '${sheet.name}' row ${rIdx + 2} has ${r.length} cells, exceeding header count (${sheet.headers.length})`,
+        );
+      }
     }
     if (sheet.rows.length <= maxDataRows) {
       expandedSheets.push(sheet);

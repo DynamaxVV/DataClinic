@@ -190,7 +190,7 @@ export async function buildRedactedOutboundPayload(
           }
           return v;
         }
-        const spans = mergeSpans(await scan(text, column));
+        const spans = mergeSpans(await scan(text, column, false));
         let out = text;
         for (const s of [...spans].reverse()) {
           if (s.end > text.length) throw new Error('Invalid detector offset');

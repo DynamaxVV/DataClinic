@@ -419,6 +419,18 @@ describe("multi-format ingestion", () => {
     assert.deepEqual(parsedAccountId.headers, ["Account ID"]);
     assert.equal(parsedAccountId.malformed.length, 2);
 
+    // 2e. English multi-word header ending in "Summary" (["Account Summary"]) must NOT be dropped as an unmerged banner
+    const accountSummarySheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>Account Summary</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="inlineStr"><is><t>more</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedAccountSummary = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: accountSummarySheet } : e))),
+    );
+    assert.deepEqual(parsedAccountSummary.headers, ["Account Summary"]);
+    assert.equal(parsedAccountSummary.malformed.length, 2);
+
     // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
     const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
     const sparseBuf = zip(

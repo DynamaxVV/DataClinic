@@ -207,8 +207,8 @@ const NESTED_WILDCARD_RE =
 const WHERE_COL_IDENT_PART =
   `(?:"(?:""|[^"])+"|` + "`(?:``|[^`])+`" + `|\\[[^\\]]+\\]|[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff]*)`;
 const WHERE_COL_REF = `${WHERE_COL_IDENT_PART}(?:\\.${WHERE_COL_IDENT_PART})?`;
-const PURE_EMPTY_CHECK_RE = new RegExp(
-  `^(?:(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)|${WHERE_COL_REF})\\s*(?:=|<>|!=)\\s*''|''\\s*(?:=|<>|!=)\\s*(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)|${WHERE_COL_REF}))$`,
+const PURE_TRIM_EMPTY_CHECK_RE = new RegExp(
+  `^(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)\\s*=\\s*''|''\\s*=\\s*TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\))$`,
   "i",
 );
 
@@ -287,19 +287,154 @@ function splitTopLevelBoolTerms(expr: string): string[] {
 function assertSafeWhereSensitivePredicates(
   whereCodeOnly: string,
   sensitiveCols: ReadonlySet<string>,
+  allowTrimEmptyCheck = false,
 ): void {
   if (sensitiveCols.size === 0 || !whereCodeOnly.trim()) return;
   const terms = splitTopLevelBoolTerms(whereCodeOnly);
   for (const term of terms) {
     for (const col of sensitiveCols) {
       if (!sqlMentionsColumnInsensitive(term, col)) continue;
-      if (!isPureNullityCondition(term) && !PURE_EMPTY_CHECK_RE.test(term)) {
+      const ok = isPureNullityCondition(term) || (allowTrimEmptyCheck && PURE_TRIM_EMPTY_CHECK_RE.test(term));
+      if (!ok) {
         throw new Error(
-          `Redaction guard: sensitive PII column '${col}' in WHERE predicate may only appear in IS [NOT] NULL or empty-string checks.`,
+          `Redaction guard: sensitive PII column '${col}' in WHERE predicate may only appear in IS [NOT] NULL checks.`,
         );
       }
     }
   }
+}
+
+/**
+ * Scrub only proven-safe standalone conjuncts (`<col> IS [NOT] NULL` or `TRIM(<col>) = ''`) inside
+ * a top-level WHERE clause body, leaving any non-safe expressions intact for the whole-query check.
+ */
+function scrubSafeTopLevelWhereBody(whereBody: string): string {
+  const terms = splitTopLevelBoolTerms(whereBody);
+  const unsafeTerms = terms.filter(
+    (t) => !isPureNullityCondition(t) && !PURE_TRIM_EMPTY_CHECK_RE.test(t),
+  );
+  return unsafeTerms.join(" AND ");
+}
+
+/**
+ * Extract character ranges of SELECT projection clauses (between SELECT and matching FROM/clause boundary)
+ * and top-level WHERE bodies (depth === 0) in comment/literal-stripped SQL so whole-query allowlist
+ * scrubbing removes ONLY proven-safe aggregate/nullity uses and catches leaks in EVERY other clause
+ * (WINDOW, OVER, FILTER, HAVING, JOIN, GROUP BY, ORDER BY, LIMIT, subqueries, etc.).
+ */
+function scrubWholeQuerySafeSensitiveUses(codeOnly: string): string {
+  type SpanReplacement = { start: number; end: number; replacement: string };
+  const replacements: SpanReplacement[] = [];
+
+  // 1. Collect SELECT projection ranges (all depths) and strip safe aggregate/nullity wrappers within them.
+  const openSelects: Array<{ start: number; depth: number }> = [];
+  const openTopWhere: { start: number } | null = null;
+  let topWhereStart = -1;
+  let depth = 0;
+  let i = 0;
+
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(codeOnly, i);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      while (openSelects.length > 0 && openSelects[openSelects.length - 1].depth === depth) {
+        const opened = openSelects.pop()!;
+        const proj = codeOnly.slice(opened.start, i);
+        replacements.push({
+          start: opened.start,
+          end: i,
+          replacement: stripSafeAggregateWrappers(proj),
+        });
+      }
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+
+    const prev = i > 0 ? codeOnly[i - 1] : "";
+    if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+      const rest = codeOnly.slice(i);
+      const selMatch = /^SELECT\b/i.exec(rest);
+      if (selMatch) {
+        openSelects.push({ start: i + selMatch[0].length, depth });
+        i += selMatch[0].length;
+        continue;
+      }
+      const fromOrEnd = /^(?:FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|WINDOW|UNION|INTERSECT|EXCEPT)\b/i.exec(rest);
+      if (fromOrEnd) {
+        if (openSelects.length > 0 && openSelects[openSelects.length - 1].depth === depth) {
+          const opened = openSelects.pop()!;
+          const proj = codeOnly.slice(opened.start, i);
+          replacements.push({
+            start: opened.start,
+            end: i,
+            replacement: stripSafeAggregateWrappers(proj),
+          });
+        }
+        if (depth === 0) {
+          if (topWhereStart >= 0) {
+            const body = codeOnly.slice(topWhereStart, i);
+            replacements.push({
+              start: topWhereStart,
+              end: i,
+              replacement: ` ${scrubSafeTopLevelWhereBody(body)} `,
+            });
+            topWhereStart = -1;
+          }
+          if (/^WHERE\b/i.test(fromOrEnd[0])) {
+            topWhereStart = i + fromOrEnd[0].length;
+          }
+        }
+        i += fromOrEnd[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  while (openSelects.length > 0) {
+    const opened = openSelects.pop()!;
+    const proj = codeOnly.slice(opened.start);
+    replacements.push({
+      start: opened.start,
+      end: codeOnly.length,
+      replacement: stripSafeAggregateWrappers(proj),
+    });
+  }
+  if (topWhereStart >= 0) {
+    const body = codeOnly.slice(topWhereStart);
+    replacements.push({
+      start: topWhereStart,
+      end: codeOnly.length,
+      replacement: ` ${scrubSafeTopLevelWhereBody(body)} `,
+    });
+  }
+  void openTopWhere;
+
+  // Apply non-overlapping replacements from right to left (top-level spans do not overlap nested SELECTs
+  // except a subquery inside top-level WHERE, where scrubSafeTopLevelWhereBody preserves unsafe subqueries verbatim).
+  replacements.sort((a, b) => a.start - b.start || b.end - a.end);
+  const nonOverlapping: SpanReplacement[] = [];
+  let maxEnd = 0;
+  for (const r of replacements) {
+    if (r.start < maxEnd) continue;
+    nonOverlapping.push(r);
+    maxEnd = r.end;
+  }
+  let out = codeOnly;
+  for (let k = nonOverlapping.length - 1; k >= 0; k -= 1) {
+    const r = nonOverlapping[k];
+    out = out.slice(0, r.start) + r.replacement + out.slice(r.end);
+  }
+  return out;
 }
 
 /**
@@ -572,55 +707,17 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     );
   }
 
-  // Inspect FROM/JOIN, WHERE, GROUP BY, HAVING, and ORDER BY clauses so sensitive columns cannot leak outside SELECT
-  const { fromClauses, whereClauses, groupByClauses, havingClauses, orderByClauses } = extractNonSelectClauses(lex.codeOnly);
-  for (const whereClause of whereClauses) {
-    assertSafeWhereSensitivePredicates(whereClause, sensitiveCols);
-  }
+  // Structural check on FROM clauses for table-valued functions
+  const { fromClauses } = extractNonSelectClauses(lex.codeOnly);
   for (const fromClause of fromClauses) {
     if (fromClauseHasTableValuedFunction(fromClause)) {
       throw new Error(
         "Redaction guard: table-valued function calls in FROM/JOIN are forbidden when sensitive columns are present.",
       );
     }
-    for (const col of sensitiveCols) {
-      if (sqlMentionsColumnInsensitive(fromClause, col)) {
-        throw new Error(
-          `Redaction guard: sensitive PII column '${col}' is forbidden inside FROM/JOIN clauses.`,
-        );
-      }
-    }
-  }
-  for (const groupClause of groupByClauses) {
-    for (const col of sensitiveCols) {
-      if (sqlMentionsColumnInsensitive(groupClause, col)) {
-        throw new Error(
-          `Redaction guard: sensitive PII column '${col}' is forbidden in GROUP BY.`,
-        );
-      }
-    }
-  }
-  for (const orderClause of orderByClauses) {
-    for (const col of sensitiveCols) {
-      if (sqlMentionsColumnInsensitive(orderClause, col)) {
-        throw new Error(
-          `Redaction guard: sensitive PII column '${col}' is forbidden in ORDER BY.`,
-        );
-      }
-    }
-  }
-  for (const havingClause of havingClauses) {
-    const cleanedHaving = stripSafeAggregateWrappers(havingClause);
-    for (const col of sensitiveCols) {
-      if (sqlMentionsColumnInsensitive(cleanedHaving, col)) {
-        throw new Error(
-          `Redaction guard: sensitive PII column '${col}' is forbidden in HAVING expression.`,
-        );
-      }
-    }
   }
 
-  // Depth-aware scan of every SELECT projection (handles nested parens, subqueries, `SELECT ALL *`, `SELECT "dataset".*`)
+  // Depth-aware scan of every SELECT projection for nested wildcard expansion (`SELECT *` inside subqueries/CTEs)
   const clauses = extractSelectProjections(lex.codeOnly);
   for (const { projection, depth } of clauses) {
     const trimmed = projection.trim();
@@ -642,6 +739,18 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
           `Redaction guard: cannot project sensitive PII column '${col}' in SELECT expression.`,
         );
       }
+    }
+  }
+
+  // Whole-query allowlist scrubbing: remove ONLY proven-safe COUNT/LENGTH/nullity aggregates in SELECT
+  // and standalone IS [NOT] NULL / TRIM(col) = '' checks in top-level WHERE. Any remaining mention of a
+  // sensitive column anywhere in the query (WINDOW, OVER, FILTER, HAVING, JOIN, GROUP BY, ORDER BY, etc.) is rejected.
+  const scrubbedWholeSql = scrubWholeQuerySafeSensitiveUses(lex.codeOnly);
+  for (const col of sensitiveCols) {
+    if (sqlMentionsColumnInsensitive(scrubbedWholeSql, col)) {
+      throw new Error(
+        `Redaction guard: sensitive PII column '${col}' is forbidden in this SQL clause (only safe COUNT/LENGTH/nullity aggregates and top-level WHERE IS [NOT] NULL checks are allowed).`,
+      );
     }
   }
 }

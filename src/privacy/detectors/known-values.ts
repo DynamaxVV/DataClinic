@@ -43,6 +43,26 @@ export class KnownValues {
     }
   }
 
+  /**
+   * Register an explicitly designated sensitive value (e.g. from `--sensitive-cols`) using a
+   * >= 2 UTF-16 char threshold so short explicit names/aliases (`AliceSmith`, `张三`, `Li`) are caught.
+   */
+  addExplicit(value: string, kind: PiiKind): void {
+    const trimmed = value.trim();
+    if (
+      trimmed.length >= 2 &&
+      !/^\d{1,3}$/.test(trimmed) &&
+      !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+      !isPrivacySentinel(trimmed) &&
+      !isMaskedValue(trimmed)
+    ) {
+      if (this.values.get(trimmed) !== kind) {
+        this.values.set(trimmed, kind);
+        this.dirty = true;
+      }
+    }
+  }
+
   private ensureAutomaton(): AcNode[] {
     if (this.nodes && !this.dirty) return this.nodes;
 

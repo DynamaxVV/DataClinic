@@ -9,7 +9,6 @@ import {
   columnKind,
   columnRules,
   isMaskedValue,
-  isNonPiiScalarValue,
   isPrivacySentinel,
   valueRules,
   type LocalNerBackend,
@@ -85,8 +84,30 @@ function atomicWriteBuffer(targetPath: string, data: Buffer | string, overwrite:
             `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
           );
         }
-        if (code === "EXDEV" && !fs.existsSync(targetPath)) {
-          fs.renameSync(tmp, targetPath);
+        if (code === "EXDEV") {
+          const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+          let fd: number | undefined;
+          try {
+            fd = fs.openSync(
+              targetPath,
+              fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+              0o600,
+            );
+            let written = 0;
+            while (written < buf.length) {
+              written += fs.writeSync(fd, buf, written, buf.length - written);
+            }
+            fs.fsyncSync(fd);
+          } catch (exdevErr) {
+            if ((exdevErr as NodeJS.ErrnoException)?.code === "EEXIST") {
+              throw new Error(
+                `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
+              );
+            }
+            throw exdevErr;
+          } finally {
+            if (fd !== undefined) fs.closeSync(fd);
+          }
         } else {
           throw err;
         }
@@ -290,17 +311,25 @@ function resolveAfterHealth(
   };
   const postHealth = computeDataHealthIndex(postProfile, remainingFindings);
 
-  // Preserve original catalog metadata penalties when report.healthIndex was computed with --catalog.
-  if (report.healthIndex?.metadata_check?.catalog_matched) {
-    const baseWithoutCatalog = computeDataHealthIndex(report.profile, report.findings);
-    const catalogDelta = Math.max(
-      0,
-      baseWithoutCatalog.sub_metrics.metadata_alignment -
-        report.healthIndex.sub_metrics.metadata_alignment,
-    );
-    if (catalogDelta > 0) {
+  // Preserve unclamped catalog metadata penalties directly from report.healthIndex.metadata_check.
+  const metaCheck = report.healthIndex?.metadata_check;
+  if (metaCheck?.catalog_matched) {
+    const rowPenalty =
+      metaCheck.declared_row_count !== undefined &&
+      metaCheck.declared_row_count > 0 &&
+      metaCheck.row_count_diff !== undefined &&
+      Math.abs(metaCheck.row_count_diff) / metaCheck.declared_row_count > 0.05
+        ? 15
+        : 0;
+    const nonUnnamedMismatches = (metaCheck.header_mismatches ?? []).filter(
+      (m) => !m.startsWith("字典外溢空表头列:"),
+    ).length;
+    const headerPenalty = Math.min(30, nonUnnamedMismatches * 6);
+    const stalePenalty = metaCheck.stale_warning ? 10 : 0;
+    const catalogPenalty = rowPenalty + headerPenalty + stalePenalty;
+    if (catalogPenalty > 0) {
       const adjustedMeta = clampHealthScore(
-        postHealth.sub_metrics.metadata_alignment - catalogDelta,
+        postHealth.sub_metrics.metadata_alignment - catalogPenalty,
       );
       const composite = clampHealthScore(
         adjustedMeta * 0.2 +
@@ -560,8 +589,8 @@ export async function exportDeliveryPack(
 
   for (const q of rawQuarantineRows) {
     const findingId = String(q.finding_id ?? "");
-    if (findingId) {
-      quarantinedCountByFinding.set(findingId, (quarantinedCountByFinding.get(findingId) ?? 0) + 1);
+    for (const fid of findingId.split(",").map((s) => s.trim()).filter(Boolean)) {
+      quarantinedCountByFinding.set(fid, (quarantinedCountByFinding.get(fid) ?? 0) + 1);
     }
     let rawRec: Record<string, unknown> = {};
     const parsedRec: Record<string, unknown> = {};
@@ -624,18 +653,17 @@ export async function exportDeliveryPack(
       sharedChain.known.add(text.slice(s.start, s.end), s.kind);
     }
     // For explicitly excluded sensitive columns (e.g. `--sensitive-cols patient_alias`),
-    // seed non-sentinel values directly so they are also caught when repeated in free-text columns.
+    // register every non-sentinel trimmed value (>= 2 UTF-16 chars, including ASCII aliases like `AliceSmith` and 2-char CJK names like `张三`)
+    // via addExplicit so they are also caught when repeated in free-text columns.
     if (excludedLower.has(col.toLowerCase())) {
       const trimmed = text.trim();
-      const inferredKind = columnKind(col);
       if (
         trimmed.length >= 2 &&
         !PLACEHOLDER_EXACT_RE.test(trimmed) &&
         !isPrivacySentinel(trimmed) &&
-        !isMaskedValue(trimmed) &&
-        (Boolean(inferredKind) || !isNonPiiScalarValue(trimmed))
+        !isMaskedValue(trimmed)
       ) {
-        sharedChain.known.add(trimmed, inferredKind ?? "NAME");
+        sharedChain.known.addExplicit(trimmed, columnKind(col) ?? "NAME");
       }
     }
   };

@@ -1088,6 +1088,53 @@ test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, colum
   assert.ok(seedElapsed < 1500, `buildRedactedOutboundPayload(2000 unique PII) took ${seedElapsed.toFixed(0)}ms`);
   assert.equal(perfOut.json.includes('王测试_0000'), false);
   assert.equal(perfOut.json.includes('王测试_1999'), false);
+
+  // 12. Round 4 cross-family review regressions:
+  // (a) Whole-query SQL allowlist scrubbing blocks WINDOW/OVER/FILTER & bare WHERE col = '' while allowing COUNT(col) & WHERE col IS NOT NULL
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT COUNT(*) OVER w FROM dataset WINDOW w AS (PARTITION BY CASE WHEN _row_id=1 AND unicode(substr("姓名",1,1))=24352 THEN 0 ELSE 1 END)`,
+        sensitiveSet,
+      ),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE "姓名" = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT COUNT(*) FILTER (WHERE "姓名" = '张三丰') FROM dataset`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeWherePredicate(`"姓名" = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(`SELECT COUNT("姓名") AS c FROM dataset WHERE "姓名" IS NOT NULL`, sensitiveSet),
+  );
+
+  // (b) replay/builder.ts reuses freeTextColumn so redactRowsForDisplay triggers NER on 意见 & feedback
+  const opinionRows = await redactRowsForDisplay(
+    [{ 意见: '建议联系陈志明', feedback: '陈志明已复核' }],
+    undefined,
+    { pseudonymKey: key, nerBackend },
+  );
+  assert.equal(JSON.stringify(opinionRows).includes('陈志明'), false);
+
+  // (c) outbound.ts Pass 2 registerKnown=false avoids AC trie dirtying when 2,000 values appear in both 姓名 and 账号
+  const dualDir = await temp();
+  const dualRows = Array.from({ length: 2000 }, (_, i) => {
+    const val = `user_alias_${String(i).padStart(4, '0')}`;
+    return { 姓名: val, 账号: val, 备注: `核对 ${val}` };
+  });
+  const dualStart = performance.now();
+  const dualOut = await buildRedactedOutboundPayload(dualRows, { key, outDir: dualDir });
+  const dualElapsed = performance.now() - dualStart;
+  assert.ok(dualElapsed < 1500, `outbound dual-kind 2,000 rows took ${dualElapsed.toFixed(0)}ms`);
+  assert.equal(dualOut.json.includes('user_alias_0000'), false);
+  assert.equal(dualOut.json.includes('user_alias_1999'), false);
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

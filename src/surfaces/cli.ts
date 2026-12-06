@@ -233,7 +233,8 @@ function parseHumanDecisionsFile(filePath: string): {
   pinnedSha256?: string;
   datasetKey?: string;
   sheetName?: string;
-  hasUntaggedCase?: boolean;
+  hasMissingDatasetKey?: boolean;
+  hasMissingSheetName?: boolean;
   decisions: HumanCaseDecisionInput[];
   studioCases?: Case[];
 } {
@@ -260,17 +261,20 @@ function parseHumanDecisionsFile(filePath: string): {
           .filter(Boolean),
       );
       if (sheetNames.size > 1) throw new Error("Manifest contains multiple sheet names");
-      const hasUntaggedCase = cases.some((c) => {
-        const hints = c.uiHints as Record<string, unknown> | undefined;
-        const hasDk = typeof hints?.datasetKey === "string" && hints.datasetKey.trim() !== "";
-        const hasSn = typeof hints?.sheetName === "string" && hints.sheetName.trim() !== "";
-        return !hasDk && !hasSn;
+      const hasMissingDatasetKey = cases.some((c) => {
+        const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
+        return typeof dk !== "string" || dk.trim() === "";
+      });
+      const hasMissingSheetName = cases.some((c) => {
+        const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
+        return typeof sn !== "string" || sn.trim() === "";
       });
       return {
         pinnedSha256: cases[0].sourceSha256,
         datasetKey: [...datasetKeys][0],
         sheetName: [...sheetNames][0],
-        hasUntaggedCase,
+        hasMissingDatasetKey,
+        hasMissingSheetName,
         decisions: [],
         studioCases: cases,
       };
@@ -680,10 +684,23 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions sheet '${parsedDec.sheetName}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
         );
       }
-      if (ws.profile.sheetName && (parsedDec.hasUntaggedCase || (!parsedDec.datasetKey && !parsedDec.sheetName))) {
-        throw new Error(
-          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions contains untagged or sheet-less entries for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
-        );
+      if (ws.profile.sheetName) {
+        if (parsedDec.studioCases) {
+          if (
+            parsedDec.hasMissingDatasetKey ||
+            parsedDec.hasMissingSheetName ||
+            parsedDec.datasetKey !== expectedDatasetKey ||
+            parsedDec.sheetName !== ws.profile.sheetName
+          ) {
+            throw new Error(
+              `SOURCE_HASH_DRIFT: SHEET_MISMATCH: every case in --decisions must carry matching datasetKey (${expectedDatasetKey}) and sheetName ('${ws.profile.sheetName}').`,
+            );
+          }
+        } else if (!parsedDec.datasetKey && !parsedDec.sheetName) {
+          throw new Error(
+            `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
+          );
+        }
       }
       if (parsedDec.studioCases) {
         const readinessCases: Case[] = parsedDec.studioCases.map((c): Case => {
@@ -741,6 +758,24 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           opts?: { datasetKey?: string },
         ) => number
       )(regTarget, cases, { datasetKey });
+    }
+
+    // Fail closed unconditionally if active soft-deleted CDC rows are present without QuarantineRows
+    // (including 100%-deleted datasets where state-machine does not auto-quarantine the whole table).
+    if (findings.some((f) => f.id === "nonai-cdc-active-soft-delete")) {
+      const softDelCase = cases.find((c) => c.findingId === "nonai-cdc-active-soft-delete");
+      const isQuarantined = Boolean(
+        softDelCase &&
+          softDelCase.status === "quarantined" &&
+          softDelCase.approvedOps.some((op) => op.op === "QuarantineRows"),
+      );
+      if (!isQuarantined) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          "Active soft-deleted CDC rows cannot enter clean_verified_view unquarantined.",
+          { findingId: "nonai-cdc-active-soft-delete" },
+        );
+      }
     }
 
     const pendingCaseIds = cases

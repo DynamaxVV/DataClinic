@@ -18,6 +18,7 @@ import {
   PrivacyChain,
   columnKind,
   columnRules,
+  freeTextColumn,
   isNonPiiColumn,
   isNonPiiScalarValue,
   isPrivacySentinel,
@@ -216,8 +217,10 @@ export function buildAuditChain(entries: readonly AuditEntry[]): AuditChain {
   return chain;
 }
 
-export const FREE_TEXT_COL_RE =
-  /备注|说明|办理记录|理由|标题|摘要|正文|详情|描述|附言|留言|内容|title|reason|rationale|excerpt|text|detail|note|comment|summary|description|body|content|msg|message|memo|remark|sourceFile|source_file|uiHints|mapping|selector|evidence/i;
+export const FREE_TEXT_COL_RE = new RegExp(
+  `${freeTextColumn.source}|excerpt|description|sourceFile|source_file|uiHints|mapping|selector|evidence`,
+  "i",
+);
 
 function isStructuralHashField(key: string, value?: string): boolean {
   const isHashKey =
@@ -399,7 +402,7 @@ export async function redactReplayData<T>(
           }
           return value;
         }
-        const spans = mergeSpans(await scan(text, column, true, forceFreeText));
+        const spans = mergeSpans(await scan(text, column, false, forceFreeText));
         if (spans.length === 0) return value;
         let out = text;
         for (const span of [...spans].reverse()) {
