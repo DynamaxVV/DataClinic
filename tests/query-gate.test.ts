@@ -117,7 +117,7 @@ test('real gate receipts retain all provenance buckets across ledger reopen',asy
   fs.copyFileSync(fixture+'clinic.semantic.yaml',path.join(dir,'clinic.semantic.yaml'));
   let gate:Awaited<ReturnType<typeof GateReadOnlyEngine.open>>|undefined;
   try {
-    gate=await GateReadOnlyEngine.open({duckdbPath:file,meteringPath:ledgerPath,queryTimeoutMs:100});
+    gate=await GateReadOnlyEngine.open({duckdbPath:file,meteringPath:ledgerPath,queryTimeoutMs:100,skipVerify:true});
     for(const [request,provenance] of [
       ['SELECT value FROM clean_verified_view','free_sql'],
       [{metric:'households',filters:{}},'metric'],
@@ -252,4 +252,60 @@ test('metric filters reject array and scalar configuration values',async()=>{
       assert.deepEqual(result.rows,[{value:300}]);
     } finally {db.close();}
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('hardening: quoted aggregate bypass, VARCHAR metric TRY_CAST, OOM limits, 512 KiB cap, and comment-trailing SQL',async()=>{
+  const {validateGateMcpSql,MAX_RESPONSE_BYTES}=await import('../src/query-gate/index.js');
+  const semantic=loadSemanticConfig(fixture+'clinic.semantic.yaml');
+  const db=await database();
+  try {
+    // 1. Quoted uppercase aggregate function names cannot bypass metric_mix_guard
+    for(const sql of [
+      'SELECT "SUM"(value) FROM clean_verified_view',
+      'SELECT "AVG"(value) FROM clean_verified_view',
+      'SELECT "Max"(value) FROM clean_verified_view',
+    ]) {
+      await assert.rejects(
+        ()=>runQueryGate(db.conn,sql,{semantic}),
+        (e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage?:string})?.stage==='semantic',
+        sql,
+      );
+    }
+
+    // 2. Resource/OOM limits configured before lock_configuration=true
+    const settings=await db.conn.runAndReadAll("SELECT name, value FROM duckdb_settings() WHERE name IN ('memory_limit','threads','max_temp_directory_size','enable_external_access','lock_configuration')");
+    const map=Object.fromEntries((settings.getRowObjectsJson() as Array<{name:string;value:string}>).map(r=>[r.name,r.value]));
+    assert.equal(map.enable_external_access,'false');
+    assert.equal(map.lock_configuration,'true');
+    assert.equal(Number(map.threads),2);
+    assert.match(String(map.memory_limit),/(?:512|488)/i);
+    assert.match(String(map.max_temp_directory_size),/^0\b/i);
+
+    // 3. Strict response byte cap fails closed with QUERY_REJECTED
+    assert.equal(MAX_RESPONSE_BYTES,512*1024);
+    const bigLiteral='A'.repeat(2000);
+    await assert.rejects(
+      ()=>runQueryGate(db.conn,`SELECT '${bigLiteral}' AS blob FROM range(10)`,{maxResponseBytes:4096}),
+      (e:unknown)=>rejected(e) && /byte cap/i.test((e as Error).message),
+    );
+
+    // 4. validateGateMcpSql canonicalizes trailing semicolon before inline comment cleanly
+    const canon=await validateGateMcpSql('SELECT id, value FROM clean_verified_view LIMIT 2; -- trailing comment');
+    assert.ok(canon && !canon.includes(';'));
+    await assert.rejects(
+      ()=>validateGateMcpSql('SELECT 1 FROM clean_verified_view; DROP TABLE clean_verified_view; -- hide'),
+      rejected,
+    );
+  } finally {db.close();}
+
+  // 5. Registered metric on compiled VARCHAR value column wraps in TRY_CAST(... AS DOUBLE) and passes AST allowlist
+  const vInst=await DuckDBInstance.create(':memory:');
+  const vConn=await vInst.connect();
+  try {
+    await vConn.run('CREATE TABLE clean_verified_view(id VARCHAR, metric VARCHAR, value VARCHAR)');
+    await vConn.run("INSERT INTO clean_verified_view VALUES ('1','households','100'),('2','households','200.5'),('3','growth_percent','15%')");
+    await lockQueryConnection(vConn);
+    const metricRes=await runQueryGate(vConn,{metric:'households',filters:{}},{semantic});
+    assert.equal(metricRes.rows[0]?.value,300.5);
+  } finally {vConn.closeSync();vInst.closeSync();}
 });

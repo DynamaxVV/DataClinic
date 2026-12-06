@@ -423,4 +423,224 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       await wsFk.close();
     }
   });
+
+  it("hardens assertCompliantLlmConfig, bounded agent loop termination/limits, and health-index calibration + post-governance estimate", async () => {
+    const { runBoundedAgent } = await import("../src/llm.js");
+    const { computePostGovernanceHealthIndex } = await import("../src/health-index.js");
+    const { createAssistantMessageEventStream } = await import("@mariozechner/pi-ai");
+    const { Type } = await import("typebox");
+
+    // 1. assertCompliantLlmConfig tightens protocol, loopback/0.0.0.0, remote https, and o1/o3/o4/chatgpt-*
+    assert.throws(() => assertCompliantLlmConfig("http://api.deepseek.com/v1", "deepseek-chat"), /https:/i);
+    assert.throws(() => assertCompliantLlmConfig("file:///tmp/api", "deepseek-chat"), /protocol/i);
+    assert.throws(() => assertCompliantLlmConfig("http://0.0.0.0:3425/v1", "deepseek-chat"), /Disallowed LLM endpoint/);
+    for (const model of ["o1", "o1-mini", "o3", "o4-mini", "chatgpt-4o-latest", "proxy/o3"]) {
+      assert.throws(() => assertCompliantLlmConfig("https://api.deepseek.com/v1", model), /Disallowed overseas/);
+    }
+    assert.doesNotThrow(() => assertCompliantLlmConfig("http://127.0.0.2:3425/v1", "deepseek-chat"));
+    assert.doesNotThrow(() => assertCompliantLlmConfig("https://api.deepseek.com/v1", "deepseek-chat"));
+
+    // 2. runBoundedAgent terminates cleanly at hardMaxTurns even when model endlessly calls blocked exploratory tools
+    let callCounter = 0;
+    const dummyTool = {
+      name: "query_sql",
+      label: "query_sql",
+      description: "dummy",
+      parameters: Type.Object({ q: Type.String() }),
+      execute: async () => ({ content: [{ type: "text" as const, text: "ok" }], details: {} }),
+    };
+    const makeToolCallStream = (toolCallCount: number) => {
+      return (model: any) => {
+        callCounter += 1;
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          const content = Array.from({ length: toolCallCount }, (_, i) => ({
+            type: "toolCall" as const,
+            id: `tc-${callCounter}-${i}`,
+            name: "query_sql",
+            arguments: { q: "SELECT 1" },
+          }));
+          const msg = {
+            role: "assistant" as const,
+            content,
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse" as const,
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: msg });
+          stream.push({ type: "done", reason: "toolUse", message: msg });
+          stream.end();
+        });
+        return stream;
+      };
+    };
+
+    const bounded = await runBoundedAgent({
+      roleName: "test-bounded",
+      systemPrompt: "test",
+      userPrompt: "loop forever",
+      modelId: "deepseek-chat",
+      tools: [dummyTool],
+      maxTurns: 1,
+      maxToolCallsPerTurn: 2,
+      wallClockTimeoutMs: 5_000,
+      streamFn: makeToolCallStream(3),
+    });
+    assert.ok(bounded.turnsUsed <= 4, `bounded agent must terminate cleanly instead of infinite loop, got turnsUsed=${bounded.turnsUsed}`);
+
+    // Wall-clock timeout aborts hanging stream cleanly
+    await assert.rejects(
+      () =>
+        runBoundedAgent({
+          roleName: "test-timeout",
+          systemPrompt: "test",
+          userPrompt: "hang",
+          modelId: "deepseek-chat",
+          tools: [],
+          maxTurns: 2,
+          wallClockTimeoutMs: 80,
+          streamFn: (_model, _ctx, opts) => {
+            const stream = createAssistantMessageEventStream();
+            opts?.signal?.addEventListener("abort", () => {
+              const msg = {
+                role: "assistant" as const,
+                content: [],
+                api: "openai-completions",
+                provider: "magpie",
+                model: "deepseek-chat",
+                usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "aborted" as const,
+                errorMessage: "aborted",
+                timestamp: Date.now(),
+              };
+              stream.push({ type: "error", reason: "aborted", error: msg });
+              stream.end();
+            });
+            return stream;
+          },
+        }),
+      /wall-clock timeout/i,
+    );
+
+    // 3. Health-index calibration: 0-row / 100%-malformed = Grade D (<= 30), 82% zero-coords = C/D (not 92.5 A!), NaN-safe, catalog guard, and post-governance estimate
+    const emptyProfile = {
+      tableName: "dataset",
+      sourcePath: "/tmp/a.csv",
+      sourceHash: "0".repeat(64),
+      rowCount: 0,
+      malformedRowCount: 0,
+      primaryKey: "_row_id",
+      columns: [{ name: "a", inferredType: "empty" as const, nullCount: 0, emptyCount: 0, distinctCount: 0, uniqueRatio: 0, topValues: [], patternSketch: [] }],
+      sampleRows: [],
+    };
+    const emptyScore = computeDataHealthIndex(emptyProfile, []);
+    assert.equal(emptyScore.grade, "D");
+    assert.ok(emptyScore.data_health_index <= 30, `0-row file must score <= 30, got ${emptyScore.data_health_index}`);
+
+    const malformedScore = computeDataHealthIndex({ ...emptyProfile, malformedRowCount: 10 }, []);
+    assert.equal(malformedScore.grade, "D");
+    assert.ok(malformedScore.data_health_index <= 30, `100%-malformed file must score <= 30, got ${malformedScore.data_health_index}`);
+
+    // Short filename 'a.csv' must not falsely match unrelated catalog entry 'DataCatalog'
+    const catPath = path.join(testRoot, "catalog.json");
+    fs.writeFileSync(catPath, JSON.stringify([{ title: "DataCatalog", fileName: "DataCatalog.csv", dataCount: 500, columns: ["x"] }]), "utf8");
+    const catCheck = computeDataHealthIndex(emptyProfile, [], catPath);
+    assert.equal(catCheck.metadata_check?.catalog_matched, false);
+
+    // 82% zero-coordinate table must score C or D (never 92.5 A!)
+    const coordProfile = {
+      tableName: "dataset",
+      sourcePath: "parking_coords.csv",
+      sourceHash: "1".repeat(64),
+      rowCount: 100,
+      malformedRowCount: 0,
+      primaryKey: "id",
+      columns: [
+        { name: "id", inferredType: "int" as const, nullCount: 0, emptyCount: 0, distinctCount: 100, uniqueRatio: 1, topValues: [], patternSketch: [] },
+        { name: "经度", inferredType: "float" as const, nullCount: 0, emptyCount: 0, distinctCount: 19, uniqueRatio: 0.19, topValues: [{ value: "0", count: 82 }], patternSketch: [] },
+        { name: "纬度", inferredType: "float" as const, nullCount: 0, emptyCount: 0, distinctCount: 19, uniqueRatio: 0.19, topValues: [{ value: "0", count: 82 }], patternSketch: [] },
+        { name: "名称", inferredType: "text" as const, nullCount: 0, emptyCount: 0, distinctCount: 100, uniqueRatio: 1, topValues: [], patternSketch: [] },
+      ],
+      sampleRows: [],
+    };
+    const coordFindings = [
+      {
+        id: "nonai-zero-sentinel-经度",
+        kind: "field_pollution" as const,
+        tier: "deterministic" as const,
+        severity: "medium" as const,
+        columns: ["经度"],
+        title: "经度大量填充0",
+        selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE 经度='0'" },
+        rootCause: "zero sentinel",
+        suggestion: "null",
+        affectedCount: 82,
+        affectedRatio: 0.82,
+        matchedIds: [],
+        sampleRows: [],
+      },
+      {
+        id: "nonai-zero-sentinel-纬度",
+        kind: "field_pollution" as const,
+        tier: "deterministic" as const,
+        severity: "medium" as const,
+        columns: ["纬度"],
+        title: "纬度大量填充0",
+        selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE 纬度='0'" },
+        rootCause: "zero sentinel",
+        suggestion: "null",
+        affectedCount: 82,
+        affectedRatio: 0.82,
+        matchedIds: [],
+        sampleRows: [],
+      },
+    ];
+    const coordHealth = computeDataHealthIndex(coordProfile, coordFindings);
+    assert.ok(coordHealth.grade === "C" || coordHealth.grade === "D", `82% zero-coord table must score C/D, got ${coordHealth.data_health_index} (${coordHealth.grade})`);
+    assert.ok(coordHealth.data_health_index < 75);
+
+    // NaN ratio guard never produces NaN score
+    const nanHealth = computeDataHealthIndex(coordProfile, [
+      { ...coordFindings[0], affectedRatio: Number.NaN },
+    ]);
+    assert.ok(Number.isFinite(nanHealth.data_health_index));
+
+    // computePostGovernanceHealthIndex computes improved after_governance_estimate when cases resolve findings
+    const resolvedCases = coordFindings.map((f, idx) => ({
+      caseId: `c-${idx}`,
+      findingId: f.id,
+      sourceSha256: coordProfile.sourceHash,
+      kind: f.kind,
+      severity: f.severity,
+      routingGate: "hold_for_human" as const,
+      status: "approved_human" as const,
+      title: f.title,
+      columns: f.columns,
+      affectedCount: f.affectedCount,
+      options: [],
+      selectedOptionKey: "A",
+      approvedOps: [
+        {
+          op: "NormalizeColumnFormat" as const,
+          findingId: f.id,
+          column: f.columns[0],
+          rule: "sentinel_to_null" as const,
+          sentinelValues: ["0"],
+          reason: "normalize zero",
+        },
+      ],
+      actor: "human-operator" as const,
+      updatedAt: new Date().toISOString(),
+    }));
+    const postGov = computePostGovernanceHealthIndex(coordProfile, coordFindings, resolvedCases);
+    assert.ok(postGov.after_governance_estimate);
+    assert.ok(
+      postGov.after_governance_estimate.score > postGov.data_health_index,
+      `post-governance estimate (${postGov.after_governance_estimate.score}) must exceed raw score (${postGov.data_health_index})`,
+    );
+    assert.equal(postGov.after_governance_estimate.grade, "A");
+  });
 });

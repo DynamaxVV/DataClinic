@@ -275,6 +275,109 @@ interface GateMetadataRow {
   rules_sha256?: unknown;
   deduplicated_rows?: unknown;
   clean_view_ddl?: unknown;
+  estimated_raw_csv_tokens?: unknown;
+}
+
+const EXPECTED_MAIN_OBJECTS: Readonly<Record<string, "BASE TABLE" | "VIEW">> = {
+  raw_immutable_snapshot: "BASE TABLE",
+  quarantine_conflicts: "BASE TABLE",
+  audit_lineage_log: "BASE TABLE",
+  _repaired_stage_table: "BASE TABLE",
+  _deduplicated_rows: "BASE TABLE",
+  _gate_metadata: "BASE TABLE",
+  clean_verified_view: "VIEW",
+  quarantine_summary_view: "VIEW",
+};
+
+const FIXED_TABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  audit_lineage_log: [
+    "seq_id",
+    "seq",
+    "occurred_at",
+    "occurred_at_iso",
+    "stage",
+    "actor",
+    "source_sha256",
+    "action_op",
+    "affected_rows",
+    "detail_json",
+    "prev_hash",
+    "entry_hash",
+    "rules_sha256",
+  ],
+  quarantine_summary_view: [
+    "_row_id",
+    "primary_key_value",
+    "finding_id",
+    "conflict_kind",
+    "quarantine_reason",
+    "quarantined_at",
+  ],
+  quarantine_conflicts: [
+    "_row_id",
+    "primary_key_value",
+    "finding_id",
+    "conflict_kind",
+    "quarantine_reason",
+    "quarantined_at",
+    "raw_record_json",
+  ],
+  _deduplicated_rows: ["_row_id"],
+  _gate_metadata: [
+    "meta_json",
+    "clean_view_ddl",
+    "estimated_raw_csv_tokens",
+    "chain_head_hash",
+    "rules_sha256",
+    "deduplicated_rows",
+  ],
+};
+
+function requireFiniteNumber(value: unknown, label: string, min?: number, max?: number): number {
+  const n = typeof value === "number" ? value : NaN;
+  if (!Number.isFinite(n)) {
+    fail("CHAIN_BROKEN", `${label} is not a finite number`);
+  }
+  if (min !== undefined && n < min) {
+    fail("CHAIN_BROKEN", `${label} is below minimum ${min}`);
+  }
+  if (max !== undefined && n > max) {
+    fail("CHAIN_BROKEN", `${label} exceeds maximum ${max}`);
+  }
+  return n;
+}
+
+function requireBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    fail("CHAIN_BROKEN", `${label} is not a boolean`);
+  }
+  return value;
+}
+
+function assertExactColumnList(
+  actual: readonly string[],
+  expected: readonly string[],
+  label: string,
+): void {
+  if (
+    actual.length !== expected.length ||
+    actual.some((col, idx) => col !== expected[idx])
+  ) {
+    fail(
+      "CHAIN_BROKEN",
+      `${label} columns [${actual.join(", ")}] do not match expected [${expected.join(", ")}]`,
+    );
+  }
+}
+
+async function describeColumnNames(
+  conn: DuckDBConnection,
+  relationName: string,
+): Promise<string[]> {
+  const reader = await conn.runAndReadAll(`DESCRIBE ${quoteIdent(relationName)};`);
+  return reader
+    .getRowObjectsJson()
+    .map((row) => String((row as Record<string, unknown>).column_name ?? ""));
 }
 
 interface ContentHashes {
@@ -295,11 +398,28 @@ interface MakerChecker {
   human_reviewed_cases: number;
 }
 
+interface ExpectedColumnsMap {
+  audit_lineage_log: string[];
+  quarantine_summary_view: string[];
+  raw_immutable_snapshot: string[];
+  quarantine_conflicts: string[];
+  _repaired_stage_table: string[];
+  _deduplicated_rows: string[];
+  _gate_metadata: string[];
+}
+
 interface CompileAuthority {
   gateVersion: string;
   verifiedAt: string;
   sourceFile: string;
   sourceSha256: string;
+  primaryKey: string;
+  dataHealthIndex: number;
+  healthGrade: "A" | "B" | "C" | "D";
+  malformedSyntaxRows: number;
+  readOnlyEnforced: boolean;
+  maxRowsCap: number;
+  estimatedRawCsvTokens: number;
   rulesSha256: string;
   outboundPayloadSha256?: string;
   rawRowCount: number;
@@ -313,6 +433,8 @@ interface CompileAuthority {
   makerChecker: MakerChecker;
   cleanViewDdl: string;
   cleanViewSql: string;
+  quarantineSummaryViewSql: string;
+  expectedColumns: ExpectedColumnsMap;
   contentHashes: ContentHashes;
   tableRowCounts: TableRowCounts;
 }
@@ -364,6 +486,35 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
   }
   const sourceFile = requireString(detail.sourceFile, "COMPILE_VIEW sourceFile");
   const sourceSha256 = requireSha256(detail.sourceSha256, "COMPILE_VIEW sourceSha256");
+  const primaryKey = requireString(detail.primaryKey, "COMPILE_VIEW primaryKey");
+  const dataHealthIndex = requireFiniteNumber(
+    detail.dataHealthIndex,
+    "COMPILE_VIEW dataHealthIndex",
+    0,
+    100,
+  );
+  const healthGradeRaw = requireString(detail.healthGrade, "COMPILE_VIEW healthGrade");
+  if (!["A", "B", "C", "D"].includes(healthGradeRaw)) {
+    fail("CHAIN_BROKEN", `COMPILE_VIEW healthGrade '${healthGradeRaw}' is invalid`);
+  }
+  const healthGrade = healthGradeRaw as "A" | "B" | "C" | "D";
+  const malformedSyntaxRows = requireSafeInteger(
+    detail.malformedSyntaxRows,
+    "COMPILE_VIEW malformedSyntaxRows",
+  );
+  const readOnlyEnforced = requireBoolean(
+    detail.readOnlyEnforced,
+    "COMPILE_VIEW readOnlyEnforced",
+  );
+  if (!readOnlyEnforced) {
+    fail("CHAIN_BROKEN", "COMPILE_VIEW readOnlyEnforced must be true");
+  }
+  const maxRowsCap = requireSafeInteger(detail.maxRowsCap, "COMPILE_VIEW maxRowsCap", 1);
+  const estimatedRawCsvTokens = requireSafeInteger(
+    detail.estimatedRawCsvTokens,
+    "COMPILE_VIEW estimatedRawCsvTokens",
+    1,
+  );
   const rulesSha256 = requireSha256(detail.rulesSha256, "COMPILE_VIEW rulesSha256");
   if (String(chainRow.rules_sha256) !== rulesSha256) {
     fail("CHAIN_BROKEN", "COMPILE_VIEW rulesSha256 != audit_lineage_log.rules_sha256");
@@ -406,6 +557,41 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
   };
   const cleanViewDdl = requireString(detail.cleanViewDdl, "COMPILE_VIEW cleanViewDdl");
   const cleanViewSql = requireString(detail.cleanViewSql, "COMPILE_VIEW cleanViewSql");
+  const quarantineSummaryViewSql = requireString(
+    detail.quarantineSummaryViewSql,
+    "COMPILE_VIEW quarantineSummaryViewSql",
+  );
+  const expectedColsRaw = requireObject(detail.expectedColumns, "COMPILE_VIEW expectedColumns");
+  const expectedColumns: ExpectedColumnsMap = {
+    audit_lineage_log: requireStringArray(
+      expectedColsRaw.audit_lineage_log,
+      "COMPILE_VIEW expectedColumns.audit_lineage_log",
+    ),
+    quarantine_summary_view: requireStringArray(
+      expectedColsRaw.quarantine_summary_view,
+      "COMPILE_VIEW expectedColumns.quarantine_summary_view",
+    ),
+    raw_immutable_snapshot: requireStringArray(
+      expectedColsRaw.raw_immutable_snapshot,
+      "COMPILE_VIEW expectedColumns.raw_immutable_snapshot",
+    ),
+    quarantine_conflicts: requireStringArray(
+      expectedColsRaw.quarantine_conflicts,
+      "COMPILE_VIEW expectedColumns.quarantine_conflicts",
+    ),
+    _repaired_stage_table: requireStringArray(
+      expectedColsRaw._repaired_stage_table,
+      "COMPILE_VIEW expectedColumns._repaired_stage_table",
+    ),
+    _deduplicated_rows: requireStringArray(
+      expectedColsRaw._deduplicated_rows,
+      "COMPILE_VIEW expectedColumns._deduplicated_rows",
+    ),
+    _gate_metadata: requireStringArray(
+      expectedColsRaw._gate_metadata,
+      "COMPILE_VIEW expectedColumns._gate_metadata",
+    ),
+  };
   const contentHashesRaw = requireObject(detail.contentHashes, "COMPILE_VIEW contentHashes");
   const tableRowCountsRaw = requireObject(detail.tableRowCounts, "COMPILE_VIEW tableRowCounts");
   const contentHashes: ContentHashes = {
@@ -441,6 +627,13 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
     verifiedAt,
     sourceFile,
     sourceSha256,
+    primaryKey,
+    dataHealthIndex,
+    healthGrade,
+    malformedSyntaxRows,
+    readOnlyEnforced,
+    maxRowsCap,
+    estimatedRawCsvTokens,
     rulesSha256,
     ...(outboundPayloadSha256 ? { outboundPayloadSha256 } : {}),
     rawRowCount,
@@ -454,6 +647,8 @@ function parseCompileAuthority(detailJson: string, chainRow: ChainRow): CompileA
     makerChecker,
     cleanViewDdl,
     cleanViewSql,
+    quarantineSummaryViewSql,
+    expectedColumns,
     contentHashes,
     tableRowCounts,
   };
@@ -474,6 +669,12 @@ function assertMetadataMatches(
   expect("verified_at", authority.verifiedAt);
   expect("source_file", authority.sourceFile);
   expect("source_sha256", authority.sourceSha256);
+  expect("primary_key", authority.primaryKey);
+  expect("data_health_index", authority.dataHealthIndex);
+  expect("health_grade", authority.healthGrade);
+  expect("malformed_syntax_rows", authority.malformedSyntaxRows);
+  expect("read_only_enforced", authority.readOnlyEnforced);
+  expect("max_rows_cap", authority.maxRowsCap);
   expect("rules_sha256", authority.rulesSha256);
   expect("raw_row_count", authority.rawRowCount);
   expect("clean_row_count", authority.cleanRowCount);
@@ -559,6 +760,37 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
 
     const checks: string[] = [];
 
+    // 0. Enforce exact relation inventory (BASE TABLE vs VIEW) in `main` before querying anything.
+    const objReader = await conn.runAndReadAll(
+      "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main';",
+    );
+    const liveObjects = new Map<string, string>();
+    for (const row of objReader.getRowObjectsJson() as { table_name?: unknown; table_type?: unknown }[]) {
+      const name = String(row.table_name ?? "");
+      const type = String(row.table_type ?? "");
+      liveObjects.set(name, type);
+    }
+    const expectedNames = Object.keys(EXPECTED_MAIN_OBJECTS);
+    for (const name of liveObjects.keys()) {
+      if (!Object.hasOwn(EXPECTED_MAIN_OBJECTS, name)) {
+        fail("CHAIN_BROKEN", `Unexpected table or view '${name}' in schema 'main'`);
+      }
+    }
+    for (const name of expectedNames) {
+      const liveType = liveObjects.get(name);
+      if (liveType !== EXPECTED_MAIN_OBJECTS[name]) {
+        fail(
+          "CHAIN_BROKEN",
+          `Relation '${name}' must be a ${EXPECTED_MAIN_OBJECTS[name]}, got '${liveType ?? "MISSING"}'`,
+        );
+      }
+    }
+    for (const [relName, expectedCols] of Object.entries(FIXED_TABLE_COLUMNS)) {
+      const actualCols = await describeColumnNames(conn, relName);
+      assertExactColumnList(actualCols, expectedCols, relName);
+    }
+    checks.push("main schema object inventory and fixed table schemas");
+
     const metaCountReader = await conn.runAndReadAll(
       "SELECT COUNT(*) AS cnt FROM _gate_metadata;",
     );
@@ -570,7 +802,7 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       fail("CHAIN_BROKEN", `_gate_metadata must contain exactly 1 row, found ${metaCount}`);
     }
     const metaReader = await conn.runAndReadAll(
-      "SELECT meta_json, chain_head_hash, rules_sha256, deduplicated_rows, clean_view_ddl " +
+      "SELECT meta_json, chain_head_hash, rules_sha256, deduplicated_rows, clean_view_ddl, estimated_raw_csv_tokens " +
         "FROM _gate_metadata LIMIT 1;",
     );
     const metadataRow = (metaReader.getRowObjectsJson()[0] ?? {}) as GateMetadataRow;
@@ -604,6 +836,8 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
 
     let expectedPrevious = GATE_CHAIN_GENESIS;
     let computedHead = GATE_CHAIN_GENESIS;
+    let expectedChainSourceSha: string | undefined;
+    let expectedChainRulesSha: string | undefined;
     rows.forEach((row, index) => {
       const seqId = requireSafeInteger(row.seq_id, "audit_lineage_log.seq_id", 1);
       const seq = requireSafeInteger(row.seq, "audit_lineage_log.seq", 1);
@@ -626,6 +860,16 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       const prevHash = requireString(row.prev_hash, "audit_lineage_log.prev_hash");
       const entryHash = requireSha256(row.entry_hash, "audit_lineage_log.entry_hash");
       const rulesSha256 = requireSha256(row.rules_sha256, "audit_lineage_log.rules_sha256");
+      if (expectedChainSourceSha === undefined) {
+        expectedChainSourceSha = sourceSha256;
+      } else if (sourceSha256 !== expectedChainSourceSha) {
+        fail("CHAIN_BROKEN", `audit_lineage_log source_sha256 drift at seq ${seq}`);
+      }
+      if (expectedChainRulesSha === undefined) {
+        expectedChainRulesSha = rulesSha256;
+      } else if (rulesSha256 !== expectedChainRulesSha) {
+        fail("CHAIN_BROKEN", `audit_lineage_log rules_sha256 drift at seq ${seq}`);
+      }
       if (prevHash !== GATE_CHAIN_GENESIS && !isSha256(prevHash)) {
         fail("CHAIN_BROKEN", `audit_lineage_log.prev_hash is invalid at seq ${seq}`);
       }
@@ -664,6 +908,58 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     // 2. Extract authoritative compile metadata from the verified COMPILE_VIEW entry.
     const compileRow = rows[rows.length - 1];
     const authority = parseCompileAuthority(String(compileRow.detail_json), compileRow);
+    if (expectedChainSourceSha !== authority.sourceSha256) {
+      fail("CHAIN_BROKEN", "audit_lineage_log source_sha256 does not match COMPILE_VIEW authority");
+    }
+    if (expectedChainRulesSha !== authority.rulesSha256) {
+      fail("CHAIN_BROKEN", "audit_lineage_log rules_sha256 does not match COMPILE_VIEW authority");
+    }
+    const redactionRows = rows.filter((r) => String(r.stage) === "REDACTION_GATE");
+    if (redactionRows.length !== 1) {
+      fail("CHAIN_BROKEN", `Expected exactly 1 REDACTION_GATE audit row, found ${redactionRows.length}`);
+    }
+    let redactionDetail: Record<string, unknown>;
+    try {
+      redactionDetail = requireObject(
+        JSON.parse(String(redactionRows[0].detail_json)),
+        "REDACTION_GATE detail_json",
+      );
+    } catch (err) {
+      if (err instanceof VerifyError) throw err;
+      fail("CHAIN_BROKEN", "REDACTION_GATE detail_json is not valid JSON");
+    }
+    assertSameStringSet(
+      redactionDetail.excludedSensitiveColumns,
+      authority.excludedSensitiveColumns,
+      "REDACTION_GATE excludedSensitiveColumns",
+    );
+    if (requireString(redactionDetail.privacyMode, "REDACTION_GATE privacyMode") !== authority.privacyMode) {
+      fail("CHAIN_BROKEN", "REDACTION_GATE privacyMode does not match COMPILE_VIEW authority");
+    }
+    if (authority.outboundPayloadSha256) {
+      if (redactionDetail.outboundPayloadSha256 !== authority.outboundPayloadSha256) {
+        fail("CHAIN_BROKEN", "REDACTION_GATE outboundPayloadSha256 does not match COMPILE_VIEW authority");
+      }
+    } else if (redactionDetail.outboundPayloadSha256 !== undefined) {
+      fail("CHAIN_BROKEN", "REDACTION_GATE has unexpected outboundPayloadSha256");
+    }
+    let profileDetail: Record<string, unknown>;
+    try {
+      profileDetail = requireObject(JSON.parse(String(rows[0].detail_json)), "PROFILE detail_json");
+    } catch (err) {
+      if (err instanceof VerifyError) throw err;
+      fail("CHAIN_BROKEN", "PROFILE detail_json is not valid JSON");
+    }
+    if (
+      requireFiniteNumber(profileDetail.dataHealthIndex, "PROFILE dataHealthIndex", 0, 100) !==
+        authority.dataHealthIndex ||
+      requireString(profileDetail.grade, "PROFILE grade") !== authority.healthGrade ||
+      requireSafeInteger(profileDetail.malformedRows, "PROFILE malformedRows") !==
+        authority.malformedSyntaxRows
+    ) {
+      fail("CHAIN_BROKEN", "PROFILE audit entry does not match COMPILE_VIEW health/malformed anchors");
+    }
+
     if (String(metadataRow.rules_sha256) !== authority.rulesSha256) {
       fail("CHAIN_BROKEN", "_gate_metadata.rules_sha256 does not match audit chain");
     }
@@ -676,8 +972,24 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     if (String(metadataRow.clean_view_ddl) !== authority.cleanViewDdl) {
       fail("CHAIN_BROKEN", "_gate_metadata.clean_view_ddl does not match audit chain");
     }
+    if (
+      requireSafeInteger(
+        metadataRow.estimated_raw_csv_tokens,
+        "_gate_metadata.estimated_raw_csv_tokens",
+        1,
+      ) !== authority.estimatedRawCsvTokens
+    ) {
+      fail("CHAIN_BROKEN", "_gate_metadata.estimated_raw_csv_tokens does not match audit chain");
+    }
     assertMetadataMatches(meta, authority, computedHead, rows.length);
     checks.push("_gate_metadata cross-check");
+
+    // 2b. Verify anchored expected column lists for all 7 non-clean relations.
+    for (const [relName, expectedCols] of Object.entries(authority.expectedColumns)) {
+      const actualCols = await describeColumnNames(conn, relName);
+      assertExactColumnList(actualCols, expectedCols, `anchored ${relName}`);
+    }
+    checks.push("anchored table and view column schemas");
 
     // 3. Measure live row counts and content hashes independently.
     const rawContent = await computeDuckTableContent(conn, "raw_immutable_snapshot");
@@ -687,16 +999,33 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     const { rowCount: clean, hash: cleanHash } = cleanContent;
     const { rowCount: quarantined, hash: quarantineHash } = quarantineContent;
 
+    const dedupCountReader = await conn.runAndReadAll(
+      "SELECT COUNT(*) AS total, COUNT(_row_id) AS non_null_rows, COUNT(DISTINCT _row_id) AS distinct_rows FROM _deduplicated_rows;",
+    );
+    const dedupCounts = dedupCountReader.getRowObjectsJson()[0] as {
+      total?: unknown;
+      non_null_rows?: unknown;
+      distinct_rows?: unknown;
+    };
+    const dedupTotal = requireSafeInteger(dedupCounts.total, "_deduplicated_rows total");
+    if (
+      dedupTotal !== requireSafeInteger(dedupCounts.non_null_rows, "_deduplicated_rows non-null") ||
+      dedupTotal !== requireSafeInteger(dedupCounts.distinct_rows, "_deduplicated_rows distinct")
+    ) {
+      fail("CHAIN_BROKEN", "_deduplicated_rows contains null or duplicate _row_id values");
+    }
+
     if (
       raw !== authority.rawRowCount ||
       clean !== authority.cleanRowCount ||
       quarantined !== authority.quarantinedRowCount ||
-      raw !== clean + quarantined + authority.deduplicatedRows
+      dedupTotal !== authority.deduplicatedRows ||
+      raw !== clean + quarantined + dedupTotal
     ) {
       fail(
         "CONSERVATION_VIOLATED",
-        `measured raw ${raw} / clean ${clean} / quarantined ${quarantined} do not match ` +
-          `audited ${authority.rawRowCount}/${authority.cleanRowCount}/${authority.quarantinedRowCount}`,
+        `measured raw ${raw} / clean ${clean} / quarantined ${quarantined} / deduplicated ${dedupTotal} do not match ` +
+          `audited ${authority.rawRowCount}/${authority.cleanRowCount}/${authority.quarantinedRowCount}/${authority.deduplicatedRows}`,
       );
     }
     checks.push("raw / clean / quarantine / dedup conservation");
@@ -710,7 +1039,7 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
     }
     checks.push("table content hashes");
 
-    // 4. Enforce structural invariants around source binding, quarantine and view shape.
+    // 4. Enforce structural invariants around source binding, _row_id disjoint partition, and view definitions.
     const sourceRows = await conn.runAndReadAll(
       "SELECT _source_sha256, COUNT(*) AS cnt FROM raw_immutable_snapshot GROUP BY _source_sha256;",
     );
@@ -728,40 +1057,64 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       }
     }
 
-    const quarantineDup = await conn.runAndReadAll(
-      "SELECT COUNT(*) AS total, COUNT(DISTINCT _row_id) AS distinct_rows FROM quarantine_conflicts;",
-    );
-    const quarantineCounts = quarantineDup.getRowObjectsJson()[0] as {
-      total?: unknown;
-      distinct_rows?: unknown;
-    };
-    if (
-      requireSafeInteger(quarantineCounts.total, "quarantine_conflicts total") !==
-      requireSafeInteger(quarantineCounts.distinct_rows, "quarantine_conflicts distinct")
-    ) {
-      fail("CHAIN_BROKEN", "quarantine_conflicts contains duplicate _row_id values");
+    for (const relName of ["raw_immutable_snapshot", "clean_verified_view", "quarantine_conflicts"] as const) {
+      const idCheckReader = await conn.runAndReadAll(
+        `SELECT COUNT(*) AS total, COUNT(_row_id) AS non_null_rows, COUNT(DISTINCT _row_id) AS distinct_rows FROM ${relName};`,
+      );
+      const idCounts = idCheckReader.getRowObjectsJson()[0] as {
+        total?: unknown;
+        non_null_rows?: unknown;
+        distinct_rows?: unknown;
+      };
+      const total = requireSafeInteger(idCounts.total, `${relName} total`);
+      const nonNull = requireSafeInteger(idCounts.non_null_rows, `${relName} non_null`);
+      const distinct = requireSafeInteger(idCounts.distinct_rows, `${relName} distinct`);
+      if (total !== nonNull) {
+        fail("CHAIN_BROKEN", `${relName} contains NULL _row_id values`);
+      }
+      if (total !== distinct) {
+        fail("CHAIN_BROKEN", `${relName} contains duplicate _row_id values`);
+      }
     }
 
-    const cleanOrphans = await conn.runAndReadAll(
-      "SELECT COUNT(*) AS cnt FROM clean_verified_view c " +
-        "LEFT JOIN raw_immutable_snapshot r ON c._row_id = r._row_id WHERE r._row_id IS NULL;",
-    );
-    if (requireSafeInteger((cleanOrphans.getRowObjectsJson()[0] as { cnt?: unknown }).cnt, "clean orphans") !== 0) {
-      fail("CHAIN_BROKEN", "clean_verified_view contains _row_id values absent from raw snapshot");
+    for (const [partName, label] of [
+      ["clean_verified_view", "clean"],
+      ["quarantine_conflicts", "quarantine"],
+      ["_deduplicated_rows", "dedup"],
+    ] as const) {
+      const orphanReader = await conn.runAndReadAll(
+        `SELECT COUNT(*) AS cnt FROM ${partName} p ` +
+          `LEFT JOIN raw_immutable_snapshot r ON p._row_id = r._row_id WHERE r._row_id IS NULL;`,
+      );
+      if (
+        requireSafeInteger(
+          (orphanReader.getRowObjectsJson()[0] as { cnt?: unknown }).cnt,
+          `${label} orphans`,
+        ) !== 0
+      ) {
+        fail("CHAIN_BROKEN", `${partName} contains _row_id values absent from raw snapshot`);
+      }
     }
 
-    const viewTypeReader = await conn.runAndReadAll(
-      "SELECT table_type FROM information_schema.tables " +
-        "WHERE table_schema = 'main' AND table_name = 'clean_verified_view' LIMIT 1;",
-    );
-    if (
-      String(
-        (viewTypeReader.getRowObjectsJson()[0] as { table_type?: unknown } | undefined)
-          ?.table_type ?? "",
-      ) !== "VIEW"
-    ) {
-      fail("CHAIN_BROKEN", "clean_verified_view must be a DuckDB VIEW");
+    for (const [left, right] of [
+      ["clean_verified_view", "quarantine_conflicts"],
+      ["clean_verified_view", "_deduplicated_rows"],
+      ["quarantine_conflicts", "_deduplicated_rows"],
+    ] as const) {
+      const overlapReader = await conn.runAndReadAll(
+        `SELECT COUNT(*) AS cnt FROM ${left} a INNER JOIN ${right} b ON a._row_id = b._row_id;`,
+      );
+      if (
+        requireSafeInteger(
+          (overlapReader.getRowObjectsJson()[0] as { cnt?: unknown }).cnt,
+          `${left} vs ${right} overlap`,
+        ) !== 0
+      ) {
+        fail("CONSERVATION_VIOLATED", `${left} and ${right} share overlapping _row_id values`);
+      }
     }
+    checks.push("disjoint _row_id partition (raw = clean ⊔ quarantine ⊔ dedup)");
+
     const viewSqlReader = await conn.runAndReadAll(
       "SELECT sql FROM duckdb_views() " +
         "WHERE schema_name = 'main' AND view_name = 'clean_verified_view' LIMIT 1;",
@@ -773,26 +1126,34 @@ export async function verifyGate(options: VerifyGateOptions): Promise<VerifyGate
       fail("CHAIN_BROKEN", "clean_verified_view definition does not match the audited definition");
     }
 
-    const describeReader = await conn.runAndReadAll("DESCRIBE clean_verified_view;");
-    const cleanColumns = new Set(
-      describeReader
-        .getRowObjectsJson()
-        .map((row) => String((row as Record<string, unknown>).column_name ?? "")),
+    const qViewSqlReader = await conn.runAndReadAll(
+      "SELECT sql FROM duckdb_views() " +
+        "WHERE schema_name = 'main' AND view_name = 'quarantine_summary_view' LIMIT 1;",
     );
+    const liveQViewSql = normalizeViewSql(
+      String((qViewSqlReader.getRowObjectsJson()[0] as { sql?: unknown } | undefined)?.sql ?? ""),
+    );
+    if (liveQViewSql !== authority.quarantineSummaryViewSql) {
+      fail("CHAIN_BROKEN", "quarantine_summary_view definition does not match the audited definition");
+    }
+
+    const cleanColumnNames = await describeColumnNames(conn, "clean_verified_view");
+    const cleanColumnsLower = new Set(cleanColumnNames.map((c) => c.toLowerCase()));
     for (const column of authority.excludedSensitiveColumns) {
-      if (cleanColumns.has(column)) {
+      if (cleanColumnsLower.has(column.toLowerCase())) {
         fail("CHAIN_BROKEN", `clean_verified_view still exposes sensitive column '${column}'`);
       }
     }
     for (const column of authority.droppedRedundantColumns) {
-      if (cleanColumns.has(column)) {
+      if (cleanColumnsLower.has(column.toLowerCase())) {
         fail("CHAIN_BROKEN", `clean_verified_view still exposes dropped column '${column}'`);
       }
     }
-    if (cleanColumns.has("_source_sha256")) {
+    if (cleanColumnsLower.has("_source_sha256")) {
       fail("CHAIN_BROKEN", "clean_verified_view still exposes _source_sha256");
     }
     checks.push("clean_verified_view definition and physical column exclusion");
+    checks.push("quarantine_summary_view definition and column schema");
 
     // 5. If a receipt is supplied, compare every field against the audited truth.
     let receiptReport: VerifyGateReport["receipt"];

@@ -78,33 +78,232 @@ export function verifyAuditEntries(
   return { entryCount: entries.length, chainHeadHash };
 }
 
-interface HtmlAttribute {
-  name: string;
-  value: string;
+interface ParsedScriptBlock {
+  content: string;
+  attributes: Map<string, string>;
 }
 
-function parseHtmlAttributes(source: string): HtmlAttribute[] {
-  const attributes: HtmlAttribute[] = [];
-  const pattern =
-    /([^\s"'=<>`\/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(source)) !== null) {
-    attributes.push({
-      name: match[1].toLowerCase(),
-      value: match[2] ?? match[3] ?? match[4] ?? "",
-    });
-  }
-  return attributes;
+const RAWTEXT_IGNORE_TAGS = new Set(["textarea", "title", "style", "noscript"]);
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
 }
 
-function findHtmlComments(html: string): { start: number; end: number }[] {
-  const ranges: { start: number; end: number }[] = [];
-  const pattern = /<!--[\s\S]*?(?:-->|$)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(html)) !== null) {
-    ranges.push({ start: match.index, end: match.index + match[0].length });
+function isTagNameChar(ch: string): boolean {
+  return /[A-Za-z0-9:-]/.test(ch);
+}
+
+/**
+ * Parse an HTML5 start tag starting at `<tagName` (index `start` points at `<`).
+ * Respects `>` inside quoted attribute values. Returns null if not a valid start tag.
+ */
+function scanStartTag(
+  html: string,
+  start: number,
+): { tagName: string; attributes: Map<string, string>; end: number } | null {
+  let i = start + 1;
+  if (i >= html.length || !/[A-Za-z]/.test(html[i])) return null;
+  const nameStart = i;
+  while (i < html.length && isTagNameChar(html[i])) i += 1;
+  const tagName = html.slice(nameStart, i).toLowerCase();
+  const attributes = new Map<string, string>();
+
+  while (i < html.length) {
+    while (i < html.length && (isAsciiWhitespace(html[i]) || html[i] === "/")) i += 1;
+    if (i >= html.length) return null;
+    if (html[i] === ">") {
+      return { tagName, attributes, end: i + 1 };
+    }
+    const attrStart = i;
+    while (
+      i < html.length &&
+      !isAsciiWhitespace(html[i]) &&
+      html[i] !== "=" &&
+      html[i] !== ">" &&
+      html[i] !== "/"
+    ) {
+      i += 1;
+    }
+    const attrName = html.slice(attrStart, i).toLowerCase();
+    while (i < html.length && isAsciiWhitespace(html[i])) i += 1;
+    let attrValue = "";
+    if (i < html.length && html[i] === "=") {
+      i += 1;
+      while (i < html.length && isAsciiWhitespace(html[i])) i += 1;
+      if (i >= html.length) return null;
+      const quote = html[i];
+      if (quote === '"' || quote === "'") {
+        i += 1;
+        const valStart = i;
+        while (i < html.length && html[i] !== quote) i += 1;
+        if (i >= html.length) return null;
+        attrValue = html.slice(valStart, i);
+        i += 1;
+      } else {
+        const valStart = i;
+        while (i < html.length && !isAsciiWhitespace(html[i]) && html[i] !== ">") i += 1;
+        attrValue = html.slice(valStart, i);
+      }
+    }
+    if (attrName && !attributes.has(attrName)) {
+      attributes.set(attrName, attrValue);
+    }
   }
-  return ranges;
+  return null;
+}
+
+/**
+ * Find the matching closing tag `</tagName...>` (HTML5 rawtext/rcdata/script termination).
+ */
+function findClosingTag(
+  html: string,
+  from: number,
+  tagName: string,
+): { contentEnd: number; tagEnd: number } | null {
+  const lower = html.toLowerCase();
+  const needle = `</${tagName}`;
+  let idx = lower.indexOf(needle, from);
+  while (idx !== -1) {
+    const afterName = idx + needle.length;
+    const boundary = html[afterName];
+    if (
+      boundary === ">" ||
+      boundary === "/" ||
+      (boundary !== undefined && isAsciiWhitespace(boundary))
+    ) {
+      const closeGt = html.indexOf(">", afterName);
+      if (closeGt === -1) return null;
+      return { contentEnd: idx, tagEnd: closeGt + 1 };
+    }
+    idx = lower.indexOf(needle, afterName);
+  }
+  return null;
+}
+
+/** Check whether an HTML comment body contains a decoy `<script id="dataclinic-replay-data">`. */
+function commentContainsReplayDecoy(commentBody: string): boolean {
+  let i = 0;
+  while (i < commentBody.length) {
+    const lt = commentBody.indexOf("<", i);
+    if (lt === -1) break;
+    const tag = scanStartTag(commentBody, lt);
+    if (tag && tag.tagName === "script" && tag.attributes.get("id") === REPLAY_DATA_SCRIPT_ID) {
+      return true;
+    }
+    i = tag ? tag.end : lt + 1;
+  }
+  return false;
+}
+
+/**
+ * Compliant HTML5 tag/rawtext scanner extracting the single genuine
+ * `<script id="dataclinic-replay-data" type="application/json">` block and its data-* anchors.
+ * Ignores `<textarea>`, `<title>`, `<style>`, and `<noscript>`, handles `>` inside quoted
+ * attribute values, does not false-trigger on `"<!--"` inside script strings, and rejects
+ * comment decoys, `data-id` decoys, and duplicate/malformed blocks.
+ */
+export function extractReplayBlockFromHtml(html: string): {
+  content: string;
+  entryCount?: string;
+  headHash?: string;
+  payloadSha256?: string;
+} {
+  const matching: ParsedScriptBlock[] = [];
+  let i = 0;
+
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+
+    // Top-level HTML comment: `<!-- ... -->` (HTML5 also closes `<!-->` and `<!--->`)
+    if (html.startsWith("<!--", lt)) {
+      let bodyStart = lt + 4;
+      let commentEnd: number;
+      if (html[bodyStart] === ">") {
+        commentEnd = bodyStart + 1;
+      } else if (html.startsWith("->", bodyStart)) {
+        commentEnd = bodyStart + 2;
+      } else {
+        const closeIdx = html.indexOf("-->", bodyStart);
+        commentEnd = closeIdx === -1 ? html.length : closeIdx + 3;
+      }
+      const commentBody = html.slice(bodyStart, Math.max(bodyStart, commentEnd - 3));
+      if (commentContainsReplayDecoy(commentBody)) {
+        fail("dataclinic-replay-data block is hidden inside an HTML comment");
+      }
+      i = commentEnd;
+      continue;
+    }
+
+    // Declarations / DOCTYPE / CDATA / processing instructions
+    if (html[lt + 1] === "!" || html[lt + 1] === "?") {
+      const gt = html.indexOf(">", lt + 2);
+      i = gt === -1 ? html.length : gt + 1;
+      continue;
+    }
+
+    // End tags at top level
+    if (html[lt + 1] === "/") {
+      const gt = html.indexOf(">", lt + 2);
+      i = gt === -1 ? html.length : gt + 1;
+      continue;
+    }
+
+    const tag = scanStartTag(html, lt);
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+
+    if (tag.tagName === "script") {
+      const closed = findClosingTag(html, tag.end, "script");
+      if (!closed) {
+        if (tag.attributes.get("id") === REPLAY_DATA_SCRIPT_ID) {
+          fail(`unterminated <script id="${REPLAY_DATA_SCRIPT_ID}"> block`);
+        }
+        break;
+      }
+      if (tag.attributes.get("id") === REPLAY_DATA_SCRIPT_ID) {
+        matching.push({
+          content: html.slice(tag.end, closed.contentEnd),
+          attributes: tag.attributes,
+        });
+      }
+      i = closed.tagEnd;
+      continue;
+    }
+
+    if (RAWTEXT_IGNORE_TAGS.has(tag.tagName)) {
+      const closed = findClosingTag(html, tag.end, tag.tagName);
+      i = closed ? closed.tagEnd : html.length;
+      continue;
+    }
+
+    i = tag.end;
+  }
+
+  if (matching.length !== 1) {
+    fail(
+      `expected exactly one <script id="${REPLAY_DATA_SCRIPT_ID}"> block, found ${matching.length}`,
+    );
+  }
+  const block = matching[0];
+  const type = block.attributes.get("type")?.trim().toLowerCase();
+  if (type !== "application/json") {
+    fail(`<script id="${REPLAY_DATA_SCRIPT_ID}"> must declare type="application/json"`);
+  }
+  return {
+    content: block.content,
+    ...(block.attributes.has("data-entry-count")
+      ? { entryCount: block.attributes.get("data-entry-count")! }
+      : {}),
+    ...(block.attributes.has("data-head-hash")
+      ? { headHash: block.attributes.get("data-head-hash")! }
+      : {}),
+    ...(block.attributes.has("data-payload-sha256")
+      ? { payloadSha256: block.attributes.get("data-payload-sha256")! }
+      : {}),
+  };
 }
 
 /**
@@ -113,39 +312,72 @@ function findHtmlComments(html: string): { start: number; end: number }[] {
  * Comments, `data-id` decoys and duplicate/malformed blocks are rejected.
  */
 export function extractReplayDataFromHtml(html: string): string {
-  const comments = findHtmlComments(html);
-  const scriptPattern = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
-  const matching: { start: number; content: string; hasType: boolean }[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = scriptPattern.exec(html)) !== null) {
-    const attributes = parseHtmlAttributes(match[1]);
-    const id = attributes.find((attr) => attr.name === "id")?.value;
-    if (id !== REPLAY_DATA_SCRIPT_ID) continue;
-    const inComment = comments.some(
-      (range) => match!.index >= range.start && match!.index < range.end,
-    );
-    if (inComment) {
-      fail("dataclinic-replay-data block is hidden inside an HTML comment");
-    }
-    const type = attributes.find((attr) => attr.name === "type")?.value;
-    matching.push({
-      start: match.index,
-      content: match[2],
-      hasType: type === "application/json",
-    });
-  }
-  if (matching.length !== 1) {
-    fail(
-      `expected exactly one <script id="${REPLAY_DATA_SCRIPT_ID}"> block, found ${matching.length}`,
-    );
-  }
-  if (!matching[0].hasType) {
-    fail(`<script id="${REPLAY_DATA_SCRIPT_ID}"> must declare type="application/json"`);
-  }
-  return matching[0].content;
+  return extractReplayBlockFromHtml(html).content;
 }
 
-export function verifyExportJsonText(text: string, sourceLabel = "export"): VerifyExportResult {
+export function computeReplayPayloadSha256(replay: Replay): string {
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        schema: replay.schema,
+        cases: replay.cases,
+        conservation: replay.conservation,
+        excludedColumns: replay.excludedColumns,
+        meteringSummary: replay.meteringSummary,
+      }),
+    )
+    .digest("hex");
+}
+
+export interface VerifyExportAnchors {
+  entryCount?: string;
+  headHash?: string;
+  payloadSha256?: string;
+}
+
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function assertExportAnchors(
+  anchors: VerifyExportAnchors | undefined,
+  verified: { entryCount: number; chainHeadHash: string },
+  replay?: Replay,
+): void {
+  if (!anchors) return;
+  if (anchors.entryCount !== undefined) {
+    const trimmed = anchors.entryCount.trim();
+    if (!/^\d+$/.test(trimmed) || Number(trimmed) !== verified.entryCount) {
+      fail(
+        `dataclinic-replay-data data-entry-count (${JSON.stringify(anchors.entryCount)}) does not match audit chain entry count (${verified.entryCount})`,
+      );
+    }
+  }
+  if (anchors.headHash !== undefined) {
+    const trimmed = anchors.headHash.trim();
+    if (!SHA256_RE.test(trimmed) || trimmed !== verified.chainHeadHash) {
+      fail(
+        `dataclinic-replay-data data-head-hash (${trimmed}) does not match audit chain head hash (${verified.chainHeadHash})`,
+      );
+    }
+  }
+  if (anchors.payloadSha256 !== undefined) {
+    if (!replay) {
+      fail("data-payload-sha256 is only valid for dataclinic.replay/v1 exports");
+    }
+    const trimmed = anchors.payloadSha256.trim();
+    const expected = computeReplayPayloadSha256(replay);
+    if (!SHA256_RE.test(trimmed) || trimmed !== expected) {
+      fail(
+        `dataclinic-replay-data data-payload-sha256 (${trimmed}) does not match replay payload digest (${expected})`,
+      );
+    }
+  }
+}
+
+export function verifyExportJsonText(
+  text: string,
+  sourceLabel = "export",
+  anchors?: VerifyExportAnchors,
+): VerifyExportResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
@@ -166,6 +398,7 @@ export function verifyExportJsonText(text: string, sourceLabel = "export"): Veri
       fail("dataclinic.audit-chain/v1 must contain at least one entry");
     }
     const verified = verifyAuditEntries(chain.entries, "dataclinic.audit-chain/v1");
+    assertExportAnchors(anchors, verified);
     return {
       ok: true,
       kind: "audit-chain",
@@ -197,6 +430,7 @@ export function verifyExportJsonText(text: string, sourceLabel = "export"): Veri
       replay.auditChain.entries,
       "dataclinic.replay/v1.auditChain",
     );
+    assertExportAnchors(anchors, verified, replay);
     return {
       ok: true,
       kind: "replay",
@@ -221,6 +455,10 @@ export function verifyExportFile(filePath: string): VerifyExportResult {
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     return verifyExportJsonText(raw, filePath);
   }
-  const embedded = extractReplayDataFromHtml(raw);
-  return verifyExportJsonText(embedded, filePath);
+  const block = extractReplayBlockFromHtml(raw);
+  return verifyExportJsonText(block.content, filePath, {
+    ...(block.entryCount !== undefined ? { entryCount: block.entryCount } : {}),
+    ...(block.headHash !== undefined ? { headHash: block.headHash } : {}),
+    ...(block.payloadSha256 !== undefined ? { payloadSha256: block.payloadSha256 } : {}),
+  });
 }

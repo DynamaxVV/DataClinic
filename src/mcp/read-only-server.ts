@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { DEFAULT_MAX_MCP_ROWS } from "../gate/duckdb-compiler.js";
 import type { DataGateMeta, MeteringReceipt } from "../types.js";
+import { verifyGateSafe } from "../verify/verifier.js";
 import { GateMeteringLedger } from "./metering.js";
 
 import {runQueryGate, lockQueryConnection, loadSemanticConfig, rowCap, type SemanticConfig, type QueryRequest, type Provenance} from '../query-gate/index.js';
@@ -31,6 +32,9 @@ export interface OpenGateEngineOptions {
   maxRows?: number;
   semanticPath?: string;
   queryTimeoutMs?: number;
+  receiptPath?: string;
+  /** Explicit opt-out for minimal synthetic unit fixtures; all real gates must remain verified (default false). */
+  skipVerify?: boolean;
 }
 
 /**
@@ -47,6 +51,10 @@ export class GateReadOnlyEngine {
   private semantic?: SemanticConfig;
   private queryTimeoutMs=5000;
   private queue:Promise<unknown>=Promise.resolve();
+  private inFlight = 0;
+  private closed = false;
+  private resourcesClosed = false;
+  private closePromise?: Promise<void>;
   private readonly instance: DuckDBInstance;
   private readonly conn: DuckDBConnection;
 
@@ -74,6 +82,21 @@ export class GateReadOnlyEngine {
     const absDb = path.resolve(options.duckdbPath);
     if (!fs.existsSync(absDb)) {
       throw new Error(`Verified DuckDB container not found: ${absDb}`);
+    }
+    if (options.skipVerify !== true) {
+      const siblingReceipt = path.join(path.dirname(absDb), "gate_receipt.json");
+      const receiptPath =
+        options.receiptPath ??
+        (path.basename(absDb) === "verified_gate.duckdb" && fs.existsSync(siblingReceipt)
+          ? siblingReceipt
+          : undefined);
+      const verified = await verifyGateSafe({ duckdbPath: absDb, receiptPath });
+      if (!verified.ok) {
+        throw new ContractError(
+          verified.code,
+          `Gate verification failed before opening read-only MCP engine: ${verified.message}`,
+        );
+      }
     }
     const maxRows = rowCap(options.maxRows ?? DEFAULT_MAX_MCP_ROWS);
     const meteringPath =
@@ -130,7 +153,17 @@ export class GateReadOnlyEngine {
   }
 
   private enqueue<T>(action:()=>Promise<T>):Promise<T> {
-    const next=this.queue.then(action);
+    if (this.closed) {
+      return Promise.reject(new ContractError("QUERY_REJECTED", "Gate engine is closed"));
+    }
+    this.inFlight += 1;
+    const next = this.queue.then(async () => {
+      try {
+        return await action();
+      } finally {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+      }
+    });
     this.queue=next.catch(()=>undefined);
     return next;
   }
@@ -204,9 +237,10 @@ export class GateReadOnlyEngine {
       });
       return {...body,metering_receipt:receipt};
     } catch(error) {
+      const errMsg = String(error).slice(0, 500);
       this.metering.recordCall({
         toolName:'query_verified_sql',datasetVersion:this.meta.source_sha256.slice(0,12),sqlQuery:sql.slice(0,500),
-        provenance,status:'rejected',errorMessage:String(error),rowsScanned:0,rowsReturned:0,responseChars:String(error).length,
+        provenance,status:'rejected',errorMessage:errMsg,rowsScanned:0,rowsReturned:0,responseChars:errMsg.length,
         estimatedRawCsvTokens:this.estimatedRawCsvTokens,latencyMs:performance.now()-started,
       });
       throw error;
@@ -223,7 +257,9 @@ export class GateReadOnlyEngine {
     metering_receipt: MeteringReceipt;
   }> {
     const started = performance.now();
-    const safeLimit = Math.max(1, Math.min(this.maxRows, Math.floor(limit)));
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(this.maxRows, Math.floor(limit)))
+      : Math.min(20, this.maxRows);
 
     const grpReader = await this.conn.runAndReadAll(`
       SELECT
@@ -270,11 +306,31 @@ export class GateReadOnlyEngine {
     };
   }
 
-  close(): void {
+  private finalizeClose(): void {
+    if (this.resourcesClosed) return;
+    this.resourcesClosed = true;
     this.conn.closeSync();
     const maybeClose = (this.instance as unknown as { closeSync?: () => void }).closeSync;
     maybeClose?.call(this.instance);
     this.metering.close();
+  }
+
+  close(): Promise<void> {
+    this.closed = true;
+    if (this.closePromise) return this.closePromise;
+    if (this.inFlight === 0) {
+      this.finalizeClose();
+      this.closePromise = Promise.resolve();
+      return this.closePromise;
+    }
+    const draining: Promise<void> = this.queue
+      .catch(() => undefined)
+      .then(() => undefined)
+      .finally(() => {
+        this.finalizeClose();
+      });
+    this.closePromise = draining;
+    return draining;
   }
 }
 
@@ -305,7 +361,7 @@ export function createGateFacade(gate:GateReadOnlyEngine, options:{auditPath?:st
  }});
 }
 export function executeMcpCommand(engine:DataClinicEngine,name:string,args:Record<string,unknown>) {
- const type=MCP_COMMANDS[name as keyof typeof MCP_COMMANDS];
+ const type=Object.hasOwn(MCP_COMMANDS,name)?MCP_COMMANDS[name as keyof typeof MCP_COMMANDS]:undefined;
  // A supplied discriminant is an extra input property, never a principal override.
  if ('type' in args) return engine.execute({type:'invalid'},'downstream-agent');
  return engine.execute({...args,type:type??name},'downstream-agent');

@@ -40,7 +40,7 @@ export function validateAst(ast:Ast):void {
         (!SAFE_VIEWS.has(name) && !(ctes.has(name) && !n.schema_name)))
         reject('allowlist','Access denied to relation',{table:name,schema:n.schema_name,catalog:n.catalog_name});
     }
-    if(n.type==='TABLE_FUNCTION' && !['range','generate_series'].includes(n.function?.function_name))
+    if(n.type==='TABLE_FUNCTION' && !['range','generate_series'].includes(String(n.function?.function_name??'').toLowerCase()))
       reject('allowlist','Table function is forbidden',{function:n.function?.function_name});
     if(n.class==='WINDOW' && (n.catalog || n.schema))
       reject('allowlist','Window function namespace is not approved',{function:n.function_name,schema:n.schema,catalog:n.catalog});

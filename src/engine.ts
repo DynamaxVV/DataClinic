@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {inspect} from 'node:util';
 import {createHash} from 'node:crypto';
 import {Value} from 'typebox/value';
@@ -7,11 +8,69 @@ export type CommandHandler=(command:Command,principal:Principal)=>unknown|Promis
 export interface EngineOptions {
  handlers?:Partial<Record<CommandName,CommandHandler>>;
  authority?:CapabilityAuthority;
- /** Append-only session chain; one engine owns a given path. No raw command/PII is logged. */
+ /** Append-only session chain; lock-synchronized across engines sharing a path. No raw command/PII is logged. */
  auditPath?:string;
 }
 const ZERO='0'.repeat(64);
+const STALE_AUDIT_LOCK_MS=30_000;
+const AUDIT_LOCK_WAIT_MS=2_000;
 const hash=(v:unknown)=>createHash('sha256').update(canonicalJson(v)).digest('hex');
+function sleepSync(ms:number):void {
+ const sab=new SharedArrayBuffer(4);
+ Atomics.wait(new Int32Array(sab),0,0,ms);
+}
+function isPidAlive(pid:number):boolean {
+ if(!Number.isInteger(pid)||pid<=0) return false;
+ try {process.kill(pid,0);return true;}
+ catch(e){return (e as NodeJS.ErrnoException).code==='EPERM';}
+}
+function unlinkQuiet(file:string):void {
+ try {fs.unlinkSync(file);}
+ catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT') throw e;}
+}
+function tryRecoverStaleAuditLock(lockPath:string):boolean {
+ try {
+  const st=fs.statSync(lockPath);
+  const now=Date.now();
+  let stale=now-st.mtimeMs>STALE_AUDIT_LOCK_MS;
+  try {
+   const parsed=JSON.parse(fs.readFileSync(lockPath,'utf8')) as {pid?:unknown;createdAt?:unknown};
+   if(typeof parsed.pid==='number' && !isPidAlive(parsed.pid)) stale=true;
+   if(typeof parsed.createdAt==='string') {
+    const ms=Date.parse(parsed.createdAt);
+    if(Number.isFinite(ms)&&now-ms>STALE_AUDIT_LOCK_MS) stale=true;
+   }
+  } catch { /* wait for age fallback */ }
+  if(!stale) return false;
+  unlinkQuiet(lockPath);
+  return true;
+ } catch(e) {
+  return (e as NodeJS.ErrnoException).code==='ENOENT';
+ }
+}
+function withAuditFileLock<T>(auditPath:string,fn:()=>T):T {
+ fs.mkdirSync(path.dirname(auditPath),{recursive:true});
+ const lockPath=`${auditPath}.lock`;
+ const deadline=Date.now()+AUDIT_LOCK_WAIT_MS;
+ let fd:number|undefined;
+ while(fd===undefined) {
+  try {
+   fd=fs.openSync(lockPath,'wx',0o600);
+  } catch(e) {
+   if((e as NodeJS.ErrnoException).code!=='EEXIST') throw e;
+   if(tryRecoverStaleAuditLock(lockPath)) continue;
+   if(Date.now()>=deadline) throw new ContractError('STALE_CASE_VERSION','Audit log busy; retry shortly');
+   sleepSync(15);
+  }
+ }
+ try {
+  fs.writeFileSync(fd,JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()}));
+  fs.fsyncSync(fd);
+  return fn();
+ } finally {
+  try {fs.closeSync(fd);} finally {unlinkQuiet(lockPath);}
+ }
+}
 /** Hash arbitrary rejected input without serializing its raw contents into the audit file. */
 export function safeRequestHash(input:unknown):string {
  let encoded:string;
@@ -33,17 +92,21 @@ export class DataClinicEngine {
  constructor(private readonly options:EngineOptions={}) {
   this.authority=options.authority??new CapabilityAuthority();
   this.handlers={scan:defaultScan,compile:defaultCompile,query:async()=>{throw new ContractError('QUERY_REJECTED','Open a verified gate before querying');},...options.handlers};
-  if(options.auditPath&&fs.existsSync(options.auditPath)) {
-   for(const line of fs.readFileSync(options.auditPath,'utf8').split('\n').filter(Boolean)){
-    let entry:AuditEntry;
-    try {entry=JSON.parse(line) as AuditEntry;}
-    catch {throw new ContractError('CHAIN_BROKEN','Invalid JSON in engine audit chain');}
-    if(!Value.Check(AuditEntrySchema,entry)) throw new ContractError('CHAIN_BROKEN','Invalid engine audit entry');
-    const {entryHash,...body}=entry;
-    if(entry.seq!==this.entries.length+1||entry.previousHash!==(this.entries.at(-1)?.entryHash??ZERO)||hash(body)!==entryHash) throw new ContractError('CHAIN_BROKEN','Invalid engine audit chain');
-    this.entries.push(entry);
-    if(entry.jti)this.authority.restoreConsumed([entry.jti]);
-   }
+  this.reloadAuditTail();
+ }
+ private reloadAuditTail():void {
+  if(!this.options.auditPath||!fs.existsSync(this.options.auditPath)) return;
+  const lines=fs.readFileSync(this.options.auditPath,'utf8').split(/\r?\n/).filter(Boolean);
+  if(lines.length<this.entries.length) throw new ContractError('CHAIN_BROKEN','Engine audit log was truncated');
+  for(let i=this.entries.length;i<lines.length;i+=1){
+   let entry:AuditEntry;
+   try {entry=JSON.parse(lines[i]) as AuditEntry;}
+   catch {throw new ContractError('CHAIN_BROKEN','Invalid JSON in engine audit chain');}
+   if(!Value.Check(AuditEntrySchema,entry)) throw new ContractError('CHAIN_BROKEN','Invalid engine audit entry');
+   const {entryHash,...body}=entry;
+   if(entry.seq!==this.entries.length+1||entry.previousHash!==(this.entries.at(-1)?.entryHash??ZERO)||hash(body)!==entryHash) throw new ContractError('CHAIN_BROKEN','Invalid engine audit chain');
+   this.entries.push(entry);
+   if(entry.jti)this.authority.restoreConsumed([entry.jti]);
   }
  }
  get auditEntries():readonly AuditEntry[]{return structuredClone(this.entries);}
@@ -67,6 +130,7 @@ export class DataClinicEngine {
    const binding=this.capabilityBinding(command);
    if(binding){
     if(principal!=='human-operator'||!('capabilityToken' in command)||!command.capabilityToken) throw new ContractError('CAPABILITY_REQUIRED','One-time human capability required');
+    if(this.options.auditPath) this.reloadAuditTail();
     jti=this.authority.consume(command.capabilityToken,binding).jti;
    }
    const handler=this.handlers[command.type];
@@ -78,10 +142,32 @@ export class DataClinicEngine {
    const known=ERROR_CODES.find(code=>message.startsWith(code+':'));
    error=e instanceof ContractError?{code:e.code,message,...(e.detail!==undefined?{detail:e.detail}:{})}:{code:known??(name==='query'?'QUERY_REJECTED':'SCHEMA_INVALID'),message};
   }
-  const body={seq:this.entries.length+1,previousHash:this.entries.at(-1)?.entryHash??ZERO,timestamp:new Date().toISOString(),principal:Value.Check(Principal,principal)?principal:'downstream-agent' as Principal,command:name,requestHash:safeRequestHash(input),ok:!error,...(error?{errorCode:error.code}:{}),...(jti?{jti}:{})};
-  const entry:AuditEntry={...body,entryHash:hash(body)};
-  if(this.options.auditPath) fs.appendFileSync(this.options.auditPath,JSON.stringify(entry)+'\n',{mode:0o600});
-  this.entries.push(entry);
+  const timestamp=new Date().toISOString();
+  const auditPrincipal:Principal=Value.Check(Principal,principal)?principal:'downstream-agent';
+  const requestHash=safeRequestHash(input);
+  const appendEntry=():AuditEntry=>{
+   const body={seq:this.entries.length+1,previousHash:this.entries.at(-1)?.entryHash??ZERO,timestamp,principal:auditPrincipal,command:name,requestHash,ok:!error,...(error?{errorCode:error.code}:{}),...(jti?{jti}:{})};
+   const entry:AuditEntry={...body,entryHash:hash(body)};
+   if(this.options.auditPath) {
+    let needsNewline=false;
+    if(fs.existsSync(this.options.auditPath)) {
+     const st=fs.statSync(this.options.auditPath);
+     if(st.size>0) {
+      const checkFd=fs.openSync(this.options.auditPath,'r');
+      try {const tail=Buffer.alloc(1);fs.readSync(checkFd,tail,0,1,st.size-1);needsNewline=tail[0]!==0x0a;}
+      finally {fs.closeSync(checkFd);}
+     }
+    }
+    const fd=fs.openSync(this.options.auditPath,'a',0o600);
+    try {fs.writeSync(fd,`${needsNewline?'\n':''}${JSON.stringify(entry)}\n`,undefined,'utf8');fs.fsyncSync(fd);}
+    finally {fs.closeSync(fd);}
+   }
+   this.entries.push(entry);
+   return entry;
+  };
+  const entry=this.options.auditPath
+   ? withAuditFileLock(this.options.auditPath,()=>{this.reloadAuditTail();return appendEntry();})
+   : appendEntry();
   const audit={seq:entry.seq,entryHash:entry.entryHash};
   const version=data && typeof data==='object' ? (data as Record<string,unknown>).caseVersion : undefined;
   return error?{ok:false,error,audit}:{ok:true,data,audit,...(Value.Check(CaseVersionSchema,version)?{caseVersion:version as string}:{})};

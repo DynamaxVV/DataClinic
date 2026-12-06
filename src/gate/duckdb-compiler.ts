@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
@@ -15,7 +15,6 @@ import {
 import { columnKind, columnRules } from "../privacy/detectors/column-rules.js";
 import { valueRules } from "../privacy/detectors/value-rules.js";
 import { KnownValues } from "../privacy/detectors/known-values.js";
-import { mergeSpans } from "../privacy/merge.js";
 import type { ProbePolicyOverlays } from "../inspect/probes.js";
 import { loadSemanticConfig } from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
@@ -63,15 +62,37 @@ export interface CompileDuckDbGateParams {
   findings?: readonly VerifiedFinding[];
 }
 
-/** Scrub excluded sensitive columns and inline PII spans before persisting audit details. */
-export function redactAuditCellValue(
-  value: string | null,
-  column: string,
-  excludedSensitiveColumns: ReadonlySet<string>,
-): string | null {
-  if (value === null) return null;
-  if (excludedSensitiveColumns.has(column)) return "[REDACTED]";
-  const hits = mergeSpans([...columnRules(value, column), ...valueRules(value, column)]);
+function mergeUnionSpans(
+  spans: readonly { start: number; end: number }[],
+): { start: number; end: number }[] {
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const span of sorted) {
+    if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start) {
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    if (prev && span.start <= prev.end) {
+      prev.end = Math.max(prev.end, span.end);
+    } else {
+      merged.push({ start: span.start, end: span.end });
+    }
+  }
+  return merged;
+}
+
+/** Scrub inline PII spans (columnRules + valueRules + KnownValues) using 100% union span merging. */
+export function redactAuditText(
+  value: string,
+  column = "",
+  known?: KnownValues,
+): string {
+  if (!value) return value;
+  const hits = mergeUnionSpans([
+    ...(column ? columnRules(value, column) : []),
+    ...valueRules(value, column),
+    ...(known ? known.detect(value, column) : []),
+  ]);
   if (hits.length === 0) return value;
   let out = "";
   let cursor = 0;
@@ -84,48 +105,155 @@ export function redactAuditCellValue(
   return out;
 }
 
-/** Sanitize RepairOp payloads and diff samples so audit logs never leak excluded PII. */
+/** Scrub excluded sensitive columns and inline PII spans before persisting audit details. */
+export function redactAuditCellValue(
+  value: string | null,
+  column: string,
+  excludedSensitiveColumns: ReadonlySet<string>,
+  known?: KnownValues,
+): string | null {
+  if (value === null) return null;
+  if (excludedSensitiveColumns.has(column)) return "[REDACTED]";
+  return redactAuditText(value, column, known);
+}
+
+/** Sanitize RepairOp payloads and diff samples so audit logs never leak excluded or inline PII. */
 export function sanitizeAuditOpAndDiffs(
   op: RepairOp,
   cellDiffSamples: readonly CellDiffSample[],
   excludedSensitiveColumns: ReadonlySet<string>,
   primaryKey: string,
+  known?: KnownValues,
 ): { op: RepairOp; sampleDiffs: CellDiffSample[] } {
-  const safeOp: RepairOp =
-    op.op === "MapDictionaryValue" && excludedSensitiveColumns.has(op.column)
-      ? {
+  const safeReason = redactAuditText(op.reason, "", known);
+  let safeOp: RepairOp;
+
+  switch (op.op) {
+    case "MapDictionaryValue": {
+      if (excludedSensitiveColumns.has(op.column)) {
+        safeOp = {
           ...op,
+          reason: safeReason,
           mapping: Object.fromEntries(
             Object.entries(op.mapping).map(([, v], idx) => [
               `[REDACTED_${idx + 1}]`,
               v === null ? null : "[REDACTED]",
             ]),
           ),
-          ...(op.whereSql ? { whereSql: "[REDACTED]" } : {}),
+          ...(op.whereSql !== undefined ? { whereSql: "[REDACTED]" } : {}),
+        };
+      } else {
+        const safeMapping: Record<string, string | null> = {};
+        let dupIdx = 0;
+        for (const [k, v] of Object.entries(op.mapping)) {
+          let safeKey = redactAuditText(k, op.column, known);
+          if (Object.hasOwn(safeMapping, safeKey)) {
+            dupIdx += 1;
+            safeKey = `${safeKey}_${dupIdx}`;
+          }
+          safeMapping[safeKey] = v === null ? null : redactAuditText(v, op.column, known);
         }
-      : op;
+        safeOp = {
+          ...op,
+          reason: safeReason,
+          mapping: safeMapping,
+          ...(op.whereSql !== undefined
+            ? { whereSql: redactAuditText(op.whereSql, "", known) }
+            : {}),
+        };
+      }
+      break;
+    }
+
+    case "NormalizeColumnFormat": {
+      const colExcluded = excludedSensitiveColumns.has(op.column);
+      safeOp = {
+        ...op,
+        reason: safeReason,
+        ...(op.sentinelValues
+          ? {
+              sentinelValues: op.sentinelValues.map((tok) =>
+                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known),
+              ),
+            }
+          : {}),
+        ...(op.excludeSentinels
+          ? {
+              excludeSentinels: op.excludeSentinels.map((tok) =>
+                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known),
+              ),
+            }
+          : {}),
+      };
+      break;
+    }
+
+    case "QuarantineRows": {
+      const pkExcluded = excludedSensitiveColumns.has(primaryKey);
+      const safeSelector =
+        op.selector.type === "ids"
+          ? {
+              type: "ids" as const,
+              rowIds: op.selector.rowIds.map((rid) => {
+                if (pkExcluded) return "[REDACTED]";
+                const str = String(rid);
+                const scrubbed = redactAuditText(str, primaryKey, known);
+                return scrubbed !== str ? scrubbed : rid;
+              }),
+            }
+          : {
+              type: "sql" as const,
+              query: redactAuditText(op.selector.query, "", known),
+            };
+      safeOp = {
+        ...op,
+        reason: safeReason,
+        selector: safeSelector,
+      };
+      break;
+    }
+
+    case "DropRedundantColumns":
+    case "DeduplicateExactRows": {
+      safeOp = {
+        ...op,
+        reason: safeReason,
+      };
+      break;
+    }
+  }
 
   const sampleDiffs = cellDiffSamples.map((diff) => ({
     ...diff,
     primaryKeyValue: excludedSensitiveColumns.has(primaryKey)
       ? "[REDACTED]"
-      : (redactAuditCellValue(diff.primaryKeyValue, primaryKey, excludedSensitiveColumns) ??
+      : (redactAuditCellValue(diff.primaryKeyValue, primaryKey, excludedSensitiveColumns, known) ??
         diff.primaryKeyValue),
-    before: redactAuditCellValue(diff.before, diff.column, excludedSensitiveColumns),
-    after: redactAuditCellValue(diff.after, diff.column, excludedSensitiveColumns),
+    before: redactAuditCellValue(diff.before, diff.column, excludedSensitiveColumns, known),
+    after: redactAuditCellValue(diff.after, diff.column, excludedSensitiveColumns, known),
   }));
 
   return { op: safeOp, sampleDiffs };
 }
 
-function sensitiveColumns(profile: TableProfile, overlays?: ProbePolicyOverlays): Set<string> {
+function sensitiveColumnsAndKnown(
+  profile: TableProfile,
+  overlays?: ProbePolicyOverlays,
+): { sensitive: Set<string>; known: KnownValues } {
   const candidates = new Map(profile.columns.map((c) => [c.name, [
     ...c.topValues.map((v) => v.value), ...c.patternSketch.flatMap((p) => p.examples),
     ...profile.sampleRows.map((r) => String(r[c.name] ?? "")),
   ]]));
   const known = new KnownValues();
-  for (const [column, values] of candidates) for (const value of values) {
-    for (const hit of columnRules(value, column)) known.add(value.slice(hit.start, hit.end), hit.kind);
+  for (const [column, values] of candidates) {
+    for (const value of values) {
+      for (const hit of columnRules(value, column)) {
+        known.add(value.slice(hit.start, hit.end), hit.kind);
+      }
+      for (const hit of valueRules(value, column)) {
+        known.add(value.slice(hit.start, hit.end), hit.kind);
+      }
+    }
   }
   const sensitive = new Set<string>();
   for (const [column, values] of candidates) {
@@ -137,10 +265,20 @@ function sensitiveColumns(profile: TableProfile, overlays?: ProbePolicyOverlays)
     // Pseudonymization is unavailable in this view: exclude the column fail-closed.
     if (decision === "force_exclude" || decision === "pseudonymize") sensitive.add(column);
   }
-  return sensitive;
+  return { sensitive, known };
 }
 
-function writeSemanticGuards(duckdbPath: string, findings: readonly VerifiedFinding[], overlays?: ProbePolicyOverlays): void {
+interface PreparedSemanticGuard {
+  file: string;
+  tmpFile?: string;
+  shouldDelete: boolean;
+}
+
+function prepareSemanticGuards(
+  duckdbPath: string,
+  findings: readonly VerifiedFinding[],
+  overlays?: ProbePolicyOverlays,
+): PreparedSemanticGuard {
   const pairs = [
     ...findings.filter((f) => f.id.startsWith("nonai-metric-mix-") && f.columns.length >= 2)
       .map((f) => ({dimension: f.columns[0], value: f.columns[1]})),
@@ -159,12 +297,29 @@ function writeSemanticGuards(duckdbPath: string, findings: readonly VerifiedFind
     if (!metric.dimensions.includes(pair.dimension)) metric.dimensions.push(pair.dimension);
   }
   if (!Object.keys(metrics).length && !Object.keys(previous.templates).length) {
-    if (fs.existsSync(file)) fs.unlinkSync(file);
+    return { file, shouldDelete: true };
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmpFile = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    // JSON is a supported YAML subset and safely preserves arbitrary Unicode names.
+    fs.writeFileSync(tmpFile, JSON.stringify({metrics, templates: previous.templates}, null, 2) + "\n");
+    loadSemanticConfig(tmpFile);
+    return { file, tmpFile, shouldDelete: false };
+  } catch (err) {
+    fs.rmSync(tmpFile, { force: true });
+    throw err;
+  }
+}
+
+function commitPreparedSemanticGuards(prepared: PreparedSemanticGuard): void {
+  if (prepared.shouldDelete) {
+    if (fs.existsSync(prepared.file)) fs.unlinkSync(prepared.file);
     return;
   }
-  // JSON is a supported YAML subset and safely preserves arbitrary Unicode names.
-  fs.writeFileSync(file, JSON.stringify({metrics, templates: previous.templates}, null, 2) + "\n");
-  loadSemanticConfig(file);
+  if (prepared.tmpFile) {
+    fs.renameSync(prepared.tmpFile, prepared.file);
+  }
 }
 
 export interface GateContentHashes {
@@ -295,15 +450,27 @@ export async function compileVerifiedDuckDbGate(
     );
   }
 
-  // Step 2: Seed sensitive columns from schema, sampled values, policy overlays, and explicit CLI overrides.
+  // Step 2: Seed sensitive columns & KnownValues from schema, sampled values, policy overlays, and explicit CLI overrides.
   // Non-sensitive columns without an enforced `allow_expose` policy are further checked via a single-pass
   // deterministic `valueRules` early-exit scan while streaming `raw_immutable_snapshot`.
-  const detectedSensitive = sensitiveColumns(profile, params.policyOverlays);
+  const { sensitive: detectedSensitive, known } = sensitiveColumnsAndKnown(
+    profile,
+    params.policyOverlays,
+  );
   for (const col of extraSensitiveColumns) {
     if (col !== "_row_id") {
       detectedSensitive.add(col);
     }
   }
+  const columnKindCols = new Set<string>(
+    profile.columns
+      .map((c) => c.name)
+      .filter((name) => {
+        if (name === "_row_id" || !columnKind(name)) return false;
+        const policy = params.policyOverlays?.columnPrivacy[name];
+        return !(policy?.decision === "allow_expose" && policy.stage === "enforced");
+      }),
+  );
   const scanRemainingCols = new Set<string>(
     profile.columns
       .map((c) => c.name)
@@ -325,12 +492,13 @@ export async function compileVerifiedDuckDbGate(
 
   const absDuckPath = path.resolve(duckdbPath);
   fs.mkdirSync(path.dirname(absDuckPath), { recursive: true });
-  for (const suffix of ["", ".wal", ".tmp"]) {
-    const target = `${absDuckPath}${suffix}`;
-    if (fs.existsSync(target)) {
-      fs.rmSync(target, { force: true });
-    }
-  }
+  // Prepare and validate semantic guards BEFORE touching or committing the target gate.
+  const preparedSemantic = prepareSemanticGuards(
+    absDuckPath,
+    params.findings ?? [],
+    params.policyOverlays,
+  );
+  const tmpDuckPath = `${absDuckPath}.${process.pid}.${randomUUID()}.tmp.duckdb`;
 
   const verifiedAt = new Date().toISOString();
   const colNames = profile.columns.map((c) => c.name);
@@ -338,9 +506,21 @@ export async function compileVerifiedDuckDbGate(
   let roSqliteMaybe: DatabaseSync | undefined;
   let instMaybe: DuckDBInstance | undefined;
   let connMaybe: DuckDBConnection | undefined;
+  let handlesClosed = false;
+  let committed = false;
+
+  const cleanupTmpFiles = (): void => {
+    for (const suffix of ["", ".wal", ".tmp"]) {
+      fs.rmSync(`${tmpDuckPath}${suffix}`, { force: true });
+    }
+    if (!committed && preparedSemantic.tmpFile) {
+      fs.rmSync(preparedSemantic.tmpFile, { force: true });
+    }
+  };
+
   try {
     roSqliteMaybe = new DatabaseSync(sqlitePath, { readOnly: true });
-    instMaybe = await DuckDBInstance.create(absDuckPath);
+    instMaybe = await DuckDBInstance.create(tmpDuckPath);
     connMaybe = await instMaybe.connect();
   } catch (err) {
     try {
@@ -349,16 +529,41 @@ export async function compileVerifiedDuckDbGate(
       // Ignore cleanup failure
     }
     if (instMaybe) closeDuckInstanceSafe(instMaybe);
+    cleanupTmpFiles();
     throw err;
   }
   if (!roSqliteMaybe || !instMaybe || !connMaybe) {
+    cleanupTmpFiles();
     throw new Error("Failed to open SQLite snapshot or DuckDB gate workspace");
   }
   const roSqlite = roSqliteMaybe;
   const inst = instMaybe;
   const conn = connMaybe;
 
+  const closeHandles = (): void => {
+    if (handlesClosed) return;
+    handlesClosed = true;
+    try {
+      conn.closeSync();
+    } catch {
+      // Ignore close error
+    }
+    try {
+      closeDuckInstanceSafe(inst);
+    } catch {
+      // Ignore close error
+    }
+    try {
+      roSqlite.close();
+    } catch {
+      // Ignore close error
+    }
+  };
+
   try {
+    // Hard-lock DuckDB external access & configuration immediately after connect.
+    await conn.run("SET enable_external_access = false;");
+    await conn.run("SET lock_configuration = true;");
     await conn.run("BEGIN TRANSACTION;");
 
     // 1. Create `raw_immutable_snapshot`
@@ -386,13 +591,25 @@ export async function compileVerifiedDuckDbGate(
     for (const rawRow of sqliteStmt.iterate()) {
       const rec = rawRow as Record<string, unknown>;
       const rowId = Number(rec._row_id);
+      for (const col of columnKindCols) {
+        const val = rec[col];
+        if (val === null || val === undefined) continue;
+        const text = String(val);
+        for (const hit of columnRules(text, col)) {
+          known.add(text.slice(hit.start, hit.end), hit.kind);
+        }
+      }
       if (scanRemainingCols.size > 0) {
         for (const col of scanRemainingCols) {
           const val = rec[col];
           if (val === null || val === undefined) continue;
           const text = String(val);
           if (text.length >= 6 && (text.includes("@") || /\d/.test(text))) {
-            if (valueRules(text, col).length > 0) {
+            const hits = valueRules(text, col);
+            if (hits.length > 0) {
+              for (const hit of hits) {
+                known.add(text.slice(hit.start, hit.end), hit.kind);
+              }
               detectedSensitive.add(col);
               scanRemainingCols.delete(col);
             }
@@ -410,6 +627,25 @@ export async function compileVerifiedDuckDbGate(
       }
     }
     await flushRawBatch();
+
+    // Also register any PII values present in quarantined raw records so KnownValues catches them in reasons/diffs
+    for (const q of dryRun.quarantineEntries) {
+      try {
+        const parsedRaw = JSON.parse(q.rawRecordJson) as Record<string, unknown>;
+        for (const [col, val] of Object.entries(parsedRaw)) {
+          if (val === null || val === undefined || col === "_row_id") continue;
+          const text = String(val);
+          for (const hit of columnRules(text, col)) {
+            known.add(text.slice(hit.start, hit.end), hit.kind);
+          }
+          for (const hit of valueRules(text, col)) {
+            known.add(text.slice(hit.start, hit.end), hit.kind);
+          }
+        }
+      } catch {
+        // Ignore non-JSON raw record
+      }
+    }
 
     // Finalize physical column exclusions after full-table deterministic value scan completes
     const excludedSensitiveCols = colNames.filter((name) => detectedSensitive.has(name));
@@ -442,9 +678,13 @@ export async function compileVerifiedDuckDbGate(
     };
 
     for (const q of dryRun.quarantineEntries) {
+      const safePkVal = detectedSensitive.has(profile.primaryKey)
+        ? String(q.rowId)
+        : redactAuditText(q.primaryKeyValue, profile.primaryKey, known);
+      const safeReason = redactAuditText(q.reason, "", known);
       qTuples.push(
-        `(${q.rowId}, ${sqlStringLiteral(detectedSensitive.has(profile.primaryKey) ? String(q.rowId) : q.primaryKeyValue)}, ${sqlStringLiteral(q.findingId)}, ` +
-          `${sqlStringLiteral(q.conflictKind)}, ${sqlStringLiteral(q.reason)}, ` +
+        `(${q.rowId}, ${sqlStringLiteral(safePkVal)}, ${sqlStringLiteral(q.findingId)}, ` +
+          `${sqlStringLiteral(q.conflictKind)}, ${sqlStringLiteral(safeReason)}, ` +
           `CAST(${sqlStringLiteral(verifiedAt)} AS TIMESTAMP), ${sqlStringLiteral(q.rawRecordJson)})`,
       );
       if (qTuples.length >= 200) {
@@ -515,7 +755,7 @@ export async function compileVerifiedDuckDbGate(
       );
     }
 
-    // 3b. Compute authoritative content hashes and the normalized DuckDB view definition.
+    // 3b. Compute authoritative content hashes and normalized DuckDB view definitions.
     const rawContent = await computeDuckTableContent(conn, "raw_immutable_snapshot");
     const cleanContent = await computeDuckTableContent(conn, "clean_verified_view");
     const quarantineContent = await computeDuckTableContent(conn, "quarantine_conflicts");
@@ -577,6 +817,81 @@ export async function compileVerifiedDuckDbGate(
     }
     const cleanViewSql = normalizeViewSql(cleanViewSqlRaw);
 
+    const qViewTypeReader = await conn.runAndReadAll(
+      "SELECT table_type FROM information_schema.tables " +
+        "WHERE table_schema = 'main' AND table_name = 'quarantine_summary_view' LIMIT 1;",
+    );
+    const qViewType = String(
+      (qViewTypeReader.getRowObjectsJson()[0] as { table_type?: unknown } | undefined)
+        ?.table_type ?? "",
+    );
+    if (qViewType !== "VIEW") {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        "quarantine_summary_view must be a DuckDB VIEW",
+      );
+    }
+    const qViewSqlReader = await conn.runAndReadAll(
+      "SELECT sql FROM duckdb_views() " +
+        "WHERE schema_name = 'main' AND view_name = 'quarantine_summary_view' LIMIT 1;",
+    );
+    const quarantineSummaryViewSqlRaw = String(
+      (qViewSqlReader.getRowObjectsJson()[0] as { sql?: unknown } | undefined)?.sql ?? "",
+    );
+    if (!quarantineSummaryViewSqlRaw) {
+      throw new ContractError(
+        "CONSERVATION_VIOLATED",
+        "Unable to resolve quarantine_summary_view from duckdb_views()",
+      );
+    }
+    const quarantineSummaryViewSql = normalizeViewSql(quarantineSummaryViewSqlRaw);
+
+    const expectedColumns = {
+      audit_lineage_log: [
+        "seq_id",
+        "seq",
+        "occurred_at",
+        "occurred_at_iso",
+        "stage",
+        "actor",
+        "source_sha256",
+        "action_op",
+        "affected_rows",
+        "detail_json",
+        "prev_hash",
+        "entry_hash",
+        "rules_sha256",
+      ],
+      quarantine_summary_view: [
+        "_row_id",
+        "primary_key_value",
+        "finding_id",
+        "conflict_kind",
+        "quarantine_reason",
+        "quarantined_at",
+      ],
+      raw_immutable_snapshot: ["_row_id", "_source_sha256", ...colNames],
+      quarantine_conflicts: [
+        "_row_id",
+        "primary_key_value",
+        "finding_id",
+        "conflict_kind",
+        "quarantine_reason",
+        "quarantined_at",
+        "raw_record_json",
+      ],
+      _repaired_stage_table: ["_row_id", "_source_sha256", ...colNames],
+      _deduplicated_rows: ["_row_id"],
+      _gate_metadata: [
+        "meta_json",
+        "clean_view_ddl",
+        "estimated_raw_csv_tokens",
+        "chain_head_hash",
+        "rules_sha256",
+        "deduplicated_rows",
+      ],
+    };
+
     const humanReviewedCases = cases.filter((c) => c.actor === "human-operator").length;
     const makerChecker: GateMakerCheckerMeta = {
       maker: "dataclinic-gate-compiler",
@@ -634,13 +949,14 @@ export async function compileVerifiedDuckDbGate(
     ];
 
     const excludedSensitiveSet = new Set(excludedSensitiveCols);
-    dryRun.opPreviews.forEach((preview) => {
+    const sanitizedOpPreviews = dryRun.opPreviews.map((preview) => {
       const parentCase = cases.find((c) => c.findingId === preview.op.findingId);
       const sanitized = sanitizeAuditOpAndDiffs(
         preview.op,
         preview.cellDiffSamples,
         excludedSensitiveSet,
         profile.primaryKey,
+        known,
       );
       logs.push({
         occurredAt: parentCase?.updatedAt ?? verifiedAt,
@@ -656,7 +972,17 @@ export async function compileVerifiedDuckDbGate(
           sampleDiffs: sanitized.sampleDiffs,
         },
       });
+      return {
+        ...preview,
+        op: sanitized.op,
+        cellDiffSamples: sanitized.sampleDiffs,
+      };
     });
+
+    const sanitizedDryRun: RepairDryRunResult = {
+      ...dryRun,
+      opPreviews: sanitizedOpPreviews,
+    };
 
     logs.push({
       occurredAt: verifiedAt,
@@ -669,6 +995,13 @@ export async function compileVerifiedDuckDbGate(
         verifiedAt,
         sourceFile: path.basename(profile.sourcePath),
         sourceSha256: profile.sourceHash,
+        primaryKey: profile.primaryKey,
+        dataHealthIndex: healthIndex.data_health_index,
+        healthGrade: healthIndex.grade,
+        malformedSyntaxRows: profile.malformedRowCount,
+        readOnlyEnforced: true,
+        maxRowsCap: DEFAULT_MAX_MCP_ROWS,
+        estimatedRawCsvTokens,
         rulesSha256,
         ...(outboundPayloadHash ? { outboundPayloadSha256: outboundPayloadHash } : {}),
         rawRowCount: profile.rowCount,
@@ -682,6 +1015,8 @@ export async function compileVerifiedDuckDbGate(
         makerChecker,
         cleanViewDdl,
         cleanViewSql,
+        quarantineSummaryViewSql,
+        expectedColumns,
         contentHashes,
         tableRowCounts,
       },
@@ -782,6 +1117,14 @@ export async function compileVerifiedDuckDbGate(
     await conn.run("COMMIT;");
     await conn.run("CHECKPOINT;");
 
+    // Close handles cleanly before atomically moving the compiled DuckDB file into place.
+    closeHandles();
+    fs.rmSync(`${tmpDuckPath}.wal`, { force: true });
+    fs.renameSync(tmpDuckPath, absDuckPath);
+    fs.rmSync(`${absDuckPath}.wal`, { force: true });
+    commitPreparedSemanticGuards(preparedSemantic);
+    committed = true;
+
     const receipt = buildGateReceipt({
       gateVersion: GATE_VERSION,
       verifiedAt,
@@ -808,12 +1151,10 @@ export async function compileVerifiedDuckDbGate(
       receipt,
     );
 
-    writeSemanticGuards(absDuckPath, params.findings ?? [], params.policyOverlays);
-
     return {
       duckdbPath: absDuckPath,
       meta,
-      dryRun,
+      dryRun: sanitizedDryRun,
       cleanViewDdl,
       estimatedRawCsvTokens,
       receipt,
@@ -823,15 +1164,16 @@ export async function compileVerifiedDuckDbGate(
       deduplicatedRows,
     };
   } catch (err) {
-    try {
-      await conn.run("ROLLBACK;");
-    } catch {
-      // Ignore rollback failure
+    if (!handlesClosed) {
+      try {
+        await conn.run("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure
+      }
     }
     throw err;
   } finally {
-    conn.closeSync();
-    closeDuckInstanceSafe(inst);
-    roSqlite.close();
+    closeHandles();
+    cleanupTmpFiles();
   }
 }

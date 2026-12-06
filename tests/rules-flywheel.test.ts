@@ -1728,3 +1728,379 @@ describe("Wide-table context budget guards and reasoning-tag resilience", () => 
     }
   });
 });
+
+describe("Rule flywheel hardening: self-contradiction skip, store tamper/conflicts/stale-lock, locale-independent hash & distill fixes", () => {
+  it("skips self-contradiction on sourceCaseId, deduplicates row counts, and filters line:N synthetic IDs in backtestRule", async () => {
+    const csvPath = path.join(testRoot, "bt-hardening.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,合作类型,合同金额",
+        "1,无,100",
+        "2,无,200",
+        "3,直签,300",
+        '4,"broken,quote,extra,cols',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({ sourcePath: csvPath, cacheDir: path.join(testRoot, "cache-bt-harden") });
+    try {
+      const store = new RuleStore(path.join(testRoot, "bt-harden-store"));
+      const originEntry = store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-origin-1",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "rejected",
+        rationale: "'无'是有效值",
+        preservedTokens: ["无"],
+      });
+      // Distilling a rule from the SAME sourceCaseId must not self-contradict
+      const sameCaseRule = createRuleDraft({
+        id: "r-same-case",
+        type: "sentinel_override",
+        column: "合作类型",
+        includeTokens: ["无"],
+        rationale: "同案卷重算测试",
+        sourceCaseId: "case-origin-1",
+      });
+      const btSame = await backtestRule({
+        ws,
+        draftRule: sameCaseRule,
+        regressionEntries: [originEntry],
+      });
+      assert.equal(btSame.summary.contradictions, 0, "rule must never contradict its own sourceCaseId");
+
+      // A rule from a DIFFERENT sourceCaseId MUST still contradict
+      const otherCaseRule = createRuleDraft({
+        id: "r-other-case",
+        type: "sentinel_override",
+        column: "合作类型",
+        includeTokens: ["无"],
+        rationale: "跨案卷冲突测试",
+        sourceCaseId: "case-other-2",
+      });
+      const btOther = await backtestRule({
+        ws,
+        draftRule: otherCaseRule,
+        regressionEntries: [originEntry],
+      });
+      assert.equal(btOther.summary.contradictions, 1);
+
+      // Conflict routing policy removing nonai-malformed-rows (with line:N IDs) must not crash fetchRowsByIds
+      const skipMalformed = createRuleDraft({
+        id: "r-skip-malformed",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-malformed-rows",
+        route: "skip",
+        rationale: "跳过已隔离的损坏行告警",
+      });
+      const btMalformed = await backtestRule({ ws, draftRule: skipMalformed });
+      assert.equal(btMalformed.currentTableImpact.eliminatedFalsePositiveRows, 1);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("hardens RuleStore against summary overwrite, failed>0 bypass, binding mismatch, stray entryHash, missing newline, stale locks, active conflicts, and enforces canary<enforced ordering", () => {
+    const dir = path.join(testRoot, "store-hardening");
+    const auth = new CapabilityAuthority(Buffer.alloc(32, 7));
+    const store = new RuleStore(dir, { authority: auth });
+
+    const r1 = createRuleDraft({
+      id: "r-fail-gate",
+      type: "numeric_guard",
+      column: "合同金额",
+      disallowZero: true,
+      action: "quarantine",
+      rationale: "金额不能为0",
+    });
+    store.addDraft(r1);
+    store.transitionStage(r1.id, "backtested", {
+      backtestSummary: { passed: 1, failed: 2, contradictions: 0 },
+    });
+
+    // Cannot overwrite backtestSummary during backtested -> canary
+    assert.throws(
+      () =>
+        store.transitionStage(r1.id, "canary", {
+          backtestSummary: { passed: 3, failed: 0, contradictions: 0 },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+    );
+
+    // failed > 0 (even with contradictions === 0) requires force + capability override
+    assert.throws(
+      () => store.transitionStage(r1.id, "canary"),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
+    );
+
+    // Mismatched capabilityBinding.ruleId or stage is rejected
+    const baseBinding = {
+      caseId: "c1",
+      sourceSha256: "a".repeat(64),
+      caseVersion: `sha256:${"b".repeat(64)}`,
+      ruleId: r1.id,
+      stage: "canary" as const,
+    };
+    const tok = auth.issue({ purpose: "force_commit", ...baseBinding }, "human-operator");
+    assert.throws(
+      () =>
+        store.transitionStage(r1.id, "canary", {
+          force: true,
+          capabilityToken: tok,
+          capabilityBinding: { ...baseBinding, ruleId: "wrong-rule" },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
+    );
+    store.transitionStage(r1.id, "canary", {
+      force: true,
+      capabilityToken: tok,
+      capabilityBinding: baseBinding,
+    });
+
+    // Stale lock recovery (dead PID)
+    fs.writeFileSync(`${store.rulesPath}.lock`, JSON.stringify({ pid: 9999999, createdAt: new Date().toISOString() }));
+    const rPrivA = createRuleDraft({
+      id: "r-priv-exclude",
+      type: "column_privacy_policy",
+      column: "联系电话",
+      decision: "force_exclude",
+      rationale: "排除电话",
+    });
+    store.addDraft(rPrivA);
+    store.transitionStage(rPrivA.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    store.transitionStage(rPrivA.id, "canary");
+
+    // Conflicting active rule on same column (force_exclude vs allow_expose) is rejected
+    const rPrivB = createRuleDraft({
+      id: "r-priv-expose",
+      type: "column_privacy_policy",
+      column: "联系电话",
+      decision: "allow_expose",
+      rationale: "尝试冲突放开",
+    });
+    store.addDraft(rPrivB);
+    store.transitionStage(rPrivB.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    assert.throws(
+      () => store.transitionStage(rPrivB.id, "canary"),
+      (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+    );
+
+    // Enforced rules are ordered AFTER canary so last-write-wins probe overlays give enforced precedence
+    const rEnf = createRuleDraft({
+      id: "a-enforced-first-alpha",
+      type: "numeric_guard",
+      column: "数量",
+      min: 1,
+      action: "quarantine",
+      rationale: "数量至少为1",
+    });
+    store.addDraft(rEnf);
+    store.transitionStage(rEnf.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    store.transitionStage(rEnf.id, "canary");
+    const enfBinding = {
+      caseId: "c1",
+      sourceSha256: "a".repeat(64),
+      caseVersion: `sha256:${"b".repeat(64)}`,
+      ruleId: rEnf.id,
+      stage: "enforced" as const,
+    };
+    store.transitionStage(rEnf.id, "enforced", {
+      capabilityToken: auth.issue({ purpose: "enforce_rule", ...enfBinding }, "human-operator"),
+      capabilityBinding: enfBinding,
+    });
+    const active = store.getActiveRules({ includeCanary: true });
+    assert.equal(active.at(-1)?.stage, "enforced");
+    assert.equal(active[0]?.stage, "canary");
+
+    // appendRegression strips stray entryHash/seq/prevHash and handles file missing trailing newline
+    const e1 = store.appendRegression({
+      sourceSha256: "a".repeat(64),
+      caseId: "c-stray",
+      findingId: "f-stray",
+      kind: "field_pollution",
+      columns: ["备注"],
+      decision: "skipped",
+      ...({ entryHash: "f".repeat(64), seq: 99, prevHash: "e".repeat(64) } as Record<string, unknown>),
+    });
+    assert.equal(e1.seq, 1);
+    assert.notEqual(e1.entryHash, "f".repeat(64));
+    // Strip trailing newline on disk and append second entry -> chain stays valid
+    const raw = fs.readFileSync(store.regressionPath, "utf8").replace(/\n+$/, "");
+    fs.writeFileSync(store.regressionPath, raw, "utf8");
+    const e2 = store.appendRegression({
+      sourceSha256: "a".repeat(64),
+      caseId: "c-stray-2",
+      findingId: "f-stray-2",
+      kind: "field_pollution",
+      columns: ["备注"],
+      decision: "approved",
+    });
+    assert.equal(e2.seq, 2);
+    assert.equal(store.readRegressions().length, 2);
+
+    // computeRulesetSha256 uses locale-independent code-point order
+    const rLower = createRuleDraft({ id: "z-rule", type: "numeric_guard", column: "数量", min: 0, action: "quarantine", rationale: "r1" });
+    const rUmlaut = createRuleDraft({ id: "ä-rule", type: "numeric_guard", column: "数量", max: 9, action: "quarantine", rationale: "r2" });
+    assert.equal(
+      computeRulesetSha256([rLower, rUmlaut]),
+      computeRulesetSha256([rUmlaut, rLower]),
+    );
+  });
+
+  it("fixes offline distill template inversions and hardens LLM distill (unknown col, redirect:error, body timeout, sensitive PK)", async () => {
+    const profile: TableProfile = {
+      tableName: "dataset",
+      sourcePath: "distill-hardening.csv",
+      sourceHash: "d".repeat(64),
+      rowCount: 10,
+      malformedRowCount: 0,
+      primaryKey: "手机号",
+      columns: [
+        { name: "手机号", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 10, uniqueRatio: 1, topValues: [{ value: "13800138000", count: 1 }], patternSketch: [] },
+        { name: "id", inferredType: "int", nullCount: 0, emptyCount: 0, distinctCount: 10, uniqueRatio: 1, topValues: [{ value: "1", count: 1 }], patternSketch: [] },
+        { name: "费用", inferredType: "float", nullCount: 0, emptyCount: 0, distinctCount: 5, uniqueRatio: 0.5, topValues: [{ value: "0", count: 4 }], patternSketch: [] },
+        { name: "备注", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 3, uniqueRatio: 0.3, topValues: [{ value: "0", count: 3 }], patternSketch: [] },
+        { name: "指标名称", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 2, uniqueRatio: 0.2, topValues: [{ value: "人数", count: 5 }], patternSketch: [] },
+        { name: "指标值", inferredType: "float", nullCount: 0, emptyCount: 0, distinctCount: 5, uniqueRatio: 0.5, topValues: [{ value: "100", count: 2 }], patternSketch: [] },
+      ],
+      sampleRows: [{ 手机号: "13800138000", id: "1", 费用: "0", 备注: "0", 指标名称: "人数", 指标值: "100" }],
+    };
+
+    // 1. "0元表示免费，不是缺失，请保留" -> sentinel_override excludeTokens:['0'], NOT disallowZero numeric_guard
+    const freeZero = distillRuleOffline({
+      profile,
+      columnHint: "费用",
+      rationale: "0元表示免费，不是缺失，请保留",
+    });
+    assert.equal(freeZero.type, "sentinel_override");
+    if (freeZero.type === "sentinel_override") {
+      assert.equal(freeZero.column, "费用");
+      assert.deepEqual(freeZero.excludeTokens, ["0"]);
+    }
+
+    // 2. "不要放开/禁止暴露" takes precedence over "放开"
+    const denyExpose = distillRuleOffline({
+      profile,
+      rationale: "不要放开手机号原值，必须禁止暴露",
+    });
+    assert.equal(denyExpose.type, "column_privacy_policy");
+    if (denyExpose.type === "column_privacy_policy") {
+      assert.equal(denyExpose.column, "手机号");
+      assert.equal(denyExpose.decision, "force_exclude");
+    }
+
+    // 3. Word-boundary \bfalse\b in metric_mix_guard does not flip on "falsehood"
+    const mixKeep = distillRuleOffline({
+      profile,
+      rationale: "混指标禁止直接汇总，避免 falsehood 统计误报",
+    });
+    assert.equal(mixKeep.type, "metric_mix_guard");
+    if (mixKeep.type === "metric_mix_guard") {
+      assert.equal(mixKeep.requireFilterOnAggregate, true);
+    }
+
+    // 4. Prioritize finding.columns[0] over unanchored substring ("invalid" must not match ASCII col "id")
+    const fakeFinding: VerifiedFinding = {
+      id: "nonai-sentinel-备注",
+      kind: "field_pollution",
+      tier: "deterministic",
+      severity: "medium",
+      columns: ["备注"],
+      title: "备注列伪空值",
+      selector: { type: "sql", query: "SELECT 手机号 FROM dataset" },
+      rootCause: "test",
+      suggestion: "test",
+      affectedCount: 3,
+      affectedRatio: 0.3,
+      matchedIds: ["13800138000"],
+      sampleRows: [],
+    };
+    const prioritizeFindingCol = distillRuleOffline({
+      profile,
+      finding: fakeFinding,
+      rationale: "invalid token '0' is valid here, not missing",
+    });
+    assert.equal(prioritizeFindingCol.type, "sentinel_override");
+    if (prioritizeFindingCol.type === "sentinel_override") {
+      assert.equal(prioritizeFindingCol.column, "备注");
+    }
+
+    // 5. Explicit disallowZero on nonai-sentinel-* routes to numeric_guard
+    const overrideDisallowZero = distillRuleOffline({
+      profile,
+      finding: fakeFinding,
+      rationale: "不能为0，异常行直接隔离",
+    });
+    assert.equal(overrideDisallowZero.type, "numeric_guard");
+    if (overrideDisallowZero.type === "numeric_guard") {
+      assert.equal(overrideDisallowZero.disallowZero, true);
+    }
+
+    // 6. Online LLM distill: redirect:'error', sensitive PK masked in outbound payload, and unknown column rejected
+    let seenRedirect: string | undefined;
+    let capturedBody = "";
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile,
+          rationale: "费用不能为0",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          fetchImpl: async (_url, init) => {
+            seenRedirect = init?.redirect;
+            capturedBody = String(init?.body ?? "");
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        type: "numeric_guard",
+                        column: "不存在的幻觉列",
+                        disallowZero: true,
+                        action: "quarantine",
+                        rationale: "hallucinated column",
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+    assert.equal(seenRedirect, "error");
+    assert.equal(capturedBody.includes("13800138000"), false, "sensitive primary key topValues must be redacted before LLM outbound");
+
+    // 7. AbortController timeout remains active across resp.json() body read
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile,
+          rationale: "费用不能为0",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          timeoutMs: 60,
+          fetchImpl: async (_url, init) => {
+            const signal = init?.signal;
+            const resp = new Response(null, { status: 200 });
+            Object.defineProperty(resp, "json", {
+              value: () =>
+                new Promise((_resolve, reject) => {
+                  signal?.addEventListener("abort", () => reject(new Error("body-aborted-on-timeout")), { once: true });
+                }),
+            });
+            return resp;
+          },
+        }),
+      /body-aborted-on-timeout/,
+    );
+  });
+});

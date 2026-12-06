@@ -216,7 +216,7 @@ export function ruleFingerprint(rule: ClinicRule): string {
  * Compute deterministic SHA-256 over a ruleset (order-independent by rule id).
  */
 export function computeRulesetSha256(rules: readonly ClinicRule[]): string {
-  const sorted = [...rules].sort((a, b) => a.id.localeCompare(b.id));
+  const sorted = [...rules].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return createHash("sha256").update(canonicalJson(sorted)).digest("hex");
 }
 

@@ -128,10 +128,18 @@ function filterRegressionEntriesByScope(
   return { scoped, skippedUnrelatedCount };
 }
 
+function filterFetchableRowIds(ids: readonly (string | number)[]): (string | number)[] {
+  return ids.filter((id) => typeof id === "number" || !/^line:\d+$/i.test(id));
+}
+
 function checkContradiction(
   rule: ClinicRule,
   entry: GoldenRegressionEntry,
 ): string | null {
+  // Never contradict the exact originating case from which this rule was distilled
+  if (rule.sourceCaseId && entry.caseId === rule.sourceCaseId) {
+    return null;
+  }
   switch (rule.type) {
     case "sentinel_override": {
       const targetsCol =
@@ -274,8 +282,8 @@ async function buildSampleDiffs(
   const flippedFindingIds: string[] = [];
   const sampleDiffs: BacktestSampleDiff[] = [];
 
-  let addedHitRows = 0;
-  let eliminatedFalsePositiveRows = 0;
+  const addedRowIdSet = new Set<string>();
+  const eliminatedRowIdSet = new Set<string>();
   const targetCol =
     "column" in draftRule
       ? draftRule.column
@@ -289,8 +297,9 @@ async function buildSampleDiffs(
 
     if (!prev && next) {
       addedFindingIds.push(id);
-      addedHitRows += next.matchedIds.length;
-      const sampleIds = next.matchedIds.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
+      for (const rid of next.matchedIds) addedRowIdSet.add(String(rid));
+      const fetchable = filterFetchableRowIds(next.matchedIds);
+      const sampleIds = fetchable.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
       if (sampleIds.length > 0) {
         const rows = await ws.fetchRowsByIds(sampleIds, sampleIds.length);
         const pk = ws.profile.primaryKey;
@@ -311,7 +320,7 @@ async function buildSampleDiffs(
 
     if (prev && !next) {
       removedFindingIds.push(id);
-      eliminatedFalsePositiveRows += prev.matchedIds.length;
+      for (const rid of prev.matchedIds) eliminatedRowIdSet.add(String(rid));
       if (afterSkippedSet.has(id) && sampleDiffs.length < maxSamples) {
         flippedFindingIds.push(id);
         sampleDiffs.push({
@@ -320,7 +329,8 @@ async function buildSampleDiffs(
           detail: `路由策略变更: ${before.policyOverlays.conflictRouting[id]?.route ?? "default"} -> skip (移入 skippedFindings)`,
         });
       }
-      const sampleIds = prev.matchedIds.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
+      const fetchable = filterFetchableRowIds(prev.matchedIds);
+      const sampleIds = fetchable.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
       if (sampleIds.length > 0) {
         const rows = await ws.fetchRowsByIds(sampleIds, sampleIds.length);
         const pk = ws.profile.primaryKey;
@@ -347,8 +357,8 @@ async function buildSampleDiffs(
       const addedRowIds = next.matchedIds.filter((rid) => !prevSet.has(String(rid)));
       const removedRowIds = prev.matchedIds.filter((rid) => !nextSet.has(String(rid)));
 
-      addedHitRows += addedRowIds.length;
-      eliminatedFalsePositiveRows += removedRowIds.length;
+      for (const rid of addedRowIds) addedRowIdSet.add(String(rid));
+      for (const rid of removedRowIds) eliminatedRowIdSet.add(String(rid));
 
       const prevRoute = before.policyOverlays.conflictRouting[id]?.route;
       const nextRoute = after.policyOverlays.conflictRouting[id]?.route;
@@ -358,8 +368,9 @@ async function buildSampleDiffs(
         flippedFindingIds.push(id);
       }
 
-      if (addedRowIds.length > 0 && sampleDiffs.length < maxSamples) {
-        const take = addedRowIds.slice(0, maxSamples - sampleDiffs.length);
+      const fetchableAdded = filterFetchableRowIds(addedRowIds);
+      if (fetchableAdded.length > 0 && sampleDiffs.length < maxSamples) {
+        const take = fetchableAdded.slice(0, maxSamples - sampleDiffs.length);
         const rows = await ws.fetchRowsByIds(take, take.length);
         const pk = ws.profile.primaryKey;
         const col = targetCol ?? next.columns[0];
@@ -375,8 +386,9 @@ async function buildSampleDiffs(
         }
       }
 
-      if (removedRowIds.length > 0 && sampleDiffs.length < maxSamples) {
-        const take = removedRowIds.slice(0, maxSamples - sampleDiffs.length);
+      const fetchableRemoved = filterFetchableRowIds(removedRowIds);
+      if (fetchableRemoved.length > 0 && sampleDiffs.length < maxSamples) {
+        const take = fetchableRemoved.slice(0, maxSamples - sampleDiffs.length);
         const rows = await ws.fetchRowsByIds(take, take.length);
         const pk = ws.profile.primaryKey;
         const col = targetCol ?? prev.columns[0];
@@ -401,6 +413,9 @@ async function buildSampleDiffs(
       }
     }
   }
+
+  const addedHitRows = addedRowIdSet.size;
+  const eliminatedFalsePositiveRows = eliminatedRowIdSet.size;
 
   if (draftRule.type === "column_privacy_policy" && sampleDiffs.length < maxSamples) {
     const prevDec = before.policyOverlays.columnPrivacy[draftRule.column]?.decision;

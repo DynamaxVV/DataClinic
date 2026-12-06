@@ -405,7 +405,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
     }
   });
 
-  it("redacts excluded sensitive column diffs in audit_lineage_log and converts '无' sentinels to NULL", async () => {
+  it("redacts excluded sensitive column diffs in audit_lineage_log, holds ambiguous '无' for human review, and converts '无' to NULL after explicit approval", async () => {
     const csvLines = ["id,银行卡号,备注"];
     for (let i = 1; i <= 20; i++) {
       const card = i <= 15 ? `411111111111111${i % 10}` : `411111111111111${i % 10}.0`;
@@ -421,10 +421,21 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
     });
     try {
       const scanRes = await runDeterministicProbes(ws);
-      const cases = buildGateCaseFiles(ws.profile, scanRes.findings, {
+      let cases = buildGateCaseFiles(ws.profile, scanRes.findings, {
         autoApproveDeterministic: true,
         autoQuarantineConflicts: true,
       });
+      const noteCase = cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(noteCase, "expected nonai-sentinel-备注 case");
+      assert.equal(noteCase.routingGate, "hold_for_human", "ambiguous sentinel '无' must not auto-approve");
+      assert.equal(noteCase.status, "pending_review", "ambiguous sentinel '无' must route to pending_review by default");
+
+      cases = applyHumanDecisions(ws.profile, cases, [
+        { findingId: "nonai-sentinel-备注", choiceKey: "A", note: "确认该列'无'表示缺失，转为空" },
+      ]);
+      const approvedNote = cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.equal(approvedNote?.status, "approved_human");
+
       const healthIndex = computeDataHealthIndex(ws.profile, scanRes.findings);
       const duckdbPath = path.join(testRoot, "redact_wu.duckdb");
       const receiptPath = path.join(testRoot, "redact_wu.receipt.json");
@@ -460,7 +471,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         const cleanRes = await gate.queryVerifiedSql(
           'SELECT id, "备注" FROM clean_verified_view WHERE CAST(id AS INT) = 3',
         );
-        assert.equal(cleanRes.rows[0]?.["备注"], null, "sentinel '无' must be normalized to NULL");
+        assert.equal(cleanRes.rows[0]?.["备注"], null, "sentinel '无' must be normalized to NULL after human approval");
       } finally {
         gate.close();
       }
@@ -539,6 +550,402 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
 
       const verified = await verifyGateSafe({ duckdbPath, receiptPath });
       assert.equal(verified.ok, true);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("hardens DSL whereSql/query_only/excludeSentinels, atomic compile, audit PII scrubbing, state-machine guardrails, and MCP open/close/metering", async () => {
+    const {
+      AMBIGUOUS_SENTINEL_TOKENS,
+      DEFAULT_SENTINEL_TOKENS,
+      UNAMBIGUOUS_SENTINEL_TOKENS,
+      buildNormalizeSqlExpr,
+      resolveSelectorRowIds,
+      validateRepairOpSchema,
+    } = await import("../src/dsl.js");
+    const {
+      appendHumanGoldenRegression,
+      reconcileStudioCases,
+      studioCasesToGate,
+      toStudioCases,
+    } = await import("../src/state-machine.js");
+    const { createRuleDraft, RuleStore, backtestRule } = await import("../src/rules/index.js");
+    const { ContractError } = await import("../src/contracts/envelope.js");
+    const { GateMeteringLedger } = await import("../src/mcp/metering.js");
+    const { createGateFacade, executeMcpCommand } = await import("../src/mcp/read-only-server.js");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { DuckDBInstance } = await import("@duckdb/node-api");
+
+    // 1. Sentinel token split and excludeSentinels SQL compilation
+    assert.deepEqual(AMBIGUOUS_SENTINEL_TOKENS, ["无", "-", "--", "/"]);
+    assert.equal(
+      DEFAULT_SENTINEL_TOKENS.length,
+      UNAMBIGUOUS_SENTINEL_TOKENS.length + AMBIGUOUS_SENTINEL_TOKENS.length,
+    );
+    const noZanwu = buildNormalizeSqlExpr('"col"', "sentinel_to_null", undefined, ["暂无", "无"]);
+    assert.equal(noZanwu.changedPredicate.includes("SUBSTR(TRIM("), false);
+    assert.equal(noZanwu.changedPredicate.includes("'无'"), false);
+    const allExcluded = buildNormalizeSqlExpr(
+      '"col"',
+      "sentinel_to_null",
+      undefined,
+      [...DEFAULT_SENTINEL_TOKENS],
+    );
+    assert.equal(allExcluded.changedPredicate, "1 = 0");
+    assert.equal(allExcluded.nextExpr, '"col"');
+
+    // 2. MapDictionaryValue.whereSql SQLi rejection & safe predicate acceptance + resolveSelectorRowIds query_only
+    const csvPath = path.join(testRoot, "dsl_hardening.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,状态,备注,联系电话",
+        "1,正常,无,13800138000",
+        "2,正常,未知,13900139000",
+        "3,停用,--,13700137000",
+        "4,正常,有效,13600136000",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "cache-dsl-harden"),
+    });
+    try {
+      for (const evil of [
+        "1=1; DROP TABLE dataset",
+        "1=1 -- bypass",
+        "1=1 /* comment */",
+        "1=1 UNION SELECT _row_id FROM dataset",
+        "id IN (SELECT id FROM dataset)",
+        "read_csv('/etc/passwd') IS NOT NULL",
+        "read_blob('/etc/passwd') IS NOT NULL",
+        "((id = '1')",
+      ]) {
+        const res = validateRepairOpSchema(ws.profile, {
+          op: "MapDictionaryValue",
+          findingId: "f-sqli",
+          column: "状态",
+          mapping: { 正常: "active" },
+          whereSql: evil,
+          reason: "test",
+        });
+        assert.equal(res.ok, false, `whereSql must reject: ${evil}`);
+      }
+      const safeWhere = validateRepairOpSchema(ws.profile, {
+        op: "MapDictionaryValue",
+        findingId: "f-safe",
+        column: "状态",
+        mapping: { 正常: "active" },
+        whereSql: "\"备注\" <> '--' AND \"状态\" = '正常'",
+        reason: "safe single-table predicate with quoted '--'",
+      });
+      assert.equal(safeWhere.ok, true, safeWhere.ok ? "" : safeWhere.reason);
+
+      const db = new DatabaseSync(ws.sqlitePath);
+      try {
+        assert.throws(() =>
+          resolveSelectorRowIds(db, ws.profile, {
+            type: "sql",
+            query: "SELECT id FROM dataset; DELETE FROM dataset",
+          }),
+        );
+        assert.throws(() =>
+          resolveSelectorRowIds(db, ws.profile, {
+            type: "sql",
+            query: "DELETE FROM dataset RETURNING id",
+          }),
+        );
+        const ids = resolveSelectorRowIds(db, ws.profile, {
+          type: "sql",
+          query: "SELECT id FROM dataset WHERE \"状态\" = '停用'; -- safe comment",
+        });
+        assert.deepEqual(ids, [3]);
+      } finally {
+        db.close();
+      }
+
+      // 3. sentinel_override wiring in buildGateCaseFiles preserves excluded '无' while normalizing '未知' to NULL
+      const keepWuRule = {
+        ...createRuleDraft({
+          id: "keep-wu",
+          type: "sentinel_override",
+          column: "备注",
+          excludeTokens: ["无"],
+          rationale: "备注里的'无'代表无特殊说明，保留原值",
+        }),
+        stage: "enforced" as const,
+      };
+      const probes = await runDeterministicProbes(ws, { rules: [keepWuRule] });
+      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+        rules: [keepWuRule],
+      });
+      const sentCase = cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(sentCase, "nonai-sentinel-备注 must remain active for non-excluded '未知'");
+      assert.equal(sentCase.status, "approved_auto");
+      assert.equal(sentCase.approvedOps[0]?.op, "NormalizeColumnFormat");
+      if (sentCase.approvedOps[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(sentCase.approvedOps[0].excludeSentinels, ["无"]);
+      }
+
+      // Inject a MapDictionaryValue & QuarantineRows carrying raw PII in reason/whereSql/selector/mapping to verify full audit redaction
+      const piiLeakCases = [
+        ...cases,
+        {
+          caseId: "case-pii-map",
+          findingId: "manual-map",
+          sourceSha256: ws.profile.sourceHash,
+          kind: "format_type" as const,
+          severity: "low" as const,
+          routingGate: "hold_for_human" as const,
+          status: "approved_human" as const,
+          title: "映射状态",
+          columns: ["状态"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "A",
+          approvedOps: [
+            {
+              op: "MapDictionaryValue" as const,
+              findingId: "manual-map",
+              column: "状态",
+              mapping: { 停用: "13800138000停用" },
+              whereSql: "\"状态\" = '停用' AND \"备注\" <> '13900139000'",
+              reason: "联系13800138000确认停用",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          caseId: "case-pii-quarantine",
+          findingId: "manual-q",
+          sourceSha256: ws.profile.sourceHash,
+          kind: "entity_topology" as const,
+          severity: "high" as const,
+          routingGate: "hold_for_human" as const,
+          status: "quarantined" as const,
+          title: "隔离冲突",
+          columns: ["状态"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "Q",
+          approvedOps: [
+            {
+              op: "QuarantineRows" as const,
+              findingId: "manual-q",
+              conflictKind: "entity_topology" as const,
+              selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE id = '4' AND \"备注\" <> '13700137000'" },
+              reason: "客户手机13700137000反馈记录异常",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+
+      const gateDir = path.join(testRoot, "atomic-compile-gate");
+      const duckdbPath = path.join(gateDir, "verified_gate.duckdb");
+      const receiptPath = path.join(gateDir, "gate_receipt.json");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+        cases: piiLeakCases,
+        findings: probes.findings,
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+
+      // Verify excludeSentinels preserved '无' while normalizing '未知' to NULL
+      const previewStr = JSON.stringify(compiled.dryRun.opPreviews);
+      for (const secretPhone of ["13800138000", "13900139000", "13700137000"]) {
+        assert.equal(previewStr.includes(secretPhone), false, `opPreviews leaked ${secretPhone}`);
+      }
+
+      // Atomic compile failure must preserve pre-existing verified_gate.duckdb intact
+      const prevBytes = fs.readFileSync(duckdbPath);
+      fs.writeFileSync(path.join(gateDir, "clinic.semantic.yaml"), "{broken-yaml-and-json", "utf8");
+      await assert.rejects(() =>
+        compileVerifiedDuckDbGate({
+          sqlitePath: ws.sqlitePath,
+          profile: ws.profile,
+          healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+          cases,
+          findings: probes.findings,
+          privacyMode: "offline",
+          duckdbPath,
+          receiptPath,
+        }),
+      );
+      assert.deepEqual(fs.readFileSync(duckdbPath), prevBytes, "failed compile must never destroy existing verified_gate.duckdb");
+      assert.equal(
+        fs.readdirSync(gateDir).some((n) => n.includes(".tmp.")),
+        false,
+        "failed compile must clean temp staging files",
+      );
+      fs.unlinkSync(path.join(gateDir, "clinic.semantic.yaml"));
+
+      // Verify audit_lineage_log and quarantine_summary_view contain zero leaked PII + open GateReadOnlyEngine
+      const meterPath = path.join(gateDir, "gate_metering.sqlite");
+      const gate = await GateReadOnlyEngine.open({ duckdbPath, meteringPath: meterPath });
+      try {
+        const cleanRows = await gate.queryVerifiedSql('SELECT id, "备注" FROM clean_verified_view ORDER BY CAST(id AS INT)');
+        assert.equal(cleanRows.rows.find((r) => String(r.id) === "1")?.["备注"], "无", "excluded '无' must survive untouched");
+        assert.equal(cleanRows.rows.find((r) => String(r.id) === "2")?.["备注"], null, "non-excluded '未知' must normalize to NULL");
+
+        const auditDump = JSON.stringify((await gate.queryVerifiedSql("SELECT * FROM audit_lineage_log")).rows);
+        const qDump = JSON.stringify((await gate.listQuarantineSummary(Number.NaN)).sample_quarantined_records);
+        for (const secretPhone of ["13800138000", "13900139000", "13700137000"]) {
+          assert.equal(auditDump.includes(secretPhone), false, `audit_lineage_log leaked ${secretPhone}`);
+          assert.equal(qDump.includes(secretPhone), false, `quarantine_summary_view leaked ${secretPhone}`);
+        }
+
+        // Object.hasOwn guard in executeMcpCommand blocks Object.prototype keys like 'toString'
+        const facade = createGateFacade(gate, { auditPath: path.join(gateDir, "facade_audit.jsonl") });
+        const protoRes = await executeMcpCommand(facade, "toString", {});
+        assert.equal(protoRes.ok, false);
+
+        // Metering summary guards NaN limit & truncates long error messages
+        gate.metering.recordCall({
+          toolName: "query_verified_sql",
+          datasetVersion: "v1",
+          status: "rejected",
+          errorMessage: "E".repeat(1200),
+          rowsScanned: 0,
+          rowsReturned: 0,
+          responseChars: 1200,
+          estimatedRawCsvTokens: 100,
+          latencyMs: 5,
+        });
+        assert.ok(gate.metering.getSummary(Number.NaN).recentCalls.length >= 1);
+
+        // close() drains in-flight queries cleanly before closing handles
+        const inFlight = gate.inspectSchema();
+        const closing = gate.close();
+        const schemaAfterCloseReq = await inFlight;
+        await closing;
+        assert.ok(schemaAfterCloseReq.clean_view_columns.length > 0);
+        await assert.rejects(() => gate.inspectSchema(), /closed/i);
+      } finally {
+        await gate.close();
+      }
+
+      // Metering sqlite permissions (0o600) and idempotent provenance migration
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(meterPath).mode & 0o777, 0o600);
+      }
+      const legPath = path.join(gateDir, "legacy_meter.sqlite");
+      const legDb = new DatabaseSync(legPath);
+      legDb.exec("CREATE TABLE mcp_call_metering (seq INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL UNIQUE, occurred_at TEXT NOT NULL, tool_name TEXT NOT NULL, dataset_version TEXT NOT NULL, sql_query TEXT, status TEXT NOT NULL, error_message TEXT, rows_scanned INTEGER NOT NULL, rows_returned INTEGER NOT NULL, estimated_tokens INTEGER NOT NULL, estimated_raw_tokens_saved INTEGER NOT NULL, latency_ms INTEGER NOT NULL)");
+      legDb.close();
+      const migrated = new GateMeteringLedger(legPath);
+      migrated.close();
+      const reopened = new GateMeteringLedger(legPath);
+      reopened.close();
+
+      // GateReadOnlyEngine.open verifies integrity by default and rejects tampered DuckDB
+      const tamperedPath = path.join(gateDir, "tampered_gate.duckdb");
+      fs.copyFileSync(duckdbPath, tamperedPath);
+      const tInst = await DuckDBInstance.create(tamperedPath);
+      const tConn = await tInst.connect();
+      try {
+        await tConn.run("CREATE TABLE injected_backdoor(x INT)");
+      } finally {
+        tConn.closeSync();
+        tInst.closeSync();
+      }
+      await assert.rejects(
+        () => GateReadOnlyEngine.open({ duckdbPath: tamperedPath }),
+        (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+      );
+
+      // 4. State-machine: 20% circuit breaker, studioCasesToGate APPROVED rejection on quarantine-only case, reconcileStudioCases, and appendHumanGoldenRegression semantic fields
+      const bigCsv = path.join(testRoot, "circuit_breaker_25.csv");
+      const bigRows = ["id,开始时间,结束时间,金额"];
+      for (let i = 1; i <= 25; i++) {
+        // 6/25 = 24% > 20% time inversion!
+        const start = i <= 6 ? "2026-08-10" : "2026-01-01";
+        const end = i <= 6 ? "2026-08-01" : "2026-12-31";
+        bigRows.push(`${i},${start},${end},${i <= 6 ? 0 : (i + 0.5).toFixed(1)}`);
+      }
+      fs.writeFileSync(bigCsv, `${bigRows.join("\n")}\n`, "utf8");
+      const wsBig = await createWorkspace({ sourcePath: bigCsv, cacheDir: path.join(testRoot, "cache-breaker") });
+      try {
+        const bigProbes = await runDeterministicProbes(wsBig);
+        const bigCases = buildGateCaseFiles(wsBig.profile, bigProbes.findings, {
+          autoApproveDeterministic: true,
+          autoQuarantineConflicts: true,
+        });
+        const timeCase = bigCases.find((c) => c.findingId.startsWith("nonai-time-inversion-"));
+        assert.ok(timeCase);
+        assert.equal(timeCase.status, "pending_review", "24% time inversion on 25-row table must trip 20% circuit breaker");
+
+        const zeroCase = bigCases.find((c) => c.findingId === "nonai-zero-sentinel-金额");
+        assert.ok(zeroCase);
+        assert.equal(zeroCase.status, "pending_review", "nonai-zero-sentinel must never auto-quarantine");
+
+        // studioCasesToGate must reject APPROVED on quarantine-only case (nonai-zero-sentinel-金额)
+        const fakeApprovedStudio = toStudioCases([zeroCase]).map((c) => ({ ...c, status: "APPROVED" as const }));
+        assert.throws(
+          () => studioCasesToGate(fakeApprovedStudio, bigCases),
+          (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+        );
+
+        // reconcileStudioCases drops suppressed QUARANTINED/APPROVED/COMPILED cases and re-opens ARCHIVED when affectedCount changes
+        const suppressedCompiled = {
+          caseId: "case-old-compiled",
+          findingId: "nonai-eliminated-by-rule",
+          sourceSha256: wsBig.profile.sourceHash,
+          status: "COMPILED" as const,
+          updatedAt: new Date().toISOString(),
+        };
+        const archivedChangedCount = {
+          caseId: zeroCase.caseId,
+          findingId: zeroCase.findingId,
+          sourceSha256: wsBig.profile.sourceHash,
+          status: "ARCHIVED" as const,
+          updatedAt: new Date().toISOString(),
+          uiHints: { affectedCount: zeroCase.affectedCount + 5 },
+        };
+        const reconciled = reconcileStudioCases([suppressedCompiled, archivedChangedCount], [zeroCase]);
+        assert.equal(reconciled.cases.length, 1);
+        assert.equal(reconciled.cases[0].findingId, zeroCase.findingId);
+        assert.equal(reconciled.cases[0].status, "pending_review", "ARCHIVED case with changed affectedCount must reopen");
+
+        // appendHumanGoldenRegression populates semantic fields so backtestRule catches contradictions
+        const regPath = path.join(testRoot, "semantic_golden_reg.jsonl");
+        const skippedZero = applyHumanDecisions(wsBig.profile, [zeroCase], [
+          { findingId: zeroCase.findingId, choiceKey: "SKIP", note: "0元表示免费，允许为0，保留原值" },
+        ]);
+        appendHumanGoldenRegression(regPath, skippedZero);
+        const regStore = new RuleStore(path.dirname(regPath), { regressionPath: regPath });
+        const entries = regStore.readRegressions();
+        assert.equal(entries.length, 1);
+        assert.equal(entries[0].numericVerdict?.allowZero, true);
+        assert.ok(entries[0].preservedTokens?.includes("0"));
+        const contradictingNumeric = createRuleDraft({
+          id: "disallow-zero-conflict",
+          type: "numeric_guard",
+          column: "金额",
+          disallowZero: true,
+          action: "quarantine",
+          rationale: "金额不能为0",
+          sourceCaseId: "different-case-id",
+        });
+        const bt = await backtestRule({
+          ws: wsBig,
+          draftRule: contradictingNumeric,
+          regressionEntries: entries,
+        });
+        assert.equal(bt.summary.contradictions, 1, "backtestRule must catch contradiction from populated numericVerdict");
+      } finally {
+        await wsBig.close();
+      }
     } finally {
       await ws.close();
     }

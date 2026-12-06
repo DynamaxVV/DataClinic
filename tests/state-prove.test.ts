@@ -236,3 +236,81 @@ test('Round 2 polish: ARCHIVED excluded from readyCaseIds, trailing-slash symlin
  const customRes=computeResidual(customOp,[{_row_id:1,value:'真实业务值'}],[{_row_id:1,value:null}]);
  assert.equal(customRes.residual,0);assert.equal(customRes.riskTier,'escalate');
 }));
+
+test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespace->NULL, 暂无*/excludeSentinels, strip_dot_zero, CDC drop, QuarantineRows raw+never_autofix, and control-totals guards',()=>fixture(dir=>{
+ // 1. [DropRedundantColumns, DeduplicateExactRows] hoists DeduplicateExactRows before DropRedundantColumns without crashing
+ const compoundFile=path.join(dir,'compound.sqlite');
+ {
+  const db=new DatabaseSync(compoundFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, code TEXT, note TEXT, cdc_op_time TEXT); INSERT INTO dataset VALUES (1,'a','007.0','暂无配建','2026-01-01'),(2,'a','007.0','暂无配建','2026-01-01'),(3,'b','  ','无','2026-01-02'),(4,'c',' 120.0000 ','暂无自定义说明','2026-01-03')");
+  db.close();
+ }
+ const hoisted=trialCandidate(compoundFile,[
+  {...base,op:'DropRedundantColumns',columns:['cdc_op_time']},
+  {...base,op:'DeduplicateExactRows',columns:['id','code','note','cdc_op_time']},
+ ],'id');
+ assert.equal(hoisted.residual,0,'non-empty CDC column drop + hoisted dedup must have zero residual');
+ assert.equal(hoisted.rows.length,3);
+ assert.equal('cdc_op_time' in hoisted.rows[0],false);
+
+ // 2. TEXT affinity preserves leading zeros ("007.0" -> "007"), strip_dot_zero only strips 1-3 zeros ("120.0000" unchanged), trim_whitespace turns blank into NULL
+ const normRes=trialCandidate(compoundFile,[
+  {...base,op:'NormalizeColumnFormat',column:'code',rule:'trim_whitespace'},
+  {...base,op:'NormalizeColumnFormat',column:'code',rule:'strip_dot_zero'},
+ ],'id');
+ assert.equal(normRes.residual,0);
+ assert.equal(normRes.rows.find(r=>r._row_id===1)?.code,'007');
+ assert.equal(normRes.rows.find(r=>r._row_id===3)?.code,null);
+ assert.equal(normRes.rows.find(r=>r._row_id===4)?.code,'120.0000');
+
+ // Residual rejects leading-zero stripping ("007" -> "7" or "007.0" -> "7") and 4-zero strip ("120.0000" -> "120")
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'007'}],[{_row_id:1,value:'7'}]).residual>0);
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'007.0'}],[{_row_id:1,value:'7'}]).residual>0);
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'120.0000'}],[{_row_id:1,value:'120'}]).residual>0);
+
+ // 3. sentinel_to_null respects 暂无* prefix and excludeSentinels
+ const sentRes=trialCandidate(compoundFile,[
+  {...base,op:'NormalizeColumnFormat',column:'note',rule:'sentinel_to_null',excludeSentinels:['无']},
+ ],'id');
+ assert.equal(sentRes.residual,0);
+ assert.equal(sentRes.rows.find(r=>r._row_id===1)?.note,null,'暂无配建 matches 暂无* prefix');
+ assert.equal(sentRes.rows.find(r=>r._row_id===4)?.note,null,'暂无自定义说明 matches 暂无* prefix');
+ assert.equal(sentRes.rows.find(r=>r._row_id===3)?.note,'无','excludeSentinels preserves 无');
+
+ // 4. MapDictionaryValue trims keys and rejects unsafe whereSql SQLi
+ const mapRes=trialCandidate(compoundFile,[
+  {...base,op:'MapDictionaryValue',column:'code',mapping:{'120.0000':'120'}},
+ ],'id');
+ assert.equal(mapRes.residual,0);
+ assert.equal(mapRes.rows.find(r=>r._row_id===4)?.code,'120');
+ assert.throws(
+  ()=>trialCandidate(compoundFile,[
+   {...base,op:'MapDictionaryValue',column:'code',mapping:{'007.0':'7'},whereSql:'1=1 UNION SELECT _row_id FROM dataset'},
+  ],'id'),
+  {code:'SCHEMA_INVALID'},
+ );
+
+ // 5. QuarantineRows evaluates against untouched raw dataset (survives earlier DropRedundantColumns) and extracts referenced columns for playbook never_autofix
+ const qAfterDrop=trialCandidate(compoundFile,[
+  {...base,op:'DropRedundantColumns',columns:['cdc_op_time']},
+  {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql:'SELECT _row_id FROM dataset WHERE "cdc_op_time" = \'2026-01-03\''}},
+ ],'id');
+ assert.equal(qAfterDrop.residual,0);
+ assert.equal(qAfterDrop.quarantined.length,1);
+ assert.ok(qAfterDrop.columns.includes('cdc_op_time'));
+ const qOnly=trialCandidate(compoundFile,[
+  {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql:'SELECT _row_id FROM dataset WHERE "code" = \'007.0\''}},
+ ],'id');
+ assert.ok(qOnly.columns.includes('code'));
+ const pb=parsePlaybook('restrictions:\n  - never_autofix: { column: code }\n');
+ assert.equal(selectAndDecide([candidate('q',qOnly)],pb).status,'AWAITING_HUMAN');
+
+ // 6. controlTotals guards against JS Infinity/NaN and hex/octal/Infinity string coercion
+ assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:Infinity}],'id',['val']),{code:'SCHEMA_INVALID'});
+ assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:NaN}],'id',['val']),{code:'SCHEMA_INVALID'});
+ const hexTotals=controlTotals([{_row_id:1,id:'a',hex:'0x10',inf:'Infinity',bin:'0b10',dec:'12.5'}],'id',['hex','inf','bin','dec']);
+ assert.equal(hexTotals.numericSums.hex,undefined,'hex string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.inf,undefined,'Infinity string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.bin,undefined,'binary string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.dec,12.5);
+}));

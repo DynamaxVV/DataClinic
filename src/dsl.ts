@@ -8,7 +8,7 @@ import type {
   TableProfile,
 } from "./types.js";
 
-export const DEFAULT_SENTINEL_TOKENS = [
+export const UNAMBIGUOUS_SENTINEL_TOKENS = [
   "暂无",
   "暂无信息",
   "暂无收费标准",
@@ -23,15 +23,18 @@ export const DEFAULT_SENTINEL_TOKENS = [
   "未知",
   "不详",
   "佚名",
-  "无",
   "null",
   "none",
   "nil",
   "n/a",
   "na",
-  "-",
-  "--",
-  "/",
+] as const;
+
+export const AMBIGUOUS_SENTINEL_TOKENS = ["无", "-", "--", "/"] as const;
+
+export const DEFAULT_SENTINEL_TOKENS = [
+  ...UNAMBIGUOUS_SENTINEL_TOKENS,
+  ...AMBIGUOUS_SENTINEL_TOKENS,
 ];
 
 let dryRunSpCounter = 0;
@@ -75,6 +78,386 @@ export interface RepairDryRunResult {
 
 export function sqlStringLiteral(val: string): string {
   return `'${val.replaceAll("'", "''")}'`;
+}
+
+const SAFE_WHERE_KEYWORDS = new Set([
+  "and",
+  "or",
+  "not",
+  "in",
+  "is",
+  "null",
+  "true",
+  "false",
+  "like",
+  "ilike",
+  "glob",
+  "between",
+  "case",
+  "when",
+  "then",
+  "else",
+  "end",
+  "as",
+  "escape",
+  "collate",
+  "nocase",
+]);
+
+const SAFE_WHERE_FUNCTIONS = new Set([
+  "trim",
+  "ltrim",
+  "rtrim",
+  "lower",
+  "upper",
+  "length",
+  "substr",
+  "substring",
+  "coalesce",
+  "nullif",
+  "abs",
+  "round",
+  "typeof",
+  "instr",
+  "replace",
+  "cast",
+  "try_cast",
+]);
+
+const SAFE_CAST_TYPES = new Set([
+  "varchar",
+  "text",
+  "int",
+  "integer",
+  "bigint",
+  "real",
+  "double",
+  "float",
+  "numeric",
+  "boolean",
+]);
+
+const FORBIDDEN_WHERE_KEYWORDS = new Set([
+  "select",
+  "union",
+  "intersect",
+  "except",
+  "from",
+  "join",
+  "where",
+  "group",
+  "having",
+  "order",
+  "limit",
+  "offset",
+  "into",
+  "values",
+  "insert",
+  "update",
+  "delete",
+  "drop",
+  "create",
+  "alter",
+  "attach",
+  "detach",
+  "pragma",
+  "copy",
+  "export",
+  "import",
+  "call",
+  "execute",
+  "prepare",
+  "load",
+  "install",
+  "set",
+  "reset",
+  "begin",
+  "commit",
+  "rollback",
+  "savepoint",
+  "release",
+  "with",
+  "recursive",
+  "returning",
+  "exists",
+  "trigger",
+  "view",
+  "index",
+  "table",
+  "database",
+  "explain",
+  "analyze",
+  "vacuum",
+  "reindex",
+  "pragma_table_info",
+  "sqlite_master",
+  "sqlite_schema",
+  "sqlite_temp_master",
+]);
+
+/**
+ * Strictly validate a single-table boolean comparison predicate for `MapDictionaryValue.whereSql`.
+ * Rejects comments, statement separators, subqueries, UNIONs, cross-table references, external
+ * function calls, and unbalanced parentheses.
+ */
+export function validateSafeWhereSql(
+  whereSql: string,
+  validColumns?: ReadonlySet<string>,
+): { ok: true } | { ok: false; reason: string } {
+  if (typeof whereSql !== "string") {
+    return { ok: false, reason: "MapDictionaryValue.whereSql must be a string." };
+  }
+  const trimmed = whereSql.trim();
+  if (!trimmed) return { ok: true };
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, reason: "MapDictionaryValue.whereSql contains forbidden control characters." };
+  }
+
+  type Token = { kind: "word" | "quoted_ident" | "string" | "number" | "op" | "lparen" | "rparen" | "comma"; text: string };
+  const tokens: Token[] = [];
+  let i = 0;
+  let parenDepth = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    const next = trimmed[i + 1];
+
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      return { ok: false, reason: "SQL line comments (--) are forbidden in MapDictionaryValue.whereSql." };
+    }
+    if ((ch === "/" && next === "*") || (ch === "*" && next === "/")) {
+      return { ok: false, reason: "SQL block comments (/* */) are forbidden in MapDictionaryValue.whereSql." };
+    }
+    if (ch === ";") {
+      return { ok: false, reason: "Statement separator (;) is forbidden in MapDictionaryValue.whereSql." };
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      let closed = false;
+      while (j < trimmed.length) {
+        if (trimmed[j] === "'") {
+          if (trimmed[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        return { ok: false, reason: "Unclosed string literal in MapDictionaryValue.whereSql." };
+      }
+      tokens.push({ kind: "string", text: trimmed.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let closed = false;
+      let inner = "";
+      while (j < trimmed.length) {
+        if (trimmed[j] === '"') {
+          if (trimmed[j + 1] === '"') {
+            inner += '"';
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        inner += trimmed[j];
+        j += 1;
+      }
+      if (!closed) {
+        return { ok: false, reason: "Unclosed quoted identifier in MapDictionaryValue.whereSql." };
+      }
+      tokens.push({ kind: "quoted_ident", text: inner });
+      i = j;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      tokens.push({ kind: "lparen", text: "(" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        return { ok: false, reason: "Unbalanced parentheses in MapDictionaryValue.whereSql." };
+      }
+      tokens.push({ kind: "rparen", text: ")" });
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      tokens.push({ kind: "comma", text: "," });
+      i += 1;
+      continue;
+    }
+    if (
+      (ch === "<" && (next === "=" || next === ">")) ||
+      (ch === ">" && next === "=") ||
+      (ch === "!" && next === "=") ||
+      (ch === "|" && next === "|")
+    ) {
+      tokens.push({ kind: "op", text: ch + next });
+      i += 2;
+      continue;
+    }
+    if ("=<>+-*/".includes(ch)) {
+      tokens.push({ kind: "op", text: ch });
+      i += 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const m = /^[0-9]+(?:\.[0-9]+)?/.exec(trimmed.slice(i));
+      if (!m) {
+        return { ok: false, reason: "Malformed numeric literal in MapDictionaryValue.whereSql." };
+      }
+      tokens.push({ kind: "number", text: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    if (/[\p{L}_]/u.test(ch)) {
+      const m = /^[\p{L}\p{N}_]+/u.exec(trimmed.slice(i));
+      if (!m) {
+        return { ok: false, reason: "Malformed identifier in MapDictionaryValue.whereSql." };
+      }
+      tokens.push({ kind: "word", text: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    return {
+      ok: false,
+      reason: `Unsupported token '${ch}' in MapDictionaryValue.whereSql.`,
+    };
+  }
+
+  if (parenDepth !== 0) {
+    return { ok: false, reason: "Unbalanced parentheses in MapDictionaryValue.whereSql." };
+  }
+  if (tokens.length === 0) return { ok: true };
+
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx];
+    const nextTok = tokens[idx + 1];
+    const prevTok = idx > 0 ? tokens[idx - 1] : undefined;
+
+    if (tok.kind === "word") {
+      const lower = tok.text.toLowerCase();
+      if (FORBIDDEN_WHERE_KEYWORDS.has(lower)) {
+        return {
+          ok: false,
+          reason: `Forbidden SQL keyword '${tok.text}' in MapDictionaryValue.whereSql.`,
+        };
+      }
+      if (nextTok?.kind === "lparen") {
+        if (SAFE_WHERE_FUNCTIONS.has(lower)) continue;
+        if (SAFE_WHERE_KEYWORDS.has(lower)) continue;
+        return {
+          ok: false,
+          reason: `Function '${tok.text}' is not allowed in MapDictionaryValue.whereSql.`,
+        };
+      }
+      if (SAFE_WHERE_KEYWORDS.has(lower)) continue;
+      if (prevTok?.kind === "word" && prevTok.text.toLowerCase() === "as" && SAFE_CAST_TYPES.has(lower)) {
+        continue;
+      }
+      if (validColumns && !validColumns.has(tok.text) && tok.text !== "_row_id") {
+        return {
+          ok: false,
+          reason: `Unknown column or identifier '${tok.text}' in MapDictionaryValue.whereSql.`,
+        };
+      }
+    } else if (tok.kind === "quoted_ident") {
+      if (nextTok?.kind === "lparen") {
+        return {
+          ok: false,
+          reason: `Quoted function call '${tok.text}' is not allowed in MapDictionaryValue.whereSql.`,
+        };
+      }
+      if (validColumns && !validColumns.has(tok.text) && tok.text !== "_row_id") {
+        return {
+          ok: false,
+          reason: `Unknown column '${tok.text}' in MapDictionaryValue.whereSql.`,
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Strip SQL comments and string/quoted literals before verifying a single SELECT/WITH query.
+ */
+function isSingleReadOnlySelectSql(sql: string): boolean {
+  if (/[\x00]/.test(sql)) return false;
+  let code = "";
+  let quote = "";
+  let inBlock = false;
+  let inLine = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const c = sql[i];
+    const n = sql[i + 1];
+    if (inLine) {
+      if (c === "\n") {
+        inLine = false;
+        code += "\n";
+      }
+      continue;
+    }
+    if (inBlock) {
+      if (c === "*" && n === "/") {
+        inBlock = false;
+        code += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (c === quote) {
+        if (n === quote && quote !== "]") {
+          i += 1;
+        } else {
+          quote = "";
+        }
+      }
+      continue;
+    }
+    if (c === "-" && n === "-") {
+      inLine = true;
+      i += 1;
+      continue;
+    }
+    if (c === "/" && n === "*") {
+      inBlock = true;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`" || c === "[") {
+      quote = c === "[" ? "]" : c;
+      code += " literal ";
+      continue;
+    }
+    code += c;
+  }
+  if (quote || inBlock) return false;
+  const trimmed = code.trim();
+  if (!/^(?:SELECT|WITH)\b/i.test(trimmed)) return false;
+  if (trimmed.replace(/;+\s*$/, "").includes(";")) return false;
+  if (/\b(?:INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|REPLACE)\b/i.test(trimmed)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -156,6 +539,10 @@ export function validateRepairOpSchema(
           reason: "MapDictionaryValue mapping dictionary cannot be empty.",
         };
       }
+      if (op.whereSql !== undefined) {
+        const whereCheck = validateSafeWhereSql(op.whereSql, colNames);
+        if (!whereCheck.ok) return whereCheck;
+      }
       return { ok: true };
     }
 
@@ -171,8 +558,16 @@ export function validateRepairOpSchema(
       if (!op.findingId?.trim()) {
         return { ok: false, reason: "QuarantineRows requires findingId." };
       }
-      if (op.selector.type === "sql" && !op.selector.query.trim()) {
-        return { ok: false, reason: "QuarantineRows SQL selector cannot be empty." };
+      if (op.selector.type === "sql") {
+        if (!op.selector.query.trim()) {
+          return { ok: false, reason: "QuarantineRows SQL selector cannot be empty." };
+        }
+        if (!isSingleReadOnlySelectSql(op.selector.query)) {
+          return {
+            ok: false,
+            reason: "QuarantineRows SQL selector must be a single read-only SELECT or WITH query.",
+          };
+        }
       }
       if (op.selector.type === "ids" && op.selector.rowIds.length === 0) {
         return { ok: false, reason: "QuarantineRows rowIds selector cannot be empty." };
@@ -222,35 +617,45 @@ export function resolveSelectorRowIds(
     return [...matched].sort((a, b) => a - b);
   }
 
-  const rawQuery = selector.query.trim().replace(/;+\s*$/, "");
-  if (!/^(?:SELECT|WITH)\b/i.test(rawQuery)) {
-    throw new Error(`Selector SQL must start with SELECT or WITH: ${rawQuery}`);
+  const rawQuery = selector.query.trim();
+  if (!isSingleReadOnlySelectSql(rawQuery)) {
+    throw new Error(`Selector SQL must be a single read-only SELECT or WITH query: ${rawQuery}`);
   }
-  const stmt = db.prepare(rawQuery);
-  const cols = stmt.columns().map((c) => c.name);
-  if (cols.includes("_row_id")) {
-    const ids = new Set<number>();
-    for (const r of stmt.iterate()) {
-      const v = Number((r as Record<string, unknown>)._row_id);
-      if (Number.isInteger(v) && v > 0) ids.add(v);
+  const prevQueryOnly = Number(
+    (db.prepare("PRAGMA query_only").get() as { query_only?: unknown } | undefined)?.query_only ?? 0,
+  );
+  db.exec("PRAGMA query_only = ON;");
+  try {
+    const stmt = db.prepare(rawQuery);
+    const cols = stmt.columns().map((c) => c.name);
+    if (cols.includes("_row_id")) {
+      const ids = new Set<number>();
+      for (const r of stmt.iterate()) {
+        const v = Number((r as Record<string, unknown>)._row_id);
+        if (Number.isInteger(v) && v > 0) ids.add(v);
+      }
+      return [...ids].sort((a, b) => a - b);
     }
-    return [...ids].sort((a, b) => a - b);
-  }
 
-  const keyCol = cols.includes(pk) ? pk : cols.includes("id") ? "id" : null;
-  if (!keyCol) {
-    throw new Error(
-      `Selector SQL must project '_row_id' or primary key '${pk}'. Got [${cols.join(", ")}]`,
-    );
-  }
-  const keyVals: (string | number)[] = [];
-  for (const r of stmt.iterate()) {
-    const val = (r as Record<string, unknown>)[keyCol];
-    if (val !== null && val !== undefined && val !== "") {
-      keyVals.push(typeof val === "number" ? val : String(val));
+    const keyCol = cols.includes(pk) ? pk : cols.includes("id") ? "id" : null;
+    if (!keyCol) {
+      throw new Error(
+        `Selector SQL must project '_row_id' or primary key '${pk}'. Got [${cols.join(", ")}]`,
+      );
+    }
+    const keyVals: (string | number)[] = [];
+    for (const r of stmt.iterate()) {
+      const val = (r as Record<string, unknown>)[keyCol];
+      if (val !== null && val !== undefined && val !== "") {
+        keyVals.push(typeof val === "number" ? val : String(val));
+      }
+    }
+    return resolveSelectorRowIds(db, profile, { type: "ids", rowIds: keyVals });
+  } finally {
+    if (prevQueryOnly === 0) {
+      db.exec("PRAGMA query_only = OFF;");
     }
   }
-  return resolveSelectorRowIds(db, profile, { type: "ids", rowIds: keyVals });
 }
 
 /**
@@ -260,6 +665,7 @@ export function buildNormalizeSqlExpr(
   colExpr: string,
   rule: NormalizeRule,
   customSentinels?: string[],
+  excludeSentinels?: string[],
 ): { nextExpr: string; changedPredicate: string } {
   if (rule === "trim_whitespace") {
     const trimmed = `CASE WHEN ${colExpr} IS NULL THEN NULL WHEN TRIM(${colExpr}) = '' THEN NULL ELSE TRIM(${colExpr}) END`;
@@ -291,15 +697,31 @@ export function buildNormalizeSqlExpr(
     return { nextExpr, changedPredicate };
   }
 
+  const excludedSet = new Set(
+    (excludeSentinels ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  );
+  const allowZanwuPrefix = !excludedSet.has("暂无") && !excludedSet.has("暂无*");
   const sentinels = [...new Set([...DEFAULT_SENTINEL_TOKENS, ...(customSentinels ?? [])])]
     .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  const inList = sentinels.map(sqlStringLiteral).join(", ");
-  const isSentinel =
-    `${colExpr} IS NOT NULL AND (` +
-    `SUBSTR(TRIM(${colExpr}), 1, 2) = '暂无' OR ` +
-    `LOWER(TRIM(${colExpr})) IN (${inList})` +
-    `)`;
+    .filter((s) => Boolean(s) && !excludedSet.has(s));
+
+  const matchParts: string[] = [];
+  if (allowZanwuPrefix) {
+    matchParts.push(`SUBSTR(TRIM(${colExpr}), 1, 2) = '暂无'`);
+  }
+  if (sentinels.length > 0) {
+    const inList = sentinels.map(sqlStringLiteral).join(", ");
+    matchParts.push(`LOWER(TRIM(${colExpr})) IN (${inList})`);
+  }
+  if (matchParts.length === 0) {
+    return { nextExpr: colExpr, changedPredicate: "1 = 0" };
+  }
+
+  const exclClause =
+    allowZanwuPrefix && excludedSet.size > 0
+      ? ` AND LOWER(TRIM(${colExpr})) NOT IN (${[...excludedSet].map(sqlStringLiteral).join(", ")})`
+      : "";
+  const isSentinel = `${colExpr} IS NOT NULL AND (${matchParts.join(" OR ")})${exclClause}`;
   const nextExpr = `CASE WHEN ${isSentinel} THEN NULL ELSE ${colExpr} END`;
   return { nextExpr, changedPredicate: isSentinel };
 }
@@ -399,6 +821,7 @@ export function previewRepairOpsWithSavepoint(
             colId,
             op.rule,
             op.sentinelValues,
+            op.excludeSentinels,
           );
           const sampleBefore = sandbox
             .prepare(
@@ -581,7 +1004,12 @@ export function compileRepairedColumnProjections(
   for (const op of ops) {
     if (op.op === "NormalizeColumnFormat") {
       const prevExpr = exprByCol.get(op.column) ?? quoteIdent(op.column);
-      const { nextExpr } = buildNormalizeSqlExpr(prevExpr, op.rule, op.sentinelValues);
+      const { nextExpr } = buildNormalizeSqlExpr(
+        prevExpr,
+        op.rule,
+        op.sentinelValues,
+        op.excludeSentinels,
+      );
       exprByCol.set(op.column, nextExpr);
     } else if (op.op === "MapDictionaryValue") {
       const prevExpr = exprByCol.get(op.column) ?? quoteIdent(op.column);

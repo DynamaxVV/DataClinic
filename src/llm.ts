@@ -1,5 +1,6 @@
 import { Agent } from "@mariozechner/pi-agent-core";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
+import { createAssistantMessageEventStream, streamSimple } from "@mariozechner/pi-ai";
 import type { AssistantMessage, Model } from "@mariozechner/pi-ai";
 import type { RoleMetrics, TraceWriter } from "./types.js";
 
@@ -40,18 +41,51 @@ const ALLOWED_DOMESTIC_HOST_SUFFIXES = [
 ];
 
 const DISALLOWED_MODEL_RE =
-  /^(?:antigravity|openrouter|openai|anthropic|google)\/|(?:^|\/)(?:gemini|gpt-|o1-|o3-|o4-|claude-)/i;
+  /^(?:antigravity|openrouter|openai|anthropic|google)\/|(?:^|\/)(?:gemini|gpt-|chatgpt-|o1(?:$|[-_.])|o3(?:$|[-_.])|o4(?:$|[-_.])|claude-)/i;
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = [m[1], m[2], m[3], m[4]];
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function isLoopbackOrPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return false; // 0.0.0.0/8 is unspecified/wildcard, not loopback
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  return false;
+}
 
 function isLoopbackOrPrivateHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
-  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
-  if (m172) {
-    const second = Number(m172[1]);
-    return second >= 16 && second <= 31;
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host === "::" || host === "0.0.0.0") return false;
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) return isLoopbackOrPrivateIpv4(ipv4);
+  const mappedMatch = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (mappedMatch) {
+    const mapped = parseIpv4Octets(mappedMatch[1]);
+    return mapped ? isLoopbackOrPrivateIpv4(mapped) : false;
   }
+  const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHexMatch) {
+    const hi = parseInt(mappedHexMatch[1], 16);
+    const lo = parseInt(mappedHexMatch[2], 16);
+    return isLoopbackOrPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+  }
+  // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
+  if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return true;
   return false;
 }
 
@@ -65,16 +99,28 @@ export function assertCompliantLlmConfig(baseUrl: string, modelId: string): void
   } catch {
     throw new Error(`Invalid DATACLINIC_BASE_URL: ${baseUrl}`);
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Disallowed LLM protocol '${parsed.protocol}': only http: (loopback/private) or https: (domestic compliant APIs) are permitted.`,
+    );
+  }
   const hostname = parsed.hostname.toLowerCase();
+  const isLocal = isLoopbackOrPrivateHost(hostname);
   const isDomestic = ALLOWED_DOMESTIC_HOST_SUFFIXES.some(
     (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`),
   );
-  if (!isLoopbackOrPrivateHost(hostname) && !isDomestic) {
+  if (!isLocal && !isDomestic) {
     throw new Error(
       `Disallowed LLM endpoint '${hostname}': only localhost/private gateways or domestic compliant APIs are permitted.`,
     );
   }
-  if (DISALLOWED_MODEL_RE.test(modelId.trim())) {
+  if (!isLocal && parsed.protocol !== "https:") {
+    throw new Error(
+      `Insecure LLM endpoint '${baseUrl}': remote domestic APIs must use https:.`,
+    );
+  }
+  const trimmedModel = modelId.trim();
+  if (!trimmedModel || DISALLOWED_MODEL_RE.test(trimmedModel)) {
     throw new Error(
       `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. opencode-go/deepseek-v4.1-flash).`,
     );
@@ -113,6 +159,9 @@ export interface RunBoundedAgentOptions {
   modelId: string;
   tools: AgentTool<any>[];
   maxTurns: number;
+  wallClockTimeoutMs?: number;
+  maxToolCallsPerTurn?: number;
+  streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
   trace?: TraceWriter;
 }
 
@@ -133,14 +182,59 @@ export async function runBoundedAgent(
   let outputTokens = 0;
   let costUsd = 0;
   let toolCalls = 0;
+  let toolCallsInTurn = 0;
   let finalText = "";
   let errorMsg: string | undefined;
 
   let steeredFinal = false;
   let steeredGrace = false;
-  const hardMaxTurns = opts.maxTurns + 2;
+  let terminatedByTurnLimit = false;
+  let terminatedByWallClock = false;
+  const hardMaxTurns = Math.max(1, opts.maxTurns) + 2;
+  const maxToolCallsPerTurn = Math.max(1, opts.maxToolCallsPerTurn ?? 8);
+  const wallClockTimeoutMs = Math.max(50, opts.wallClockTimeoutMs ?? 120_000);
   const isSubmitTool = (name: string): boolean =>
     name === "submit_finding" || name === "submit_verdict";
+
+  const baseStreamFn = opts.streamFn ?? streamSimple;
+  const boundedStreamFn: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"] = (
+    m,
+    ctx,
+    streamOpts,
+  ) => {
+    if (
+      terminatedByTurnLimit ||
+      terminatedByWallClock ||
+      turns > hardMaxTurns ||
+      streamOpts?.signal?.aborted
+    ) {
+      const stream = createAssistantMessageEventStream();
+      const abortedMsg: AssistantMessage = {
+        role: "assistant",
+        content: [],
+        api: m.api,
+        provider: m.provider,
+        model: m.id,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "aborted",
+        errorMessage: terminatedByWallClock ? "Wall-clock timeout exceeded" : "Hard turn limit reached",
+        timestamp: Date.now(),
+      };
+      queueMicrotask(() => {
+        stream.push({ type: "error", reason: "aborted", error: abortedMsg });
+        stream.end();
+      });
+      return stream;
+    }
+    return baseStreamFn(m, ctx, streamOpts);
+  };
 
   const agent = new Agent({
     initialState: {
@@ -149,11 +243,24 @@ export async function runBoundedAgent(
       thinkingLevel: "off",
       tools: opts.tools,
     },
+    streamFn: boundedStreamFn,
     getApiKey: () => resolveApiKey(),
     toolExecution: "sequential",
     beforeToolCall: async ({ toolCall }) => {
+      if (terminatedByWallClock) {
+        return { block: true, reason: "Wall-clock timeout exceeded." };
+      }
       if (turns > hardMaxTurns) {
+        terminatedByTurnLimit = true;
+        agent.abort();
         return { block: true, reason: "Hard turn limit exhausted." };
+      }
+      toolCallsInTurn += 1;
+      if (toolCallsInTurn > maxToolCallsPerTurn) {
+        return {
+          block: true,
+          reason: `Per-turn tool call limit (${maxToolCallsPerTurn}) exceeded.`,
+        };
       }
       if (turns > opts.maxTurns && !isSubmitTool(toolCall.name)) {
         return {
@@ -186,6 +293,8 @@ export async function runBoundedAgent(
         });
       }
       if (turns >= hardMaxTurns) {
+        terminatedByTurnLimit = true;
+        agent.abort();
         return { terminate: true };
       }
       return undefined;
@@ -195,12 +304,22 @@ export async function runBoundedAgent(
   const unsub = agent.subscribe((event) => {
     if (event.type === "turn_start") {
       turns += 1;
+      toolCallsInTurn = 0;
       opts.trace?.write({
         timestamp: new Date().toISOString(),
         role: opts.roleName,
         type: "turn_start",
         detail: { turn: turns, model: opts.modelId },
       });
+      if (turns > hardMaxTurns) {
+        terminatedByTurnLimit = true;
+        agent.abort();
+      }
+    } else if (event.type === "turn_end") {
+      if (turns >= hardMaxTurns) {
+        terminatedByTurnLimit = true;
+        agent.abort();
+      }
     } else if (event.type === "message_end" && event.message.role === "assistant") {
       const msg = event.message as AssistantMessage;
       llmCalls += 1;
@@ -208,7 +327,9 @@ export async function runBoundedAgent(
       outputTokens += msg.usage?.output ?? 0;
       costUsd += msg.usage?.cost?.total ?? 0;
       if (msg.stopReason === "error" || msg.stopReason === "aborted") {
-        errorMsg = msg.errorMessage ?? `stopReason=${msg.stopReason}`;
+        if (!(msg.stopReason === "aborted" && terminatedByTurnLimit && !terminatedByWallClock)) {
+          errorMsg = msg.errorMessage ?? `stopReason=${msg.stopReason}`;
+        }
       }
       const textParts = msg.content
         .filter((b): b is { type: "text"; text: string } => b.type === "text")
@@ -264,11 +385,18 @@ export async function runBoundedAgent(
       setTimeout(resolve, ms);
     });
 
+  const wallTimer = setTimeout(() => {
+    terminatedByWallClock = true;
+    agent.abort();
+  }, wallClockTimeoutMs);
+  wallTimer.unref?.();
+
   try {
     await agent.prompt(opts.userPrompt);
     await agent.waitForIdle();
 
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (terminatedByTurnLimit || terminatedByWallClock) break;
       const lastErr = errorMsg ?? agent.state.errorMessage;
       if (!lastErr || isQuotaExhaustedError(lastErr) || !isRetryableError(lastErr)) break;
 
@@ -288,6 +416,7 @@ export async function runBoundedAgent(
       });
 
       await sleep(3000 * 2 ** (attempt - 1));
+      if (terminatedByWallClock) break;
       if (agent.state.messages.length === 0) {
         await agent.prompt(opts.userPrompt);
       } else {
@@ -296,10 +425,17 @@ export async function runBoundedAgent(
       await agent.waitForIdle();
     }
   } finally {
+    clearTimeout(wallTimer);
     unsub();
   }
 
-  const finalErr = errorMsg ?? agent.state.errorMessage;
+  if (terminatedByWallClock) {
+    throw new Error(
+      `[${opts.roleName}] LLM wall-clock timeout exceeded (${wallClockTimeoutMs}ms, model=${opts.modelId})`,
+    );
+  }
+
+  const finalErr = terminatedByTurnLimit ? errorMsg : (errorMsg ?? agent.state.errorMessage);
   if (finalErr) {
     if (isQuotaExhaustedError(finalErr)) {
       throw new Error(

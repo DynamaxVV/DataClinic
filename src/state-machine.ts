@@ -9,11 +9,167 @@ import type {
   TableProfile,
   VerifiedFinding,
 } from "./types.js";
-import { validateRepairOpSchema } from "./dsl.js";
+import {
+  AMBIGUOUS_SENTINEL_TOKENS,
+  DEFAULT_SENTINEL_TOKENS,
+  UNAMBIGUOUS_SENTINEL_TOKENS,
+  validateRepairOpSchema,
+} from "./dsl.js";
 import type { Case } from "./contracts/case.js";
+import { ContractError } from "./contracts/envelope.js";
 import type { ClinicRule } from "./contracts/rule.js";
 import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
 import { RuleStore } from "./rules/store.js";
+
+const AMBIGUOUS_SENTINEL_LOWER = new Set(
+  AMBIGUOUS_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()),
+);
+const UNAMBIGUOUS_SENTINEL_LOWER = new Set(
+  UNAMBIGUOUS_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()),
+);
+const DEFAULT_SENTINEL_LOWER = new Set(
+  DEFAULT_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()),
+);
+
+interface ColumnSentinelAnalysis {
+  includeTokens: string[];
+  excludeTokens: string[];
+  isAmbiguousOnly: boolean;
+}
+
+function analyzeColumnSentinels(
+  profile: TableProfile,
+  finding: VerifiedFinding,
+  colName: string,
+  rules?: readonly ClinicRule[],
+): ColumnSentinelAnalysis {
+  // Process canary before enforced so enforced takes precedence over canary
+  const matchingRules = (rules ?? [])
+    .filter(
+      (r): r is Extract<ClinicRule, { type: "sentinel_override" }> =>
+        r.type === "sentinel_override" &&
+        r.column === colName &&
+        r.enabled !== false &&
+        r.stage !== "archived",
+    )
+    .sort((a, b) => {
+      const rank = (stage: ClinicRule["stage"]): number =>
+        stage === "enforced" ? 2 : stage === "canary" ? 1 : 0;
+      return rank(a.stage) - rank(b.stage);
+    });
+
+  const excludedMap = new Map<string, string>();
+  const includedMap = new Map<string, string>();
+  for (const rule of matchingRules) {
+    for (const raw of rule.excludeTokens ?? []) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      excludedMap.set(lower, trimmed);
+      includedMap.delete(lower);
+    }
+    for (const raw of rule.includeTokens ?? []) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      includedMap.set(lower, trimmed);
+      excludedMap.delete(lower);
+    }
+  }
+
+  const excludeZanwuPrefix = excludedMap.has("暂无") || excludedMap.has("暂无*");
+  const observed = new Set<string>();
+  const colStats = profile.columns.find((c) => c.name === colName);
+  for (const row of finding.sampleRows ?? []) {
+    const val = row?.[colName];
+    if (typeof val === "string" && val.trim() !== "") observed.add(val.trim());
+  }
+  for (const tv of colStats?.topValues ?? []) {
+    if (tv.value.trim() !== "") observed.add(tv.value.trim());
+  }
+  for (const pb of colStats?.patternSketch ?? []) {
+    for (const ex of pb.examples) {
+      if (ex.trim() !== "") observed.add(ex.trim());
+    }
+  }
+  for (const row of profile.sampleRows ?? []) {
+    const val = row?.[colName];
+    if (typeof val === "string" && val.trim() !== "") observed.add(val.trim());
+  }
+
+  let hasAmbiguous = false;
+  let hasUnambiguous = false;
+  let hasExplicitInclude = false;
+
+  for (const token of observed) {
+    const lower = token.toLowerCase();
+    if (excludedMap.has(lower)) continue;
+    if (includedMap.has(lower)) {
+      hasExplicitInclude = true;
+      continue;
+    }
+    if (UNAMBIGUOUS_SENTINEL_LOWER.has(lower) || (!excludeZanwuPrefix && token.startsWith("暂无"))) {
+      hasUnambiguous = true;
+      continue;
+    }
+    if (AMBIGUOUS_SENTINEL_LOWER.has(lower)) {
+      hasAmbiguous = true;
+    }
+  }
+
+  return {
+    includeTokens: [...includedMap.values()],
+    excludeTokens: [...excludedMap.values()],
+    isAmbiguousOnly: hasAmbiguous && !hasUnambiguous && !hasExplicitInclude,
+  };
+}
+
+function extractCaseNote(c: Case): string | undefined {
+  const fromEvidence = [...(c.evidence ?? [])]
+    .reverse()
+    .find(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        typeof (entry as { reason?: unknown }).reason === "string" &&
+        (entry as { reason: string }).reason.trim().length > 0,
+    ) as { reason?: string } | undefined;
+  if (fromEvidence?.reason?.trim()) return fromEvidence.reason.trim();
+  if (typeof c.uiHints?.note === "string" && c.uiHints.note.trim()) {
+    return c.uiHints.note.trim();
+  }
+  return undefined;
+}
+
+function extractQuotedTokensSimple(text: string): string[] {
+  const tokens: string[] = [];
+  const patterns = [
+    /['‘’]([^'‘’\n]{1,32})['‘’]/g,
+    /["“”]([^"“”\n]{1,32})["“”]/g,
+    /「([^」\n]{1,32})」/g,
+    /『([^』\n]{1,32})』/g,
+    /`([^`\n]{1,32})`/g,
+  ];
+  for (const re of patterns) {
+    for (const m of text.matchAll(re)) {
+      const tok = m[1]?.trim();
+      if (tok && !tokens.includes(tok)) tokens.push(tok);
+    }
+  }
+  return tokens;
+}
+
+function dedupeNonEmpty(items: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const s = raw.trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -88,7 +244,10 @@ export function buildGateCaseFiles(
         (c) => c !== "_row_id" && c !== profile.primaryKey,
       );
       if (droppable.length > 0) {
-        routingGate = "auto_recommend";
+        const allSentinelAmbiguousOnly =
+          f.id === "nonai-all-sentinel-empty-col" &&
+          droppable.some((c) => analyzeColumnSentinels(profile, f, c, options?.rules).isAmbiguousOnly);
+        routingGate = allSentinelAmbiguousOnly ? "hold_for_human" : "auto_recommend";
         candidateOptions.push({
           key: "A",
           label: `在可信视图中物理剥离冗余/技术列 [${droppable.join(", ")}]`,
@@ -136,19 +295,22 @@ export function buildGateCaseFiles(
       !isUnverifiedCritic &&
       f.id.startsWith("nonai-sentinel-") &&
       f.columns.length === 1 &&
-      !options?.rules?.some((r) => r.type === "sentinel_override" && r.column === f.columns[0]) &&
       f.columns[0] !== profile.primaryKey
     ) {
-      routingGate = "auto_recommend";
+      const colName = f.columns[0];
+      const sentinelInfo = analyzeColumnSentinels(profile, f, colName, options?.rules);
+      routingGate = sentinelInfo.isAmbiguousOnly ? "hold_for_human" : "auto_recommend";
       candidateOptions.push({
         key: "A",
-        label: `将列「${f.columns[0]}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
+        label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
         ops: [
           {
             op: "NormalizeColumnFormat",
             findingId: f.id,
-            column: f.columns[0],
+            column: colName,
             rule: "sentinel_to_null",
+            ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
+            ...(sentinelInfo.excludeTokens.length > 0 ? { excludeSentinels: sentinelInfo.excludeTokens } : {}),
             reason: f.title,
           },
         ],
@@ -159,6 +321,7 @@ export function buildGateCaseFiles(
       routingGate = "auto_recommend";
       candidateOptions.push({ key: "A", label: "精确去重，保留每组最早记录", ops: [{op: "DeduplicateExactRows", findingId: f.id, columns: profile.columns.map((c) => c.name).filter((c) => c !== "_row_id"), reason: f.title}] });
     }
+    if (f.routingGate === "hold_for_human") routingGate = "hold_for_human";
     if (f.sourceRoles?.includes("route:hold_for_human")) routingGate = "hold_for_human";
     if (f.sourceRoles?.includes("route:quarantine")) routingGate = "hold_for_human";
 
@@ -196,8 +359,26 @@ export function buildGateCaseFiles(
     const isMalformedPseudoIds = f.id === "nonai-malformed-rows";
     const isMetricMix =
       f.id.startsWith("nonai-metric-mix-") || f.id.startsWith("rule-metric-mix-");
+    const isDupPk = f.id.startsWith("nonai-dup-pk-");
+    const isZeroSentinel = f.id.startsWith("nonai-zero-sentinel-");
+    const isShareSum = f.id.startsWith("nonai-share-sum-");
+    const isTimeInversion = f.id.startsWith("nonai-time-inversion-");
+    const isNumericGuardRule = f.id.startsWith("rule-numeric-guard-");
     const explicitHold = Boolean(f.sourceRoles?.includes("route:hold_for_human"));
     const explicitQuarantine = Boolean(f.sourceRoles?.includes("route:quarantine"));
+    const isExplicitRuleQuarantine =
+      explicitQuarantine || (isNumericGuardRule && f.routingGate === "auto_recommend");
+    const isFindingHeld =
+      explicitHold ||
+      (!isExplicitRuleQuarantine && !isTimeInversion && f.routingGate === "hold_for_human");
+    const isPhysicalContradiction =
+      isTimeInversion ||
+      (f.kind === "entity_topology" && !isDupPk && f.routingGate !== "hold_for_human");
+    const exceedsCircuitBreaker =
+      !isExplicitRuleQuarantine &&
+      profile.rowCount >= 20 &&
+      f.affectedCount / profile.rowCount > 0.2;
+
     if (
       !isMalformedPseudoIds &&
       (!isMetricMix || explicitQuarantine) &&
@@ -238,14 +419,17 @@ export function buildGateCaseFiles(
       actor = "deterministic-auto";
     } else if (
       autoQuarantine &&
-      !explicitHold &&
+      !isFindingHeld &&
       isDeterministicProbe &&
-      (explicitQuarantine ||
+      !isMalformedPseudoIds &&
+      f.affectedCount < profile.rowCount &&
+      (isExplicitRuleQuarantine ||
         (!isMetricMix &&
-          (f.kind === "entity_topology" ||
-            f.kind === "constraint_ref" ||
-            f.id.startsWith("nonai-dup-pk-")))) &&
-      f.affectedCount < profile.rowCount
+          !isDupPk &&
+          !isZeroSentinel &&
+          !isShareSum &&
+          isPhysicalContradiction &&
+          !exceedsCircuitBreaker))
     ) {
       const qOpt = candidateOptions.find((o) =>
         o.ops.some((op) => op.op === "QuarantineRows"),
@@ -293,6 +477,7 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
     if (!original || original.sourceSha256 !== c.sourceSha256) throw new Error(`Case ${c.caseId} does not match the current source findings`);
     if (["STALE", "DETECTED", "TRIALED"].includes(c.status)) throw new Error(`Case ${c.caseId} is not ready for compilation`);
     if (c.status === "AWAITING_HUMAN") return {...original, status: "pending_review", actor: "unassigned", selectedOptionKey: null, approvedOps: []};
+    const note = extractCaseNote(c);
     let status = c.status;
     if (status === 'COMPILED') {
       const transition = [...(c.evidence ?? [])].reverse().find((entry) => entry && typeof entry === 'object' && (entry as {transition?: unknown}).transition === 'COMPILED') as {from?: unknown} | undefined;
@@ -316,30 +501,71 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
         if (!Array.isArray(ops) || !ops.length || ops.some((op) => !op || typeof op !== 'object' || op.findingId !== c.findingId)) throw new Error(`Case ${c.caseId} has invalid custom operations`);
         const quarantines = ops.some((op) => op.op === 'QuarantineRows');
         if (quarantines !== (status === 'QUARANTINED')) throw new Error(`Case ${c.caseId} has a mismatched custom disposition`);
-        return {...original, status: quarantines ? 'quarantined' : 'approved_human', actor: 'human-operator', selectedOptionKey: 'CUSTOM', approvedOps: ops as RepairOp[], updatedAt: c.updatedAt};
+        return {...original, status: quarantines ? 'quarantined' : 'approved_human', actor: 'human-operator', selectedOptionKey: 'CUSTOM', approvedOps: ops as RepairOp[], ...(note ? {note} : {}), updatedAt: c.updatedAt};
       }
       const selected = selectedKey && selectedKey !== 'SKIP' ? original.options.find((o) => o.key === selectedKey) : undefined;
       const choice = (selected && (status === "QUARANTINED" ? selected.ops.some((o) => o.op === 'QuarantineRows') : selected.ops.length > 0 && selected.ops.every((o) => o.op !== 'QuarantineRows')) ? selected : undefined) ?? original.options.find((o) => status === "QUARANTINED"
         ? o.ops.some((op) => op.op === "QuarantineRows")
         : o.ops.length > 0 && o.ops.every((op) => op.op !== "QuarantineRows"));
-      if (!choice && status === 'QUARANTINED') throw new Error(`Case ${c.caseId} has no applicable quarantine option`);
+      if (!choice && status === 'QUARANTINED') {
+        throw new ContractError('ILLEGAL_TRANSITION', `Case ${c.caseId} has no applicable quarantine option`);
+      }
+      if (!choice && status === 'APPROVED') {
+        const hasQuarantineOption = original.options.some((o) => o.ops.some((op) => op.op === 'QuarantineRows'));
+        if (hasQuarantineOption) {
+          throw new ContractError(
+            'ILLEGAL_TRANSITION',
+            `Case ${c.caseId} only supports quarantine or rejection (no non-quarantine repair option); cannot mark APPROVED`,
+          );
+        }
+      }
       const actor = status === "QUARANTINED" && c.uiHints?.actor === "deterministic-auto" ? "deterministic-auto" : "human-operator";
-      return {...original, status: status === "QUARANTINED" ? "quarantined" : "approved_human", actor, selectedOptionKey: choice?.key ?? 'SKIP', approvedOps: choice?.ops ?? [], updatedAt: c.updatedAt};
+      return {...original, status: status === "QUARANTINED" ? "quarantined" : "approved_human", actor, selectedOptionKey: choice?.key ?? 'SKIP', approvedOps: choice?.ops ?? [], ...(note ? {note} : {}), updatedAt: c.updatedAt};
     }
-    return {...original, status: "skipped", actor: "human-operator", selectedOptionKey: "SKIP", approvedOps: [], updatedAt: c.updatedAt};
+    return {...original, status: "skipped", actor: "human-operator", selectedOptionKey: "SKIP", approvedOps: [], ...(note ? {note} : {}), updatedAt: c.updatedAt};
   });
 }
 
 export function reconcileStudioCases(cases: readonly Case[], baseline: readonly GateCaseFile[]): {cases: GateCaseFile[]; newCases: GateCaseFile[]} {
-  const ids = new Set(baseline.map((c) => c.findingId));
-  const suppressed = cases.filter((c) => !c.findingId || !ids.has(c.findingId));
-  // Superseded automatic and undecided findings carry no human approval to replay.
-  const unsafe = suppressed.find((c) => !['ARCHIVED', 'REJECTED', 'RULE_DRAFTED', 'AUTO_APPROVED', 'AWAITING_HUMAN'].includes(c.status));
-  if (unsafe) throw new Error(`Case ${unsafe.caseId} no longer has a matching finding; review it before recompilation`);
-  const retained = cases.filter((c) => c.findingId && ids.has(c.findingId));
-  const represented = new Set(retained.map((c) => c.findingId));
+  const baselineById = new Map(baseline.map((c) => [c.findingId, c]));
+  const suppressed = cases.filter((c) => !c.findingId || !baselineById.has(c.findingId));
+  // Superseded findings (including previously QUARANTINED / APPROVED / COMPILED cases eliminated by newly enforced rules)
+  // are safely dropped/archived on recompilation; only unready/drifted states block reconciliation.
+  const unsafe = suppressed.find((c) => ['STALE', 'DETECTED', 'TRIALED'].includes(c.status));
+  if (unsafe) {
+    throw new ContractError(
+      'ILLEGAL_TRANSITION',
+      `Case ${unsafe.caseId} no longer has a matching finding; review it before recompilation`,
+    );
+  }
+
+  const retained: Case[] = [];
+  const reopened: GateCaseFile[] = [];
+  const represented = new Set<string>();
+  for (const c of cases) {
+    if (!c.findingId) continue;
+    const base = baselineById.get(c.findingId);
+    if (!base) continue;
+    represented.add(c.findingId);
+    if (
+      c.status === 'ARCHIVED' &&
+      typeof c.uiHints?.affectedCount === 'number' &&
+      c.uiHints.affectedCount !== base.affectedCount
+    ) {
+      reopened.push({
+        ...base,
+        status: 'pending_review',
+        actor: 'unassigned',
+        selectedOptionKey: null,
+        approvedOps: [],
+      });
+      continue;
+    }
+    retained.push(c);
+  }
+
   const newCases = baseline.filter((c) => !represented.has(c.findingId));
-  return {cases: [...studioCasesToGate(retained, baseline), ...newCases], newCases};
+  return {cases: [...studioCasesToGate(retained, baseline), ...reopened, ...newCases], newCases};
 }
 
 /**
@@ -462,16 +688,174 @@ export function appendHumanGoldenRegression(
   const humanCases = cases.filter((c) => c.actor === "human-operator");
   if (humanCases.length === 0) return 0;
   const store = new RuleStore(path.dirname(jsonlPath), {regressionPath: jsonlPath});
-  for (const c of humanCases) store.appendRegression({
-    recordedAt: c.updatedAt,
-    sourceSha256: c.sourceSha256,
-    caseId: c.caseId,
-    findingId: c.findingId,
-    kind: c.kind,
-    columns: c.columns,
-    decision: c.status === 'quarantined' ? 'quarantined' : c.status === 'skipped' ? 'skipped' : c.approvedOps.some((op) => op.op === 'DeduplicateExactRows') ? 'deduplicated' : 'approved',
-    choiceKey: c.selectedOptionKey,
-    ...(c.note ? {rationale: c.note} : {}),
-  });
+  for (const c of humanCases) {
+    const decision =
+      c.status === "quarantined"
+        ? "quarantined"
+        : c.status === "skipped"
+          ? "skipped"
+          : c.approvedOps.some((op) => op.op === "DeduplicateExactRows")
+            ? "deduplicated"
+            : "approved";
+    const rationale = c.note?.trim() ?? "";
+
+    // 1. Sentinel tokens (`preservedTokens` / `treatedAsSentinel`)
+    const preservedTokens: string[] = [];
+    const treatedAsSentinel: string[] = [];
+    for (const op of c.approvedOps) {
+      if (op.op === "NormalizeColumnFormat" && op.rule === "sentinel_to_null") {
+        if (op.sentinelValues?.length) treatedAsSentinel.push(...op.sentinelValues);
+        if (op.excludeSentinels?.length) preservedTokens.push(...op.excludeSentinels);
+      }
+    }
+    const isSentinelFinding =
+      c.findingId.startsWith("nonai-sentinel-") ||
+      c.findingId === "nonai-all-sentinel-empty-col" ||
+      c.findingId.startsWith("nonai-zero-sentinel-");
+    if (isSentinelFinding) {
+      const colSet = new Set(c.columns);
+      const quoted = extractQuotedTokensSimple(rationale).filter((t) => !colSet.has(t));
+      const mentionedDefaults: string[] = [];
+      if (quoted.length === 0 && rationale) {
+        const lowerR = rationale.toLowerCase();
+        for (const tok of DEFAULT_SENTINEL_LOWER) {
+          if (tok.length >= 2 && lowerR.includes(tok)) mentionedDefaults.push(tok);
+        }
+        if (mentionedDefaults.length === 0 && rationale.includes("无")) {
+          mentionedDefaults.push("无");
+        }
+      }
+      const extracted =
+        quoted.length > 0
+          ? quoted
+          : mentionedDefaults.length > 0
+            ? mentionedDefaults
+            : c.findingId.startsWith("nonai-zero-sentinel-")
+              ? ["0"]
+              : [];
+      if (decision === "skipped") {
+        preservedTokens.push(...extracted);
+      } else if (decision === "approved" && treatedAsSentinel.length === 0) {
+        treatedAsSentinel.push(...extracted);
+      }
+    }
+    const finalPreserved = dedupeNonEmpty(preservedTokens);
+    const finalTreated = dedupeNonEmpty(treatedAsSentinel);
+
+    // 2. Numeric verdict (`numericVerdict`)
+    let numericVerdict:
+      | { column: string; allowZero?: boolean; allowSciNotation?: boolean; min?: number; max?: number }
+      | undefined;
+    const primaryCol = c.columns[0];
+    if (primaryCol) {
+      const nv: { column: string; allowZero?: boolean; allowSciNotation?: boolean; min?: number; max?: number } = {
+        column: primaryCol,
+      };
+      if (
+        (c.findingId.startsWith("nonai-zero-sentinel-") && decision === "skipped") ||
+        /(?:允许为?\s*0|允许为?\s*零|0\s*元?\s*(?:表示|代表|是)?\s*(?:免费|有效|合法|正常)|allowZero)/i.test(rationale)
+      ) {
+        nv.allowZero = true;
+      }
+      if (
+        (c.findingId.startsWith("nonai-sci-notation-") && decision === "skipped") ||
+        /(?:允许科学计数|保留科学计数|allowSciNotation)/i.test(rationale)
+      ) {
+        nv.allowSciNotation = true;
+      }
+      if (decision === "skipped" && rationale) {
+        const minMatch = rationale.match(/(?:允许(?:低至|下限|最小)|min\s*[:=])\s*(-?\d+(?:\.\d+)?)/i);
+        if (minMatch) {
+          const v = Number(minMatch[1]);
+          if (Number.isFinite(v)) nv.min = v;
+        }
+        const maxMatch = rationale.match(/(?:允许(?:高达|上限|最大)|max\s*[:=])\s*(-?\d+(?:\.\d+)?)/i);
+        if (maxMatch) {
+          const v = Number(maxMatch[1]);
+          if (Number.isFinite(v)) nv.max = v;
+        }
+      }
+      if (
+        nv.allowZero !== undefined ||
+        nv.allowSciNotation !== undefined ||
+        nv.min !== undefined ||
+        nv.max !== undefined
+      ) {
+        numericVerdict = nv;
+      }
+    }
+
+    // 3. Privacy decision (`privacyDecision`)
+    let privacyDecision: "force_exclude" | "pseudonymize" | "allow_expose" | undefined;
+    if (
+      c.columns.length > 0 &&
+      /(?:假名|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|不要放开|禁止放开|放开.*原值|允许展示|允许公开|允许暴露|禁止暴露|强制排除|allow_expose|force_exclude)/i.test(
+        rationale,
+      )
+    ) {
+      if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
+        privacyDecision = "pseudonymize";
+      } else if (
+        /(?:不要放开|不得放开|禁止放开|不能放开|禁止暴露|不得暴露|不要暴露|禁止公开|强制排除|必须脱敏|force_exclude)/i.test(
+          rationale,
+        )
+      ) {
+        privacyDecision = "force_exclude";
+      } else if (/(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|不脱敏|allow_expose)/i.test(rationale)) {
+        privacyDecision = "allow_expose";
+      }
+    }
+
+    // 4. Conflict routing (`conflictRoute`)
+    let conflictRoute: "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip" | undefined;
+    const isConflictLike =
+      c.kind === "entity_topology" ||
+      c.kind === "constraint_ref" ||
+      c.findingId.startsWith("nonai-dup-pk-") ||
+      c.findingId.startsWith("nonai-exact-dup-rows") ||
+      c.findingId.startsWith("nonai-time-inversion-");
+    if (isConflictLike) {
+      if (decision === "quarantined") {
+        conflictRoute = "quarantine";
+      } else if (decision === "deduplicated") {
+        conflictRoute = "deduplicate_exact";
+      } else if (decision === "skipped") {
+        conflictRoute = /(?:人工|复核|待裁|挂起|hold)/i.test(rationale) ? "hold_for_human" : "skip";
+      }
+    }
+
+    // 5. Metric mix protection (`metricMixProtected`)
+    let metricMixProtected:
+      | { valueColumn: string; dimensionColumn: string; requireFilterOnAggregate: boolean }
+      | undefined;
+    if (
+      (c.findingId.startsWith("nonai-metric-mix-") || c.findingId.startsWith("rule-metric-mix-")) &&
+      c.columns.length >= 2
+    ) {
+      metricMixProtected = {
+        dimensionColumn: c.columns[0],
+        valueColumn: c.columns[1],
+        requireFilterOnAggregate: decision !== "skipped",
+      };
+    }
+
+    store.appendRegression({
+      recordedAt: c.updatedAt,
+      sourceSha256: c.sourceSha256,
+      caseId: c.caseId,
+      findingId: c.findingId,
+      kind: c.kind,
+      columns: c.columns,
+      decision,
+      choiceKey: c.selectedOptionKey,
+      ...(rationale ? { rationale } : {}),
+      ...(finalPreserved.length > 0 ? { preservedTokens: finalPreserved } : {}),
+      ...(finalTreated.length > 0 ? { treatedAsSentinel: finalTreated } : {}),
+      ...(numericVerdict ? { numericVerdict } : {}),
+      ...(privacyDecision ? { privacyDecision } : {}),
+      ...(conflictRoute ? { conflictRoute } : {}),
+      ...(metricMixProtected ? { metricMixProtected } : {}),
+    });
+  }
   return humanCases.length;
 }

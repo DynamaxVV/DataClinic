@@ -48,30 +48,59 @@ export class GateMeteringLedger {
     this.sqlitePath = sqlitePath === ":memory:" ? ":memory:" : path.resolve(sqlitePath);
     if (this.sqlitePath !== ":memory:") {
       fs.mkdirSync(path.dirname(this.sqlitePath), { recursive: true });
+      if (!fs.existsSync(this.sqlitePath)) {
+        fs.closeSync(fs.openSync(this.sqlitePath, "a", 0o600));
+      } else {
+        try {
+          fs.chmodSync(this.sqlitePath, 0o600);
+        } catch {
+          // Ignore chmod failures on non-POSIX filesystems
+        }
+      }
     }
     this.db = new DatabaseSync(this.sqlitePath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mcp_call_metering (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        call_id TEXT NOT NULL UNIQUE,
-        occurred_at TEXT NOT NULL,
-        tool_name TEXT NOT NULL,
-        dataset_version TEXT NOT NULL,
-        sql_query TEXT,
-        status TEXT NOT NULL,
-        error_message TEXT,
-        rows_scanned INTEGER NOT NULL,
-        rows_returned INTEGER NOT NULL,
-        estimated_tokens INTEGER NOT NULL,
-        estimated_raw_tokens_saved INTEGER NOT NULL,
-        latency_ms INTEGER NOT NULL,
-        provenance TEXT NOT NULL DEFAULT 'free_sql'
-      );
-    `);
-    const columns=this.db.prepare("PRAGMA table_info(mcp_call_metering)").all();
-    if(!columns.some(c=>c.name==="provenance")) this.db.exec("ALTER TABLE mcp_call_metering ADD COLUMN provenance TEXT NOT NULL DEFAULT 'free_sql'");
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS mcp_call_metering (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          call_id TEXT NOT NULL UNIQUE,
+          occurred_at TEXT NOT NULL,
+          tool_name TEXT NOT NULL,
+          dataset_version TEXT NOT NULL,
+          sql_query TEXT,
+          status TEXT NOT NULL,
+          error_message TEXT,
+          rows_scanned INTEGER NOT NULL,
+          rows_returned INTEGER NOT NULL,
+          estimated_tokens INTEGER NOT NULL,
+          estimated_raw_tokens_saved INTEGER NOT NULL,
+          latency_ms INTEGER NOT NULL,
+          provenance TEXT NOT NULL DEFAULT 'free_sql'
+        );
+      `);
+      const columns = this.db.prepare("PRAGMA table_info(mcp_call_metering)").all();
+      if (!columns.some((c) => c.name === "provenance")) {
+        try {
+          this.db.exec(
+            "ALTER TABLE mcp_call_metering ADD COLUMN provenance TEXT NOT NULL DEFAULT 'free_sql'",
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/duplicate column name/i.test(msg)) throw err;
+        }
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback errors if transaction already ended
+      }
+      throw err;
+    }
   }
 
   recordCall(input: RecordMeteringInput): MeteringReceipt {
@@ -83,6 +112,8 @@ export class GateMeteringLedger {
         ? Math.max(0, input.estimatedRawCsvTokens - estimatedTokens)
         : 0;
     const latencyMs = Math.max(0, Math.round(input.latencyMs));
+    const sqlQuery = input.sqlQuery !== undefined ? input.sqlQuery.slice(0, 500) : null;
+    const errorMessage = input.errorMessage !== undefined ? input.errorMessage.slice(0, 500) : null;
 
     this.db
       .prepare(
@@ -97,9 +128,9 @@ export class GateMeteringLedger {
         occurredAt,
         input.toolName,
         input.datasetVersion,
-        input.sqlQuery ?? null,
+        sqlQuery,
         input.status,
-        input.errorMessage ?? null,
+        errorMessage,
         input.rowsScanned,
         input.rowsReturned,
         estimatedTokens,
@@ -122,6 +153,9 @@ export class GateMeteringLedger {
   }
 
   getSummary(limit = 10): MeteringLedgerSummary {
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(50, Math.floor(limit)))
+      : 10;
     const agg = this.db
       .prepare(
         `SELECT
@@ -143,7 +177,7 @@ export class GateMeteringLedger {
          ORDER BY seq DESC
          LIMIT ?`,
       )
-      .all(Math.max(1, Math.min(50, Math.floor(limit)))) as Record<string, unknown>[];
+      .all(safeLimit) as Record<string, unknown>[];
 
     return {
       byTool: Object.fromEntries(this.db.prepare("SELECT tool_name, COUNT(*) AS calls, SUM(rows_returned) AS rows FROM mcp_call_metering GROUP BY tool_name").all().map(r=>[String(r.tool_name),{calls:Number(r.calls),rowsReturned:Number(r.rows)}])),

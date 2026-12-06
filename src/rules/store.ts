@@ -134,6 +134,47 @@ function unlinkQuiet(file: string): void {
   }
 }
 
+const STALE_LOCK_AGE_MS = 30_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "EPERM";
+  }
+}
+
+function tryRecoverStaleLock(lockPath: string): boolean {
+  try {
+    const stat = fs.statSync(lockPath);
+    const now = Date.now();
+    let isStale = now - stat.mtimeMs > STALE_LOCK_AGE_MS;
+    try {
+      const raw = fs.readFileSync(lockPath, "utf8");
+      const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown };
+      if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+        isStale = true;
+      }
+      if (typeof parsed.createdAt === "string") {
+        const createdMs = Date.parse(parsed.createdAt);
+        if (Number.isFinite(createdMs) && now - createdMs > STALE_LOCK_AGE_MS) {
+          isStale = true;
+        }
+      }
+    } catch {
+      // Malformed or partial lock file: recover only once age exceeds STALE_LOCK_AGE_MS
+    }
+    if (!isStale) return false;
+    unlinkQuiet(lockPath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 function withFileLock<T>(file: string, fn: () => T): T {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lockPath = `${file}.lock`;
@@ -142,9 +183,21 @@ function withFileLock<T>(file: string, fn: () => T): T {
     fd = fs.openSync(lockPath, "wx", 0o600);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new ContractError("STALE_CASE_VERSION", "Rule store busy; retry shortly");
+      if (tryRecoverStaleLock(lockPath)) {
+        try {
+          fd = fs.openSync(lockPath, "wx", 0o600);
+        } catch (retryErr) {
+          if ((retryErr as NodeJS.ErrnoException).code === "EEXIST") {
+            throw new ContractError("STALE_CASE_VERSION", "Rule store busy; retry shortly");
+          }
+          throw retryErr;
+        }
+      } else {
+        throw new ContractError("STALE_CASE_VERSION", "Rule store busy; retry shortly");
+      }
+    } else {
+      throw err;
     }
-    throw err;
   }
   try {
     fs.writeFileSync(
@@ -159,6 +212,95 @@ function withFileLock<T>(file: string, fn: () => T): T {
     } finally {
       unlinkQuiet(lockPath);
     }
+  }
+}
+
+function findActiveRuleConflict(
+  candidate: ClinicRule,
+  existingRules: readonly ClinicRule[],
+): string | null {
+  if (!candidate.enabled || (candidate.stage !== "canary" && candidate.stage !== "enforced")) {
+    return null;
+  }
+  for (const other of existingRules) {
+    if (other.id === candidate.id) continue;
+    if (!other.enabled || (other.stage !== "canary" && other.stage !== "enforced")) continue;
+    if (other.type !== candidate.type) continue;
+
+    switch (candidate.type) {
+      case "column_privacy_policy": {
+        if (
+          other.type === "column_privacy_policy" &&
+          other.column.trim() === candidate.column.trim() &&
+          other.decision !== candidate.decision
+        ) {
+          return `Conflicting active column_privacy_policy on column '${candidate.column}': '${candidate.decision}' conflicts with active rule '${other.id}' ('${other.decision}')`;
+        }
+        break;
+      }
+      case "sentinel_override": {
+        if (other.type === "sentinel_override" && other.column.trim() === candidate.column.trim()) {
+          const candExcl = new Set((candidate.excludeTokens ?? []).map((t) => t.trim().toLowerCase()));
+          const candIncl = new Set((candidate.includeTokens ?? []).map((t) => t.trim().toLowerCase()));
+          const otherExcl = new Set((other.excludeTokens ?? []).map((t) => t.trim().toLowerCase()));
+          const otherIncl = new Set((other.includeTokens ?? []).map((t) => t.trim().toLowerCase()));
+          for (const tok of candExcl) {
+            if (otherIncl.has(tok)) {
+              return `Conflicting active sentinel_override on column '${candidate.column}': excludeTokens '${tok}' conflicts with includeTokens in active rule '${other.id}'`;
+            }
+          }
+          for (const tok of candIncl) {
+            if (otherExcl.has(tok)) {
+              return `Conflicting active sentinel_override on column '${candidate.column}': includeTokens '${tok}' conflicts with excludeTokens in active rule '${other.id}'`;
+            }
+          }
+        }
+        break;
+      }
+      case "conflict_routing_policy": {
+        if (
+          other.type === "conflict_routing_policy" &&
+          other.findingPattern.trim() === candidate.findingPattern.trim() &&
+          other.route !== candidate.route
+        ) {
+          return `Conflicting active conflict_routing_policy on pattern '${candidate.findingPattern}': '${candidate.route}' conflicts with active rule '${other.id}' ('${other.route}')`;
+        }
+        break;
+      }
+      case "metric_mix_guard": {
+        if (
+          other.type === "metric_mix_guard" &&
+          other.valueColumn.trim() === candidate.valueColumn.trim() &&
+          other.dimensionColumn.trim() === candidate.dimensionColumn.trim() &&
+          other.requireFilterOnAggregate !== candidate.requireFilterOnAggregate
+        ) {
+          return `Conflicting active metric_mix_guard on '${candidate.valueColumn}'/'${candidate.dimensionColumn}' with active rule '${other.id}'`;
+        }
+        break;
+      }
+      case "numeric_guard":
+        break;
+    }
+  }
+  return null;
+}
+
+function assertCapabilityBindingMatches(
+  binding: Omit<CapabilityBinding, "purpose">,
+  ruleId: string,
+  stage: RuleStage,
+): void {
+  if (binding.ruleId !== undefined && binding.ruleId !== ruleId) {
+    throw new ContractError(
+      "CAPABILITY_REQUIRED",
+      `Capability binding ruleId '${binding.ruleId}' does not match target rule '${ruleId}'`,
+    );
+  }
+  if (binding.stage !== undefined && binding.stage !== stage) {
+    throw new ContractError(
+      "CAPABILITY_REQUIRED",
+      `Capability binding stage '${binding.stage}' does not match target stage '${stage}'`,
+    );
   }
 }
 
@@ -283,7 +425,16 @@ export class RuleStore {
   }
 
   getActiveRules(options?: { includeCanary?: boolean }): ClinicRule[] {
-    return this.readUnlocked().rules.filter((r) => isRuleActive(r, options));
+    // Order canary before enforced so last-write-wins overlay loops in probes/state-machine
+    // always give enforced rules precedence over canary rules.
+    return this.readUnlocked()
+      .rules.filter((r) => isRuleActive(r, options))
+      .sort((a, b) => {
+        const rankA = a.stage === "enforced" ? 1 : 0;
+        const rankB = b.stage === "enforced" ? 1 : 0;
+        if (rankA !== rankB) return rankA - rankB;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
   }
 
   /**
@@ -354,6 +505,12 @@ export class RuleStore {
       const authority = options?.authority ?? this.defaultAuthority;
       let nextSummary = existing.backtestSummary;
       if (options?.backtestSummary !== undefined) {
+        if (toStage !== "backtested") {
+          throw new ContractError(
+            "ILLEGAL_TRANSITION",
+            `backtestSummary may only be updated when transitioning to 'backtested' (attempted on '${toStage}')`,
+          );
+        }
         if (!isValidBacktestSummary(options.backtestSummary)) {
           throw new ContractError("SCHEMA_INVALID", "Invalid backtestSummary");
         }
@@ -376,20 +533,21 @@ export class RuleStore {
             "Rule must complete backtesting before entering 'canary'",
           );
         }
-        if (nextSummary.contradictions > 0) {
+        if (nextSummary.contradictions > 0 || nextSummary.failed > 0) {
           if (!options?.force) {
             throw new ContractError(
               "CAPABILITY_REQUIRED",
-              `Rule '${ruleId}' has ${nextSummary.contradictions} historical contradiction(s); explicit force override is required`,
+              `Rule '${ruleId}' has ${nextSummary.contradictions} contradiction(s) and ${nextSummary.failed} failed regression check(s); explicit force override is required`,
             );
           }
           if (authority) {
             if (!options.capabilityToken || !options.capabilityBinding) {
               throw new ContractError(
                 "CAPABILITY_REQUIRED",
-                "force_commit capability token and binding required when contradictions > 0",
+                "force_commit capability token and binding required when contradictions > 0 or failed > 0",
               );
             }
+            assertCapabilityBindingMatches(options.capabilityBinding, ruleId, "canary");
             authority.consume(options.capabilityToken, {
               ...options.capabilityBinding,
               purpose: "force_commit",
@@ -399,7 +557,7 @@ export class RuleStore {
           } else if (options.actor !== "human-operator" || options.confirmed !== true) {
             throw new ContractError(
               "CAPABILITY_REQUIRED",
-              "Force-committing a rule with contradictions to 'canary' requires actor='human-operator' and confirmed=true when no CapabilityAuthority is configured",
+              "Force-committing a rule with contradictions or failed checks to 'canary' requires actor='human-operator' and confirmed=true when no CapabilityAuthority is configured",
             );
           }
         }
@@ -425,6 +583,7 @@ export class RuleStore {
               "Promoting rule from 'canary' to 'enforced' requires an 'enforce_rule' capability token",
             );
           }
+          assertCapabilityBindingMatches(options.capabilityBinding, ruleId, "enforced");
           authority.consume(options.capabilityToken, {
             ...options.capabilityBinding,
             purpose: "enforce_rule",
@@ -445,6 +604,11 @@ export class RuleStore {
         enabled: toStage === "archived" ? false : existing.enabled,
         ...(nextSummary ? { backtestSummary: nextSummary } : {}),
       });
+
+      const activeConflict = findActiveRuleConflict(updatedRule, current.rules);
+      if (activeConflict) {
+        throw new ContractError("ILLEGAL_TRANSITION", activeConflict);
+      }
 
       const nextRules = [...current.rules];
       nextRules[idx] = updatedRule;
@@ -475,6 +639,12 @@ export class RuleStore {
         throw new ContractError("ILLEGAL_TRANSITION", "Cannot re-enable an archived rule");
       }
       const updated = validateClinicRule({ ...existing, enabled });
+      if (enabled) {
+        const activeConflict = findActiveRuleConflict(updated, current.rules);
+        if (activeConflict) {
+          throw new ContractError("ILLEGAL_TRANSITION", activeConflict);
+        }
+      }
       const nextRules = [...current.rules];
       nextRules[idx] = updated;
       const nextFile: ClinicRuleFile = {
@@ -549,12 +719,23 @@ export class RuleStore {
       const existing = this.readRegressionsUnlocked();
       const seq = existing.length + 1;
       const prevHash = existing.at(-1)?.entryHash ?? ZERO_HASH;
+      // Strip any stray chain fields so caller-supplied entryHash/seq/prevHash cannot poison the hash body
+      const {
+        entryHash: _ignoredEntryHash,
+        seq: _ignoredSeq,
+        prevHash: _ignoredPrevHash,
+        ...sanitizedInput
+      } = input as GoldenRegressionInput & {
+        entryHash?: unknown;
+        seq?: unknown;
+        prevHash?: unknown;
+      };
       const body: Omit<GoldenRegressionEntry, "entryHash"> = {
-        ...input,
+        ...sanitizedInput,
         seq,
         prevHash,
-        entryId: input.entryId?.trim() || `reg-${randomUUID()}`,
-        recordedAt: input.recordedAt ?? new Date().toISOString(),
+        entryId: sanitizedInput.entryId?.trim() || `reg-${randomUUID()}`,
+        recordedAt: sanitizedInput.recordedAt ?? new Date().toISOString(),
       };
       // Validate candidate structure before hashing and writing (Fail-Closed on unknown enum/fields)
       const provisionalHash = ZERO_HASH;
@@ -571,9 +752,24 @@ export class RuleStore {
       }
 
       fs.mkdirSync(path.dirname(this.regressionPath), { recursive: true });
+      let needsLeadingNewline = false;
+      if (fs.existsSync(this.regressionPath)) {
+        const st = fs.statSync(this.regressionPath);
+        if (st.size > 0) {
+          const checkFd = fs.openSync(this.regressionPath, "r");
+          try {
+            const tail = Buffer.alloc(1);
+            fs.readSync(checkFd, tail, 0, 1, st.size - 1);
+            needsLeadingNewline = tail[0] !== 0x0a;
+          } finally {
+            fs.closeSync(checkFd);
+          }
+        }
+      }
       const fd = fs.openSync(this.regressionPath, "a", 0o600);
       try {
-        fs.writeSync(fd, `${JSON.stringify(entry)}\n`, undefined, "utf8");
+        const prefix = needsLeadingNewline ? "\n" : "";
+        fs.writeSync(fd, `${prefix}${JSON.stringify(entry)}\n`, undefined, "utf8");
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
