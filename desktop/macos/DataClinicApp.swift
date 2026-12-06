@@ -29,6 +29,19 @@ private enum StudioOriginGuard {
         return url
     }
 
+    /// Strict loopback HTTP origin check used for HTTP redirects (e.g. WKDownloadDelegate)
+    /// and same-origin network navigation: must remain on `http://127.0.0.1:<boundPort>`.
+    static func isAllowedLoopbackHTTPURL(_ url: URL, boundPort: Int?) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http",
+              url.host == "127.0.0.1",
+              let expectedPort = boundPort,
+              url.port == expectedPort else {
+            return false
+        }
+        return true
+    }
+
     static func isAllowedURL(_ url: URL, boundPort: Int?) -> Bool {
         if url.absoluteString == "about:blank" {
             return true
@@ -39,13 +52,7 @@ private enum StudioOriginGuard {
         if scheme == "blob" || scheme == "data" {
             return true
         }
-        if scheme == "http",
-           url.host == "127.0.0.1",
-           let expectedPort = boundPort,
-           url.port == expectedPort {
-            return true
-        }
-        return false
+        return isAllowedLoopbackHTTPURL(url, boundPort: boundPort)
     }
 }
 
@@ -161,6 +168,64 @@ private enum RepoDiscovery {
 }
 
 private enum NodeDiscovery {
+    static let minimumPreferredMajor = 20
+
+    struct SemVer: Comparable, Equatable {
+        let major: Int
+        let minor: Int
+        let patch: Int
+        let isPrerelease: Bool
+
+        init?(parsing raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let withoutPrefix = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V"))
+                ? String(trimmed.dropFirst())
+                : trimmed
+            let withoutBuild = withoutPrefix.split(separator: "+", maxSplits: 1).first.map(String.init) ?? withoutPrefix
+            let dashParts = withoutBuild.split(separator: "-", maxSplits: 1)
+            let core = String(dashParts[0])
+            let isPre = dashParts.count > 1
+
+            let components = core.split(separator: ".", omittingEmptySubsequences: false)
+            guard (2...3).contains(components.count),
+                  let major = Int(components[0]), major >= 0,
+                  let minor = Int(components[1]), minor >= 0 else {
+                return nil
+            }
+            let patch: Int
+            if components.count == 3 {
+                guard let parsedPatch = Int(components[2]), parsedPatch >= 0 else {
+                    return nil
+                }
+                patch = parsedPatch
+            } else {
+                patch = 0
+            }
+
+            self.major = major
+            self.minor = minor
+            self.patch = patch
+            self.isPrerelease = isPre
+        }
+
+        static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+            if lhs.major != rhs.major { return lhs.major < rhs.major }
+            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+            if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+            // Prerelease versions rank below the matching stable release.
+            if lhs.isPrerelease != rhs.isPrerelease {
+                return lhs.isPrerelease && !rhs.isPrerelease
+            }
+            return false
+        }
+    }
+
+    struct NodeCandidate {
+        let path: String
+        let version: SemVer?
+    }
+
     private static func isExecutable(_ path: String) -> Bool {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
@@ -169,38 +234,143 @@ private enum NodeDiscovery {
         return FileManager.default.isExecutableFile(atPath: path)
     }
 
-    private static func parseSemver(_ raw: String) -> [Int] {
-        let trimmed = raw.hasPrefix("v") || raw.hasPrefix("V") ? String(raw.dropFirst()) : raw
-        let core = trimmed.split(separator: "-", maxSplits: 1).first.map(String.init) ?? trimmed
-        return core.split(separator: ".").map { Int($0) ?? 0 }
+    static func compareSemverDescending(_ lhs: SemVer, _ rhs: SemVer) -> Bool {
+        lhs > rhs
     }
 
-    private static func compareSemverDescending(_ lhs: String, _ rhs: String) -> Bool {
-        let a = parseSemver(lhs)
-        let b = parseSemver(rhs)
-        let count = max(a.count, b.count)
-        for i in 0..<count {
-            let av = i < a.count ? a[i] : 0
-            let bv = i < b.count ? b[i] : 0
-            if av != bv {
-                return av > bv
-            }
-        }
-        return lhs > rhs
-    }
-
-    private static func latestVersionedNode(under baseDir: URL, relativeBinary: String) -> String? {
+    static func scanVersionedNodes(under baseDir: URL, relativeBinary: String) -> [NodeCandidate] {
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: baseDir.path) else {
-            return nil
+            return []
         }
-        let sorted = entries.sorted(by: compareSemverDescending)
-        for entry in sorted {
+        var discovered: [NodeCandidate] = []
+        for entry in entries {
+            guard let version = SemVer(parsing: entry) else { continue }
             let candidate = baseDir
                 .appendingPathComponent(entry, isDirectory: true)
                 .appendingPathComponent(relativeBinary)
                 .path
             if isExecutable(candidate) {
-                return candidate
+                discovered.append(NodeCandidate(path: candidate, version: version))
+            }
+        }
+        return discovered.sorted { lhs, rhs in
+            switch (lhs.version, rhs.version) {
+            case let (lv?, rv?):
+                if lv != rv {
+                    return compareSemverDescending(lv, rv)
+                }
+                return lhs.path < rhs.path
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.path < rhs.path
+            }
+        }
+    }
+
+    static func selectBestCandidate(from candidates: [NodeCandidate]) -> NodeCandidate? {
+        guard !candidates.isEmpty else { return nil }
+        let sorted = candidates.sorted { lhs, rhs in
+            let lPreferred = (lhs.version?.major ?? -1) >= minimumPreferredMajor
+            let rPreferred = (rhs.version?.major ?? -1) >= minimumPreferredMajor
+            if lPreferred != rPreferred {
+                return lPreferred
+            }
+            switch (lhs.version, rhs.version) {
+            case let (lv?, rv?):
+                if lv != rv {
+                    return compareSemverDescending(lv, rv)
+                }
+                return lhs.path < rhs.path
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.path < rhs.path
+            }
+        }
+        return sorted.first
+    }
+
+    static func discoverVersionedNode(homeDirectory: URL) -> NodeCandidate? {
+        var versionedCandidates: [NodeCandidate] = []
+
+        // nvm (~/.nvm/versions/node/*/bin/node & $NVM_DIR/versions/node/*/bin/node)
+        var nvmDirs = [homeDirectory.appendingPathComponent(".nvm/versions/node", isDirectory: true)]
+        if let nvmDirEnv = ProcessInfo.processInfo.environment["NVM_DIR"],
+           !nvmDirEnv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let customNvm = URL(fileURLWithPath: nvmDirEnv, isDirectory: true)
+                .appendingPathComponent("versions/node", isDirectory: true)
+            if !nvmDirs.contains(customNvm) {
+                nvmDirs.insert(customNvm, at: 0)
+            }
+        }
+        for dir in nvmDirs {
+            versionedCandidates.append(contentsOf: scanVersionedNodes(
+                under: dir,
+                relativeBinary: "bin/node"
+            ))
+        }
+
+        // fnm (~/.fnm/node-versions/*/installation/bin/node & ~/Library/Application Support/fnm/...)
+        var fnmDirs = [
+            homeDirectory.appendingPathComponent(".fnm/node-versions", isDirectory: true),
+            homeDirectory.appendingPathComponent("Library/Application Support/fnm/node-versions", isDirectory: true),
+        ]
+        if let fnmDirEnv = ProcessInfo.processInfo.environment["FNM_DIR"],
+           !fnmDirEnv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let customFnm = URL(fileURLWithPath: fnmDirEnv, isDirectory: true)
+                .appendingPathComponent("node-versions", isDirectory: true)
+            if !fnmDirs.contains(customFnm) {
+                fnmDirs.insert(customFnm, at: 0)
+            }
+        }
+        for dir in fnmDirs {
+            versionedCandidates.append(contentsOf: scanVersionedNodes(
+                under: dir,
+                relativeBinary: "installation/bin/node"
+            ))
+        }
+
+        return selectBestCandidate(from: versionedCandidates)
+    }
+
+    private static func probeNodeVersion(binary: String) -> SemVer? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["-v"]
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = Pipe()
+        process.standardInput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if process.isRunning {
+            process.terminate()
+            return nil
+        }
+        guard process.terminationStatus == 0 else {
+            return nil
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let output = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        for line in output.split(whereSeparator: \.isNewline) {
+            if let parsed = SemVer(parsing: String(line)) {
+                return parsed
             }
         }
         return nil
@@ -252,43 +422,54 @@ private enum NodeDiscovery {
             return envBin
         }
 
+        var fallbacks: [NodeCandidate] = []
+
+        // 1. Direct Homebrew / system paths (prefer Node >= 20; keep older as fallback)
         let directCandidates = [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
         ]
         for path in directCandidates where isExecutable(path) {
-            return path
-        }
-
-        let home = FileManager.default.homeDirectoryForCurrentUser
-
-        // nvm (~/.nvm/versions/node/*/bin/node)
-        if let nvmNode = latestVersionedNode(
-            under: home.appendingPathComponent(".nvm/versions/node", isDirectory: true),
-            relativeBinary: "bin/node"
-        ) {
-            return nvmNode
-        }
-
-        // fnm (~/.fnm/node-versions/*/installation/bin/node & ~/Library/Application Support/fnm/...)
-        let fnmDirs = [
-            home.appendingPathComponent(".fnm/node-versions", isDirectory: true),
-            home.appendingPathComponent("Library/Application Support/fnm/node-versions", isDirectory: true),
-        ]
-        for dir in fnmDirs {
-            if let fnmNode = latestVersionedNode(under: dir, relativeBinary: "installation/bin/node") {
-                return fnmNode
+            let version = probeNodeVersion(binary: path)
+            let candidate = NodeCandidate(path: path, version: version)
+            if let version, version.major >= minimumPreferredMajor {
+                return candidate.path
             }
+            fallbacks.append(candidate)
         }
 
-        // Volta (~/.volta/bin/node)
+        // 2. Version managers (nvm & fnm) sorted by numeric SemVer (major, minor, patch) descending
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if let bestVersioned = discoverVersionedNode(homeDirectory: home) {
+            if let version = bestVersioned.version, version.major >= minimumPreferredMajor {
+                return bestVersioned.path
+            }
+            fallbacks.append(bestVersioned)
+        }
+
+        // 3. Volta (~/.volta/bin/node)
         let voltaNode = home.appendingPathComponent(".volta/bin/node").path
         if isExecutable(voltaNode) {
-            return voltaNode
+            let version = probeNodeVersion(binary: voltaNode)
+            let candidate = NodeCandidate(path: voltaNode, version: version)
+            if let version, version.major >= minimumPreferredMajor {
+                return candidate.path
+            }
+            fallbacks.append(candidate)
         }
 
-        // Login shell fallback
-        return probeViaLoginShell()
+        // 4. Login shell fallback
+        if let shellNode = probeViaLoginShell() {
+            let version = probeNodeVersion(binary: shellNode)
+            let candidate = NodeCandidate(path: shellNode, version: version)
+            if let version, version.major >= minimumPreferredMajor {
+                return candidate.path
+            }
+            fallbacks.append(candidate)
+        }
+
+        // 5. Fallback to highest discovered Node (< 20) if no Node >= 20 is installed
+        return selectBestCandidate(from: fallbacks)?.path
     }
 }
 
@@ -297,6 +478,7 @@ private enum NodeDiscovery {
 private final class StudioProcessManager {
     private let queue = DispatchQueue(label: "io.dataclinic.studio.process")
     private var childPid: pid_t = 0
+    private var childPgid: pid_t = 0
     private var stdoutReadFD: Int32 = -1
     private var stderrReadFD: Int32 = -1
     private var stdoutSource: DispatchSourceRead?
@@ -311,6 +493,8 @@ private final class StudioProcessManager {
     private var isStopping = false
     private var readyDelivered = false
 
+    var bootTimeoutSeconds: Int = 30
+    var graceTimeoutSeconds: TimeInterval = 1.5
     var onReady: ((URL) -> Void)?
     var onFailure: ((String, String) -> Void)?
 
@@ -366,7 +550,7 @@ private final class StudioProcessManager {
         defer { posix_spawnattr_destroy(&spawnAttr) }
 
         // Place Node (and any tsx/esbuild worker children) in a dedicated process group
-        // so termination sends SIGTERM/SIGKILL to -pid with zero orphan processes.
+        // so termination sends SIGTERM/SIGKILL to -pgid with zero orphan processes.
         let flags = Int16(POSIX_SPAWN_SETPGROUP)
         posix_spawnattr_setflags(&spawnAttr, flags)
         posix_spawnattr_setpgroup(&spawnAttr, 0)
@@ -411,9 +595,9 @@ private final class StudioProcessManager {
             return
         }
 
-        queue.async { [weak self] in
-            guard let self else { return }
+        queue.sync {
             self.childPid = pid
+            self.childPgid = pid
             self.stdoutReadFD = stdoutPipe[0]
             self.stderrReadFD = stderrPipe[0]
             self.configureNonBlocking(stdoutPipe[0])
@@ -430,21 +614,33 @@ private final class StudioProcessManager {
                 queue: self.queue
             )
             exitSrc.setEventHandler { [weak self] in
-                self?.handleProcessExit(expectedPid: pid)
+                self?.handleProcessExitLocked(expectedPid: pid)
             }
             self.exitSource = exitSrc
             exitSrc.resume()
 
+            let timeoutSeconds = max(1, self.bootTimeoutSeconds)
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + .seconds(30))
+            timer.schedule(deadline: .now() + .seconds(timeoutSeconds))
             timer.setEventHandler { [weak self] in
                 guard let self, !self.readyDelivered, !self.isStopping else { return }
+                self.bootTimer?.cancel()
+                self.bootTimer = nil
+                self.drainActivePipesLocked()
+                self.terminateActiveProcessGroupLocked()
+                self.drainActivePipesLocked()
                 let logs = self.snapshotLogs()
-                self.terminateProcessGroupLocked()
-                self.deliverFailure("Studio 启动超时（30 秒未就绪）", logs: logs)
+                self.teardownSourcesLocked()
+                self.deliverFailure("Studio 启动超时（\(timeoutSeconds) 秒未就绪）", logs: logs)
             }
             self.bootTimer = timer
             timer.resume()
+
+            // Guard against ultra-fast startup crashes that exited before exitSource armed.
+            var earlyStatus: Int32 = 0
+            if waitpid(pid, &earlyStatus, WNOHANG) == pid {
+                self.handleProcessExitLocked(expectedPid: pid, preReapedStatus: earlyStatus)
+            }
         }
     }
 
@@ -453,7 +649,7 @@ private final class StudioProcessManager {
             isStopping = true
             bootTimer?.cancel()
             bootTimer = nil
-            terminateProcessGroupLocked()
+            terminateActiveProcessGroupLocked()
             teardownSourcesLocked()
         }
     }
@@ -584,23 +780,57 @@ private final class StudioProcessManager {
         }
     }
 
-    private func handleProcessExit(expectedPid: pid_t) {
-        guard childPid == expectedPid else { return }
-        var status: Int32 = 0
-        _ = waitpid(expectedPid, &status, WNOHANG)
-        childPid = 0
-        bootTimer?.cancel()
-        bootTimer = nil
-        exitSource?.cancel()
-        exitSource = nil
-
-        // Drain any remaining buffered pipe output before reporting failure.
+    private func drainActivePipesLocked() {
         if let outSrc = stdoutSource, stdoutReadFD >= 0 {
             drainPipeLocked(fd: stdoutReadFD, isStdout: true, source: outSrc)
         }
         if let errSrc = stderrSource, stderrReadFD >= 0 {
             drainPipeLocked(fd: stderrReadFD, isStdout: false, source: errSrc)
         }
+    }
+
+    private func isProcessGroupAlive(_ pgid: pid_t) -> Bool {
+        guard pgid > 0 else { return false }
+        if kill(-pgid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    private func handleProcessExitLocked(expectedPid: pid_t, preReapedStatus: Int32? = nil) {
+        guard childPid == expectedPid else { return }
+        let pgid = childPgid > 0 ? childPgid : expectedPid
+        var status: Int32 = preReapedStatus ?? 0
+        let parentAlreadyReaped: Bool
+        if preReapedStatus != nil {
+            parentAlreadyReaped = true
+        } else {
+            let waited = waitpid(expectedPid, &status, WNOHANG)
+            parentAlreadyReaped = (waited == expectedPid || (waited == -1 && errno == ECHILD))
+        }
+
+        childPid = 0
+        childPgid = 0
+        bootTimer?.cancel()
+        bootTimer = nil
+        exitSource?.cancel()
+        exitSource = nil
+
+        // Drain any buffered pipe output before sweeping surviving members of -pgid.
+        drainActivePipesLocked()
+
+        // Ensure lingering child processes (e.g. tsx/esbuild) in -pgid are cleaned up even
+        // when the parent Node process crashes or exits unexpectedly.
+        terminateProcessGroupLocked(
+            pgid: pgid,
+            parentPid: expectedPid,
+            parentAlreadyReaped: parentAlreadyReaped,
+            status: &status,
+            graceSeconds: graceTimeoutSeconds
+        )
+
+        drainActivePipesLocked()
+        teardownSourcesLocked()
 
         guard !isStopping else { return }
 
@@ -618,31 +848,67 @@ private final class StudioProcessManager {
         deliverFailure(reason, logs: snapshotLogs())
     }
 
-    private func terminateProcessGroupLocked() {
+    private func terminateActiveProcessGroupLocked() {
         let pid = childPid
-        guard pid > 0 else { return }
+        let pgid = childPgid > 0 ? childPgid : pid
+        guard pgid > 0 else { return }
         childPid = 0
+        childPgid = 0
+        var ignoredStatus: Int32 = 0
+        terminateProcessGroupLocked(
+            pgid: pgid,
+            parentPid: pid,
+            parentAlreadyReaped: pid <= 0,
+            status: &ignoredStatus,
+            graceSeconds: graceTimeoutSeconds
+        )
+    }
 
-        // Send SIGTERM to the entire isolated process group (-pid).
-        _ = kill(-pid, SIGTERM)
+    private func terminateProcessGroupLocked(
+        pgid: pid_t,
+        parentPid: pid_t,
+        parentAlreadyReaped: Bool,
+        status: inout Int32,
+        graceSeconds: TimeInterval
+    ) {
+        guard pgid > 0 else { return }
 
-        var status: Int32 = 0
-        let deadline = Date().addingTimeInterval(1.5)
-        var reaped = false
+        var reaped = parentAlreadyReaped
+        guard !reaped || isProcessGroupAlive(pgid) else { return }
+
+        // Send SIGTERM to the entire isolated process group (-pgid).
+        _ = kill(-pgid, SIGTERM)
+
+        let deadline = Date().addingTimeInterval(max(0.05, graceSeconds))
         while Date() < deadline {
-            let result = waitpid(pid, &status, WNOHANG)
-            if result == pid || (result == -1 && errno == ECHILD) {
-                reaped = true
-                break
+            if !reaped && parentPid > 0 {
+                let result = waitpid(parentPid, &status, WNOHANG)
+                if result == parentPid || (result == -1 && errno == ECHILD) {
+                    reaped = true
+                }
+            }
+            if reaped && !isProcessGroupAlive(pgid) {
+                return
             }
             usleep(25_000)
         }
 
-        if !reaped {
-            _ = kill(-pid, SIGKILL)
-            _ = waitpid(pid, &status, 0)
-        } else if kill(-pid, 0) == 0 {
-            _ = kill(-pid, SIGKILL)
+        // Escalate to SIGKILL for the entire process group if parent or any descendant survived.
+        if !reaped || isProcessGroupAlive(pgid) {
+            _ = kill(-pgid, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.5)
+            while Date() < killDeadline {
+                if !reaped && parentPid > 0 {
+                    let result = waitpid(parentPid, &status, WNOHANG)
+                    if result == parentPid || (result == -1 && errno == ECHILD) {
+                        reaped = true
+                    }
+                }
+                if reaped && !isProcessGroupAlive(pgid) {
+                    break
+                }
+                usleep(10_000)
+            }
         }
     }
 
@@ -1013,6 +1279,7 @@ private final class DataClinicAppDelegate: NSObject,
     WKNavigationDelegate,
     WKUIDelegate,
     WKScriptMessageHandler,
+    WKScriptMessageHandlerWithReply,
     WKDownloadDelegate
 {
     private static let maxDownloadBytes = 100 * 1024 * 1024
@@ -1022,6 +1289,166 @@ private final class DataClinicAppDelegate: NSObject,
     (function() {
       if (window.__dataclinicNativeBridgeInstalled) return;
       window.__dataclinicNativeBridgeInstalled = true;
+
+      var MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+      var pendingBlobUrls = Object.create(null);
+      var deferredRevokes = Object.create(null);
+
+      var origRevokeObjectURL = URL.revokeObjectURL;
+      if (typeof origRevokeObjectURL === "function") {
+        URL.revokeObjectURL = function(url) {
+          if (typeof url === "string" && pendingBlobUrls[url] > 0) {
+            deferredRevokes[url] = true;
+            return;
+          }
+          return origRevokeObjectURL.apply(this, arguments);
+        };
+      }
+
+      function retainBlobUrl(url) {
+        pendingBlobUrls[url] = (pendingBlobUrls[url] || 0) + 1;
+      }
+
+      function releaseBlobUrl(url) {
+        if (!pendingBlobUrls[url]) return;
+        pendingBlobUrls[url] -= 1;
+        if (pendingBlobUrls[url] <= 0) {
+          delete pendingBlobUrls[url];
+          if (deferredRevokes[url]) {
+            delete deferredRevokes[url];
+            if (typeof origRevokeObjectURL === "function") {
+              try { origRevokeObjectURL.call(URL, url); } catch (_) {}
+            }
+          }
+        }
+      }
+
+      function dispatchSaveEvent(detail) {
+        try {
+          if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(new CustomEvent("dataclinic:save-result", { detail: detail }));
+          }
+        } catch (_) {}
+      }
+
+      function readBlobAsBase64(blob) {
+        return new Promise(function(resolve, reject) {
+          var reader = new FileReader();
+          var settled = false;
+          reader.onload = function() {
+            if (settled) return;
+            settled = true;
+            if (reader.error) {
+              reject(new Error("READ_FAILED"));
+              return;
+            }
+            if (typeof reader.result !== "string") {
+              reject(new Error("READ_INVALID_RESULT"));
+              return;
+            }
+            var comma = reader.result.indexOf(",");
+            if (comma < 0) {
+              reject(new Error("READ_MALFORMED_DATA_URL"));
+              return;
+            }
+            var base64 = reader.result.slice(comma + 1);
+            if (blob.size > 0 && base64.length === 0) {
+              reject(new Error("READ_EMPTY_PAYLOAD"));
+              return;
+            }
+            resolve({ base64: base64, byteLength: blob.size });
+          };
+          reader.onerror = function() {
+            if (settled) return;
+            settled = true;
+            reject(new Error("READ_FAILED"));
+          };
+          reader.onabort = function() {
+            if (settled) return;
+            settled = true;
+            reject(new Error("READ_ABORTED"));
+          };
+          try {
+            reader.readAsDataURL(blob);
+          } catch (err) {
+            if (settled) return;
+            settled = true;
+            reject(err || new Error("READ_FAILED"));
+          }
+        });
+      }
+
+      function postSaveMessage(payload) {
+        return Promise.resolve(
+          window.webkit.messageHandlers.dataclinicSaveFile.postMessage(payload)
+        );
+      }
+
+      function saveBlobUrl(href, filename) {
+        retainBlobUrl(href);
+        var fetchedBlob = fetch(href)
+          .then(function(res) {
+            if (!res || res.ok === false) {
+              throw new Error("FETCH_FAILED_" + (res && typeof res.status === "number" ? res.status : "UNKNOWN"));
+            }
+            return res.blob();
+          });
+
+        var encodedPromise = fetchedBlob.then(
+          function(blob) {
+            releaseBlobUrl(href);
+            if (!blob || typeof blob.size !== "number") {
+              throw new Error("READ_INVALID_BLOB");
+            }
+            if (blob.size > MAX_DOWNLOAD_BYTES) {
+              throw new Error("FILE_TOO_LARGE");
+            }
+            return readBlobAsBase64(blob);
+          },
+          function(err) {
+            releaseBlobUrl(href);
+            throw err;
+          }
+        );
+
+        return encodedPromise.then(
+          function(encoded) {
+            return postSaveMessage({
+              filename: filename,
+              base64: encoded.base64,
+              byteLength: encoded.byteLength
+            }).then(
+              function(result) {
+                var normalized = (result && typeof result === "object")
+                  ? result
+                  : { status: "saved", filename: filename };
+                dispatchSaveEvent(normalized);
+                return normalized;
+              },
+              function(nativeErr) {
+                var msg = String(nativeErr && nativeErr.message ? nativeErr.message : nativeErr || "SAVE_FAILED");
+                var errDetail = { status: "error", filename: filename, error: msg };
+                dispatchSaveEvent(errDetail);
+                return errDetail;
+              }
+            );
+          },
+          function(readErr) {
+            var code = String(readErr && readErr.message ? readErr.message : readErr || "READ_FAILED");
+            var errDetail = { status: "error", filename: filename, error: code };
+            dispatchSaveEvent(errDetail);
+            return postSaveMessage({
+              filename: filename,
+              error: code
+            }).then(
+              function() { return errDetail; },
+              function() { return errDetail; }
+            );
+          }
+        );
+      }
+
+      window.__dataclinicSaveBlobUrl = saveBlobUrl;
 
       var origClick = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function() {
@@ -1033,40 +1460,7 @@ private final class DataClinicAppDelegate: NSObject,
               window.webkit && window.webkit.messageHandlers &&
               window.webkit.messageHandlers.dataclinicSaveFile) {
             var filename = String(dl);
-            fetch(href)
-              .then(function(res) { return res.blob(); })
-              .then(function(blob) {
-                if (blob.size > 100 * 1024 * 1024) {
-                  window.webkit.messageHandlers.dataclinicSaveFile.postMessage({
-                    filename: filename,
-                    error: "FILE_TOO_LARGE"
-                  });
-                  return;
-                }
-                var reader = new FileReader();
-                reader.onloadend = function() {
-                  var result = typeof reader.result === "string" ? reader.result : "";
-                  var comma = result.indexOf(",");
-                  var base64 = comma >= 0 ? result.slice(comma + 1) : "";
-                  window.webkit.messageHandlers.dataclinicSaveFile.postMessage({
-                    filename: filename,
-                    base64: base64
-                  });
-                };
-                reader.onerror = function() {
-                  window.webkit.messageHandlers.dataclinicSaveFile.postMessage({
-                    filename: filename,
-                    error: "READ_FAILED"
-                  });
-                };
-                reader.readAsDataURL(blob);
-              })
-              .catch(function(err) {
-                window.webkit.messageHandlers.dataclinicSaveFile.postMessage({
-                  filename: filename,
-                  error: String(err && err.message ? err.message : err)
-                });
-              });
+            window.__dataclinicLastSavePromise = saveBlobUrl(href, filename);
             return;
           }
         } catch (_) {}
@@ -1122,7 +1516,10 @@ private final class DataClinicAppDelegate: NSObject,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "dataclinicSaveFile")
+        webView?.configuration.userContentController.removeScriptMessageHandler(
+            forName: "dataclinicSaveFile",
+            contentWorld: .page
+        )
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "dataclinicPrint")
         processManager.stop()
     }
@@ -1166,7 +1563,7 @@ private final class DataClinicAppDelegate: NSObject,
             forMainFrameOnly: true
         )
         userContent.addUserScript(bridgeScript)
-        userContent.add(self, name: "dataclinicSaveFile")
+        userContent.addScriptMessageHandler(self, contentWorld: .page, name: "dataclinicSaveFile")
         userContent.add(self, name: "dataclinicPrint")
 
         let config = WKWebViewConfiguration()
@@ -1620,15 +2017,22 @@ private final class DataClinicAppDelegate: NSObject,
         return nil
     }
 
-    // MARK: WKScriptMessageHandler (Native Blob Save & Print Bridge)
+    // MARK: WKScriptMessageHandler / WKScriptMessageHandlerWithReply (Native Blob Save & Print Bridge)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "dataclinicPrint" {
             printCurrentPage()
-            return
         }
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
         guard message.name == "dataclinicSaveFile",
               let payload = message.body as? [String: Any] else {
+            replyHandler(nil, "无效的保存请求。")
             return
         }
 
@@ -1636,45 +2040,129 @@ private final class DataClinicAppDelegate: NSObject,
         let safeName = sanitizeFilename(rawName)
 
         if let errCode = payload["error"] as? String {
-            let reason = errCode == "FILE_TOO_LARGE"
-                ? "导出文件超过 100 MB 桌面直存上限，请从运行目录直接获取。"
-                : "读取导出内容失败：\(errCode)"
+            let reason = formatBridgeError(errCode)
             showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
             return
         }
 
         guard let base64 = payload["base64"] as? String else {
-            showSimpleAlert(title: "保存文件失败", message: "未收到有效的文件数据。", style: .warning)
+            let reason = "未收到有效的文件数据，已中止保存。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
             return
         }
 
-        guard base64.utf8.count <= Self.maxDownloadBase64Chars,
-              let data = Data(base64Encoded: base64),
-              data.count <= Self.maxDownloadBytes else {
-            showSimpleAlert(
-                title: "保存文件失败",
-                message: "导出文件无效或超过 100 MB 桌面保存上限。",
-                style: .warning
-            )
+        let expectedBytes = (payload["byteLength"] as? NSNumber)?.intValue
+        if let expectedBytes, (expectedBytes < 0 || expectedBytes > Self.maxDownloadBytes) {
+            let reason = "导出文件超过 100 MB 桌面直存上限，请从运行目录直接获取。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        guard base64.utf8.count <= Self.maxDownloadBase64Chars else {
+            let reason = "导出文件超过 100 MB 桌面直存上限，请从运行目录直接获取。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        if base64.isEmpty && expectedBytes != 0 {
+            let reason = "导出文件内容为空或读取失败，已中止保存以避免写入空文件。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        guard let data = Data(base64Encoded: base64) else {
+            let reason = "导出文件 Base64 解码失败，已中止保存以避免写入损坏文件。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        if !base64.isEmpty && data.isEmpty {
+            let reason = "导出文件解码结果为空，已中止保存以避免写入空文件。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        if let expectedBytes, data.count != expectedBytes {
+            let reason = "导出文件字节数校验不一致（预期 \(expectedBytes) 字节，实际 \(data.count) 字节），已中止保存。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
+            return
+        }
+
+        guard data.count <= Self.maxDownloadBytes else {
+            let reason = "导出文件超过 100 MB 桌面直存上限，请从运行目录直接获取。"
+            showSimpleAlert(title: "保存文件失败", message: reason, style: .warning)
+            replyHandler(nil, reason)
             return
         }
 
         presentSavePanel(suggestedFilename: safeName) { [weak self] destinationURL in
-            guard let self, let destinationURL else { return }
+            guard let destinationURL else {
+                replyHandler(["status": "cancelled", "filename": safeName], nil)
+                return
+            }
+            guard let self else {
+                replyHandler(nil, "窗口已关闭，保存已取消。")
+                return
+            }
             do {
                 try data.write(to: destinationURL, options: .atomic)
                 self.toastView.showSavedFile(destinationURL)
+                replyHandler([
+                    "status": "saved",
+                    "filename": destinationURL.lastPathComponent,
+                    "bytes": data.count,
+                ], nil)
             } catch {
+                let errMsg = error.localizedDescription
                 self.showSimpleAlert(
                     title: "写入文件失败",
-                    message: error.localizedDescription,
+                    message: errMsg,
                     style: .warning
                 )
+                replyHandler(nil, errMsg)
             }
         }
     }
 
-    // MARK: WKDownloadDelegate (Non-Blob Download Fallback)
+    private func formatBridgeError(_ errCode: String) -> String {
+        switch errCode {
+        case "FILE_TOO_LARGE":
+            return "导出文件超过 100 MB 桌面直存上限，请从运行目录直接获取。"
+        case "READ_FAILED":
+            return "读取导出文件失败（FileReader 错误），未写入目标文件。"
+        case "READ_ABORTED":
+            return "读取导出文件已中断，未写入目标文件。"
+        case "READ_EMPTY_PAYLOAD", "READ_INVALID_RESULT", "READ_MALFORMED_DATA_URL", "READ_INVALID_BLOB":
+            return "导出文件内容为空或格式损坏（\(errCode)），已中止保存。"
+        default:
+            return "读取导出内容失败：\(errCode)"
+        }
+    }
+
+    // MARK: WKDownloadDelegate (Non-Blob Download Fallback & Strict Loopback Redirect Guard)
+
+    func download(
+        _ download: WKDownload,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void
+    ) {
+        guard let url = request.url,
+              StudioOriginGuard.isAllowedLoopbackHTTPURL(url, boundPort: boundPort) else {
+            activeDownloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
 
     func download(
         _ download: WKDownload,
@@ -1682,6 +2170,11 @@ private final class DataClinicAppDelegate: NSObject,
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
+        if let url = response.url,
+           !StudioOriginGuard.isAllowedURL(url, boundPort: boundPort) {
+            completionHandler(nil)
+            return
+        }
         let safeName = sanitizeFilename(suggestedFilename)
         presentSavePanel(suggestedFilename: safeName) { [weak self] destinationURL in
             if let destinationURL {

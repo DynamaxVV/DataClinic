@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import vm from "node:vm";
 
 const REPO_ROOT = fs.realpathSync(path.resolve(import.meta.dirname, ".."));
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "dc-desktop-app-"));
@@ -158,6 +159,12 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     assert.match(psSrc, /--import tsx\/esm src\/cli\.ts studio --port 0 --host 127\.0\.0\.1/);
     assert.match(psSrc, /--app=\$studioUrl/);
     assert.match(psSrc, /--user-data-dir=/);
+    assert.match(psSrc, /Format-WindowsArgument/);
+    assert.match(psSrc, /Register-EngineEvent\s+-SourceIdentifier\s+PowerShell\.Exiting/);
+    assert.match(psSrc, /Unregister-Event\s+-SubscriptionId\s+\$exitEventSub\.Id/);
+    assert.match(psSrc, /taskkill\.exe\s+\/PID\s+\$targetPid\s+\/T\s+\/F/);
+    assert.match(psSrc, /WaitForExit\(250\)/);
+    assert.match(psSrc, /Failed to launch browser window/);
     assert.match(psSrc, /msedge\.exe/);
     assert.match(psSrc, /chrome\.exe/);
     assert.match(psSrc, /finally\s*\{[\s\S]*Stop-StudioProcessTree/);
@@ -181,12 +188,28 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       "WKNavigationDelegate",
       "WKUIDelegate",
       "WKScriptMessageHandler",
+      "WKScriptMessageHandlerWithReply",
       "WKDownloadDelegate",
+      "willPerformHTTPRedirection",
+      "isAllowedLoopbackHTTPURL",
+      "decisionHandler(.cancel)",
       "applicationShouldTerminateAfterLastWindowClosed",
       "applicationWillTerminate",
       "POSIX_SPAWN_SETPGROUP",
+      "minimumPreferredMajor = 20",
+      "struct SemVer",
+      "compareSemverDescending",
+      "handleProcessExitLocked",
+      "terminateProcessGroupLocked",
+      "kill(-pgid, SIGTERM)",
+      "kill(-pgid, SIGKILL)",
       "dataclinicSaveFile",
       "dataclinicPrint",
+      "reader.onload",
+      "reader.onerror",
+      "reader.onabort",
+      "!base64.isEmpty && data.isEmpty",
+      "data.write(to: destinationURL, options: .atomic)",
       "presenter-toggle",
       "theme-toggle",
       "NSText.copy",
@@ -200,6 +223,467 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     for (const token of requiredTokens) {
       assert.ok(swiftSrc.includes(token), `DataClinicApp.swift must include ${token}`);
     }
+
+    // Guard against the FileReader onloadend-after-onerror 0-byte corruption trap.
+    assert.equal(
+      swiftSrc.includes("reader.onloadend"),
+      false,
+      "Save-file bridge must use reader.onload + reader.onerror (not reader.onloadend)",
+    );
+
+    // Ensure the save confirmation toast only runs after atomic write succeeds.
+    const writeIdx = swiftSrc.indexOf("try data.write(to: destinationURL, options: .atomic)");
+    const toastIdx = swiftSrc.indexOf("self.toastView.showSavedFile(destinationURL)", writeIdx);
+    assert.ok(writeIdx > 0 && toastIdx > writeIdx, "toastView.showSavedFile must occur strictly after atomic write");
+
+    // Ensure abnormal exit handler invokes process-group cleanup.
+    const exitHandlerMatch = swiftSrc.match(
+      /private func handleProcessExitLocked[\s\S]*?terminateProcessGroupLocked\([\s\S]*?pgid:\s*pgid/,
+    );
+    assert.ok(exitHandlerMatch, "handleProcessExitLocked must clean up the entire process group (-pgid)");
+  });
+
+  it("executes the injected JS save-file bridge cleanly for success, cancel, native error, and FileReader.onerror", async () => {
+    const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "desktop/macos/DataClinicApp.swift"), "utf8");
+    const scriptMatch = swiftSrc.match(/private static let nativeBridgeScript = """\n([\s\S]*?)\n\s*"""/);
+    assert.ok(scriptMatch?.[1], "DataClinicApp.swift must define nativeBridgeScript");
+    const bridgeJs = scriptMatch[1];
+
+    interface BridgeHarnessOptions {
+      blobSize: number;
+      readerMode: "ok" | "error_then_loadend" | "abort_then_loadend" | "empty_data_url";
+      dataUrl?: string;
+      postHandler: (payload: Record<string, unknown>) => unknown;
+    }
+
+    async function runBridgeScenario(opts: BridgeHarnessOptions) {
+      const posted: Array<Record<string, unknown>> = [];
+      const dispatched: Array<unknown> = [];
+      const revokedUrls: string[] = [];
+      let origClickCalls = 0;
+      let fileReaderConstructed = 0;
+      let resolveFetch!: (val: unknown) => void;
+      const fetchGate = new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+
+      class FakeAnchor {
+        attrs: Record<string, string> = {};
+        download = "";
+        href = "";
+        hasAttribute(name: string) {
+          return Object.prototype.hasOwnProperty.call(this.attrs, name);
+        }
+        getAttribute(name: string) {
+          return this.attrs[name] ?? null;
+        }
+        click() {
+          origClickCalls += 1;
+        }
+      }
+
+      class FakeFileReader {
+        result: string | null = null;
+        error: Error | null = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onabort: (() => void) | null = null;
+        onloadend: (() => void) | null = null;
+
+        constructor() {
+          fileReaderConstructed += 1;
+        }
+
+        readAsDataURL(_blob: unknown) {
+          queueMicrotask(() => {
+            if (opts.readerMode === "ok") {
+              this.result = opts.dataUrl ?? "data:text/plain;base64,SGVsbG8=";
+              this.onload?.();
+              this.onloadend?.();
+            } else if (opts.readerMode === "empty_data_url") {
+              this.result = "data:application/octet-stream;base64,";
+              this.onload?.();
+              this.onloadend?.();
+            } else if (opts.readerMode === "error_then_loadend") {
+              this.error = new Error("Simulated FileReader I/O failure");
+              this.result = null;
+              this.onerror?.();
+              this.onloadend?.();
+            } else if (opts.readerMode === "abort_then_loadend") {
+              this.result = null;
+              this.onabort?.();
+              this.onloadend?.();
+            }
+          });
+        }
+      }
+
+      const sandboxWindow: Record<string, unknown> = {
+        dispatchEvent(ev: { detail?: unknown }) {
+          dispatched.push(ev.detail);
+        },
+        webkit: {
+          messageHandlers: {
+            dataclinicSaveFile: {
+              postMessage(payload: Record<string, unknown>) {
+                posted.push(payload);
+                return opts.postHandler(payload);
+              },
+            },
+            dataclinicPrint: {
+              postMessage() {},
+            },
+          },
+        },
+      };
+
+      const sandbox: Record<string, unknown> = {
+        window: sandboxWindow,
+        HTMLAnchorElement: FakeAnchor,
+        FileReader: FakeFileReader,
+        CustomEvent: class {
+          type: string;
+          detail: unknown;
+          constructor(type: string, init?: { detail?: unknown }) {
+            this.type = type;
+            this.detail = init?.detail;
+          }
+        },
+        URL: {
+          revokeObjectURL(url: string) {
+            revokedUrls.push(url);
+          },
+        },
+        fetch(_href: string) {
+          return fetchGate;
+        },
+      };
+
+      vm.runInNewContext(bridgeJs, sandbox);
+
+      const anchor = new FakeAnchor();
+      anchor.attrs.download = "replay.html";
+      anchor.download = "replay.html";
+      anchor.href = "blob:http://127.0.0.1:54321/test-blob";
+      anchor.click();
+
+      // Calling revokeObjectURL right after a.click() must defer until fetch completes.
+      (sandbox.URL as { revokeObjectURL: (u: string) => void }).revokeObjectURL(anchor.href);
+      assert.deepEqual(revokedUrls, [], "revokeObjectURL must defer while blob fetch is in flight");
+
+      resolveFetch({
+        ok: true,
+        status: 200,
+        blob: async () => ({ size: opts.blobSize }),
+      });
+
+      const lastPromise = sandboxWindow.__dataclinicLastSavePromise as Promise<unknown>;
+      assert.ok(lastPromise, "Bridge must expose awaitable __dataclinicLastSavePromise");
+      const result = await lastPromise;
+
+      return {
+        posted: JSON.parse(JSON.stringify(posted)) as Array<Record<string, unknown>>,
+        dispatched: JSON.parse(JSON.stringify(dispatched)) as Array<unknown>,
+        revokedUrls,
+        origClickCalls,
+        fileReaderConstructed,
+        result: JSON.parse(JSON.stringify(result)) as unknown,
+      };
+    }
+
+    // 1. Successful blob save with deferred revokeObjectURL
+    const okRun = await runBridgeScenario({
+      blobSize: 5,
+      readerMode: "ok",
+      dataUrl: "data:text/plain;base64,SGVsbG8=",
+      postHandler: () => Promise.resolve({ status: "saved", filename: "replay.html", bytes: 5 }),
+    });
+    assert.equal(okRun.origClickCalls, 0);
+    assert.deepEqual(okRun.posted, [{ filename: "replay.html", base64: "SGVsbG8=", byteLength: 5 }]);
+    assert.deepEqual(okRun.result, { status: "saved", filename: "replay.html", bytes: 5 });
+    assert.deepEqual(okRun.dispatched, [{ status: "saved", filename: "replay.html", bytes: 5 }]);
+    assert.deepEqual(okRun.revokedUrls, ["blob:http://127.0.0.1:54321/test-blob"]);
+
+    // 2. FileReader.onerror followed by onloadend must report READ_FAILED once and NEVER send empty base64
+    const errRun = await runBridgeScenario({
+      blobSize: 128,
+      readerMode: "error_then_loadend",
+      postHandler: () => Promise.reject(new Error("读取导出文件失败")),
+    });
+    assert.deepEqual(errRun.posted, [{ filename: "replay.html", error: "READ_FAILED" }]);
+    assert.deepEqual(errRun.result, { status: "error", filename: "replay.html", error: "READ_FAILED" });
+
+    // 3. FileReader.onabort followed by onloadend must report READ_ABORTED once and NEVER send empty base64
+    const abortRun = await runBridgeScenario({
+      blobSize: 128,
+      readerMode: "abort_then_loadend",
+      postHandler: () => Promise.reject(new Error("读取中断")),
+    });
+    assert.deepEqual(abortRun.posted, [{ filename: "replay.html", error: "READ_ABORTED" }]);
+    assert.deepEqual(abortRun.result, { status: "error", filename: "replay.html", error: "READ_ABORTED" });
+
+    // 4. Non-empty blob yielding empty base64 payload must fail with READ_EMPTY_PAYLOAD
+    const emptyPayloadRun = await runBridgeScenario({
+      blobSize: 64,
+      readerMode: "empty_data_url",
+      postHandler: () => Promise.reject(new Error("空载荷")),
+    });
+    assert.deepEqual(emptyPayloadRun.posted, [{ filename: "replay.html", error: "READ_EMPTY_PAYLOAD" }]);
+
+    // 5. File exceeding 100 MB limit fails cleanly before constructing FileReader
+    const largeRun = await runBridgeScenario({
+      blobSize: 100 * 1024 * 1024 + 1,
+      readerMode: "ok",
+      postHandler: () => Promise.reject(new Error("FILE_TOO_LARGE")),
+    });
+    assert.equal(largeRun.fileReaderConstructed, 0);
+    assert.deepEqual(largeRun.posted, [{ filename: "replay.html", error: "FILE_TOO_LARGE" }]);
+
+    // 6. User cancels NSSavePanel -> resolves cleanly with status=cancelled
+    const cancelRun = await runBridgeScenario({
+      blobSize: 5,
+      readerMode: "ok",
+      postHandler: () => Promise.resolve({ status: "cancelled", filename: "replay.html" }),
+    });
+    assert.deepEqual(cancelRun.result, { status: "cancelled", filename: "replay.html" });
+
+    // 7. Native write failure rejects postMessage -> resolves error cleanly without double-posting
+    const writeErrRun = await runBridgeScenario({
+      blobSize: 5,
+      readerMode: "ok",
+      postHandler: () => Promise.reject(new Error("Disk full")),
+    });
+    assert.equal(writeErrRun.posted.length, 1, "Native error must not trigger a duplicate postMessage");
+    assert.deepEqual(writeErrRun.result, { status: "error", filename: "replay.html", error: "Disk full" });
+  });
+
+  it("verifies real macOS Swift SemVer Node discovery, loopback redirect guard, and abnormal-exit process-group cleanup", {
+    skip: process.platform !== "darwin",
+  }, () => {
+    const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "desktop/macos/DataClinicApp.swift"), "utf8");
+    const entryMarker = "// MARK: - Entry Point";
+    const entryIdx = swiftSrc.indexOf(entryMarker);
+    assert.ok(entryIdx > 0, "DataClinicApp.swift must contain entry point marker");
+
+    // Expose internal helpers in an isolated temp harness without modifying tracked source.
+    const libSource = swiftSrc
+      .slice(0, entryIdx)
+      .replace("private enum StudioOriginGuard", "enum StudioOriginGuard")
+      .replace("private enum NodeDiscovery", "enum NodeDiscovery")
+      .replace("private final class StudioProcessManager", "final class StudioProcessManager");
+
+    const harnessDriver = `
+import Foundation
+
+func expect(_ condition: Bool, _ message: String) {
+    if !condition {
+        fputs("ASSERTION FAILED: \\(message)\\n", stderr)
+        exit(1)
+    }
+}
+
+func makeExecutableStub(at path: String, content: String = "#!/bin/sh\\nexit 0\\n") throws {
+    let url = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try content.write(to: url, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+}
+
+func isPidAlive(_ pid: pid_t) -> Bool {
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+func waitForPidFile(_ url: URL, timeout: TimeInterval = 5.0) -> pid_t? {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let raw = try? String(contentsOf: url, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pid = pid_t(trimmed), pid > 0 {
+                return pid
+            }
+        }
+        usleep(20_000)
+    }
+    return nil
+}
+
+let tempRoot = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[1], isDirectory: true)
+
+// 1. SemVer numeric sorting & Node >= 20 preference
+do {
+    let homeA = tempRoot.appendingPathComponent("home-a", isDirectory: true)
+    for ver in ["v9.11.2", "v18.20.4", "v22.14.0", "v24.2.0-rc.1", "v24.2.0", "default"] {
+        try makeExecutableStub(at: homeA.appendingPathComponent(".nvm/versions/node/\\(ver)/bin/node").path)
+    }
+    let bestA = NodeDiscovery.discoverVersionedNode(homeDirectory: homeA)
+    expect(bestA?.version == NodeDiscovery.SemVer(parsing: "v24.2.0"),
+           "Expected v24.2.0 to beat v9.11.2 and v24.2.0-rc.1, got \\(String(describing: bestA))")
+
+    // nvm has only Node 18 (< 20), fnm has v9.11.2 and v20.11.1 (>= 20): must prefer fnm v20.11.1
+    let homeB = tempRoot.appendingPathComponent("home-b", isDirectory: true)
+    try makeExecutableStub(at: homeB.appendingPathComponent(".nvm/versions/node/v18.20.4/bin/node").path)
+    try makeExecutableStub(at: homeB.appendingPathComponent(".fnm/node-versions/v9.11.2/installation/bin/node").path)
+    try makeExecutableStub(at: homeB.appendingPathComponent(".fnm/node-versions/v20.11.1/installation/bin/node").path)
+    let bestB = NodeDiscovery.discoverVersionedNode(homeDirectory: homeB)
+    expect(bestB?.version == NodeDiscovery.SemVer(parsing: "v20.11.1"),
+           "Expected fnm v20.11.1 (>=20) to beat nvm v18.20.4 and v9.11.2, got \\(String(describing: bestB))")
+
+    // Only legacy versions (< 20): still falls back to numerically highest SemVer (v18.20.4 > v9.11.2)
+    let homeC = tempRoot.appendingPathComponent("home-c", isDirectory: true)
+    try makeExecutableStub(at: homeC.appendingPathComponent(".nvm/versions/node/v9.11.2/bin/node").path)
+    try makeExecutableStub(at: homeC.appendingPathComponent(".nvm/versions/node/v18.20.4/bin/node").path)
+    let bestC = NodeDiscovery.discoverVersionedNode(homeDirectory: homeC)
+    expect(bestC?.version == NodeDiscovery.SemVer(parsing: "v18.20.4"),
+           "Expected fallback v18.20.4 to beat v9.11.2, got \\(String(describing: bestC))")
+}
+
+// 2. Strict loopback redirect containment (backing WKDownloadDelegate.willPerformHTTPRedirection)
+do {
+    expect(
+        StudioOriginGuard.isAllowedLoopbackHTTPURL(URL(string: "http://127.0.0.1:54321/api/export-delivery/download?file=a.csv")!, boundPort: 54321),
+        "Same-port 127.0.0.1 HTTP URL must be allowed"
+    )
+    let rejected = [
+        "http://127.0.0.1:9999/api/export",
+        "http://localhost:54321/api/export",
+        "https://127.0.0.1:54321/api/export",
+        "http://example.com:54321/evil",
+        "file:///etc/passwd",
+        "data:text/plain,evil",
+        "blob:http://127.0.0.1:54321/id",
+    ]
+    for raw in rejected {
+        expect(
+            !StudioOriginGuard.isAllowedLoopbackHTTPURL(URL(string: raw)!, boundPort: 54321),
+            "Redirect guard must reject \\(raw)"
+        )
+    }
+    expect(
+        !StudioOriginGuard.isAllowedLoopbackHTTPURL(URL(string: "http://127.0.0.1:54321/")!, boundPort: nil),
+        "Redirect guard must reject when boundPort is nil"
+    )
+}
+
+// 3. Process-group cleanup on abnormal child exit (including SIGTERM-ignoring grandchild) & startup timeout
+do {
+    // Case A: Parent spawns SIGTERM-ignoring grandchild in same PGID and crashes immediately (exit 2)
+    let childPidFileA = tempRoot.appendingPathComponent("grandchild-a.pid")
+    let fakeCrashNode = tempRoot.appendingPathComponent("fake-crash-node.sh")
+    let crashScript = """
+    #!/bin/sh
+    /bin/sh -c 'trap "" TERM; echo $$ > "\\(childPidFileA.path)"; exec /bin/sleep 30' &
+    i=0
+    while [ ! -s "\\(childPidFileA.path)" ] && [ "$i" -lt 100 ]; do
+      /bin/sleep 0.02
+      i=$((i + 1))
+    done
+    echo "simulated startup crash" >&2
+    exit 2
+    """
+    try makeExecutableStub(at: fakeCrashNode.path, content: crashScript)
+
+    let mgrA = StudioProcessManager()
+    mgrA.graceTimeoutSeconds = 0.25
+    let failSemA = DispatchSemaphore(value: 0)
+    var failReasonA = ""
+    mgrA.onFailure = { reason, _ in
+        failReasonA = reason
+        failSemA.signal()
+    }
+    mgrA.start(nodeBinary: fakeCrashNode.path, repoRoot: tempRoot)
+
+    let grandchildA = waitForPidFile(childPidFileA)
+    expect(grandchildA != nil, "Fake crash script must record grandchild PID")
+
+    // Pump main runloop briefly so DispatchQueue.main.async delivers onFailure.
+    let deadlineA = Date().addingTimeInterval(5.0)
+    while failSemA.wait(timeout: .now()) != .success && Date() < deadlineA {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(!failReasonA.isEmpty, "Expected onFailure on abnormal child exit")
+    if let gpid = grandchildA {
+        defer { _ = kill(gpid, SIGKILL) }
+        expect(!isPidAlive(gpid), "SIGTERM-ignoring grandchild (pid=\\(gpid)) must be killed via -pgid on abnormal exit")
+    }
+
+    // Case B: Startup timeout cleans up entire process group
+    let childPidFileB = tempRoot.appendingPathComponent("grandchild-b.pid")
+    let fakeHangNode = tempRoot.appendingPathComponent("fake-hang-node.sh")
+    let hangScript = """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\\(childPidFileB.path)"; exec /bin/sleep 30' &
+    exec /bin/sleep 30
+    """
+    try makeExecutableStub(at: fakeHangNode.path, content: hangScript)
+
+    let mgrB = StudioProcessManager()
+    mgrB.bootTimeoutSeconds = 1
+    mgrB.graceTimeoutSeconds = 0.25
+    let failSemB = DispatchSemaphore(value: 0)
+    var failReasonB = ""
+    mgrB.onFailure = { reason, _ in
+        failReasonB = reason
+        failSemB.signal()
+    }
+    mgrB.start(nodeBinary: fakeHangNode.path, repoRoot: tempRoot)
+
+    let grandchildB = waitForPidFile(childPidFileB)
+    expect(grandchildB != nil, "Fake hang script must record grandchild PID")
+
+    let deadlineB = Date().addingTimeInterval(5.0)
+    while failSemB.wait(timeout: .now()) != .success && Date() < deadlineB {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(failReasonB.contains("超时"), "Expected startup timeout failure, got \\(failReasonB)")
+    if let gpid = grandchildB {
+        defer { _ = kill(gpid, SIGKILL) }
+        expect(!isPidAlive(gpid), "Grandchild (pid=\\(gpid)) must be killed via -pgid on startup timeout")
+    }
+}
+
+print("SWIFT_HARNESS_OK")
+`;
+
+    const harnessSwiftPath = path.join(TEST_ROOT, "desktop-harness.swift");
+    const harnessBinPath = path.join(TEST_ROOT, "desktop-harness");
+    const harnessDataDir = path.join(TEST_ROOT, "swift-harness-data");
+    fs.mkdirSync(harnessDataDir, { recursive: true });
+    fs.writeFileSync(harnessSwiftPath, `${libSource}\n${harnessDriver}`, "utf8");
+
+    const arch = process.arch === "arm64" ? "arm64" : "x86_64";
+    const compile = spawnSync(
+      "swiftc",
+      [
+        "-target",
+        `${arch}-apple-macosx12.0`,
+        "-framework",
+        "Cocoa",
+        "-framework",
+        "WebKit",
+        harnessSwiftPath,
+        "-o",
+        harnessBinPath,
+      ],
+      { encoding: "utf8", timeout: 120_000 },
+    );
+    assert.equal(
+      compile.status,
+      0,
+      `Swift harness compile failed:\nSTDOUT:\n${compile.stdout}\nSTDERR:\n${compile.stderr}`,
+    );
+
+    const run = spawnSync(harnessBinPath, [harnessDataDir], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: { ...process.env, NVM_DIR: "", FNM_DIR: "" },
+    });
+    assert.equal(
+      run.status,
+      0,
+      `Swift harness execution failed (status=${run.status}):\nSTDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`,
+    );
+    assert.match(run.stdout, /SWIFT_HARNESS_OK/);
   });
 
   it("compiles and signs a valid macOS .app bundle into an isolated temp directory with zero Swift warnings", {

@@ -32,6 +32,16 @@ function Resolve-RepoRoot {
     throw "Unable to locate a valid DataClinic repository root (expected package.json and src\cli.ts)."
 }
 
+function Format-WindowsArgument {
+    param([Parameter(Mandatory = $true)][string]$Value)
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') {
+        return $Value
+    }
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
 function Resolve-NodeBinary {
     if ($env:DATACLINIC_NODE_BIN -and (Test-Path -LiteralPath $env:DATACLINIC_NODE_BIN -PathType Leaf)) {
         return $env:DATACLINIC_NODE_BIN
@@ -40,11 +50,16 @@ function Resolve-NodeBinary {
     if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
         return $cmd.Source
     }
-    $candidates = @(
-        (Join-Path $env:ProgramFiles "nodejs\node.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe")
-    )
+    $candidates = @()
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "nodejs\node.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe")
+    }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe")
+    }
     if ($env:NVM_SYMLINK) {
         $candidates += (Join-Path $env:NVM_SYMLINK "node.exe")
     }
@@ -57,14 +72,25 @@ function Resolve-NodeBinary {
 }
 
 function Resolve-AppBrowser {
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
-        (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"),
-        (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\Application\msedge.exe"),
-        (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe"),
-        (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
-    )
+    $candidates = @()
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\Application\msedge.exe")
+    }
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe")
+    }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
+    }
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             return $candidate
@@ -80,27 +106,65 @@ function Resolve-AppBrowser {
 }
 
 function Stop-StudioProcessTree {
-    param([System.Diagnostics.Process]$Process)
-    if ($null -eq $Process) { return }
-    try {
-        if (-not $Process.HasExited) {
-            $procId = $Process.Id
-            & taskkill.exe /PID $procId /T 2>$null | Out-Null
-            if (-not $Process.WaitForExit(1500)) {
-                & taskkill.exe /PID $procId /T /F 2>$null | Out-Null
-                [void]$Process.WaitForExit(2000)
-            }
-        }
-    } catch {
+    param(
+        [System.Diagnostics.Process]$Process,
+        [Nullable[int]]$ProcessId = $null,
+        [switch]$Dispose
+    )
+    $targetPid = $ProcessId
+    if ($null -ne $Process -and $null -eq $targetPid) {
         try {
+            $targetPid = $Process.Id
+        } catch {
+            # Process handle may already be disposed.
+        }
+    }
+
+    try {
+        if ($null -ne $Process -and -not $Process.HasExited) {
+            if ($null -ne $targetPid) {
+                & taskkill.exe /PID $targetPid /T 2>$null | Out-Null
+                if (-not $Process.WaitForExit(1500)) {
+                    & taskkill.exe /PID $targetPid /T /F 2>$null | Out-Null
+                    [void]$Process.WaitForExit(2000)
+                } else {
+                    # Sweep any non-GUI descendant (e.g. tsx/esbuild) that ignored graceful /T.
+                    & taskkill.exe /PID $targetPid /T /F 2>$null | Out-Null
+                }
+            }
             if (-not $Process.HasExited) {
                 $Process.Kill()
+                [void]$Process.WaitForExit(2000)
             }
-        } catch {
-            # Ignore if process already exited.
+        } elseif ($null -ne $targetPid) {
+            # Sweep any surviving descendant processes while the parent handle prevents PID reuse.
+            & taskkill.exe /PID $targetPid /T /F 2>$null | Out-Null
+        }
+    } catch {
+        if ($null -ne $targetPid) {
+            try {
+                & taskkill.exe /PID $targetPid /T /F 2>$null | Out-Null
+            } catch {
+                # Ignore if taskkill failed or process tree already exited.
+            }
+        }
+        if ($null -ne $Process) {
+            try {
+                if (-not $Process.HasExited) {
+                    $Process.Kill()
+                }
+            } catch {
+                # Ignore if process already exited.
+            }
         }
     } finally {
-        $Process.Dispose()
+        if ($Dispose -and $null -ne $Process) {
+            try {
+                $Process.Dispose()
+            } catch {
+                # Ignore disposal errors.
+            }
+        }
     }
 }
 
@@ -111,9 +175,24 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "node_modules") -PathType 
 
 $nodeBin = Resolve-NodeBinary
 $studioProc = $null
+$studioPid = $null
+$browserProc = $null
 $profileDir = $null
+$cleanupState = [hashtable]::Synchronized(@{ StudioPid = $null })
+$exitEventSub = $null
 
 try {
+    $exitEventSub = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -MessageData $cleanupState -Action {
+        $state = $Event.MessageData
+        if ($state -and $state.StudioPid) {
+            try {
+                & taskkill.exe /PID $state.StudioPid /T /F 2>$null | Out-Null
+            } catch {
+                # Best-effort process-tree cleanup during host exit.
+            }
+        }
+    }
+
     Write-Host "Starting DataClinic Local Studio..."
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -131,6 +210,8 @@ try {
     if (-not $studioProc.Start()) {
         throw "Failed to spawn DataClinic Studio process."
     }
+    $studioPid = $studioProc.Id
+    $cleanupState.StudioPid = $studioPid
 
     $stderrTask = $studioProc.StandardError.ReadToEndAsync()
     $stdoutLines = New-Object System.Collections.Generic.List[string]
@@ -164,12 +245,23 @@ try {
     }
 
     if (-not $studioUrl) {
+        $timedOut = -not $studioProc.HasExited
+        Stop-StudioProcessTree -Process $studioProc -ProcessId $studioPid
         $stderrText = ""
-        if ($stderrTask.Wait(1000)) {
-            $stderrText = $stderrTask.Result
+        try {
+            if ($stderrTask.Wait(1000)) {
+                $stderrText = $stderrTask.Result
+            }
+        } catch {
+            # Ignore pipe drain failure after forced termination.
         }
         $details = @($stdoutLines) -join [Environment]::NewLine
-        throw ("DataClinic Studio failed to start within 30s." + [Environment]::NewLine + $details + [Environment]::NewLine + $stderrText)
+        $headline = if ($timedOut) {
+            "DataClinic Studio failed to start within 30s."
+        } else {
+            "DataClinic Studio exited before becoming ready."
+        }
+        throw ($headline + [Environment]::NewLine + $details + [Environment]::NewLine + $stderrText)
     }
 
     # Keep draining stdout in the background so the pipe never blocks.
@@ -179,26 +271,47 @@ try {
     $browserExe = Resolve-AppBrowser
     if ($browserExe) {
         $profileDir = Join-Path ([System.IO.Path]::GetTempPath()) ("dataclinic-app-" + [Guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($profileDir)
 
-        $browserArgs = @(
+        $rawBrowserArgs = @(
             "--app=$studioUrl",
-            "--user-data-dir=`"$profileDir`"",
+            "--user-data-dir=$profileDir",
             "--no-first-run",
             "--no-default-browser-check",
             "--window-size=1360,880"
-        ) -join " "
+        )
+        $browserArgs = ($rawBrowserArgs | ForEach-Object { Format-WindowsArgument $_ }) -join " "
 
-        $browserProc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru
+        $browserProc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru -ErrorAction Stop
+        if ($null -eq $browserProc) {
+            throw "Failed to launch browser window ('$browserExe')."
+        }
         Write-Host "Workbench window opened. Close the window to stop DataClinic cleanly."
-        $browserProc.WaitForExit()
+        # Poll with a short timeout so Ctrl+C interrupts promptly and triggers finally cleanup.
+        while (-not $browserProc.WaitForExit(250)) {
+            if ($studioProc.HasExited) {
+                Write-Warning "DataClinic Studio backend exited unexpectedly."
+                break
+            }
+        }
     } else {
         Write-Host "Edge/Chrome not found; opening default browser."
-        Start-Process $studioUrl
+        Start-Process -FilePath $studioUrl -ErrorAction Stop
         Read-Host "Press Enter here to stop DataClinic Studio"
     }
 } finally {
-    Stop-StudioProcessTree -Process $studioProc
+    Stop-StudioProcessTree -Process $studioProc -ProcessId $studioPid -Dispose
+    $cleanupState.StudioPid = $null
+    if ($null -ne $exitEventSub) {
+        Unregister-Event -SubscriptionId $exitEventSub.Id -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $browserProc) {
+        try {
+            $browserProc.Dispose()
+        } catch {
+            # Ignore disposal errors.
+        }
+    }
     if ($profileDir -and (Test-Path -LiteralPath $profileDir)) {
         Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue
     }
