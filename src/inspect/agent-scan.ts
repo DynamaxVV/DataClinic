@@ -226,11 +226,188 @@ export function assertSafeWherePredicate(whereSql: string): void {
   }
 }
 
+const FORBIDDEN_TVF_RE =
+  /\b(?:json_each|json_tree|generate_series|pragma_[a-z0-9_]+|sqlite_[a-z0-9_]+)\s*\(/i;
+
+const CLAUSE_BOUNDARY_RE =
+  /^(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|WINDOW|UNION|INTERSECT|EXCEPT)\b/i;
+
+function skipQuotedIdent(sql: string, i: number): number {
+  const ch = sql[i];
+  const endChar = ch === "[" ? "]" : ch;
+  let j = i + 1;
+  while (j < sql.length) {
+    if (sql[j] === endChar && endChar !== "]" && sql[j + 1] === endChar) {
+      j += 2;
+    } else if (sql[j] === endChar) {
+      return j + 1;
+    } else {
+      j += 1;
+    }
+  }
+  return j;
+}
+
+/**
+ * Extract top-level and subquery clause bodies (FROM, GROUP BY, HAVING, ORDER BY) from comment/literal-stripped SQL
+ * so sensitive columns cannot be exfiltrated via table-valued functions, JOINs, comma-joins, or sort/group side channels.
+ */
+function extractNonSelectClauses(codeOnly: string): {
+  fromClauses: string[];
+  groupByClauses: string[];
+  havingClauses: string[];
+  orderByClauses: string[];
+} {
+  const fromClauses: string[] = [];
+  const groupByClauses: string[] = [];
+  const havingClauses: string[] = [];
+  const orderByClauses: string[] = [];
+
+  type ClauseKind = "FROM" | "GROUP BY" | "HAVING" | "ORDER BY";
+  const stack: Array<{ kind: ClauseKind; start: number; depth: number }> = [];
+
+  const pushClause = (kind: ClauseKind, text: string): void => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (kind === "FROM") fromClauses.push(trimmed);
+    else if (kind === "GROUP BY") groupByClauses.push(trimmed);
+    else if (kind === "HAVING") havingClauses.push(trimmed);
+    else orderByClauses.push(trimmed);
+  };
+
+  const closeAtDepth = (depth: number, endPos: number): void => {
+    while (stack.length > 0 && stack[stack.length - 1].depth === depth) {
+      const top = stack.pop()!;
+      pushClause(top.kind, codeOnly.slice(top.start, endPos));
+    }
+  };
+
+  let depth = 0;
+  let i = 0;
+  while (i < codeOnly.length) {
+    const ch = codeOnly[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(codeOnly, i);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      closeAtDepth(depth, i);
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    const prev = i > 0 ? codeOnly[i - 1] : "";
+    if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+      const rest = codeOnly.slice(i);
+      const fromMatch = /^FROM\b/i.exec(rest);
+      if (fromMatch) {
+        closeAtDepth(depth, i);
+        stack.push({ kind: "FROM", start: i + fromMatch[0].length, depth });
+        i += fromMatch[0].length;
+        continue;
+      }
+      const groupMatch = /^GROUP\s+BY\b/i.exec(rest);
+      if (groupMatch) {
+        closeAtDepth(depth, i);
+        stack.push({ kind: "GROUP BY", start: i + groupMatch[0].length, depth });
+        i += groupMatch[0].length;
+        continue;
+      }
+      const havingMatch = /^HAVING\b/i.exec(rest);
+      if (havingMatch) {
+        closeAtDepth(depth, i);
+        stack.push({ kind: "HAVING", start: i + havingMatch[0].length, depth });
+        i += havingMatch[0].length;
+        continue;
+      }
+      const orderMatch = /^ORDER\s+BY\b/i.exec(rest);
+      if (orderMatch) {
+        closeAtDepth(depth, i);
+        stack.push({ kind: "ORDER BY", start: i + orderMatch[0].length, depth });
+        i += orderMatch[0].length;
+        continue;
+      }
+      const boundaryMatch = CLAUSE_BOUNDARY_RE.exec(rest);
+      if (boundaryMatch) {
+        closeAtDepth(depth, i);
+        i += boundaryMatch[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  while (stack.length > 0) {
+    const top = stack.pop()!;
+    pushClause(top.kind, codeOnly.slice(top.start));
+  }
+
+  return { fromClauses, groupByClauses, havingClauses, orderByClauses };
+}
+
+/** Check whether a FROM/JOIN clause contains a table-valued function call `fn(...)` at depth 0 (outside subqueries/ON). */
+function fromClauseHasTableValuedFunction(fromClause: string): boolean {
+  let depth = 0;
+  let inOnClause = false;
+  let i = 0;
+  while (i < fromClause.length) {
+    const ch = fromClause[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(fromClause, i);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0) {
+      const prev = i > 0 ? fromClause[i - 1] : "";
+      if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+        const rest = fromClause.slice(i);
+        const onMatch = /^ON\b/i.exec(rest);
+        if (onMatch) {
+          inOnClause = true;
+          i += onMatch[0].length;
+          continue;
+        }
+        const joinMatch = /^(?:(?:INNER|LEFT|RIGHT|FULL|CROSS|NATURAL)(?:\s+OUTER)?\s+)?JOIN\b/i.exec(rest);
+        if (joinMatch) {
+          inOnClause = false;
+          i += joinMatch[0].length;
+          continue;
+        }
+        if (ch === ",") {
+          inOnClause = false;
+          i += 1;
+          continue;
+        }
+        if (!inOnClause) {
+          const fnCall = /^(?!USING\b)(?:[A-Za-z_][\w]*\s*\.\s*)?[A-Za-z_][\w]*\s*\(/i.exec(rest);
+          if (fnCall) return true;
+        }
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
+
 /**
  * Enforce redaction safety on agent `query_sql` / selector queries:
  * - Blocks direct projection of sensitive columns (ASCII case-insensitively);
  * - Blocks compound queries (UNION/INTERSECT/EXCEPT), CTE column-list renaming (`WITH t(a,b) AS ...` / `WITH "t"(a) AS ...`),
- *   and nested `SELECT *` / `SELECT ALL *` / `SELECT "dataset".*` when sensitive columns exist.
+ *   nested `SELECT *` / `SELECT ALL *` / `SELECT "dataset".*`, table-valued functions (`json_each`, `json_tree`, `pragma_*`),
+ *   and sensitive column exfiltration via `FROM`/`JOIN`/table-valued functions/`GROUP BY`/`HAVING`/`ORDER BY`.
  */
 export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<string>): void {
   const lex = lexSqlForGuard(sql);
@@ -259,6 +436,13 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     );
   }
 
+  // Block table-valued functions that can unpack sensitive columns into row values (`json_each`, `json_tree`, `pragma_*`, etc.)
+  if (FORBIDDEN_TVF_RE.test(lex.codeOnly)) {
+    throw new Error(
+      "Redaction guard: table-valued functions (json_each/json_tree/pragma_*) are forbidden when sensitive columns are present.",
+    );
+  }
+
   // Block CTE column-alias lists (`WITH cte(a, b) AS (...)` or `WITH "t"(x) AS (...)`) that could rename redacted columns
   if (
     /\bWITH\b[\s\S]*?(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\([^)]+\)\s+AS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(/i.test(
@@ -268,6 +452,51 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     throw new Error(
       "Redaction guard: CTE column-renaming lists are forbidden when sensitive columns are present.",
     );
+  }
+
+  // Inspect FROM/JOIN, GROUP BY, HAVING, and ORDER BY clauses so sensitive columns cannot leak outside SELECT
+  const { fromClauses, groupByClauses, havingClauses, orderByClauses } = extractNonSelectClauses(lex.codeOnly);
+  for (const fromClause of fromClauses) {
+    if (fromClauseHasTableValuedFunction(fromClause)) {
+      throw new Error(
+        "Redaction guard: table-valued function calls in FROM/JOIN are forbidden when sensitive columns are present.",
+      );
+    }
+    for (const col of sensitiveCols) {
+      if (sqlMentionsColumnInsensitive(fromClause, col)) {
+        throw new Error(
+          `Redaction guard: sensitive PII column '${col}' is forbidden inside FROM/JOIN clauses.`,
+        );
+      }
+    }
+  }
+  for (const groupClause of groupByClauses) {
+    for (const col of sensitiveCols) {
+      if (sqlMentionsColumnInsensitive(groupClause, col)) {
+        throw new Error(
+          `Redaction guard: sensitive PII column '${col}' is forbidden in GROUP BY.`,
+        );
+      }
+    }
+  }
+  for (const orderClause of orderByClauses) {
+    for (const col of sensitiveCols) {
+      if (sqlMentionsColumnInsensitive(orderClause, col)) {
+        throw new Error(
+          `Redaction guard: sensitive PII column '${col}' is forbidden in ORDER BY.`,
+        );
+      }
+    }
+  }
+  for (const havingClause of havingClauses) {
+    const cleanedHaving = stripSafeAggregateWrappers(havingClause);
+    for (const col of sensitiveCols) {
+      if (sqlMentionsColumnInsensitive(cleanedHaving, col)) {
+        throw new Error(
+          `Redaction guard: sensitive PII column '${col}' is forbidden in HAVING expression.`,
+        );
+      }
+    }
   }
 
   // Depth-aware scan of every SELECT projection (handles nested parens, subqueries, `SELECT ALL *`, `SELECT "dataset".*`)

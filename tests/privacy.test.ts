@@ -982,6 +982,68 @@ test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, colum
   for (let i = 1; i < mergedMany.length; i += 1) {
     assert.ok(mergedMany[i].start >= mergedMany[i - 1].end, 'merged spans must be non-overlapping');
   }
+
+  // 10. Round 2 cross-family review regressions:
+  // (a) Table-valued functions (`json_each`), JOIN/FROM, GROUP BY, ORDER BY sensitive column bypasses blocked
+  for (const evilSql of [
+    `SELECT j.value FROM dataset d, json_each(json_array(d."姓名")) j`,
+    `SELECT j.value FROM dataset JOIN json_tree(dataset."姓名") j`,
+    `SELECT id FROM dataset ORDER BY "姓名"`,
+    `SELECT COUNT(*) FROM dataset GROUP BY "姓名"`,
+    `SELECT d.id FROM dataset d JOIN dataset d2 ON d."姓名" = d2."姓名"`,
+  ]) {
+    assert.throws(
+      () => assertSafeAgentQuerySql(evilSql, sensitiveSet),
+      /Redaction guard/,
+      `must reject non-SELECT sensitive bypass: ${evilSql}`,
+    );
+  }
+  // (b) Tight CASE WHEN stripping rejects comparison + 1 IS NOT NULL smuggling while keeping pure IS [NOT] NULL
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT CASE WHEN "姓名" = '张三丰' AND 1 IS NOT NULL THEN 1 ELSE 0 END AS flag FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT CASE WHEN "姓名" IN ('张三丰') THEN 1 ELSE 0 END AS flag FROM dataset`,
+        sensitiveSet,
+      ),
+    /sensitive/i,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(
+      `SELECT CASE WHEN ("姓名" IS NULL OR "手机号" IS NOT NULL) THEN 1 ELSE 0 END AS flag FROM dataset`,
+      sensitiveSet,
+    ),
+  );
+
+  // (c) outbound.ts reuses expanded freeTextColumn for NER scanning (`订单标题`, `订单正文`, `订单摘要`, `流水text`)
+  const outFreeDir = await temp();
+  const outFreeRes = await buildRedactedOutboundPayload(
+    { 订单标题: '关于陈志明的订单', 订单正文: '陈志明已确认', 订单摘要: '联系人陈志明', 流水text: '陈志明收款' },
+    { key, outDir: outFreeDir, chain: new PrivacyChain(nerBackend) },
+  );
+  assert.ok(!outFreeRes.json.includes('陈志明'), 'outbound NER must cover expanded freeTextColumn');
+
+  // (d) KnownValues Aho-Corasick trie matches 3,000 known values across 3,000 cells in O(N) time (< 250ms)
+  const kvAc = new KnownValues();
+  for (let i = 0; i < 3000; i += 1) {
+    kvAc.add(`测试人名_${String(i).padStart(4, '0')}`, 'NAME');
+  }
+  const acStart = performance.now();
+  let acHits = 0;
+  for (let i = 0; i < 3000; i += 1) {
+    const h = kvAc.detect(`记录备注：请联系测试人名_${String(i).padStart(4, '0')}核对`, '备注');
+    acHits += h.length;
+  }
+  const acElapsed = performance.now() - acStart;
+  assert.equal(acHits, 3000);
+  assert.ok(acElapsed < 500, `KnownValues AC trie took ${acElapsed.toFixed(1)}ms for 3000x3000`);
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

@@ -204,8 +204,16 @@ function buildEffectiveSentinelSpec(
     for (const raw of rule.excludeTokens ?? []) {
       const tok = raw.trim().toLowerCase();
       if (!tok) continue;
-      effectiveTokens.delete(tok);
-      excluded.add(tok);
+      if (tok === "暂无" || tok === "暂无*") {
+        excluded.add("暂无");
+        excluded.add("暂无*");
+        for (const existing of [...effectiveTokens]) {
+          if (existing.startsWith("暂无")) effectiveTokens.delete(existing);
+        }
+      } else {
+        effectiveTokens.delete(tok);
+        excluded.add(tok);
+      }
     }
     for (const raw of rule.includeTokens ?? []) {
       const tok = raw.trim().toLowerCase();
@@ -216,7 +224,7 @@ function buildEffectiveSentinelSpec(
     }
   }
 
-  const allowZanwuPrefix = !excluded.has("暂无");
+  const allowZanwuPrefix = !excluded.has("暂无") && !excluded.has("暂无*");
   const conds: string[] = [];
   if (allowZanwuPrefix) {
     conds.push(`TRIM(${colId}) LIKE '暂无%'`);
@@ -236,9 +244,10 @@ function buildEffectiveSentinelSpec(
     };
   }
 
+  const exactExcluded = [...excluded].filter((t) => t !== "暂无*");
   const exclClause =
-    excluded.size > 0
-      ? ` AND LOWER(TRIM(${colId})) NOT IN (${[...excluded].map(sqlLiteral).join(", ")})`
+    exactExcluded.length > 0
+      ? ` AND LOWER(TRIM(${colId})) NOT IN (${exactExcluded.map(sqlLiteral).join(", ")})`
       : "";
 
   return {
@@ -303,26 +312,34 @@ function routeToRecommendedOp(
 
 /**
  * Resolve conflict routing override for a given finding id from active conflict_routing_policy rules.
- * Exact pattern matches take precedence over prefix matches (longest prefix wins).
+ * Enforced rules ALWAYS take stage precedence over canary rules before exact/longest-prefix tie-breaking.
  */
 export function resolveConflictRouting(
   findingId: string,
   activeRules: readonly ClinicRule[],
 ): ConflictRoutingOverlay | null {
-  let best: { rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>; exact: boolean; len: number } | null =
-    null;
+  const stageRank = (stage: ClinicRule["stage"]): number =>
+    stage === "enforced" ? 2 : stage === "canary" ? 1 : 0;
+  let best: {
+    rule: Extract<ClinicRule, { type: "conflict_routing_policy" }>;
+    rank: number;
+    exact: boolean;
+    len: number;
+  } | null = null;
   for (const rule of activeRules) {
     if (rule.type !== "conflict_routing_policy") continue;
     const pat = rule.findingPattern.trim();
     const exact = findingId === pat;
     const prefix = !exact && findingId.startsWith(pat);
     if (!exact && !prefix) continue;
+    const rank = stageRank(rule.stage);
     if (
       !best ||
-      (exact && !best.exact) ||
-      (exact === best.exact && pat.length > best.len)
+      rank > best.rank ||
+      (rank === best.rank && exact && !best.exact) ||
+      (rank === best.rank && exact === best.exact && pat.length > best.len)
     ) {
-      best = { rule, exact, len: pat.length };
+      best = { rule, rank, exact, len: pat.length };
     }
   }
   if (!best) return null;
@@ -547,13 +564,13 @@ export async function runDeterministicProbes(
         continue;
       }
       if (softDeleteColRe.test(c.name) || opTypeColRe.test(c.name)) {
-        const domainRes = await ws.query(
-          `SELECT DISTINCT LOWER(TRIM(${colId})) AS v FROM dataset WHERE ${colId} IS NOT NULL AND TRIM(${colId}) <> '' LIMIT 20`,
-          20,
-        );
-        const vals = domainRes.rows.map((r) => String(r.v ?? ""));
         const checkSet = softDeleteColRe.test(c.name) ? activeSoftDeleteVals : activeOpDeleteVals;
-        if (vals.some((v) => checkSet.has(v))) {
+        const inSql = [...checkSet].map(sqlLiteral).join(", ");
+        const hitRes = await ws.query(
+          `SELECT 1 AS hit FROM dataset WHERE ${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${inSql}) LIMIT 1`,
+          1,
+        );
+        if (hitRes.rows.length > 0) {
           activeRiskCols.push(c.name);
         }
       }

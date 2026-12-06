@@ -528,5 +528,89 @@ describe("Stage 1 core workspace, guards, merger, and baseline", () => {
     } finally {
       await wsProbe.close();
     }
+
+    // 3. Round 2 & W1-A parity regressions:
+    // (a) CDC full-table scan catches active delete flag past 20 distinct values
+    const cdcFullCsv = path.join(testRoot, "cdc-over-20.csv");
+    const cdcLines = ["id,is_deleted,val"];
+    for (let i = 1; i <= 25; i += 1) {
+      cdcLines.push(`${i},status_ok_${i},100`);
+    }
+    cdcLines.push("26,deleted,200");
+    fs.writeFileSync(cdcFullCsv, cdcLines.join("\n") + "\n", "utf8");
+    const wsCdcFull = await createWorkspace({ sourcePath: cdcFullCsv, cacheDir: path.join(testRoot, "c-cdc20") });
+    try {
+      const cdcRes = await runDeterministicProbes(wsCdcFull);
+      const cdcFinding = cdcRes.findings.find((f) => f.id === "nonai-exposed-cdc-cols");
+      assert.ok(cdcFinding);
+      assert.equal(cdcFinding.routingGate, "hold_for_human");
+      assert.ok(cdcFinding.sourceRoles?.includes("route:hold_for_human"));
+    } finally {
+      await wsCdcFull.close();
+    }
+
+    // (b) sentinel_override excludeTokens: ['暂无*'] excludes '暂无信息'/'暂无数据' from both sentinel and all-sentinel-empty probes
+    const zanwuCsv = path.join(testRoot, "zanwu-star.csv");
+    fs.writeFileSync(
+      zanwuCsv,
+      ["id,状态列,混合列", "1,暂无信息,暂无数据", "2,暂无数据,正常值", "3,暂无记录,暂无信息"].join("\n") + "\n",
+      "utf8",
+    );
+    const wsZanwu = await createWorkspace({ sourcePath: zanwuCsv, cacheDir: path.join(testRoot, "c-zanwu") });
+    try {
+      const excludeZanwuRules = [
+        {
+          ...createRuleDraft({
+            id: "rule-excl-zanwu-star-1",
+            type: "sentinel_override",
+            column: "状态列",
+            excludeTokens: ["暂无*"],
+            rationale: "暂无前缀为业务合法取值",
+          }),
+          stage: "enforced" as const,
+        },
+        {
+          ...createRuleDraft({
+            id: "rule-excl-zanwu-star-2",
+            type: "sentinel_override",
+            column: "混合列",
+            excludeTokens: ["暂无*"],
+            rationale: "暂无前缀为业务合法取值",
+          }),
+          stage: "enforced" as const,
+        },
+      ];
+      const zRes = await runDeterministicProbes(wsZanwu, { rules: excludeZanwuRules });
+      assert.equal(zRes.findings.some((f) => f.id === "nonai-all-sentinel-empty-col"), false);
+      assert.equal(zRes.findings.some((f) => f.id === "nonai-sentinel-混合列"), false);
+    } finally {
+      await wsZanwu.close();
+    }
+
+    // (c) conflict_routing_policy: enforced ALWAYS beats canary regardless of pattern length/exactness
+    const { resolveConflictRouting } = await import("../src/inspect/probes.js");
+    const enforcedRule = {
+      ...createRuleDraft({
+        id: "rule-enforced-hold",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-dup-pk-",
+        route: "hold_for_human",
+        rationale: "生产强制人工复核",
+      }),
+      stage: "enforced" as const,
+    };
+    const canaryExactSkip = {
+      ...createRuleDraft({
+        id: "rule-canary-skip",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-dup-pk-合同编号",
+        route: "skip",
+        rationale: "灰度跳过",
+      }),
+      stage: "canary" as const,
+    };
+    const resolvedRoute = resolveConflictRouting("nonai-dup-pk-合同编号", [canaryExactSkip, enforcedRule]);
+    assert.equal(resolvedRoute?.ruleId, "rule-enforced-hold");
+    assert.equal(resolvedRoute?.route, "hold_for_human");
   });
 });

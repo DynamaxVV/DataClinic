@@ -260,6 +260,94 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
       assert.equal(cleanSheet.rows.length, 2);
       assert.equal(quarantineSheet.rows.length, 1);
       assert.match(String(quarantineSheet.rows[0][1]), /^\{\{NAME_[a-z2-7]{8}\}\}$/);
+
+      // 4. Overwrite protection: never overwrite source CSV, gate DB, or existing explicit file without overwrite:true
+      await assert.rejects(
+        () => exportDeliveryPack({ runDir, format: "csv", out: source, overwrite: true }),
+        /Refusing to overwrite/,
+      );
+      await assert.rejects(
+        () => exportDeliveryPack({ runDir, format: "xlsx", out: path.join(runDir, "verified_gate.duckdb"), overwrite: true }),
+        /Refusing to overwrite/,
+      );
+      const explicitTarget = path.join(dir, "existing.xlsx");
+      fs.writeFileSync(explicitTarget, "do-not-clobber", "utf8");
+      await assert.rejects(
+        () => exportDeliveryPack({ runDir, format: "xlsx", out: explicitTarget }),
+        /Refusing to overwrite existing file/,
+      );
+      assert.equal(fs.readFileSync(explicitTarget, "utf8"), "do-not-clobber");
+      const forced = await exportDeliveryPack({ runDir, format: "xlsx", out: explicitTarget, overwrite: true });
+      assert.equal(forced.xlsxPath, explicitTarget);
+    } finally {
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("seeds PrivacyChain from raw_immutable_snapshot across 2,000+ rows fast (<2s), preserves __proto__/constructor columns, and computes honest afterHealth", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-delivery-scale-"));
+    const source = path.join(dir, "scale-2000.csv");
+    const runDir = path.join(dir, "gate-run");
+    const outDir = path.join(dir, "delivery");
+    fs.mkdirSync(runDir, { recursive: true });
+
+    const lines = ["id,姓名,备注,__proto__,constructor,分值"];
+    for (let i = 1; i <= 2000; i += 1) {
+      const uniqueName = `客户名_${String(i).padStart(4, "0")}`;
+      lines.push(`${i},${uniqueName},请联系${uniqueName}核对,p_${i},c_${i},${i === 1 ? "10.0" : String(i)}`);
+    }
+    fs.writeFileSync(source, lines.join("\n") + "\n", "utf8");
+
+    const ws = await createWorkspace({ sourcePath: source, cacheDir: path.join(dir, "cache") });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const healthIndex = computeDataHealthIndex(ws.profile, probes.findings);
+      // Leave all findings pending_review (no remediation) to verify honest afterHealth (no upward inflation)
+      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+        autoApproveDeterministic: false,
+        autoQuarantineConflicts: false,
+      });
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex,
+        cases,
+        privacyMode: "offline",
+        duckdbPath: path.join(runDir, "verified_gate.duckdb"),
+        findings: probes.findings,
+      });
+      fs.writeFileSync(
+        path.join(runDir, "report.json"),
+        JSON.stringify({
+          generatedAt: new Date().toISOString(),
+          strategyId: "non-ai",
+          sourcePath: source,
+          sourceHash: ws.profile.sourceHash,
+          profile: ws.profile,
+          metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+          findings: probes.findings,
+          healthIndex,
+        }),
+        "utf8",
+      );
+
+      const t0 = performance.now();
+      const delivered = await exportDeliveryPack({ runDir, format: "both", out: outDir });
+      const elapsedMs = performance.now() - t0;
+      assert.ok(elapsedMs < 2000, `2,000-row delivery pack took ${elapsedMs.toFixed(0)}ms (expected < 2000ms)`);
+      assert.equal(delivered.afterHealthScore, delivered.beforeHealthScore, "unremediated run must not inflate afterHealthScore");
+
+      const csvText = fs.readFileSync(delivered.csvPath!).subarray(3).toString("utf8");
+      // Names from row 1, row 500, and row 2000 (far outside sampleRows!) must ALL be pseudonymized in free-text 备注
+      assert.equal(csvText.includes("客户名_0001"), false);
+      assert.equal(csvText.includes("客户名_0500"), false);
+      assert.equal(csvText.includes("客户名_2000"), false);
+      // __proto__ and constructor columns must survive Sheet 1 intact
+      assert.ok(csvText.includes("__proto__"));
+      assert.ok(csvText.includes("constructor"));
+      assert.ok(csvText.includes("p_2000"));
+      assert.ok(csvText.includes("c_2000"));
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });

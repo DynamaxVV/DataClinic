@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Detection } from '../contracts/privacy.js';
 import { ContractError } from '../contracts/envelope.js';
 import { PrivacyChain, type RuntimeDetection } from './index.js';
-import { isNonPiiColumn, isNonPiiScalarValue } from './detectors/column-rules.js';
+import { freeTextColumn, isNonPiiColumn, isNonPiiScalarValue } from './detectors/column-rules.js';
 import { valueRules } from './detectors/value-rules.js';
 import { pseudonymWithDigest } from './pseudonym.js';
 import { mergeSpans } from './merge.js';
@@ -167,7 +167,7 @@ export async function buildRedactedOutboundPayload(
       chain.detect(
         text,
         column,
-        Boolean(options.freeTextColumns?.has(column)) || /备注|说明|详情|描述|办理记录|note|comment|desc|detail/i.test(column),
+        Boolean(options.freeTextColumns?.has(column)) || freeTextColumn.test(column),
         registerKnown,
       );
 

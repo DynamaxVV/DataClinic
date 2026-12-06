@@ -1,9 +1,16 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { HEALTH_INDEX_COMPLIANCE_NOTICE, computeDataHealthIndex } from "../health-index.js";
-import { PrivacyChain, columnKind, type LocalNerBackend } from "../privacy/index.js";
+import {
+  PrivacyChain,
+  columnKind,
+  columnRules,
+  valueRules,
+  type LocalNerBackend,
+} from "../privacy/index.js";
+import { detectSensitiveColumns } from "../redaction.js";
 import { redactRowsForDisplay } from "../replay/builder.js";
 import { RuleStore } from "../rules/store.js";
 import type { DataGateMeta, DiagnosticReport, TableProfile } from "../types.js";
@@ -18,6 +25,8 @@ export interface DeliveryPackOptions {
   format?: DeliveryExportFormat;
   /** Output directory or explicit file path (when format is `xlsx` or `csv`). */
   out?: string;
+  /** Allow overwriting an existing regular file at an explicit `--out` file path (default false). */
+  overwrite?: boolean;
   /** Escape leading formula triggers (=, +, -, @) in string cells (default true). */
   escapeFormulas?: boolean;
   /** Optional 32+ byte ephemeral key for deterministic HMAC pseudonyms during redaction. */
@@ -88,7 +97,80 @@ export function buildUtf8BomCsv(
   return Buffer.from(`\uFEFF${lines.join("\r\n")}\r\n`, "utf8");
 }
 
+function setOwnProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function quoteDuckDbIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function resolveCanonicalTarget(filePath: string): string {
+  const abs = path.resolve(filePath);
+  if (fs.existsSync(abs)) {
+    try {
+      return fs.realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const dir = path.dirname(abs);
+  if (fs.existsSync(dir)) {
+    try {
+      return path.join(fs.realpathSync(dir), path.basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+  return abs;
+}
+
+function loadRemediatedFindingIds(runDir: string): { hasManifest: boolean; remediatedIds: Set<string> } {
+  const manifestPath = path.join(runDir, "cases_manifest.json");
+  const remediatedIds = new Set<string>();
+  if (!fs.existsSync(manifestPath)) {
+    return { hasManifest: false, remediatedIds };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
+    const remediatedStatuses = new Set([
+      "AUTO_APPROVED",
+      "APPROVED",
+      "QUARANTINED",
+      "COMPILED",
+      "approved_auto",
+      "approved_human",
+      "quarantined",
+    ]);
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { cases?: unknown }).cases)
+        ? (raw as { cases: unknown[] }).cases
+        : [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { findingId?: unknown; status?: unknown };
+      if (
+        typeof rec.findingId === "string" &&
+        typeof rec.status === "string" &&
+        remediatedStatuses.has(rec.status)
+      ) {
+        remediatedIds.add(rec.findingId);
+      }
+    }
+    return { hasManifest: true, remediatedIds };
+  } catch {
+    return { hasManifest: false, remediatedIds };
+  }
+}
+
 function resolveAfterHealth(
+  runDir: string,
   meta: GateMetaRecord,
   report?: DiagnosticReport,
   quarantinedFindings?: ReadonlySet<string>,
@@ -97,8 +179,24 @@ function resolveAfterHealth(
     return { score: meta.data_health_index, grade: meta.health_grade };
   }
   const droppedCols = new Set(meta.dropped_redundant_columns ?? []);
+  const { hasManifest, remediatedIds } = loadRemediatedFindingIds(runDir);
+  if (quarantinedFindings) {
+    for (const id of quarantinedFindings) remediatedIds.add(id);
+  }
+
+  // Without a manifest or any concrete structural/quarantine/dedup remediation evidence,
+  // keep the conservative audited pre-governance score instead of inflating heuristically.
+  const hasConcreteRemediation =
+    hasManifest ||
+    remediatedIds.size > 0 ||
+    droppedCols.size > 0 ||
+    (meta.deduplicated_rows ?? 0) > 0;
+  if (!hasConcreteRemediation) {
+    return { score: meta.data_health_index, grade: meta.health_grade };
+  }
+
   const remainingFindings = report.findings.filter((f) => {
-    if (quarantinedFindings?.has(f.id)) return false;
+    if (remediatedIds.has(f.id)) return false;
     if (f.id === "nonai-exact-dup-rows" && (meta.deduplicated_rows ?? 0) > 0) return false;
     if (
       (f.id === "nonai-empty-or-unnamed-cols" ||
@@ -109,23 +207,21 @@ function resolveAfterHealth(
     ) {
       return false;
     }
-    if (
-      (f.id.startsWith("nonai-float-drift-") || f.id.startsWith("nonai-sentinel-")) &&
-      meta.applied_repair_ops > 0
-    ) {
-      return false;
-    }
     return true;
   });
+
+  if (remainingFindings.length === report.findings.length && droppedCols.size === 0) {
+    return { score: meta.data_health_index, grade: meta.health_grade };
+  }
+
   const postProfile = {
     ...report.profile,
     columns: report.profile.columns.filter((c) => !droppedCols.has(c.name)),
-    malformedRowCount: 0,
   };
   const postHealth = computeDataHealthIndex(postProfile, remainingFindings);
   return {
-    score: Math.max(meta.data_health_index, postHealth.data_health_index),
-    grade: postHealth.data_health_index >= meta.data_health_index ? postHealth.grade : meta.health_grade,
+    score: postHealth.data_health_index,
+    grade: postHealth.grade,
   };
 }
 
@@ -199,6 +295,7 @@ export async function exportDeliveryPack(
   let meta!: GateMetaRecord;
   let cleanCols: string[] = [];
   let rawCleanRows: Record<string, unknown>[] = [];
+  let rawSnapshotSeedPairs: Array<{ col: string; values: string[] }> = [];
   let rawQuarantineRows: Array<{
     _row_id: unknown;
     primary_key_value: unknown;
@@ -224,14 +321,58 @@ export async function exportDeliveryPack(
         "SELECT * FROM clean_verified_view ORDER BY _row_id ASC;",
       );
       cleanCols = cleanReader.columnNames();
-      rawCleanRows = cleanReader.getRowObjectsJson() as Record<string, unknown>[];
+      const rawCleanRowArrays = cleanReader.getRowsJson() as unknown[][];
       cleanReader.closeSync();
+      rawCleanRows = rawCleanRowArrays.map((arr) => {
+        const obj: Record<string, unknown> = {};
+        for (let i = 0; i < cleanCols.length; i += 1) {
+          setOwnProp(obj, cleanCols[i], arr[i] ?? null);
+        }
+        return obj;
+      });
 
       const qReader = await conn.runAndReadAll(
         "SELECT _row_id, primary_key_value, finding_id, conflict_kind, quarantine_reason, CAST(quarantined_at AS VARCHAR) AS quarantined_at, raw_record_json FROM quarantine_conflicts ORDER BY _row_id ASC;",
       );
       rawQuarantineRows = qReader.getRowObjectsJson() as typeof rawQuarantineRows;
       qReader.closeSync();
+
+      // Seed sensitive/PII column values directly from raw_immutable_snapshot (including clean rows
+      // whose sensitive columns were excluded from clean_verified_view) via SELECT DISTINCT per column.
+      const snapSchemaReader = await conn.runAndReadAll("SELECT * FROM raw_immutable_snapshot LIMIT 0;");
+      const snapCols = snapSchemaReader.columnNames();
+      snapSchemaReader.closeSync();
+
+      const seedColSet = new Set<string>();
+      const excludedLowerTmp = new Set((meta.excluded_sensitive_columns ?? []).map((c) => c.toLowerCase()));
+      const profileSensTmp = report?.profile
+        ? new Set([...detectSensitiveColumns(report.profile)].map((c) => c.toLowerCase()))
+        : new Set<string>();
+      for (const col of snapCols) {
+        if (col === "_row_id" || col === "_source_sha256") continue;
+        const lower = col.toLowerCase();
+        if (
+          excludedLowerTmp.has(lower) ||
+          Boolean(columnKind(col)) ||
+          profileSensTmp.has(lower) ||
+          (meta.primary_key && lower === meta.primary_key.toLowerCase() && Boolean(columnKind(meta.primary_key)))
+        ) {
+          seedColSet.add(col);
+        }
+      }
+      for (const col of seedColSet) {
+        const qCol = quoteDuckDbIdent(col);
+        const distinctReader = await conn.runAndReadAll(
+          `SELECT DISTINCT CAST(${qCol} AS VARCHAR) AS v FROM raw_immutable_snapshot WHERE ${qCol} IS NOT NULL AND TRIM(CAST(${qCol} AS VARCHAR)) <> '';`,
+        );
+        const vals = (distinctReader.getRowsJson() as unknown[][])
+          .map((r) => (r[0] === null || r[0] === undefined ? "" : String(r[0])))
+          .filter(Boolean);
+        distinctReader.closeSync();
+        if (vals.length > 0) {
+          rawSnapshotSeedPairs.push({ col, values: vals });
+        }
+      }
     } finally {
       conn.closeSync();
     }
@@ -239,6 +380,68 @@ export async function exportDeliveryPack(
     const maybeClose = (instance as unknown as { closeSync?: () => void }).closeSync;
     if (typeof maybeClose === "function") maybeClose.call(instance);
   }
+
+  // Guard against accidentally overwriting source files, gate artifacts, or existing explicit targets.
+  const plannedXlsxPath =
+    format === "xlsx" || format === "both"
+      ? (explicitXlsxPath ?? path.join(outDir, "delivery_pack.xlsx"))
+      : undefined;
+  const plannedCsvPath =
+    format === "csv" || format === "both"
+      ? (explicitCsvPath ?? path.join(outDir, "clean_verified.csv"))
+      : undefined;
+
+  const protectedCanonical = new Set<string>([
+    resolveCanonicalTarget(duckdbPath),
+    resolveCanonicalTarget(path.join(runDir, "gate_receipt.json")),
+    resolveCanonicalTarget(path.join(runDir, "report.json")),
+    resolveCanonicalTarget(path.join(runDir, "cases_manifest.json")),
+    resolveCanonicalTarget(path.join(runDir, "gate_summary.json")),
+    resolveCanonicalTarget(path.join(runDir, "engine_audit.jsonl")),
+  ]);
+  if (report?.sourcePath) {
+    protectedCanonical.add(resolveCanonicalTarget(report.sourcePath));
+  }
+  if (meta.source_file && path.isAbsolute(meta.source_file)) {
+    protectedCanonical.add(resolveCanonicalTarget(meta.source_file));
+  }
+
+  const assertSafeDeliveryTarget = (targetPath: string, isExplicitFile: boolean): void => {
+    const canonical = resolveCanonicalTarget(targetPath);
+    if (protectedCanonical.has(canonical)) {
+      throw new Error(`Refusing to overwrite protected source or gate artifact: ${targetPath}`);
+    }
+    if (fs.existsSync(targetPath)) {
+      const stat = fs.lstatSync(targetPath);
+      if (stat.isDirectory()) {
+        throw new Error(`Delivery target path is a directory: ${targetPath}`);
+      }
+      if (meta.source_sha256 && path.basename(targetPath) === path.basename(meta.source_file)) {
+        const existingSha = createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex");
+        if (existingSha === meta.source_sha256) {
+          throw new Error(`Refusing to overwrite source dataset file: ${targetPath}`);
+        }
+      }
+      if (isExplicitFile && !options.overwrite) {
+        throw new Error(
+          `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
+        );
+      }
+    }
+  };
+
+  if (options.out) {
+    const rawOut = path.resolve(options.out);
+    if (protectedCanonical.has(resolveCanonicalTarget(rawOut))) {
+      throw new Error(`Refusing to overwrite protected source or gate artifact: ${rawOut}`);
+    }
+    if (!explicitXlsxPath && !explicitCsvPath && fs.existsSync(rawOut) && !fs.statSync(rawOut).isDirectory()) {
+      throw new Error(`Refusing to overwrite existing file '${rawOut}': expected an output directory path.`);
+    }
+  }
+
+  if (plannedXlsxPath) assertSafeDeliveryTarget(plannedXlsxPath, Boolean(explicitXlsxPath));
+  if (plannedCsvPath) assertSafeDeliveryTarget(plannedCsvPath, Boolean(explicitCsvPath));
 
   const excludedSensitiveCols = [...(meta.excluded_sensitive_columns ?? [])];
   const excludedLower = new Set(excludedSensitiveCols.map((c) => c.toLowerCase()));
@@ -271,7 +474,7 @@ export async function exportDeliveryPack(
         for (const [k, v] of Object.entries(rawRec)) {
           if (k === "_source_sha256") continue;
           if (excludedLower.has(k.toLowerCase())) continue;
-          parsedRec[k] = v;
+          setOwnProp(parsedRec, k, v);
         }
       }
     } catch {
@@ -313,24 +516,35 @@ export async function exportDeliveryPack(
       sampleRows: [],
     };
 
-  // Pre-seed shared PrivacyChain from raw clean rows, raw unfiltered quarantine records,
-  // quarantine PK values under meta.primary_key, and report sampleRows.
-  const seedRow = async (row: Record<string, unknown>): Promise<void> => {
+  // Batch-seed shared PrivacyChain.known BEFORE any detect() pass so the Aho-Corasick trie builds once.
+  // Sources: raw_immutable_snapshot sensitive cols, clean rows, unfiltered quarantine records, PK values, sampleRows.
+  const seedCell = (text: string, col: string): void => {
+    for (const s of columnRules(text, col)) {
+      sharedChain.known.add(text.slice(s.start, s.end), s.kind);
+    }
+    for (const s of valueRules(text, col)) {
+      sharedChain.known.add(text.slice(s.start, s.end), s.kind);
+    }
+  };
+  const seedRow = (row: Record<string, unknown>): void => {
     for (const [k, v] of Object.entries(row)) {
       if (typeof v === "string" || typeof v === "number") {
-        await sharedChain.detect(String(v), k, false, true);
+        seedCell(String(v), k);
       }
     }
   };
-  for (const r of rawCleanRows) await seedRow(r);
-  for (const r of rawUnfilteredQuarantineRecords) await seedRow(r);
+  for (const { col, values } of rawSnapshotSeedPairs) {
+    for (const v of values) seedCell(v, col);
+  }
+  for (const r of rawCleanRows) seedRow(r);
+  for (const r of rawUnfilteredQuarantineRecords) seedRow(r);
   if (meta.primary_key) {
     for (const m of quarantineMetaRows) {
-      if (m.pkVal) await sharedChain.detect(m.pkVal, meta.primary_key, false, true);
+      if (m.pkVal) seedCell(m.pkVal, meta.primary_key);
     }
   }
   if (report?.profile?.sampleRows) {
-    for (const r of report.profile.sampleRows) await seedRow(r);
+    for (const r of report.profile.sampleRows) seedRow(r);
   }
 
   // Sheet 1: 洁净数据_已脱敏
@@ -344,7 +558,7 @@ export async function exportDeliveryPack(
   const cleanProjectionRows = rawCleanRows.map((r) => {
     const obj: Record<string, unknown> = {};
     for (const col of visibleCleanHeaders) {
-      obj[col] = r[col] ?? null;
+      setOwnProp(obj, col, Object.hasOwn(r, col) ? (r[col] ?? null) : null);
     }
     return obj;
   });
@@ -358,7 +572,7 @@ export async function exportDeliveryPack(
   });
   const cleanMatrix = safeCleanRows.map((row) =>
     visibleCleanHeaders.map((col) => {
-      const val = row[col];
+      const val = Object.hasOwn(row, col) ? row[col] : null;
       return val === undefined ? null : (val as string | number | boolean | null);
     }),
   );
@@ -420,7 +634,7 @@ export async function exportDeliveryPack(
     meta.raw_row_count ===
     meta.clean_row_count + meta.quarantined_conflict_rows + deduplicatedRowCount;
   const activeRulesCount = countActiveRules(runDir, summary?.rulesPath, Boolean(summary?.includeCanary));
-  const afterHealth = resolveAfterHealth(meta, report, quarantinedFindingIds);
+  const afterHealth = resolveAfterHealth(runDir, meta, report, quarantinedFindingIds);
   const chainHeadHash = meta.chain_head_hash ?? "";
 
   const receiptHeaders = ["核验项目", "验收结果", "说明"];
@@ -467,7 +681,7 @@ export async function exportDeliveryPack(
   let xlsxPath: string | undefined;
   let csvPath: string | undefined;
 
-  if (format === "xlsx" || format === "both") {
+  if (plannedXlsxPath) {
     const sheets: XlsxSheetInput[] = [
       {
         name: "洁净数据_已脱敏",
@@ -489,13 +703,13 @@ export async function exportDeliveryPack(
       },
     ];
     const buf = buildXlsxBuffer(sheets, { escapeFormulas });
-    xlsxPath = explicitXlsxPath ?? path.join(outDir, "delivery_pack.xlsx");
+    xlsxPath = plannedXlsxPath;
     atomicWriteBuffer(xlsxPath, buf);
   }
 
-  if (format === "csv" || format === "both") {
+  if (plannedCsvPath) {
     const csvBuf = buildUtf8BomCsv(visibleCleanHeaders, cleanMatrix, escapeFormulas);
-    csvPath = explicitCsvPath ?? path.join(outDir, "clean_verified.csv");
+    csvPath = plannedCsvPath;
     atomicWriteBuffer(csvPath, csvBuf);
   }
 

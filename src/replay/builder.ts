@@ -384,8 +384,22 @@ export async function redactReplayData<T>(
       if (value === null || typeof value === "boolean") return value;
       if (typeof value === "string" || typeof value === "number") {
         const text = String(value);
+        if (!transform) {
+          if (chain instanceof PrivacyChain) {
+            if (!isStructuralHashField(column, text)) {
+              for (const s of columnRules(text, column)) {
+                chain.known.add(text.slice(s.start, s.end), s.kind);
+              }
+              for (const s of valueRules(text, column)) {
+                chain.known.add(text.slice(s.start, s.end), s.kind);
+              }
+            }
+          } else {
+            await scan(text, column, true, forceFreeText);
+          }
+          return value;
+        }
         const spans = mergeSpans(await scan(text, column, true, forceFreeText));
-        if (!transform) return value;
         if (spans.length === 0) return value;
         let out = text;
         for (const span of [...spans].reverse()) {
@@ -685,7 +699,17 @@ export async function redactRowsForDisplay(
   for (const row of rows) {
     for (const [k, v] of Object.entries(row)) {
       if (typeof v === "string" || typeof v === "number") {
-        await chain.detect(String(v), k, false, true);
+        const text = String(v);
+        if (chain instanceof PrivacyChain) {
+          for (const s of columnRules(text, k)) {
+            chain.known.add(text.slice(s.start, s.end), s.kind);
+          }
+          for (const s of valueRules(text, k)) {
+            chain.known.add(text.slice(s.start, s.end), s.kind);
+          }
+        } else {
+          await chain.detect(text, k, false, true);
+        }
       }
     }
   }

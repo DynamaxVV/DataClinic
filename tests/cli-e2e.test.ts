@@ -509,12 +509,46 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     assert.ok(Array.isArray(sentinelCase.uiHints?.trialDiffs) && sentinelCase.uiHints.trialDiffs.length > 0);
     assert.ok(!JSON.stringify(manifest).includes('13800138000'));
 
-    // 4. deliver CLI subcommand generates both .xlsx and UTF-8 BOM .csv
+    // 4. deliver CLI subcommand generates both .xlsx and UTF-8 BOM .csv, and refuses clobbering explicit existing file without --force
     const deliverStdout = cli('deliver', '--run', out, '--format', 'both', '--out', deliveryOut);
     const deliverJson = JSON.parse(deliverStdout) as { ok: boolean; xlsxPath: string; csvPath: string };
     assert.equal(deliverJson.ok, true);
     assert.ok(fs.existsSync(deliverJson.xlsxPath));
     assert.ok(fs.existsSync(deliverJson.csvPath));
+
+    const explicitExisting = path.join(dir, 'existing-export.xlsx');
+    fs.writeFileSync(explicitExisting, 'sentinel-content', 'utf8');
+    const noForce = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'deliver', '--run', out, '--format', 'xlsx', '--out', explicitExisting],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(noForce.status, 0);
+    assert.match(noForce.stderr + noForce.stdout, /Refusing to overwrite existing file/);
+    assert.equal(fs.readFileSync(explicitExisting, 'utf8'), 'sentinel-content');
+    cli('deliver', '--run', out, '--format', 'xlsx', '--out', explicitExisting, '--force');
+    assert.notEqual(fs.readFileSync(explicitExisting, 'utf8'), 'sentinel-content');
+
+    // 4b. --no-auto-approve succeeds by default with pendingCaseCount/hasPendingReviews in gate_summary.json,
+    //     while --fail-on-pending fails closed cleanly
+    const pendingOut = path.join(dir, 'gate-pending');
+    cli('gate', source, '--no-auto-approve', '--out', pendingOut);
+    const pendingSummary = JSON.parse(fs.readFileSync(path.join(pendingOut, 'gate_summary.json'), 'utf8')) as {
+      pendingCaseCount: number;
+      pendingCaseIds: string[];
+      hasPendingReviews: boolean;
+    };
+    assert.ok(pendingSummary.pendingCaseCount > 0);
+    assert.equal(pendingSummary.hasPendingReviews, true);
+    assert.equal(pendingSummary.pendingCaseIds.length, pendingSummary.pendingCaseCount);
+
+    const failOnPending = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', source, '--no-auto-approve', '--fail-on-pending', '--out', path.join(dir, 'gate-strict')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(failOnPending.status, 0);
+    assert.match(failOnPending.stderr + failOnPending.stdout, /PENDING_REVIEWS/);
 
     // 5. Multi-sheet XLSX cross-sheet guard: Sheet A --report / --decisions MUST NOT apply to Sheet B
     const { buildXlsxBuffer } = await import('../src/export/xlsx-writer.js');
@@ -586,6 +620,33 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     );
     assert.notEqual(crossDecisions.status, 0);
     assert.match(crossDecisions.stderr + crossDecisions.stdout, /SHEET_MISMATCH|SOURCE_HASH_DRIFT/);
+
+    // 5b. Unlabelled legacy --report / --decisions (missing sheetName & datasetKey) are REJECTED on multi-sheet XLSX
+    const rawSheetAReport = JSON.parse(fs.readFileSync(path.join(sheetAOut, 'report.json'), 'utf8')) as Record<string, unknown>;
+    delete rawSheetAReport.datasetKey;
+    delete rawSheetAReport.sheetName;
+    if (rawSheetAReport.profile && typeof rawSheetAReport.profile === 'object') {
+      delete (rawSheetAReport.profile as Record<string, unknown>).sheetName;
+    }
+    const unlabelledReportPath = path.join(dir, 'unlabelled-report.json');
+    fs.writeFileSync(unlabelledReportPath, JSON.stringify(rawSheetAReport), 'utf8');
+    const unlabelledReportRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetB', '--report', unlabelledReportPath, '--out', path.join(dir, 'sheetB-unlabelled-r')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(unlabelledReportRun.status, 0);
+    assert.match(unlabelledReportRun.stderr + unlabelledReportRun.stdout, /SHEET_MISMATCH/);
+
+    const unlabelledDecPath = path.join(dir, 'unlabelled-decisions.json');
+    fs.writeFileSync(unlabelledDecPath, JSON.stringify([]), 'utf8');
+    const unlabelledDecRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetB', '--decisions', unlabelledDecPath, '--out', path.join(dir, 'sheetB-unlabelled-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(unlabelledDecRun.status, 0);
+    assert.match(unlabelledDecRun.stderr + unlabelledDecRun.stdout, /SHEET_MISMATCH/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -280,6 +280,176 @@ function isSafeAggregateInner(fnName: string, rawInner: string): boolean {
   return SIMPLE_COL_REF_RE.test(expr);
 }
 
+const SAFE_CASE_LITERAL_RE = /^(?:[+-]?\d+(?:\.\d+)?|''|NULL)$/i;
+const CASE_NULLITY_FORBIDDEN_KW = new Set([
+  "SELECT",
+  "CASE",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "END",
+  "IN",
+  "BETWEEN",
+  "LIKE",
+  "GLOB",
+  "REGEXP",
+  "MATCH",
+  "EXISTS",
+  "DISTINCT",
+  "TRUE",
+  "FALSE",
+]);
+
+/**
+ * Validate that a `CASE WHEN <cond>` predicate is strictly composed of `<colRef> IS [NOT] NULL`
+ * atoms joined only by `AND`/`OR` and balanced parentheses — rejecting any comparisons (`=`, `<>`,
+ * `!=`, `<`, `>`, `IN`, `BETWEEN`, `LIKE`, `GLOB`), literals (`1 IS NOT NULL`), or function calls.
+ */
+function isPureNullityCondition(cond: string): boolean {
+  type Tok =
+    | { kind: "LPAREN" | "RPAREN" | "AND" | "OR" | "IS" | "NOT" | "NULL" }
+    | { kind: "IDENT" };
+
+  const tokens: Tok[] = [];
+  let i = 0;
+  while (i < cond.length) {
+    const ch = cond[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "LPAREN" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "RPAREN" });
+      i += 1;
+      continue;
+    }
+    const readIdentPart = (): boolean => {
+      const c = cond[i];
+      if (c === '"' || c === "`" || c === "[") {
+        const endChar = c === "[" ? "]" : c;
+        i += 1;
+        let closed = false;
+        while (i < cond.length) {
+          if (cond[i] === endChar && endChar !== "]" && cond[i + 1] === endChar) {
+            i += 2;
+          } else if (cond[i] === endChar) {
+            i += 1;
+            closed = true;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+        return closed;
+      }
+      const m = /^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*/.exec(cond.slice(i));
+      if (!m) return false;
+      i += m[0].length;
+      return true;
+    };
+
+    const start = i;
+    if (!readIdentPart()) return false;
+    const rawFirst = cond.slice(start, i);
+    const isQuoted = rawFirst[0] === '"' || rawFirst[0] === "`" || rawFirst[0] === "[";
+    if (!isQuoted && cond[i] !== ".") {
+      const upper = rawFirst.toUpperCase();
+      if (upper === "AND") {
+        tokens.push({ kind: "AND" });
+        continue;
+      }
+      if (upper === "OR") {
+        tokens.push({ kind: "OR" });
+        continue;
+      }
+      if (upper === "IS") {
+        tokens.push({ kind: "IS" });
+        continue;
+      }
+      if (upper === "NOT") {
+        tokens.push({ kind: "NOT" });
+        continue;
+      }
+      if (upper === "NULL") {
+        tokens.push({ kind: "NULL" });
+        continue;
+      }
+      if (CASE_NULLITY_FORBIDDEN_KW.has(upper)) return false;
+    }
+    if (cond[i] === ".") {
+      i += 1;
+      if (!readIdentPart()) return false;
+    }
+    let k = i;
+    while (k < cond.length && /\s/.test(cond[k])) k += 1;
+    if (cond[k] === "(") return false;
+    tokens.push({ kind: "IDENT" });
+  }
+
+  if (tokens.length === 0) return false;
+  let pos = 0;
+  const parseExpr = (): boolean => {
+    if (!parseAtom()) return false;
+    while (pos < tokens.length && (tokens[pos].kind === "AND" || tokens[pos].kind === "OR")) {
+      pos += 1;
+      if (!parseAtom()) return false;
+    }
+    return true;
+  };
+  const parseAtom = (): boolean => {
+    if (pos >= tokens.length) return false;
+    if (tokens[pos].kind === "LPAREN") {
+      pos += 1;
+      if (!parseExpr()) return false;
+      if (pos >= tokens.length || tokens[pos].kind !== "RPAREN") return false;
+      pos += 1;
+      return true;
+    }
+    if (tokens[pos].kind !== "IDENT") return false;
+    pos += 1;
+    if (pos >= tokens.length || tokens[pos].kind !== "IS") return false;
+    pos += 1;
+    if (pos < tokens.length && tokens[pos].kind === "NOT") pos += 1;
+    if (pos >= tokens.length || tokens[pos].kind !== "NULL") return false;
+    pos += 1;
+    return true;
+  };
+
+  return parseExpr() && pos === tokens.length;
+}
+
+function isSafeNullityCaseBlock(block: string): boolean {
+  const trimmed = block.trim();
+  if (!/^CASE\s+/i.test(trimmed) || !/\s+END$/i.test(trimmed)) return false;
+  if (/\bCASE\b/i.test(trimmed.slice(4))) return false;
+  const body = trimmed.slice(4, -3).trim();
+
+  let branchesPart = body;
+  const elseMatch = /\s+ELSE\s+([^\s]+)$/i.exec(body);
+  if (elseMatch) {
+    if (!SAFE_CASE_LITERAL_RE.test(elseMatch[1].trim())) return false;
+    branchesPart = body.slice(0, elseMatch.index).trim();
+  }
+
+  const whenBranches = branchesPart.split(/\bWHEN\b/i);
+  if (whenBranches.length < 2 || whenBranches[0].trim() !== "") return false;
+  for (let idx = 1; idx < whenBranches.length; idx += 1) {
+    const branch = whenBranches[idx].trim();
+    const thenIdx = branch.search(/\bTHEN\b/i);
+    if (thenIdx <= 0) return false;
+    const cond = branch.slice(0, thenIdx).trim();
+    const thenVal = branch.slice(thenIdx + 4).trim();
+    if (!SAFE_CASE_LITERAL_RE.test(thenVal)) return false;
+    if (!isPureNullityCondition(cond)) return false;
+  }
+  return true;
+}
+
 /** Strip balanced `COUNT(...)` and `LENGTH(...)` calls only when their argument is a safe column/wildcard wrapper. */
 export function stripSafeAggregateWrappers(projection: string): string {
   let out = "";
@@ -348,18 +518,11 @@ export function stripSafeAggregateWrappers(projection: string): string {
     i += 1;
   }
 
-  // Only strip a CASE WHEN ... END block if it is non-nested, checks IS [NOT] NULL without string-probing functions,
-  // and EVERY THEN and ELSE branch returns strictly a scalar literal (number, empty string '', or NULL).
-  const safeCaseBlockRe =
-    /^CASE(?:\s+WHEN\s+(?:[^()]|\([^()]*\))+?\s+THEN\s+(?:[+-]?\d+(?:\.\d+)?|''|NULL))+(?:\s+ELSE\s+(?:[+-]?\d+(?:\.\d+)?|''|NULL))?\s+END$/i;
-  return out.replace(/\bCASE\s+WHEN[\s\S]*?\bEND\b/gi, (block) => {
-    if (/\bCASE\b/i.test(block.slice(4))) return block;
-    if (!/\bIS\s+(?:NOT\s+)?NULL\b/i.test(block)) return block;
-    if (/\b(?:SELECT|LIKE|GLOB|SUBSTR|SUBSTRING|INSTR|UNICODE|HEX|PRINTF|CHAR|REPLACE)\b/i.test(block)) {
-      return block;
-    }
-    return safeCaseBlockRe.test(block.trim()) ? " " : block;
-  });
+  // Only strip a CASE WHEN ... END block if it is non-nested, EVERY WHEN predicate is strictly
+  // `<col> IS [NOT] NULL` (joined only by AND/OR/parens), and EVERY THEN/ELSE branch is a scalar literal.
+  return out.replace(/\bCASE\s+WHEN[\s\S]*?\bEND\b/gi, (block) =>
+    isSafeNullityCaseBlock(block) ? " " : block,
+  );
 }
 
 /**

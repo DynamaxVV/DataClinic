@@ -39,6 +39,7 @@ import type {
   DiagnosticPlugin,
   DiagnosticReport,
   DiagnosticStrategy,
+  GateCaseFile,
   GateDecisionManifest,
   HumanCaseDecisionInput,
   PrivacyMode,
@@ -87,6 +88,7 @@ const COMPILE_OPTIONS = {
       "regression-out": { type: "string" },
       "sensitive-cols": { type: "string" },
       "no-auto-approve": { type: "boolean", default: false },
+      "fail-on-pending": { type: "boolean", default: false },
       "max-turns": { type: "string", default: "10" },
       "cache-dir": { type: "string" },
       rules: { type: "string" },
@@ -558,13 +560,13 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           `SOURCE_HASH_DRIFT: --report hash (${existingReport.sourceHash.slice(0, 12)}) does not match dataset (${ws.profile.sourceHash.slice(0, 12)}).`,
         );
       }
-      if (
-        typeof existingReport.datasetKey === "string" &&
-        existingReport.datasetKey.trim() &&
-        existingReport.datasetKey !== expectedDatasetKey
-      ) {
+      const reportDatasetKey =
+        typeof existingReport.datasetKey === "string" && existingReport.datasetKey.trim()
+          ? existingReport.datasetKey.trim()
+          : undefined;
+      if (reportDatasetKey && reportDatasetKey !== expectedDatasetKey) {
         throw new Error(
-          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report datasetKey (${existingReport.datasetKey}) does not match current sheet (${expectedDatasetKey}).`,
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report datasetKey (${reportDatasetKey}) does not match current sheet (${expectedDatasetKey}).`,
         );
       }
       const reportSheet =
@@ -574,6 +576,11 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       if (reportSheet && reportSheet !== ws.profile.sheetName) {
         throw new Error(
           `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report sheet '${reportSheet}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
+        );
+      }
+      if (ws.profile.sheetName && !reportDatasetKey && !reportSheet) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --report is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
         );
       }
       if (existingReport.outboundPayloadHash) {
@@ -663,6 +670,11 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions sheet '${parsedDec.sheetName}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
         );
       }
+      if (ws.profile.sheetName && !parsedDec.datasetKey && !parsedDec.sheetName) {
+        throw new Error(
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
+        );
+      }
       cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
         ws.profile,
         cases,
@@ -672,7 +684,24 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       const regTarget = values["regression-out"]
         ? path.resolve(values["regression-out"])
         : path.join(outDir, "golden_regression.jsonl");
-      appendHumanGoldenRegression(regTarget, cases);
+      (
+        appendHumanGoldenRegression as (
+          filePath: string,
+          cases: GateCaseFile[],
+          opts?: { datasetKey?: string },
+        ) => number
+      )(regTarget, cases, { datasetKey });
+    }
+
+    const pendingCaseIds = cases
+      .filter((c) => c.status === "pending_review")
+      .map((c) => c.caseId);
+    const pendingCaseCount = pendingCaseIds.length;
+    const hasPendingReviews = pendingCaseCount > 0;
+    if (values["fail-on-pending"] && hasPendingReviews) {
+      throw new Error(
+        `PENDING_REVIEWS: ${pendingCaseCount} case(s) remain pending_review under --fail-on-pending: [${pendingCaseIds.join(", ")}].`,
+      );
     }
 
     const manifest = createDecisionManifest(ws.profile, privacyMode, cases);
@@ -759,6 +788,9 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           datasetKey,
           sheetName: ws.profile.sheetName ?? null,
           availableSheets: ws.profile.availableSheets ?? [],
+          pendingCaseCount,
+          pendingCaseIds,
+          hasPendingReviews,
           extraSensitiveColumns,
           ...(values.rules ? {rulesPath: new RuleStore(values.rules).rulesPath} : {}),
           includeCanary: values['include-canary'],
@@ -1186,12 +1218,13 @@ async function cmdDeliver(argv: string[]): Promise<void> {
       run: { type: "string" },
       format: { type: "string", default: "both" },
       out: { type: "string" },
+      force: { type: "boolean", default: false },
       "no-escape-formulas": { type: "boolean", default: false },
     },
   });
   if (!values.run) {
     throw new Error(
-      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--no-escape-formulas]",
+      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--no-escape-formulas]",
     );
   }
   const fmt = (values.format ?? "both").trim().toLowerCase();
@@ -1202,6 +1235,7 @@ async function cmdDeliver(argv: string[]): Promise<void> {
     runDir: values.run,
     format: fmt as DeliveryExportFormat,
     out: values.out,
+    overwrite: values.force,
     escapeFormulas: !values["no-escape-formulas"],
   });
   console.log(JSON.stringify({ ok: true, ...result }, null, 2));

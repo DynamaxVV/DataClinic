@@ -348,6 +348,28 @@ interface SparseXlsxRow {
   hasNonTextCell: boolean;
 }
 
+const UNMERGED_BANNER_TEXT_RE =
+  /(?:表|清单|明细|统计|汇总|台账|台帐|报告|说明|一览|目录|报表|report|summary|table|statement|list)\s*$|20\d{2}|[：:—–-]|\s+\S/i;
+
+function looksLikeTitleBannerText(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 4) return false;
+  return UNMERGED_BANNER_TEXT_RE.test(t);
+}
+
+function looksLikeHeaderRow(row: SparseXlsxRow): boolean {
+  if (row.nonEmptyCols.length < 2 || row.hasNonTextCell) return false;
+  const seen = new Set<string>();
+  for (const col of row.nonEmptyCols) {
+    const val = (row.cells.get(col) ?? "").trim();
+    if (!val || val.length > 64) return false;
+    const key = val.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
 export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
   const archive = new XlsxArchive(raw);
   const book = workbook(archive);
@@ -486,11 +508,14 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
           else if (candidateBanner) blankRowsAfterBanner += 1;
         } else if (!candidateBanner) {
           // Only buffer A1 as a potential title banner when row 1 has a single non-empty cell in col 0
-          // AND either A1 participates in a horizontal merge (>=2 cols) or row 1 declared no trailing empty <c> cells.
+          // AND either A1 participates in a horizontal merge (>=2 cols) OR row 1 declared no trailing
+          // empty <c> cells AND A1's text clearly reads like a report title/banner.
+          const a1Text = sparse.cells.get(0) ?? "";
           if (
             nonEmptyCols.length === 1 &&
             nonEmptyCols[0] === 0 &&
-            (mergedBannerRows.has(sparse.rowNo) || sparse.maxDeclaredCol === 0)
+            (mergedBannerRows.has(sparse.rowNo) ||
+              (sparse.maxDeclaredCol === 0 && looksLikeTitleBannerText(a1Text)))
           ) {
             candidateBanner = sparse;
           } else {
@@ -502,12 +527,12 @@ export function readXlsx(raw: Buffer, selector?: string | number): ParsedTable {
             candidateBanner = undefined;
             blankRowsAfterBanner = 0;
             lockHeaders(sparse);
-          } else if (nonEmptyCols.length >= 2 && !sparse.hasNonTextCell) {
-            // Unmerged A1 followed by an all-text multi-column row: wait for a 3rd non-empty row
-            // so a 2-row table like ['name', ''] + ['Alice', 'extra'] is never misread as banner + 0 rows.
+          } else if (looksLikeHeaderRow(sparse)) {
+            // Unmerged banner-like A1 followed by distinct short non-numeric header cells:
+            // wait for a 3rd non-empty data row before dropping row 1.
             candidateHeaderRow = sparse;
           } else {
-            // Genuine 1-column sheet or row 2 contains numeric/date/boolean data -> row 1 is the header.
+            // Genuine 1-column sheet or row 2 does not look like headers -> row 1 is the header.
             lockHeaders(candidateBanner);
             candidateBanner = undefined;
             pendingBlankRows += blankRowsAfterBanner;

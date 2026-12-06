@@ -394,6 +394,19 @@ describe("multi-format ingestion", () => {
     assert.deepEqual(parsedMerged.headers, ["编号", "名称"]);
     assert.equal(parsedMerged.rows.length, 1);
 
+    // 2c. Unmerged single-cell row 1 ['name'] followed by 2 multi-column text data rows ['Alice','extra'], ['Bob','more']
+    //     must NOT drop 'name' as a title banner because 'name' has no title-banner evidence.
+    const threeRowUnmergedSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Alice</t></is></c><c r="B2" t="inlineStr"><is><t>extra</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c><c r="B3" t="inlineStr"><is><t>more</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedThreeRow = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: threeRowUnmergedSheet } : e))),
+    );
+    assert.deepEqual(parsedThreeRow.headers, ["name"]);
+    assert.equal(parsedThreeRow.malformed.length, 2);
+
     // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
     const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
     const sparseBuf = zip(
