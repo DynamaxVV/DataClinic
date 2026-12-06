@@ -17,7 +17,9 @@
     "test": "node --no-warnings --import tsx/esm --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "contracts:gen": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts",
-    "contracts:check": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts --check"
+    "contracts:check": "node --no-warnings --import tsx/esm scripts/gen-contracts.ts --check",
+    "desktop:build": "bash scripts/build-macos-app.sh",
+    "desktop:open": "bash scripts/build-macos-app.sh --open"
   },
   "dependencies": {
     "@duckdb/node-api": "^2.0.1-r.1",
