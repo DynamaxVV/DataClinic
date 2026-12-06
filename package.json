@@ -10,6 +10,7 @@
     "verify": "node --no-warnings --import tsx/esm src/cli.ts verify",
     "verify:export": "node --no-warnings --import tsx/esm src/cli.ts verify-export",
     "studio": "node --no-warnings --import tsx/esm src/cli.ts studio",
+    "start": "node --no-warnings --import tsx/esm src/cli.ts studio",
     "mcp": "node --no-warnings --import tsx/esm src/cli.ts mcp",
     "bench": "node --no-warnings --import tsx/esm src/cli.ts bench",
     "eval": "node --no-warnings --import tsx/esm golden/run.ts",

@@ -2518,4 +2518,376 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       "停车场名称",
     ]);
   });
+
+  it("Workbench launcher mode: zero-arg start, upload/path/run open, settings live-switch, and ready-to-paste vs sanitized MCP config", async () => {
+    const dir = makeTempDir("dataclinic-workbench-test-");
+    const runsDir = path.join(dir, "runs");
+    const localCsvPath = path.join(dir, "local_table.csv");
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.writeFileSync(
+      localCsvPath,
+      [
+        "编号,姓名,联系电话,数量,备注",
+        "L001,张三,13812345678,10.0,无",
+        "L002,李四,13912345678,20,正常",
+        "L003,王五,13712345678,30.0,无",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const localCsvBefore = fs.readFileSync(localCsvPath, "utf8");
+
+    const uploadedCsvContent = [
+      "编号,金额,说明",
+      "U001,100.0,正常",
+      "U002,200,暂无",
+      "U003,300.0,正常",
+    ].join("\n") + "\n";
+
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    let sse: SseCollector | undefined;
+
+    try {
+      studio = await startStudioServer({
+        runsDir,
+        maxUploadBytes: 1024,
+        port: 0,
+      });
+
+      const token = studio.sessionToken;
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": token,
+      };
+
+      // Security checks on all new Workbench endpoints: missing token -> 403, cross-origin -> 403
+      assert.equal((await fetch(`${studio.url}/api/runs`)).status, 403);
+      assert.equal((await fetch(`${studio.url}/api/mcp-config`)).status, 403);
+      assert.equal(
+        (await fetch(`${studio.url}/api/sources/upload`, { method: "POST", body: "a,b\n1,2\n" })).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${studio.url}/api/session/open`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "run", runId: "x" }),
+          })
+        ).status,
+        403,
+      );
+      const badOriginUpload = await rawHttpRequest({
+        hostname: "127.0.0.1",
+        port: studio.port,
+        path: "/api/sources/upload",
+        method: "POST",
+        headers: {
+          Host: `127.0.0.1:${studio.port}`,
+          Origin: "http://evil.example",
+          "X-Studio-Token": token,
+          "X-Filename": "ok.csv",
+          "Content-Type": "application/octet-stream",
+        },
+        body: "a,b\n1,2\n",
+      });
+      assert.equal(badOriginUpload.statusCode, 403);
+
+      // Launcher HTML: zero external URLs, zero /Users/ leaks, launcher UI controls present
+      const homeHtml = await (await fetch(`${studio.url}/`)).text();
+      assertZeroExternalUrls(homeHtml);
+      assert.equal(homeHtml.includes("/Users/"), false, "Studio HTML must not contain /Users/");
+      assert.ok(homeHtml.includes("拖入或选择表格文件"));
+      assert.ok(homeHtml.includes("开始体检并编译闸门"));
+      assert.ok(homeHtml.includes("打开 / 切换表"));
+      assert.ok(homeHtml.includes("复制脱敏模板"));
+      assert.ok(homeHtml.includes("提炼模式"));
+
+      // Launcher mode GET /api/state returns hasSession: false with safe empty defaults
+      const initStateRes = await fetch(`${studio.url}/api/state`, { headers });
+      assert.equal(initStateRes.status, 200);
+      const initStateText = await initStateRes.text();
+      assert.equal(initStateText.includes("/Users/"), false);
+      const initState = JSON.parse(initStateText) as {
+        hasSession: boolean;
+        runId: string | null;
+        sourceFormat: string | null;
+        sheetName: string | null;
+        availableSheets: string[];
+        distillMode: string;
+        modelId: string;
+        gateAvailable: boolean;
+        cases: unknown[];
+        rules: unknown[];
+        mcpSnippet: Record<string, unknown>;
+      };
+      assert.equal(initState.hasSession, false);
+      assert.equal(initState.runId, null);
+      assert.equal(initState.gateAvailable, false);
+      assert.deepEqual(initState.cases, []);
+      assert.deepEqual(initState.rules, []);
+      assert.deepEqual(initState.availableSheets, []);
+      assert.equal(initState.distillMode, "offline");
+      assert.equal(studio.getActiveSession(), null);
+
+      // Before compiling any gate: /api/mcp-config?format=ready -> 409; sanitized -> 200
+      const mcpBeforeRes = await fetch(`${studio.url}/api/mcp-config?format=ready`, { headers });
+      assert.equal(mcpBeforeRes.status, 409);
+      const mcpSanitizedBefore = (await (
+        await fetch(`${studio.url}/api/mcp-config?format=sanitized`, { headers })
+      ).json()) as { ok: boolean; data: { format: string; snippet: Record<string, unknown> } };
+      assert.equal(mcpSanitizedBefore.ok, true);
+      assert.equal(mcpSanitizedBefore.data.format, "sanitized");
+      assert.ok(JSON.stringify(mcpSanitizedBefore.data.snippet).includes("<DATACLINIC_ROOT>"));
+      assert.ok(JSON.stringify(mcpSanitizedBefore.data.snippet).includes("<GATE_DB>"));
+
+      // Connect SSE to verify session_changed broadcasts
+      sse = await connectSse(`${studio.url}/api/events?token=${encodeURIComponent(token)}`);
+      await sse.waitFor("connected");
+
+      // Upload validation: path traversal rejected (400), unsupported .exe rejected (400), oversized -> 413
+      const baseUrl = studio.url;
+      for (const badName of ["../evil.csv", "nested/evil.csv", "..\\evil.csv", "malware.exe"]) {
+        const badRes = await fetch(`${baseUrl}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Studio-Token": token,
+            "X-Filename": encodeURIComponent(badName),
+          },
+          body: uploadedCsvContent,
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for bad upload filename: ${badName}`);
+      }
+
+      const oversizedRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": token,
+          "X-Filename": encodeURIComponent("too_large.csv"),
+        },
+        body: "a,b\n" + "1,2\n".repeat(400),
+      });
+      assert.equal(oversizedRes.status, 413, "Oversized upload must return HTTP 413");
+
+      // Valid CSV upload -> 200 with safe metadata (zero host paths)
+      const uploadRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": token,
+          "X-Filename": encodeURIComponent("uploaded_sales.csv"),
+        },
+        body: uploadedCsvContent,
+      });
+      assert.equal(uploadRes.status, 200);
+      const uploadText = await uploadRes.text();
+      assert.equal(uploadText.includes("/Users/"), false);
+      assert.equal(uploadText.includes(runsDir), false);
+      const uploadJson = JSON.parse(uploadText) as {
+        ok: true;
+        data: { runId: string; filename: string; format: string; sheets: string[]; sizeBytes: number };
+      };
+      assert.equal(uploadJson.ok, true);
+      assert.equal(uploadJson.data.filename, "uploaded_sales.csv");
+      assert.equal(uploadJson.data.format, "csv");
+      assert.ok(uploadJson.data.runId.startsWith("studio-"));
+      assert.equal(uploadJson.data.sizeBytes, Buffer.byteLength(uploadedCsvContent, "utf8"));
+      const uploadedRunId = uploadJson.data.runId;
+
+      // Reject strategy: "single" under privacyMode: "offline" -> 400
+      const offlineSingleRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "upload",
+          runId: uploadedRunId,
+          privacyMode: "offline",
+          strategy: "single",
+        }),
+      });
+      assert.equal(offlineSingleRes.status, 400);
+      const offlineSingleBody = (await offlineSingleRes.json()) as {
+        ok: false;
+        error: { code: string; message: string };
+      };
+      assert.equal(offlineSingleBody.ok, false);
+      assert.ok(
+        offlineSingleBody.error.code === "PRIVACY_MODE_VIOLATION" ||
+          offlineSingleBody.error.message.includes("PRIVACY_MODE_VIOLATION"),
+      );
+
+      // Reject ../ traversal on runId -> 400
+      const traversalOpenRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: "../outside" }),
+      });
+      assert.equal(traversalOpenRes.status, 400);
+
+      // Open uploaded CSV -> diagnoses + compiles initial verified_gate.duckdb + emits session_changed
+      const openUploadRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "upload",
+          runId: uploadedRunId,
+          privacyMode: "offline",
+          strategy: "non-ai",
+        }),
+      });
+      assert.equal(openUploadRes.status, 200);
+      const openUploadBody = (await openUploadRes.json()) as {
+        ok: true;
+        data: { runId: string; sourceFile: string; pendingCount: number; healthIndex: { data_health_index: number } };
+      };
+      assert.equal(openUploadBody.ok, true);
+      assert.equal(openUploadBody.data.runId, uploadedRunId);
+      assert.equal(openUploadBody.data.sourceFile, "uploaded_sales.csv");
+      await sse.waitFor(
+        "session_changed",
+        (d) => (d as { payload?: { runId?: string } }).payload?.runId === uploadedRunId,
+      );
+
+      // GET /api/state stays sanitized (<DATACLINIC_ROOT>, <GATE_DB>, ZERO /Users/), while /api/mcp-config?format=ready returns real tsx + real .duckdb path
+      const activeStateText = await (await fetch(`${studio.url}/api/state`, { headers })).text();
+      assert.equal(activeStateText.includes("/Users/"), false, "/api/state must never leak /Users/");
+      const activeState = JSON.parse(activeStateText) as {
+        hasSession: boolean;
+        runId: string | null;
+        sourceFile: string;
+        gateAvailable: boolean;
+        distillMode: string;
+        mcpSnippet: { mcpServers: Record<string, { command: string; args: string[] }> };
+      };
+      assert.equal(activeState.hasSession, true);
+      assert.equal(activeState.runId, uploadedRunId);
+      assert.equal(activeState.sourceFile, "uploaded_sales.csv");
+      assert.equal(activeState.gateAvailable, true);
+      assert.ok(JSON.stringify(activeState.mcpSnippet).includes("<DATACLINIC_ROOT>"));
+      assert.ok(JSON.stringify(activeState.mcpSnippet).includes("<GATE_DB>"));
+
+      const readyMcpRes = await fetch(`${studio.url}/api/mcp-config?format=ready`, { headers });
+      assert.equal(readyMcpRes.status, 200);
+      const readyMcpBody = (await readyMcpRes.json()) as {
+        ok: true;
+        data: { format: string; snippet: { mcpServers: Record<string, { command: string; args: string[] }> } };
+      };
+      assert.equal(readyMcpBody.ok, true);
+      assert.equal(readyMcpBody.data.format, "ready");
+      const serverEntry = Object.values(readyMcpBody.data.snippet.mcpServers)[0];
+      assert.ok(serverEntry, "ready MCP snippet must contain a server entry");
+      assert.match(serverEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      assert.equal(serverEntry.args[serverEntry.args.length - 1], path.join(runsDir, uploadedRunId, "verified_gate.duckdb"));
+
+      // Live-switch distillMode via POST /api/session/settings and confirm GET /api/state reflects it
+      const settingsRes = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ distillMode: "redacted" }),
+      });
+      assert.equal(settingsRes.status, 200);
+      const afterSettingsState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        distillMode: string;
+      };
+      assert.equal(afterSettingsState.distillMode, "redacted");
+
+      // Inspect local path (valid file vs directory rejection)
+      const inspectDirRes = await fetch(`${studio.url}/api/sources/inspect-path`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: dir }),
+      });
+      assert.equal(inspectDirRes.status, 400);
+
+      const inspectPathRes = await fetch(`${studio.url}/api/sources/inspect-path`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: localCsvPath }),
+      });
+      assert.equal(inspectPathRes.status, 200);
+      const inspectPathText = await inspectPathRes.text();
+      assert.equal(inspectPathText.includes("/Users/"), false);
+      const inspectPathBody = JSON.parse(inspectPathText) as {
+        ok: true;
+        data: { filename: string; format: string; sizeBytes: number };
+      };
+      assert.equal(inspectPathBody.data.filename, "local_table.csv");
+      assert.equal(inspectPathBody.data.format, "csv");
+
+      // Open local path directly (read-only, without copying into runsDir/<runId>/source)
+      const openPathRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "path",
+          path: localCsvPath,
+          privacyMode: "offline",
+          strategy: "non-ai",
+        }),
+      });
+      assert.equal(openPathRes.status, 200);
+      const openPathBody = (await openPathRes.json()) as {
+        ok: true;
+        data: { runId: string; sourceFile: string };
+      };
+      const pathRunId = openPathBody.data.runId;
+      assert.equal(openPathBody.data.sourceFile, "local_table.csv");
+      assert.equal(fs.readFileSync(localCsvPath, "utf8"), localCsvBefore, "Original local file must stay read-only");
+      assert.equal(
+        fs.existsSync(path.join(runsDir, pathRunId, "source")),
+        false,
+        "mode:'path' must not copy source file into runsDir/<runId>/source",
+      );
+
+      // POST /api/compile rewrites ready-to-paste mcp_config.snippet.json on disk using node_modules/.bin/tsx
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      assert.equal(compileRes.status, 200);
+      const onDiskMcpPath = path.join(runsDir, pathRunId, "mcp_config.snippet.json");
+      assert.ok(fs.existsSync(onDiskMcpPath), "POST /api/compile must write mcp_config.snippet.json");
+      const onDiskMcp = JSON.parse(fs.readFileSync(onDiskMcpPath, "utf8")) as {
+        mcpServers: Record<string, { command: string; args: string[] }>;
+      };
+      const onDiskEntry = Object.values(onDiskMcp.mcpServers)[0];
+      assert.match(onDiskEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      assert.equal(onDiskEntry.args[onDiskEntry.args.length - 1], path.join(runsDir, pathRunId, "verified_gate.duckdb"));
+
+      // GET /api/runs lists both recent runs with zero host absolute paths
+      const runsRes = await fetch(`${studio.url}/api/runs`, { headers });
+      assert.equal(runsRes.status, 200);
+      const runsText = await runsRes.text();
+      assert.equal(runsText.includes("/Users/"), false);
+      assert.equal(runsText.includes(runsDir), false);
+      const runsBody = JSON.parse(runsText) as {
+        ok: true;
+        data: { runs: Array<{ runId: string; sourceFile: string; hasGate: boolean }> };
+      };
+      assert.ok(runsBody.data.runs.some((r) => r.runId === uploadedRunId && r.hasGate));
+      assert.ok(runsBody.data.runs.some((r) => r.runId === pathRunId && r.hasGate));
+
+      // Resume earlier run via mode: "run" -> switches live session back cleanly
+      const reopenRunRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: uploadedRunId }),
+      });
+      assert.equal(reopenRunRes.status, 200);
+      const resumedState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        hasSession: boolean;
+        runId: string;
+        sourceFile: string;
+      };
+      assert.equal(resumedState.hasSession, true);
+      assert.equal(resumedState.runId, uploadedRunId);
+      assert.equal(resumedState.sourceFile, "uploaded_sales.csv");
+    } finally {
+      sse?.close();
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
