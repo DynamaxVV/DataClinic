@@ -764,6 +764,151 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
       } finally {
         await wsPhoneFile.close();
       }
+
+      // 6. R6 regressions:
+      // (a) Major #4: PII-named column header ("13800138000") is redacted in CSV & XLSX Sheet 1 while non-PII cell values survive intact
+      const piiHdrCsv = path.join(dir, "pii-header.csv");
+      const piiHdrRunDir = path.join(dir, "pii-header-run");
+      fs.mkdirSync(piiHdrRunDir, { recursive: true });
+      fs.writeFileSync(piiHdrCsv, "id,13800138000\n1,正常值\n2,另一正常值\n", "utf8");
+      const wsPiiHdr = await createWorkspace({ sourcePath: piiHdrCsv, cacheDir: path.join(dir, "cache-pii-hdr") });
+      try {
+        const hdrHealth = computeDataHealthIndex(wsPiiHdr.profile, []);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsPiiHdr.sqlitePath,
+          profile: wsPiiHdr.profile,
+          healthIndex: hdrHealth,
+          cases: [],
+          privacyMode: "offline",
+          duckdbPath: path.join(piiHdrRunDir, "verified_gate.duckdb"),
+          findings: [],
+        });
+        const hdrDelivered = await exportDeliveryPack({
+          runDir: piiHdrRunDir,
+          format: "both",
+          out: path.join(dir, "pii-hdr-out"),
+        });
+        const hdrSheet1 = readXlsx(fs.readFileSync(hdrDelivered.xlsxPath!), "洁净数据_已脱敏");
+        assert.equal(hdrSheet1.headers.join(",").includes("13800138000"), false, "XLSX Sheet 1 header leaked raw phone");
+        assert.ok(hdrSheet1.headers.some((h) => /\{\{PHONE_[a-z2-7]{8}\}\}/.test(h)), "XLSX Sheet 1 header should be redacted");
+        assert.equal(hdrSheet1.rows[0]?.[1], "正常值", "cell value under PII-named header must not turn into null");
+        assert.equal(hdrSheet1.rows[1]?.[1], "另一正常值");
+
+        const hdrCsvText = fs.readFileSync(hdrDelivered.csvPath!, "utf8");
+        assert.equal(hdrCsvText.includes("13800138000"), false, "CSV header leaked raw phone");
+        assert.ok(hdrCsvText.includes("正常值"), "CSV must preserve non-PII cell value under PII-named header");
+        assert.ok(hdrCsvText.includes("另一正常值"));
+      } finally {
+        await wsPiiHdr.close();
+      }
+
+      // (b) Major #5 & #6: Sheet 2 `findingId` redacts raw PII (e.g. `nonai-dup-pk-13800138000`)
+      // and Sheet 3 `excludedCols`/`droppedCols` run NER to mask person names in stripped/dropped column names
+      const nerMetaCsv = path.join(dir, "ner-meta.csv");
+      const nerMetaRunDir = path.join(dir, "ner-meta-run");
+      fs.mkdirSync(nerMetaRunDir, { recursive: true });
+      fs.writeFileSync(
+        nerMetaCsv,
+        "id,陈志明_联系电话,陈志明_空列,备注\n1,13900139000,,正常\n2,13900139001,,冲突\n",
+        "utf8",
+      );
+      const wsNerMeta = await createWorkspace({ sourcePath: nerMetaCsv, cacheDir: path.join(dir, "cache-ner-meta") });
+      try {
+        const nerMetaHealth = computeDataHealthIndex(wsNerMeta.profile, []);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsNerMeta.sqlitePath,
+          profile: wsNerMeta.profile,
+          healthIndex: nerMetaHealth,
+          cases: [
+            {
+              caseId: "case-drop-empty",
+              findingId: "nonai-empty-or-unnamed-cols",
+              sourceSha256: wsNerMeta.profile.sourceHash,
+              title: "drop empty",
+              kind: "schema_slice",
+              severity: "medium",
+              columns: ["陈志明_空列"],
+              affectedCount: 2,
+              status: "approved_auto",
+              routingGate: "auto_recommend",
+              options: [],
+              selectedOptionKey: "A",
+              actor: "deterministic-auto",
+              updatedAt: new Date().toISOString(),
+              approvedOps: [
+                {
+                  op: "DropRedundantColumns",
+                  findingId: "nonai-empty-or-unnamed-cols",
+                  columns: ["陈志明_空列"],
+                  reason: "全空列",
+                },
+              ],
+            },
+            {
+              caseId: "case-pii-fid",
+              findingId: "nonai-dup-pk-13800138000",
+              sourceSha256: wsNerMeta.profile.sourceHash,
+              title: "dup pk",
+              kind: "constraint_ref",
+              severity: "high",
+              columns: ["id"],
+              affectedCount: 1,
+              status: "quarantined",
+              routingGate: "hold_for_human",
+              options: [],
+              selectedOptionKey: "Q",
+              actor: "human-operator",
+              updatedAt: new Date().toISOString(),
+              approvedOps: [
+                {
+                  op: "QuarantineRows",
+                  findingId: "nonai-dup-pk-13800138000",
+                  conflictKind: "constraint_ref",
+                  selector: { type: "sql", query: "SELECT id FROM dataset WHERE id = '2'" },
+                  reason: "主键冲突",
+                },
+              ],
+            },
+          ],
+          privacyMode: "offline",
+          duckdbPath: path.join(nerMetaRunDir, "verified_gate.duckdb"),
+          findings: [],
+        });
+
+        const nerForCols = {
+          async infer(text: string) {
+            const hits: Array<{ kind: "NAME"; start: number; end: number; confidence: number }> = [];
+            let pos = 0;
+            while ((pos = text.indexOf("陈志明", pos)) >= 0) {
+              hits.push({ kind: "NAME", start: pos, end: pos + 3, confidence: 0.96 });
+              pos += 3;
+            }
+            return hits;
+          },
+        };
+        const nerMetaDelivered = await exportDeliveryPack({
+          runDir: nerMetaRunDir,
+          format: "xlsx",
+          out: path.join(dir, "ner-meta-out"),
+          nerBackend: nerForCols,
+        });
+        const nerSheet2 = readXlsx(fs.readFileSync(nerMetaDelivered.xlsxPath!), "隔离冲突核查表");
+        const nerSheet2Text = JSON.stringify(nerSheet2.rows);
+        assert.equal(nerSheet2Text.includes("13800138000"), false, "Sheet 2 findingId leaked raw phone");
+        const findingIdColIdx = nerSheet2.headers.indexOf("病灶ID");
+        assert.ok(findingIdColIdx >= 0);
+        assert.match(String(nerSheet2.rows[0]?.[findingIdColIdx] ?? ""), /^nonai-dup-pk-\{\{PHONE_[a-z2-7]{8}\}\}$/);
+
+        const nerSheet3 = readXlsx(fs.readFileSync(nerMetaDelivered.xlsxPath!), "体检与守恒验收单");
+        const nerSheet3Text = JSON.stringify(nerSheet3.rows);
+        assert.equal(nerSheet3Text.includes("陈志明"), false, "Sheet 3 excludedCols/droppedCols leaked NER person name");
+        const excludedRow = nerSheet3.rows.find((r) => r[0] === "物理剥离敏感列");
+        const droppedRow = nerSheet3.rows.find((r) => r[0] === "剥离冗余/技术列");
+        assert.match(String(excludedRow?.[1] ?? ""), /\{\{NAME_[a-z2-7]{8}\}\}_联系电话/);
+        assert.match(String(droppedRow?.[1] ?? ""), /\{\{NAME_[a-z2-7]{8}\}\}_空列/);
+      } finally {
+        await wsNerMeta.close();
+      }
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });

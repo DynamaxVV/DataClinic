@@ -703,16 +703,48 @@ export async function exportDeliveryPack(
     return obj;
   });
 
-  // Defense-in-depth redaction on clean rows so no inline PII or PII-named PK slips into exports
+  // Defense-in-depth redaction on clean rows so no inline PII or PII-named PK slips into exports.
   const safeCleanRows = await redactRowsForDisplay(cleanProjectionRows, effectiveProfile, {
     pseudonymKey,
     chain: sharedChain,
     nerBackend: options.nerBackend,
     extraSensitiveColumns: excludedSensitiveCols,
   });
+
+  // Redact emitted column headers consistently through sharedChain + options.nerBackend (including when 0 clean rows)
+  // and align cell lookup against both NER-redacted headers and non-freeText row keys so sensitive-named columns
+  // never leak raw PII in CSV/XLSX headers and never silently drop non-null cell values.
+  const { data: safeHeaderEntries } = await redactReplayData(
+    visibleCleanHeaders.map((h) => ({ header: h })),
+    {
+      pseudonymKey,
+      chain: sharedChain,
+      nerBackend: options.nerBackend,
+      freeTextColumns: new Set(["header"]),
+    },
+  );
+  const { data: rowKeyEntries } = await redactReplayData(
+    visibleCleanHeaders.map((h) => ({ k: h })),
+    {
+      pseudonymKey,
+      chain: sharedChain,
+      nerBackend: options.nerBackend,
+    },
+  );
+  const safeCleanHeaders = safeHeaderEntries.map((entry) => entry.header);
+  const cleanRowKeys = rowKeyEntries.map((entry) => entry.k);
+
   const cleanMatrix = safeCleanRows.map((row) =>
-    visibleCleanHeaders.map((col) => {
-      const val = Object.hasOwn(row, col) ? row[col] : null;
+    visibleCleanHeaders.map((origCol, idx) => {
+      const safeHeader = safeCleanHeaders[idx] ?? origCol;
+      const rowKey = cleanRowKeys[idx] ?? origCol;
+      const val = Object.hasOwn(row, safeHeader)
+        ? row[safeHeader]
+        : Object.hasOwn(row, rowKey)
+          ? row[rowKey]
+          : Object.hasOwn(row, origCol)
+            ? row[origCol]
+            : null;
       return val === undefined ? null : (val as string | number | boolean | null);
     }),
   );
@@ -738,6 +770,7 @@ export async function exportDeliveryPack(
   const redactedQuarantineMeta = await redactRowsForDisplay(
     quarantineMetaRows.map((m) => ({
       [pkDisplayKey]: m.pkVal,
+      病灶ID: m.findingId,
       隔离原因: m.reason,
     })),
     effectiveProfile,
@@ -746,6 +779,7 @@ export async function exportDeliveryPack(
       chain: sharedChain,
       nerBackend: options.nerBackend,
       extraSensitiveColumns: metaExtraSensitive,
+      freeTextColumns: new Set(["病灶ID", "隔离原因"]),
     },
   );
 
@@ -758,17 +792,28 @@ export async function exportDeliveryPack(
     "隔离时间",
     "脱敏记录摘要",
   ];
-  const quarantineMatrix = quarantineMetaRows.map((m, idx) => [
-    m.rowId,
-    String(redactedQuarantineMeta[idx]?.[pkDisplayKey] ?? (pkIsSensitive ? "[REDACTED]" : m.pkVal)),
-    m.findingId,
-    m.conflictKind,
-    String(redactedQuarantineMeta[idx]?.["隔离原因"] ?? m.reason),
-    m.quarantinedAt,
-    JSON.stringify(redactedQuarantineRecords[idx] ?? {}),
-  ]);
+  const quarantineMatrix = quarantineMetaRows.map((m, idx) => {
+    const metaRow = redactedQuarantineMeta[idx] ?? {};
+    const pkFallbackKey = Object.keys(metaRow).find((k) => k !== "病灶ID" && k !== "隔离原因");
+    const safePkVal = Object.hasOwn(metaRow, pkDisplayKey)
+      ? metaRow[pkDisplayKey]
+      : pkFallbackKey && Object.hasOwn(metaRow, pkFallbackKey)
+        ? metaRow[pkFallbackKey]
+        : pkIsSensitive
+          ? "[REDACTED]"
+          : m.pkVal;
+    return [
+      m.rowId,
+      String(safePkVal),
+      String(metaRow["病灶ID"] ?? m.findingId),
+      m.conflictKind,
+      String(metaRow["隔离原因"] ?? m.reason),
+      m.quarantinedAt,
+      JSON.stringify(redactedQuarantineRecords[idx] ?? {}),
+    ];
+  });
 
-  // Sheet 3: 体检与守恒验收单 (redact free-text metadata strings such as source_file basename via sharedChain)
+  // Sheet 3: 体检与守恒验收单 (redact free-text metadata strings such as source_file basename and column lists via sharedChain + NER)
   const deduplicatedRowCount = meta.deduplicated_rows ?? 0;
   const conservationBalanced =
     meta.raw_row_count ===
@@ -792,6 +837,7 @@ export async function exportDeliveryPack(
       pseudonymKey,
       chain: sharedChain,
       nerBackend: options.nerBackend,
+      freeTextColumns: new Set(["sourceFile", "excludedCols", "droppedCols"]),
     },
   );
 
@@ -844,7 +890,7 @@ export async function exportDeliveryPack(
     const sheets: XlsxSheetInput[] = [
       {
         name: "洁净数据_已脱敏",
-        headers: visibleCleanHeaders,
+        headers: safeCleanHeaders,
         rows: cleanMatrix,
         escapeFormulas,
       },
@@ -867,7 +913,7 @@ export async function exportDeliveryPack(
   }
 
   if (plannedCsvPath) {
-    const csvBuf = buildUtf8BomCsv(visibleCleanHeaders, cleanMatrix, escapeFormulas);
+    const csvBuf = buildUtf8BomCsv(safeCleanHeaders, cleanMatrix, escapeFormulas);
     csvPath = plannedCsvPath;
     atomicWriteBuffer(csvPath, csvBuf, Boolean(options.overwrite));
   }

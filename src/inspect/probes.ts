@@ -216,13 +216,12 @@ const CDC_ACTIVE_OP_DELETE_VALS = ["d", "del", "delete", "deleted", "删除"] as
 export async function queryActiveCdcRiskRowIds(ws: Workspace): Promise<number[]> {
   const { profile } = ws;
   if (profile.rowCount <= 0) return [];
-  const pk = profile.primaryKey;
   const predicates: string[] = [];
   const softDelIn = CDC_ACTIVE_SOFT_DELETE_VALS.map(sqlLiteral).join(", ");
   const opDelIn = CDC_ACTIVE_OP_DELETE_VALS.map(sqlLiteral).join(", ");
 
   for (const col of profile.columns) {
-    if (col.name === pk || col.name === "_row_id") continue;
+    if (col.name === "_row_id") continue;
     const colId = quoteIdent(col.name);
     if (CDC_SOFT_DELETE_COL_RE.test(col.name)) {
       predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${softDelIn}))`);
@@ -591,7 +590,9 @@ export async function runDeterministicProbes(
   const allSentinelSet = new Set(allSentinelCols);
   const trulyEmptySet = new Set(trulyEmptyCols);
 
-  // 3. Exposed CDC / internal database sync technical columns (never include primary key, _row_id, or already-caught empty/all-sentinel columns)
+  // 3. Exposed CDC / internal database sync technical columns.
+  // Column-drop finding (`nonai-exposed-cdc-cols`) exempts primary key, _row_id, and already-caught empty/all-sentinel columns,
+  // whereas active soft-delete / mirror row isolation scans ALL CDC columns excluding only `_row_id` (even when selected as `--pk`).
   const cdcCols = profile.columns.filter(
     (c) =>
       c.name !== pk &&
@@ -600,18 +601,25 @@ export async function runDeterministicProbes(
       !allSentinelSet.has(c.name) &&
       CDC_TECH_COL_RE.test(c.name),
   );
-  if (cdcCols.length > 0 && profile.rowCount > 0) {
+  const activeRiskCols: string[] = [];
+  const softDeleteActiveCols: string[] = [];
+  const softDeleteRowPredicates: string[] = [];
+
+  if (profile.rowCount > 0) {
     const activeSoftDeleteVals = new Set<string>(CDC_ACTIVE_SOFT_DELETE_VALS);
     const activeOpDeleteVals = new Set<string>(CDC_ACTIVE_OP_DELETE_VALS);
-    const activeRiskCols: string[] = [];
-    const softDeleteActiveCols: string[] = [];
-    const softDeleteRowPredicates: string[] = [];
 
-    for (const c of cdcCols) {
+    for (const c of profile.columns) {
+      if (c.name === "_row_id") continue;
       const colId = quoteIdent(c.name);
       if (CDC_MIRROR_COL_RE.test(c.name)) {
-        // Non-empty mirror snapshot column (already filtered out empty/all-sentinel above)
-        activeRiskCols.push(c.name);
+        const pred = `(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`;
+        const hitRes = await ws.query(`SELECT 1 AS hit FROM dataset WHERE ${pred} LIMIT 1`, 1);
+        if (hitRes.rows.length > 0) {
+          activeRiskCols.push(c.name);
+          softDeleteActiveCols.push(c.name);
+          softDeleteRowPredicates.push(pred);
+        }
         continue;
       }
       if (CDC_SOFT_DELETE_COL_RE.test(c.name) || CDC_OP_TYPE_COL_RE.test(c.name)) {
@@ -629,7 +637,9 @@ export async function runDeterministicProbes(
         }
       }
     }
+  }
 
+  if (cdcCols.length > 0 && profile.rowCount > 0) {
     const hasActiveRisk = activeRiskCols.length > 0;
     const draft: FindingDraft = {
       id: "nonai-exposed-cdc-cols",
@@ -652,39 +662,39 @@ export async function runDeterministicProbes(
       verified.sourceRoles = [...(verified.sourceRoles ?? []), "route:hold_for_human"];
     }
     findings.push(verified);
+  }
 
-    // Emit a dedicated row-level finding for active soft-delete rows (immune to conflict_routing_policy `skip`)
-    // so they are quarantined out of clean_verified_view with full row conservation.
-    if (softDeleteRowPredicates.length > 0) {
-      const softDelFindingId = "nonai-cdc-active-soft-delete";
-      const softDelRoute = resolveConflictRouting(softDelFindingId, activeRules);
-      if (softDelRoute && softDelRoute.route !== "skip") {
-        appliedRuleIds.add(softDelRoute.ruleId);
-        policyOverlays.conflictRouting[softDelFindingId] = softDelRoute;
-      }
-      const softDelDraft: FindingDraft = {
-        id: softDelFindingId,
-        kind: "constraint_ref",
-        tier: "deterministic",
-        severity: "high",
-        columns: softDeleteActiveCols,
-        title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
-        selector: {
-          type: "sql",
-          query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
-        },
-        rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记记录，若不隔离将导致已删除业务行混入下游洁净表。`,
-        suggestion: "将命中软删除标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
-      };
-      const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
-      const holdByRule = softDelRoute?.route === "hold_for_human";
-      verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
-      verifiedSoftDel.sourceRoles = [
-        ...(verifiedSoftDel.sourceRoles ?? []),
-        holdByRule ? "route:hold_for_human" : "route:quarantine",
-      ];
-      findings.push(verifiedSoftDel);
+  // Emit a dedicated row-level finding for active soft-delete / mirror rows (immune to conflict_routing_policy `skip`,
+  // and independent of whether the CDC column itself was chosen as `--pk`) so they are quarantined out of clean_verified_view.
+  if (softDeleteRowPredicates.length > 0 && profile.rowCount > 0) {
+    const softDelFindingId = "nonai-cdc-active-soft-delete";
+    const softDelRoute = resolveConflictRouting(softDelFindingId, activeRules);
+    if (softDelRoute && softDelRoute.route !== "skip") {
+      appliedRuleIds.add(softDelRoute.ruleId);
+      policyOverlays.conflictRouting[softDelFindingId] = softDelRoute;
     }
+    const softDelDraft: FindingDraft = {
+      id: softDelFindingId,
+      kind: "constraint_ref",
+      tier: "deterministic",
+      severity: "high",
+      columns: softDeleteActiveCols,
+      title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
+      selector: {
+        type: "sql",
+        query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
+      },
+      rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记或镜像负载记录，若不隔离将导致失效业务行混入下游洁净表。`,
+      suggestion: "将命中软删除/镜像标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
+    };
+    const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
+    const holdByRule = softDelRoute?.route === "hold_for_human";
+    verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
+    verifiedSoftDel.sourceRoles = [
+      ...(verifiedSoftDel.sourceRoles ?? []),
+      holdByRule ? "route:hold_for_human" : "route:quarantine",
+    ];
+    findings.push(verifiedSoftDel);
   }
 
   // 4. Exact full-row duplicates (separated from conflicting primary-key duplicates)

@@ -760,7 +760,9 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     );
     assert.notEqual(wrongQRun.status, 0);
     assert.match(wrongQRun.stderr + wrongQRun.stdout, /ILLEGAL_TRANSITION|escaped/);
-    assert.equal(fs.existsSync(path.join(wrongQOut, 'verified_gate.duckdb')), false, 'escaped CDC rows must delete invalid duckdb');
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'verified_gate.duckdb')), false, 'pre-compile CDC check must never write verified_gate.duckdb');
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'gate_receipt.json')), false, 'pre-compile CDC check must never write gate_receipt.json');
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'clinic.semantic.yaml')), false, 'pre-compile CDC check must never write clinic.semantic.yaml');
 
     // (b) conflict_routing_policy `skip` rule CANNOT bypass active soft-delete isolation
     const { computeRulesetSha256, createRuleDraft } = await import('../src/rules/schema.js');
@@ -829,6 +831,39 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     assert.equal(spacedSummary.sheetName, 'Sheet A ');
     assert.ok(spacedSummary.datasetKey.endsWith(':sheet:Sheet A '));
     cli('gate', spacedXlsx, '--sheet', 'Sheet A ', '--decisions', path.join(spacedOut1, 'cases_manifest.json'), '--out', spacedOut2);
+
+    // 8. R6 regressions:
+    // (a) Active CDC soft-delete detection works even when `--pk is_deleted` actually becomes profile.primaryKey (unique 0/1)
+    const pkIsDelCsv = path.join(dir, 'pk-is-deleted.csv');
+    fs.writeFileSync(pkIsDelCsv, 'id,is_deleted,val\n1,0,live1\n2,1,dead\n', 'utf8');
+    const pkDelNoAutoOut = path.join(dir, 'pk-is-deleted-no-auto');
+    const pkDelNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', pkIsDelCsv, '--pk', 'is_deleted', '--no-auto-approve', '--out', pkDelNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(pkDelNoAuto.status, 0);
+    assert.match(pkDelNoAuto.stderr + pkDelNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+    assert.equal(fs.existsSync(path.join(pkDelNoAutoOut, 'verified_gate.duckdb')), false);
+    assert.equal(fs.existsSync(path.join(pkDelNoAutoOut, 'gate_receipt.json')), false);
+
+    const pkDelOut = path.join(dir, 'pk-is-deleted-out');
+    cli('gate', pkIsDelCsv, '--pk', 'is_deleted', '--out', pkDelOut);
+    const pkDelReport = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'report.json'), 'utf8')) as {
+      profile: { primaryKey: string };
+    };
+    assert.equal(pkDelReport.profile.primaryKey, 'is_deleted', 'test fixture must actually bind primaryKey=is_deleted');
+    const pkDelReceipt = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(pkDelReceipt.row_conservation, { raw: 2, clean: 1, quarantined: 1, deduplicated: 0, balanced: true });
+    const pkDelManifest = JSON.parse(fs.readFileSync(path.join(pkDelOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(
+      pkDelManifest.some((c) => c.findingId === 'nonai-cdc-active-soft-delete' && c.status === 'QUARANTINED'),
+      'is_deleted=1 must be detected and quarantined even when --pk is_deleted',
+    );
+    assert.ok(
+      !pkDelManifest.some((c) => c.findingId === 'nonai-exposed-cdc-cols'),
+      'primary key column is_deleted must remain exempted from nonai-exposed-cdc-cols column-drop',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -22,6 +22,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { runBenchmark } from "../bench.js";
+import { previewRepairOpsWithSavepoint } from "../dsl.js";
 import { compileVerifiedDuckDbGate, sanitizeAuditOpAndDiffs } from "../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../health-index.js";
 import { buildReadyMcpConfigSnippet } from "../mcp/config-snippet.js";
@@ -32,6 +33,7 @@ import {
   appendHumanGoldenRegression,
   applyHumanDecisions,
   buildGateCaseFiles,
+  collectApprovedRepairOps,
   createDecisionManifest,
   toStudioCases,
   reconcileStudioCases,
@@ -767,18 +769,38 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     // Directly query active soft-delete / mirror CDC risk rows on ws independent of conflict_routing_policy rules.
     const activeCdcRiskRowIds = await queryActiveCdcRiskRowIds(ws);
 
-    // Pre-compile fail-closed guard when active CDC soft-delete rows exist without any QuarantineRows disposition.
-    const hasAnyQuarantineOp = cases.some(
-      (c) =>
-        (c.status === "quarantined" || c.status === "approved_auto" || c.status === "approved_human") &&
-        c.approvedOps.some((op) => op.op === "QuarantineRows"),
-    );
-    if (activeCdcRiskRowIds.length > 0 && !hasAnyQuarantineOp) {
-      throw new ContractError(
-        "ILLEGAL_TRANSITION",
-        `Active soft-deleted/mirror CDC rows (${activeCdcRiskRowIds.length}) cannot enter clean_verified_view unquarantined.`,
-        { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
-      );
+    // Pre-compile fail-closed SAVEPOINT guard: verify EVERY active soft-deleted/mirror CDC row is isolated
+    // BEFORE invoking compileVerifiedDuckDbGate so failing runs never write verified_gate.duckdb or gate_receipt.json.
+    if (activeCdcRiskRowIds.length > 0) {
+      const approvedOps = collectApprovedRepairOps(cases);
+      const hasAnyQuarantineOp = approvedOps.some((op) => op.op === "QuarantineRows");
+      if (!hasAnyQuarantineOp) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows (${activeCdcRiskRowIds.length}) cannot enter clean_verified_view unquarantined.`,
+          { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
+        );
+      }
+      const preCheckDryRun = previewRepairOpsWithSavepoint(ws.sqlitePath, ws.profile, approvedOps);
+      if (!preCheckDryRun.ok) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Pre-compile SAVEPOINT check failed while verifying active CDC isolation: ${preCheckDryRun.error ?? "unknown error"}`,
+          { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
+        );
+      }
+      const preIsolatedRowIds = new Set<number>([
+        ...preCheckDryRun.quarantineEntries.map((e) => e.rowId),
+        ...preCheckDryRun.deduplicatedRowIds,
+      ]);
+      const preEscapedRowIds = activeCdcRiskRowIds.filter((rid) => !preIsolatedRowIds.has(rid));
+      if (preEscapedRowIds.length > 0) {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${preEscapedRowIds.length} row(s) escaped).`,
+          { escapedRowCount: preEscapedRowIds.length },
+        );
+      }
     }
 
     const pendingCaseIds = cases
