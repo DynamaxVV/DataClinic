@@ -746,8 +746,241 @@ tr:last-child td { border-bottom: none; }
 .toast.ok { border-color: var(--ok); color: var(--ok); }
 .muted { color: var(--muted); }
 .empty { color: var(--muted); font-size: 13px; padding: 10px 4px; }
+.hidden { display: none !important; }
+.compact-select {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--fg);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  max-width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+.compact-select:focus { outline: 2px solid var(--primary); outline-offset: -1px; }
+:root[data-presenter="on"] .compact-select { font-size: 14px; padding: 6px 10px; }
 
-@media (max-width: 900px) {
+.launcher-shell {
+  width: 100%;
+  max-width: 740px;
+  margin: 12px auto 0;
+  display: grid;
+  gap: 14px;
+}
+.launcher-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.launcher-card.in-modal {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+.dropzone {
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  padding: 24px 16px;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.dropzone:hover, .dropzone.dragover {
+  border-color: var(--primary);
+  background: var(--surface-hover);
+}
+.dropzone-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.format-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.selected-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--primary);
+  background: var(--surface-alt);
+  min-width: 0;
+}
+.selected-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.path-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.path-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.path-input:focus { outline: 2px solid var(--primary); outline-offset: -1px; }
+.launcher-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.opt-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.opt-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.launcher-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.launcher-err {
+  color: var(--bad);
+  background: var(--bad-bg);
+  border: 1px solid var(--bad);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.recent-wrap {
+  display: grid;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.recent-list {
+  display: grid;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.recent-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--fg);
+  border-radius: 8px;
+  padding: 9px 11px;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  min-width: 0;
+}
+.recent-item:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--surface-hover);
+}
+.recent-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.recent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.56);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  z-index: 40;
+}
+.modal-backdrop.show { display: flex; }
+.modal-dialog {
+  width: 100%;
+  max-width: 740px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  display: grid;
+  gap: 14px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.reject-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.inline-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+@media (max-width: 960px) {
   .summary-strip { grid-template-columns: minmax(0, 1fr); }
   .workspace { grid-template-columns: minmax(0, 1fr); }
 }
@@ -755,11 +988,15 @@ tr:last-child td { border-bottom: none; }
   .app { padding: 10px; gap: 10px; }
   .topbar { padding: 10px 12px; }
   .topbar-right { margin-left: 0; width: 100%; justify-content: flex-start; }
-  .detail-panel, .trust-panel { padding: 12px; }
+  .detail-panel, .trust-panel, .launcher-card { padding: 12px; }
   .actions-bar { grid-template-columns: minmax(0, 1fr); }
   .dist { grid-template-columns: minmax(72px, 110px) minmax(0, 1fr) 44px; }
   .bt-bar-row { grid-template-columns: 82px minmax(0, 1fr) 64px; }
   .eq { font-size: 18px; }
+}
+@media (max-width: 480px) {
+  .launcher-options { grid-template-columns: minmax(0, 1fr); }
+  .modal-dialog { padding: 14px; }
 }`;
 
 const STUDIO_APP_SCRIPT = `(() => {
@@ -801,7 +1038,26 @@ const STUDIO_APP_SCRIPT = `(() => {
   let toastTimer = null;
   let outboundOpen = false;
   let lastVerify = null;
+  let switcherOpen = false;
   const evidenceCache = new Map();
+
+  const launcherState = {
+    sourceMode: null,
+    runId: null,
+    localPath: "",
+    filename: null,
+    format: null,
+    sizeBytes: null,
+    sheets: [],
+    selectedSheet: "",
+    scanChoice: "offline",
+    distillMode: "offline",
+    busy: false,
+    busyText: "",
+    error: "",
+    recentRuns: [],
+    runsLoaded: false
+  };
 
   function selectConflictSampleColumns(sampleRow, focusColumns, maxCols) {
     const limit = typeof maxCols === "number" && maxCols > 0 ? maxCols : 6;
@@ -828,7 +1084,9 @@ const STUDIO_APP_SCRIPT = `(() => {
         if (k === "className") node.className = String(v);
         else if (k === "textContent") node.textContent = String(v);
         else if (k === "disabled") node.disabled = Boolean(v);
+        else if (k === "value") node.value = String(v);
         else if (k === "onClick") node.addEventListener("click", v);
+        else if (k === "onChange") node.addEventListener("change", v);
         else node.setAttribute(k, String(v));
       }
     }
@@ -966,14 +1224,75 @@ const STUDIO_APP_SCRIPT = `(() => {
     return Boolean(c && (c.status === "AWAITING_HUMAN" || c.status === "REJECTED"));
   }
 
+  function setElHidden(id, hide) {
+    const node = document.getElementById(id);
+    if (!node) return;
+    if (hide) node.classList.add("hidden");
+    else node.classList.remove("hidden");
+  }
+
+  function fmtBytes(n) {
+    if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "";
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+    return n + " B";
+  }
+
+  function fmtTimeShort(iso) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      const pad = (x) => String(x).padStart(2, "0");
+      return (d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    } catch {
+      return "";
+    }
+  }
+
   function renderTopbar() {
     if (!state) return;
+    const hasSession = state.hasSession !== false;
+    setElHidden("source-info", !hasSession);
+    setElHidden("top-health", !hasSession);
+    setElHidden("top-pending", !hasSession);
+    setElHidden("open-switcher-btn", !hasSession);
+    setElHidden("export-replay", !hasSession);
+    setElHidden("compile-gate", !hasSession);
+    setElHidden("summary-strip", !hasSession);
+    setElHidden("workspace-main", !hasSession);
+    setElHidden("trust-panel", !hasSession);
+    setElHidden("launcher-shell", hasSession);
+
+    if (!hasSession) {
+      if (state.distillMode && !launcherState.busy) {
+        launcherState.distillMode = state.distillMode;
+      }
+      renderActiveLauncher();
+      return;
+    }
+
     const fileEl = document.getElementById("source-file");
     const hashEl = document.getElementById("source-hash");
+    const sheetSel = document.getElementById("active-sheet-select");
     const healthPill = document.getElementById("top-health");
     const pendingPill = document.getElementById("top-pending");
     if (fileEl) fileEl.textContent = state.sourceFile || "未命名数据源";
     if (hashEl) hashEl.textContent = (state.sourceSha256 || "").slice(0, 10);
+    if (sheetSel) {
+      const sheets = Array.isArray(state.availableSheets) ? state.availableSheets : [];
+      if (sheets.length > 1) {
+        clearNode(sheetSel);
+        for (const s of sheets) {
+          const opt = el("option", { value: s, textContent: "Sheet: " + s });
+          if (s === state.sheetName) opt.selected = true;
+          sheetSel.appendChild(opt);
+        }
+        sheetSel.classList.remove("hidden");
+      } else {
+        sheetSel.classList.add("hidden");
+      }
+    }
     if (healthPill) {
       const h = state.healthIndex;
       healthPill.textContent = h ? "健康度 " + h.score.toFixed(1) + " · " + h.grade : "健康度 —";
@@ -1512,8 +1831,24 @@ const STUDIO_APP_SCRIPT = `(() => {
       textContent: "提炼并回测",
       onClick: () => { void submitRejectAndDistill(); }
     });
-    const rejectBox = el("div", { id: "reject-box", className: "reject-box" }, [
+    const currentDistill = (state && state.distillMode) || "offline";
+    const distillSelect = el("select", {
+      id: "distill-mode-select",
+      className: "compact-select",
+      "aria-label": "提炼模式",
+      onChange: (ev) => { void updateDistillMode(ev.target.value); }
+    }, [
+      el("option", { value: "offline", textContent: "离线模板" }),
+      el("option", { value: "redacted", textContent: "境内脱敏模型" }),
+      ...(currentDistill === "local-llm" ? [el("option", { value: "local-llm", textContent: "本地模型" })] : [])
+    ]);
+    distillSelect.value = currentDistill;
+    const rejectTop = el("div", { className: "reject-top" }, [
       chipRow,
+      el("label", { className: "inline-setting" }, ["提炼模式", distillSelect])
+    ]);
+    const rejectBox = el("div", { id: "reject-box", className: "reject-box" }, [
+      rejectTop,
       el("div", { className: "reject-row" }, [rejectInput, rejectBtn])
     ]);
     pane.appendChild(rejectBox);
@@ -1745,13 +2080,15 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
   }
 
-  async function copyMcpSnippet() {
-    if (!state || !state.mcpSnippet) {
-      showToast("暂无可复制配置", "bad");
-      return;
-    }
-    const text = JSON.stringify(state.mcpSnippet, null, 2);
+  async function copyMcpSnippet(format) {
+    const fmt = format === "sanitized" ? "sanitized" : "ready";
     try {
+      const { body } = await apiJson("/api/mcp-config?format=" + encodeURIComponent(fmt));
+      if (!body || !body.ok || !body.data || !body.data.snippet) {
+        showToast((body && body.error && body.error.message) || "暂无可复制配置", "bad");
+        return;
+      }
+      const text = JSON.stringify(body.data.snippet, null, 2);
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -1762,10 +2099,519 @@ const STUDIO_APP_SCRIPT = `(() => {
         document.execCommand("copy");
         document.body.removeChild(ta);
       }
-      showToast("已复制脱敏 mcp.json", "ok");
+      showToast(fmt === "ready" ? "已复制即贴即用 mcp.json" : "已复制脱敏分享模板", "ok");
     } catch {
       showToast("复制失败，请检查剪贴板权限", "bad");
     }
+  }
+
+  function resetLauncherSelection() {
+    launcherState.sourceMode = null;
+    launcherState.runId = null;
+    launcherState.filename = null;
+    launcherState.format = null;
+    launcherState.sizeBytes = null;
+    launcherState.sheets = [];
+    launcherState.selectedSheet = "";
+    launcherState.error = "";
+  }
+
+  function applyLauncherPathInput(st, nextPath) {
+    const hadSelection = Boolean(st.sourceMode || st.runId || st.filename || (st.sheets && st.sheets.length));
+    st.localPath = String(nextPath == null ? "" : nextPath);
+    st.sourceMode = null;
+    st.runId = null;
+    st.filename = null;
+    st.format = null;
+    st.sizeBytes = null;
+    st.sheets = [];
+    st.selectedSheet = "";
+    st.error = "";
+    return hadSelection;
+  }
+
+  function applyLauncherUploadStart(st) {
+    st.localPath = "";
+    st.sourceMode = null;
+    st.runId = null;
+    st.filename = null;
+    st.format = null;
+    st.sizeBytes = null;
+    st.sheets = [];
+    st.selectedSheet = "";
+    st.error = "";
+  }
+
+  function resolveLauncherOpenMode(st) {
+    if (st.sourceMode === "upload" && st.runId) return "upload";
+    if (st.sourceMode === "path") return "path";
+    return String(st.localPath || "").trim() ? "path" : null;
+  }
+
+  function renderActiveLauncher() {
+    if (switcherOpen) {
+      const modalBody = document.getElementById("switcher-modal-body");
+      if (modalBody) renderLauncherInto(modalBody, true);
+    }
+    if (state && state.hasSession === false) {
+      const shell = document.getElementById("launcher-shell");
+      if (shell) renderLauncherInto(shell, false);
+    }
+  }
+
+  function openLauncherModal() {
+    const backdrop = document.getElementById("switcher-modal");
+    if (!backdrop) return;
+    switcherOpen = true;
+    launcherState.error = "";
+    if (state && state.distillMode) launcherState.distillMode = state.distillMode;
+    backdrop.className = "modal-backdrop show";
+    renderActiveLauncher();
+    void fetchRecentRuns();
+  }
+
+  function closeLauncherModal() {
+    const backdrop = document.getElementById("switcher-modal");
+    switcherOpen = false;
+    if (backdrop) backdrop.className = "modal-backdrop";
+  }
+
+  async function fetchRecentRuns() {
+    try {
+      const { body } = await apiJson("/api/runs");
+      if (body && body.ok && body.data && Array.isArray(body.data.runs)) {
+        launcherState.recentRuns = body.data.runs;
+        launcherState.runsLoaded = true;
+        renderActiveLauncher();
+      }
+    } catch {
+      // Keep previous list on transient error
+    }
+  }
+
+  async function uploadSelectedFile(file) {
+    if (!file) return;
+    applyLauncherUploadStart(launcherState);
+    launcherState.busy = true;
+    launcherState.busyText = "上传并校验中…";
+    renderActiveLauncher();
+    try {
+      const res = await fetch("/api/sources/upload", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": SESSION_TOKEN,
+          "X-Filename": encodeURIComponent(file.name)
+        },
+        body: file
+      });
+      const body = await res.json();
+      if (!res.ok || !body.ok) {
+        const msg = (body && body.error && body.error.message) || "上传失败";
+        launcherState.error = msg;
+        showToast(msg, "bad");
+        return;
+      }
+      const d = body.data;
+      launcherState.sourceMode = "upload";
+      launcherState.runId = d.runId;
+      launcherState.filename = d.filename;
+      launcherState.format = d.format;
+      launcherState.sizeBytes = d.sizeBytes;
+      launcherState.sheets = Array.isArray(d.sheets) ? d.sheets : [];
+      launcherState.selectedSheet = d.defaultSheet || launcherState.sheets[0] || "";
+      launcherState.error = "";
+      showToast("已识别：" + d.filename, "ok");
+    } catch {
+      launcherState.error = "上传请求失败";
+      showToast("上传请求失败", "bad");
+    } finally {
+      launcherState.busy = false;
+      launcherState.busyText = "";
+      renderActiveLauncher();
+    }
+  }
+
+  async function inspectPathSource(rawPath) {
+    const p = String(rawPath || "").trim();
+    if (!p) {
+      launcherState.error = "请输入本机文件路径";
+      renderActiveLauncher();
+      return false;
+    }
+    applyLauncherPathInput(launcherState, p);
+    launcherState.busy = true;
+    launcherState.busyText = "识别文件中…";
+    renderActiveLauncher();
+    try {
+      const { body } = await apiJson("/api/sources/inspect-path", {
+        method: "POST",
+        body: JSON.stringify({ path: p })
+      });
+      if (!body || !body.ok) {
+        const msg = (body && body.error && body.error.message) || "路径识别失败";
+        launcherState.error = msg;
+        showToast(msg, "bad");
+        return false;
+      }
+      const d = body.data;
+      launcherState.sourceMode = "path";
+      launcherState.runId = null;
+      launcherState.filename = d.filename;
+      launcherState.format = d.format;
+      launcherState.sizeBytes = d.sizeBytes;
+      launcherState.sheets = Array.isArray(d.sheets) ? d.sheets : [];
+      launcherState.selectedSheet = d.defaultSheet || launcherState.sheets[0] || "";
+      launcherState.error = "";
+      showToast("已识别：" + d.filename, "ok");
+      return true;
+    } catch {
+      launcherState.error = "识别请求失败";
+      showToast("识别请求失败", "bad");
+      return false;
+    } finally {
+      launcherState.busy = false;
+      launcherState.busyText = "";
+      renderActiveLauncher();
+    }
+  }
+
+  async function openFromLauncher() {
+    const rawPath = launcherState.localPath.trim();
+    const mode = resolveLauncherOpenMode(launcherState);
+    if (!mode) {
+      launcherState.error = "请先选择表格文件或输入本机文件路径";
+      renderActiveLauncher();
+      return;
+    }
+    const privacyMode = launcherState.scanChoice === "redacted" ? "redacted" : "offline";
+    const strategy = launcherState.scanChoice === "redacted" ? "single" : "non-ai";
+    launcherState.busy = true;
+    launcherState.busyText = "体检与编译闸门中…";
+    launcherState.error = "";
+    renderActiveLauncher();
+    try {
+      const payload = {
+        mode,
+        ...(mode === "upload" ? { runId: launcherState.runId } : { path: rawPath }),
+        ...(launcherState.selectedSheet ? { sheet: launcherState.selectedSheet } : {}),
+        privacyMode,
+        strategy,
+        distillMode: launcherState.distillMode
+      };
+      const { body } = await apiJson("/api/session/open", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      if (!body || !body.ok) {
+        const msg = (body && body.error && body.error.message) || "打开数据源失败";
+        launcherState.error = msg;
+        showToast(msg, "bad");
+        return;
+      }
+      activeDraft = null;
+      selectedCaseId = null;
+      resetLauncherSelection();
+      launcherState.localPath = "";
+      closeLauncherModal();
+      showToast("体检完成并已编译可信闸门", "ok");
+      await loadState();
+    } catch {
+      launcherState.error = "体检请求失败";
+      showToast("体检请求失败", "bad");
+    } finally {
+      launcherState.busy = false;
+      launcherState.busyText = "";
+      renderActiveLauncher();
+    }
+  }
+
+  async function openRecentRun(runId) {
+    if (!runId || launcherState.busy) return;
+    launcherState.busy = true;
+    launcherState.busyText = "加载历史任务中…";
+    launcherState.error = "";
+    renderActiveLauncher();
+    try {
+      const { body } = await apiJson("/api/session/open", {
+        method: "POST",
+        body: JSON.stringify({ mode: "run", runId })
+      });
+      if (!body || !body.ok) {
+        const msg = (body && body.error && body.error.message) || "加载任务失败";
+        launcherState.error = msg;
+        showToast(msg, "bad");
+        return;
+      }
+      activeDraft = null;
+      selectedCaseId = null;
+      closeLauncherModal();
+      showToast("已切换到：" + (body.data && body.data.sourceFile ? body.data.sourceFile : runId), "ok");
+      await loadState();
+    } catch {
+      launcherState.error = "加载历史任务失败";
+      showToast("加载历史任务失败", "bad");
+    } finally {
+      launcherState.busy = false;
+      launcherState.busyText = "";
+      renderActiveLauncher();
+    }
+  }
+
+  async function switchActiveSheet(sheetName) {
+    if (!sheetName) return;
+    const sel = document.getElementById("active-sheet-select");
+    if (sel) sel.disabled = true;
+    showToast("切换工作表并重新体检中…");
+    try {
+      const { body } = await apiJson("/api/session/settings", {
+        method: "POST",
+        body: JSON.stringify({ sheet: sheetName })
+      });
+      if (!body || !body.ok) {
+        showToast((body && body.error && body.error.message) || "切换工作表失败", "bad");
+        return;
+      }
+      activeDraft = null;
+      selectedCaseId = null;
+      showToast("已切换工作表：" + sheetName, "ok");
+      await loadState();
+    } catch {
+      showToast("切换工作表请求失败", "bad");
+    } finally {
+      if (sel) sel.disabled = false;
+    }
+  }
+
+  async function updateDistillMode(mode) {
+    try {
+      const { body } = await apiJson("/api/session/settings", {
+        method: "POST",
+        body: JSON.stringify({ distillMode: mode })
+      });
+      if (!body || !body.ok) {
+        showToast((body && body.error && body.error.message) || "更新提炼模式失败", "bad");
+        return;
+      }
+      if (state) state.distillMode = body.data.distillMode;
+      launcherState.distillMode = body.data.distillMode;
+      showToast("规则提炼模式：" + (mode === "offline" ? "离线模板" : mode === "redacted" ? "境内脱敏模型" : mode), "ok");
+    } catch {
+      showToast("更新提炼模式失败", "bad");
+    }
+  }
+
+  function renderLauncherInto(container, isModal) {
+    clearNode(container);
+    const card = el("div", { className: "launcher-card" + (isModal ? " in-modal" : "") });
+
+    const fileInput = el("input", {
+      type: "file",
+      accept: ".csv,.tsv,.jsonl,.ndjson,.xlsx,.parquet",
+      className: "hidden",
+      id: isModal ? "modal-file-input" : "launcher-file-input"
+    });
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (f) void uploadSelectedFile(f);
+      fileInput.value = "";
+    });
+
+    const dropzone = el("div", {
+      className: "dropzone",
+      role: "button",
+      tabindex: "0",
+      "aria-label": "拖入或选择表格文件"
+    }, [
+      el("div", { className: "dropzone-title", textContent: "拖入或选择表格文件" }),
+      el("div", { className: "format-chips" }, [
+        el("span", { className: "mono-tag", textContent: ".csv" }),
+        el("span", { className: "mono-tag", textContent: ".tsv" }),
+        el("span", { className: "mono-tag", textContent: ".jsonl" }),
+        el("span", { className: "mono-tag", textContent: ".xlsx" }),
+        el("span", { className: "mono-tag", textContent: ".parquet" }),
+        el("span", { className: "pill neutral", textContent: "≤50 MB" })
+      ])
+    ]);
+    dropzone.addEventListener("click", () => { if (!launcherState.busy) fileInput.click(); });
+    dropzone.addEventListener("keydown", (ev) => {
+      if ((ev.key === "Enter" || ev.key === " ") && !launcherState.busy) {
+        ev.preventDefault();
+        fileInput.click();
+      }
+    });
+    dropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => { dropzone.classList.remove("dragover"); });
+    dropzone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (launcherState.busy) return;
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) void uploadSelectedFile(f);
+    });
+    card.appendChild(fileInput);
+    card.appendChild(dropzone);
+
+    if (launcherState.filename) {
+      card.appendChild(el("div", { className: "selected-source" }, [
+        el("div", { className: "selected-source-meta" }, [
+          el("span", { textContent: launcherState.filename }),
+          launcherState.format ? el("span", { className: "mono-tag", textContent: launcherState.format.toUpperCase() }) : null,
+          launcherState.sizeBytes !== null ? el("span", { className: "pill neutral", textContent: fmtBytes(launcherState.sizeBytes) }) : null,
+          launcherState.sheets.length > 1 ? el("span", { className: "pill ok", textContent: launcherState.sheets.length + " 个工作表" }) : null
+        ]),
+        el("button", {
+          type: "button",
+          className: "btn",
+          disabled: launcherState.busy,
+          textContent: "清除",
+          onClick: () => {
+            resetLauncherSelection();
+            renderActiveLauncher();
+          }
+        })
+      ]));
+    }
+
+    const pathInputId = isModal ? "modal-path-input" : "launcher-path-input";
+    const pathInput = el("input", {
+      type: "text",
+      className: "path-input",
+      id: pathInputId,
+      placeholder: "或输入本机文件路径直开（例如 data/sample.csv）",
+      "aria-label": "本机文件路径",
+      value: launcherState.localPath,
+      disabled: launcherState.busy
+    });
+    pathInput.addEventListener("input", () => {
+      const selStart = pathInput.selectionStart;
+      const selEnd = pathInput.selectionEnd;
+      fileInput.value = "";
+      const hadSelection = applyLauncherPathInput(launcherState, pathInput.value);
+      if (hadSelection) {
+        renderActiveLauncher();
+        const nextInput = document.getElementById(pathInputId);
+        if (nextInput) {
+          nextInput.focus();
+          if (typeof selStart === "number" && typeof selEnd === "number") {
+            try { nextInput.setSelectionRange(selStart, selEnd); } catch {}
+          }
+        }
+      }
+    });
+    pathInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !launcherState.busy) {
+        ev.preventDefault();
+        void inspectPathSource(pathInput.value);
+      }
+    });
+    const inspectBtn = el("button", {
+      type: "button",
+      className: "btn",
+      id: isModal ? "modal-inspect-btn" : "launcher-inspect-btn",
+      disabled: launcherState.busy,
+      textContent: "识别",
+      onClick: () => { void inspectPathSource(pathInput.value); }
+    });
+    card.appendChild(el("div", { className: "path-row" }, [pathInput, inspectBtn]));
+
+    const optFields = [];
+    if (launcherState.sheets.length > 1) {
+      const sheetSel = el("select", {
+        className: "compact-select",
+        id: isModal ? "modal-sheet-select" : "launcher-sheet-select",
+        disabled: launcherState.busy,
+        onChange: (ev) => { launcherState.selectedSheet = ev.target.value; }
+      }, launcherState.sheets.map((s) => el("option", { value: s, textContent: s })));
+      sheetSel.value = launcherState.selectedSheet || launcherState.sheets[0];
+      optFields.push(el("label", { className: "opt-field" }, [
+        el("span", { className: "opt-label", textContent: "工作表 (Sheet)" }),
+        sheetSel
+      ]));
+    }
+
+    const scanSel = el("select", {
+      className: "compact-select",
+      id: isModal ? "modal-scan-select" : "launcher-scan-select",
+      disabled: launcherState.busy,
+      onChange: (ev) => { launcherState.scanChoice = ev.target.value; }
+    }, [
+      el("option", { value: "offline", textContent: "纯离线" }),
+      el("option", { value: "redacted", textContent: "脱敏单 Agent" })
+    ]);
+    scanSel.value = launcherState.scanChoice;
+    optFields.push(el("label", { className: "opt-field" }, [
+      el("span", { className: "opt-label", textContent: "扫描模式" }),
+      scanSel
+    ]));
+
+    const distillSel = el("select", {
+      className: "compact-select",
+      id: isModal ? "modal-distill-select" : "launcher-distill-select",
+      disabled: launcherState.busy,
+      onChange: (ev) => { launcherState.distillMode = ev.target.value; }
+    }, [
+      el("option", { value: "offline", textContent: "离线规则模板" }),
+      el("option", { value: "redacted", textContent: "境内脱敏模型" })
+    ]);
+    distillSel.value = launcherState.distillMode === "redacted" ? "redacted" : "offline";
+    optFields.push(el("label", { className: "opt-field" }, [
+      el("span", { className: "opt-label", textContent: "规则提炼" }),
+      distillSel
+    ]));
+
+    card.appendChild(el("div", { className: "launcher-options" }, optFields));
+
+    if (launcherState.error) {
+      card.appendChild(el("div", { className: "launcher-err", role: "alert", textContent: launcherState.error }));
+    }
+
+    const ctaBtn = el("button", {
+      type: "button",
+      className: "btn primary",
+      id: isModal ? "modal-start-btn" : "launcher-start-btn",
+      disabled: launcherState.busy,
+      textContent: launcherState.busy ? (launcherState.busyText || "处理中…") : "开始体检并编译闸门",
+      onClick: () => { void openFromLauncher(); }
+    });
+    card.appendChild(el("div", { className: "launcher-cta-row" }, [ctaBtn]));
+
+    const recentList = el("div", { className: "recent-list" });
+    if (!launcherState.recentRuns.length) {
+      recentList.appendChild(el("div", { className: "empty", textContent: "暂无历史任务" }));
+    } else {
+      for (const run of launcherState.recentRuns) {
+        const meta = el("div", { className: "recent-meta" }, [
+          typeof run.healthScore === "number"
+            ? el("span", { className: "pill neutral", textContent: run.healthScore.toFixed(1) + (run.healthGrade ? " · " + run.healthGrade : "") })
+            : null,
+          el("span", { className: "pill " + (run.pendingCount > 0 ? "warn" : "ok"), textContent: "待裁 " + run.pendingCount }),
+          run.hasGate ? el("span", { className: "pill ok", textContent: "已编译" }) : null,
+          run.updatedAt ? el("span", { textContent: fmtTimeShort(run.updatedAt) }) : null
+        ]);
+        recentList.appendChild(el("button", {
+          type: "button",
+          className: "recent-item",
+          disabled: launcherState.busy,
+          onClick: () => { void openRecentRun(run.runId); }
+        }, [
+          el("span", { className: "recent-name", textContent: run.sourceFile }),
+          meta
+        ]));
+      }
+    }
+    card.appendChild(el("div", { className: "recent-wrap" }, [
+      el("div", { className: "section-title" }, [
+        el("span", { textContent: "最近任务" }),
+        el("span", { className: "muted", textContent: String(launcherState.recentRuns.length) })
+      ]),
+      recentList
+    ]));
+
+    container.appendChild(card);
   }
 
   async function runProbeQuery(sqlText) {
@@ -1790,6 +2636,12 @@ const STUDIO_APP_SCRIPT = `(() => {
     const { body } = await apiJson("/api/state");
     state = body;
     evidenceCache.clear();
+    if (state.hasSession === false) {
+      selectedCaseId = null;
+      renderTopbar();
+      void fetchRecentRuns();
+      return;
+    }
     if (!selectedCaseId || !state.cases.some((c) => c.caseId === selectedCaseId)) {
       const next = state.cases.find(isYourCallCase) || state.cases[0];
       selectedCaseId = next ? next.caseId : null;
@@ -1934,6 +2786,12 @@ const STUDIO_APP_SCRIPT = `(() => {
     es.addEventListener("rule_backtested", refresh);
     es.addEventListener("rule_committed", refresh);
     es.addEventListener("gate_compiled", refresh);
+    es.addEventListener("session_changed", () => {
+      activeDraft = null;
+      selectedCaseId = null;
+      closeLauncherModal();
+      void loadState();
+    });
     es.onerror = () => {
       if (dot) dot.className = "sse-dot";
       if (label) label.textContent = "重连中";
@@ -1942,7 +2800,12 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function initShortcuts() {
     document.addEventListener("keydown", (ev) => {
-      if (ev.repeat) return;
+      if (ev.key === "Escape" && switcherOpen) {
+        ev.preventDefault();
+        closeLauncherModal();
+        return;
+      }
+      if (ev.repeat || switcherOpen || !state || state.hasSession === false) return;
       const target = ev.target;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         return;
@@ -1972,6 +2835,18 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (reloadBtn) reloadBtn.addEventListener("click", () => { void loadState(); });
     const exportBtn = document.getElementById("export-replay");
     if (exportBtn) exportBtn.addEventListener("click", () => { void exportReplay(); });
+    const openSwitcherBtn = document.getElementById("open-switcher-btn");
+    if (openSwitcherBtn) openSwitcherBtn.addEventListener("click", () => { openLauncherModal(); });
+    const closeSwitcherBtn = document.getElementById("close-switcher-btn");
+    if (closeSwitcherBtn) closeSwitcherBtn.addEventListener("click", () => { closeLauncherModal(); });
+    const switcherModal = document.getElementById("switcher-modal");
+    if (switcherModal) switcherModal.addEventListener("click", (ev) => {
+      if (ev.target === switcherModal) closeLauncherModal();
+    });
+    const activeSheetSel = document.getElementById("active-sheet-select");
+    if (activeSheetSel) activeSheetSel.addEventListener("change", () => {
+      void switchActiveSheet(activeSheetSel.value);
+    });
     const compileBtn = document.getElementById("compile-gate");
     if (compileBtn) compileBtn.addEventListener("click", async () => {
       compileBtn.disabled = true;
@@ -1987,7 +2862,9 @@ const STUDIO_APP_SCRIPT = `(() => {
     const outboundBtn = document.getElementById("toggle-outbound");
     if (outboundBtn) outboundBtn.addEventListener("click", () => { void toggleOutboundDrawer(); });
     const copyMcpBtn = document.getElementById("copy-mcp");
-    if (copyMcpBtn) copyMcpBtn.addEventListener("click", () => { void copyMcpSnippet(); });
+    if (copyMcpBtn) copyMcpBtn.addEventListener("click", () => { void copyMcpSnippet("ready"); });
+    const copySanitizedBtn = document.getElementById("copy-mcp-sanitized");
+    if (copySanitizedBtn) copySanitizedBtn.addEventListener("click", () => { void copyMcpSnippet("sanitized"); });
     const verifyBtn = document.getElementById("run-verify");
     if (verifyBtn) verifyBtn.addEventListener("click", () => { void runVerify(true); });
     const probeForm = document.getElementById("probe-form");
@@ -2028,14 +2905,16 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
 <div class="app">
   <header class="topbar">
     <div class="brand">数诊<span>DataClinic Studio</span></div>
-    <div class="source-info">
+    <div class="source-info" id="source-info">
       <span class="source-name" id="source-file">—</span>
       <code class="mono-tag" id="source-hash">—</code>
+      <select class="compact-select hidden" id="active-sheet-select" aria-label="切换工作表"></select>
     </div>
     <div class="topbar-right">
       <span class="pill neutral" id="top-health">健康度 —</span>
       <span class="pill neutral" id="top-pending">待裁 0</span>
       <span class="pill neutral"><i class="sse-dot" id="sse-dot"></i><span id="sse-label">连接中</span></span>
+      <button type="button" class="btn hidden" id="open-switcher-btn">打开 / 切换表</button>
       <button type="button" class="btn" id="export-replay">导出 replay.html</button>
       <button type="button" class="btn" id="compile-gate">重新编译闸门</button>
       <button type="button" class="btn" id="presenter-toggle" aria-pressed="false">投屏</button>
@@ -2048,7 +2927,9 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
     <button type="button" class="btn" id="alert-reload">刷新状态</button>
   </div>
 
-  <section class="summary-strip">
+  <section class="launcher-shell hidden" id="launcher-shell" aria-label="打开或切换表格"></section>
+
+  <section class="summary-strip" id="summary-strip">
     <div class="tile">
       <div class="tile-label" id="health-grade">健康度</div>
       <div class="health-row">
@@ -2068,7 +2949,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
     </div>
   </section>
 
-  <main class="workspace">
+  <main class="workspace" id="workspace-main">
     <aside class="panel queue-panel" id="case-queue" aria-label="案卷队列"></aside>
     <section class="panel detail-panel" id="detail-panel" aria-label="当前案卷证据与裁决"></section>
   </main>
@@ -2079,6 +2960,7 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
       <div class="trust-actions">
         <button type="button" class="btn" id="toggle-outbound">查看出域 JSON</button>
         <button type="button" class="btn" id="copy-mcp">复制 mcp.json</button>
+        <button type="button" class="btn" id="copy-mcp-sanitized">复制脱敏模板</button>
         <button type="button" class="btn primary" id="run-verify">一键验真</button>
       </div>
     </div>
@@ -2092,6 +2974,16 @@ export function renderStudioHtml(options: StudioTemplateOptions = {}): string {
     </form>
     <div class="probe-result" id="probe-result"></div>
   </section>
+</div>
+
+<div class="modal-backdrop" id="switcher-modal" role="dialog" aria-modal="true" aria-labelledby="switcher-modal-title">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <h2 class="trust-title" id="switcher-modal-title">打开 / 切换表</h2>
+      <button type="button" class="btn" id="close-switcher-btn" aria-label="关闭">关闭</button>
+    </div>
+    <div id="switcher-modal-body"></div>
+  </div>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

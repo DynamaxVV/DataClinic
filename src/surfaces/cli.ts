@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import {createHash} from 'node:crypto';
 import {DataClinicEngine} from '../engine.js';
 import {caseVersion} from '../contracts/index.js';
@@ -17,6 +18,7 @@ import { parseArgs } from "node:util";
 import { runBenchmark } from "../bench.js";
 import { compileVerifiedDuckDbGate, sanitizeAuditOpAndDiffs } from "../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../health-index.js";
+import { buildReadyMcpConfigSnippet } from "../mcp/config-snippet.js";
 import { runStdioGateMcpServer } from "../mcp/read-only-server.js";
 import { mergeFindings } from "../merger.js";
 import { writeReportArtifacts } from "../reporter.js";
@@ -64,6 +66,7 @@ const SCAN_OPTIONS = {
       resume: { type: "boolean", default: false },
       rules: { type: "string" },
       "include-canary": { type: "boolean", default: false },
+      sheet: { type: "string" },
     } as const;
 
 const COMPILE_OPTIONS = {
@@ -85,6 +88,7 @@ const COMPILE_OPTIONS = {
       "cache-dir": { type: "string" },
       rules: { type: "string" },
       "include-canary": { type: "boolean", default: false },
+      sheet: { type: "string" },
     } as const;
 
 async function loadPlugin(name?: string): Promise<DiagnosticPlugin | undefined> {
@@ -311,6 +315,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
+    sheet: values.sheet?.trim() || undefined,
   });
 
   const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, values.strategy);
@@ -415,6 +420,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
+    sheet: values.sheet?.trim() || undefined,
   });
 
   const outDir = values.out
@@ -541,23 +547,10 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     });
 
     const mcpConfigPath = path.join(outDir, "mcp_config.snippet.json");
-    const cliAbs = path.resolve("src/cli.ts");
-    const mcpSnippet = {
-      mcpServers: {
-        [`dataclinic-${path.basename(filePath, path.extname(filePath))}`]: {
-          command: "node",
-          args: [
-            "--no-warnings",
-            "--import",
-            "tsx/esm",
-            cliAbs,
-            "mcp",
-            "--db",
-            duckdbPath,
-          ],
-        },
-      },
-    };
+    const mcpSnippet = buildReadyMcpConfigSnippet({
+      sourceFile: filePath,
+      duckdbPath,
+    });
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpSnippet, null, 2), "utf8");
 
     const gateSummaryJsonPath = path.join(outDir, "gate_summary.json");
@@ -767,6 +760,37 @@ async function cmdVerifyExport(argv: string[]): Promise<void> {
   }
 }
 
+function openUrlInBrowser(url: string): void {
+  try {
+    if (process.platform === "darwin") {
+      execFile("open", [url], () => {});
+    } else if (process.platform === "win32") {
+      execFile("cmd", ["/c", "start", "", url], () => {});
+    } else {
+      execFile("xdg-open", [url], () => {});
+    }
+  } catch {
+    // Ignore browser launch errors in headless environments
+  }
+}
+
+async function startStudioWithPortFallback(
+  options: Parameters<typeof startStudioServer>[0],
+  explicitPort: number | undefined,
+): Promise<Awaited<ReturnType<typeof startStudioServer>>> {
+  if (explicitPort !== undefined) {
+    return startStudioServer({ ...options, port: explicitPort });
+  }
+  try {
+    return await startStudioServer({ ...options, port: 4318 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
+      return startStudioServer({ ...options, port: 0 });
+    }
+    throw err;
+  }
+}
+
 async function cmdStudio(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -775,34 +799,30 @@ async function cmdStudio(argv: string[]): Promise<void> {
       run: { type: "string" },
       rules: { type: "string" },
       source: { type: "string" },
+      "runs-dir": { type: "string" },
       "distill-mode": { type: "string", default: "offline" },
       model: { type: "string", default: "opencode-go/deepseek-v4.1-flash" },
       "include-canary": { type: "boolean", default: false },
       "ner-model-dir": { type: "string" },
       runbooks: { type: "string" },
-      port: { type: "string", default: "0" },
+      port: { type: "string" },
       host: { type: "string", default: "127.0.0.1" },
+      open: { type: "boolean", default: false },
     },
   });
-  const manifestPath = positionals[0] ?? (values.run ? path.join(values.run, 'cases_manifest.json') : undefined);
-  if (!manifestPath) {
-    console.error("Usage: studio --run <dir> | <cases_manifest.json> [--rules dir-or-file] [--source data.csv] [--distill-mode offline|redacted|local-llm] [--model id] [--ner-model-dir dir] [--port 0]");
-    process.exitCode = 1;
-    return;
+
+  let explicitPort: number | undefined;
+  if (values.port !== undefined) {
+    const parsedPort = Number(values.port);
+    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      throw new Error(`Invalid --port '${values.port}'. Expected an integer between 0 and 65535.`);
+    }
+    explicitPort = parsedPort;
   }
-  const absManifest = path.resolve(manifestPath);
-  const outDir = values.run ? path.resolve(values.run) : path.dirname(absManifest);
-  const reportPath = path.join(outDir, 'report.json');
-  const report = fs.existsSync(reportPath) ? JSON.parse(fs.readFileSync(reportPath, 'utf8')) as DiagnosticReport : undefined;
-  const summaryPath = path.join(outDir, 'gate_summary.json');
-  const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, 'utf8')) as {rulesPath?: string; includeCanary?: boolean; extraSensitiveColumns?: string[]; meta?: {raw_row_count: number; clean_row_count: number; quarantined_conflict_rows: number; deduplicated_rows: number; excluded_sensitive_columns: string[]}} : undefined;
-  const rulesDirOrPath = values.rules ? path.resolve(values.rules) : summary?.rulesPath ?? outDir;
-  const source = values.source ?? report?.sourcePath;
-  const sourcePath = source ? path.resolve(source) : undefined;
-  const plugin = await loadPlugin(report?.pluginName);
-  const ws = sourcePath ? await createWorkspace({ sourcePath, preferredPk: report?.profile?.primaryKey, plugin }) : undefined;
-  if (ws) await plugin?.setup?.(ws);
-  const distillMode = parsePrivacyMode(values['distill-mode']);
+
+  const distillMode = parsePrivacyMode(values["distill-mode"]);
+  const runsDir = values["runs-dir"] ? path.resolve(values["runs-dir"]) : path.resolve("runs");
+  const runbooksDir = values.runbooks ? path.resolve(values.runbooks) : undefined;
   let nerRuntime: LocalNerRuntime | undefined;
   const resolvedNerDir = values["ner-model-dir"]
     ? path.resolve(values["ner-model-dir"])
@@ -810,35 +830,112 @@ async function cmdStudio(argv: string[]): Promise<void> {
   if (resolvedNerDir) {
     nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" });
   }
+
+  const manifestPath = positionals[0] ?? (values.run ? path.join(values.run, "cases_manifest.json") : undefined);
+
+  let ws: Awaited<ReturnType<typeof createWorkspace>> | undefined;
   let handle: Awaited<ReturnType<typeof startStudioServer>>;
   try {
-    handle = await startStudioServer({
-      manifestPath: absManifest,
-      rulesDirOrPath,
-      sourcePath,
-      runbooksDir: values.runbooks ? path.resolve(values.runbooks) : undefined,
-      ws,
-      plugin,
-      findings: report?.findings,
-      healthIndex: report?.healthIndex ? {score: report.healthIndex.data_health_index, grade: report.healthIndex.grade} : undefined,
-      excludedColumns: summary?.meta?.excluded_sensitive_columns,
-      extraSensitiveColumns: summary?.extraSensitiveColumns,
-      conservation: summary?.meta ? {raw: summary.meta.raw_row_count, clean: summary.meta.clean_row_count, quarantined: summary.meta.quarantined_conflict_rows, deduplicated: summary.meta.deduplicated_rows} : undefined,
-      outDir, privacyMode: report?.privacyMode ?? 'offline', outboundPayloadHash: report?.outboundPayloadHash, distillMode, modelId: values.model, includeCanary: values['include-canary'] || summary?.includeCanary,
-      nerBackend: nerRuntime,
-      host: values.host,
-      port: Number(values.port) || 0,
-    });
+    if (!manifestPath) {
+      handle = await startStudioWithPortFallback(
+        {
+          runsDir,
+          runbooksDir,
+          distillMode,
+          modelId: values.model,
+          includeCanary: values["include-canary"],
+          nerBackend: nerRuntime,
+          host: values.host,
+        },
+        explicitPort,
+      );
+    } else {
+      const absManifest = path.resolve(manifestPath);
+      const outDir = values.run ? path.resolve(values.run) : path.dirname(absManifest);
+      const reportPath = path.join(outDir, "report.json");
+      const report = fs.existsSync(reportPath)
+        ? (JSON.parse(fs.readFileSync(reportPath, "utf8")) as DiagnosticReport)
+        : undefined;
+      const summaryPath = path.join(outDir, "gate_summary.json");
+      const summary = fs.existsSync(summaryPath)
+        ? (JSON.parse(fs.readFileSync(summaryPath, "utf8")) as {
+            rulesPath?: string;
+            includeCanary?: boolean;
+            extraSensitiveColumns?: string[];
+            meta?: {
+              raw_row_count: number;
+              clean_row_count: number;
+              quarantined_conflict_rows: number;
+              deduplicated_rows: number;
+              excluded_sensitive_columns: string[];
+            };
+          })
+        : undefined;
+      const rulesDirOrPath = values.rules ? path.resolve(values.rules) : (summary?.rulesPath ?? outDir);
+      const source = values.source ?? report?.sourcePath;
+      const sourcePath = source ? path.resolve(source) : undefined;
+      const plugin = await loadPlugin(report?.pluginName);
+      ws = sourcePath
+        ? await createWorkspace({
+            sourcePath,
+            preferredPk: report?.profile?.primaryKey,
+            plugin,
+            sheet: report?.profile?.sheetName,
+          })
+        : undefined;
+      if (ws) await plugin?.setup?.(ws);
+
+      handle = await startStudioWithPortFallback(
+        {
+          manifestPath: absManifest,
+          rulesDirOrPath,
+          runsDir,
+          sourcePath,
+          runbooksDir,
+          ws,
+          ownsInitialWorkspace: Boolean(ws),
+          plugin,
+          findings: report?.findings,
+          healthIndex: report?.healthIndex
+            ? { score: report.healthIndex.data_health_index, grade: report.healthIndex.grade }
+            : undefined,
+          excludedColumns: summary?.meta?.excluded_sensitive_columns,
+          extraSensitiveColumns: summary?.extraSensitiveColumns,
+          conservation: summary?.meta
+            ? {
+                raw: summary.meta.raw_row_count,
+                clean: summary.meta.clean_row_count,
+                quarantined: summary.meta.quarantined_conflict_rows,
+                deduplicated: summary.meta.deduplicated_rows,
+              }
+            : undefined,
+          outDir,
+          privacyMode: report?.privacyMode ?? "offline",
+          outboundPayloadHash: report?.outboundPayloadHash,
+          distillMode,
+          modelId: values.model,
+          includeCanary: values["include-canary"] || summary?.includeCanary,
+          nerBackend: nerRuntime,
+          host: values.host,
+        },
+        explicitPort,
+      );
+    }
   } catch (err) {
     await nerRuntime?.close();
     await ws?.close();
     throw err;
   }
-  console.log(`DataClinic Local Studio listening on ${handle.url} (Local NER: ${nerRuntime ? "AstrLink Guard CPU" : "off"})`);
+
+  console.log(
+    `DataClinic Local Studio listening on ${handle.url} (Local NER: ${nerRuntime ? "AstrLink Guard CPU" : "off"})`,
+  );
+  if (values.open) {
+    openUrlInBrowser(handle.url);
+  }
   const shutdown = async () => {
     await handle.close();
     await nerRuntime?.close();
-    await ws?.close();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());

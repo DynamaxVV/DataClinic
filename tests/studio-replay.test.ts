@@ -2518,4 +2518,760 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       "停车场名称",
     ]);
   });
+
+  it("Workbench launcher mode: zero-arg start, upload/path/run open, settings live-switch, and ready-to-paste vs sanitized MCP config", async () => {
+    const dir = makeTempDir("dataclinic-workbench-test-");
+    const runsDir = path.join(dir, "runs");
+    const localCsvPath = path.join(dir, "local_table.csv");
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.writeFileSync(
+      localCsvPath,
+      [
+        "编号,姓名,联系电话,数量,备注",
+        "L001,张三,13812345678,10.0,无",
+        "L002,李四,13912345678,20,正常",
+        "L003,王五,13712345678,30.0,无",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const localCsvBefore = fs.readFileSync(localCsvPath, "utf8");
+
+    const uploadedCsvContent = [
+      "编号,金额,说明",
+      "U001,100.0,正常",
+      "U002,200,暂无",
+      "U003,300.0,正常",
+    ].join("\n") + "\n";
+
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    let sse: SseCollector | undefined;
+
+    try {
+      studio = await startStudioServer({
+        runsDir,
+        maxUploadBytes: 1024,
+        port: 0,
+      });
+
+      const token = studio.sessionToken;
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": token,
+      };
+
+      // Security checks on all new Workbench endpoints: missing token -> 403, cross-origin -> 403
+      assert.equal((await fetch(`${studio.url}/api/runs`)).status, 403);
+      assert.equal((await fetch(`${studio.url}/api/mcp-config`)).status, 403);
+      assert.equal(
+        (await fetch(`${studio.url}/api/sources/upload`, { method: "POST", body: "a,b\n1,2\n" })).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${studio.url}/api/session/open`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "run", runId: "x" }),
+          })
+        ).status,
+        403,
+      );
+      const badOriginUpload = await rawHttpRequest({
+        hostname: "127.0.0.1",
+        port: studio.port,
+        path: "/api/sources/upload",
+        method: "POST",
+        headers: {
+          Host: `127.0.0.1:${studio.port}`,
+          Origin: "http://evil.example",
+          "X-Studio-Token": token,
+          "X-Filename": "ok.csv",
+          "Content-Type": "application/octet-stream",
+        },
+        body: "a,b\n1,2\n",
+      });
+      assert.equal(badOriginUpload.statusCode, 403);
+
+      // Launcher HTML: zero external URLs, zero /Users/ leaks, launcher UI controls present
+      const homeHtml = await (await fetch(`${studio.url}/`)).text();
+      assertZeroExternalUrls(homeHtml);
+      assert.equal(homeHtml.includes("/Users/"), false, "Studio HTML must not contain /Users/");
+      assert.ok(homeHtml.includes("拖入或选择表格文件"));
+      assert.ok(homeHtml.includes("开始体检并编译闸门"));
+      assert.ok(homeHtml.includes("打开 / 切换表"));
+      assert.ok(homeHtml.includes("复制脱敏模板"));
+      assert.ok(homeHtml.includes("提炼模式"));
+
+      // Launcher mode GET /api/state returns hasSession: false with safe empty defaults
+      const initStateRes = await fetch(`${studio.url}/api/state`, { headers });
+      assert.equal(initStateRes.status, 200);
+      const initStateText = await initStateRes.text();
+      assert.equal(initStateText.includes("/Users/"), false);
+      const initState = JSON.parse(initStateText) as {
+        hasSession: boolean;
+        runId: string | null;
+        sourceFormat: string | null;
+        sheetName: string | null;
+        availableSheets: string[];
+        distillMode: string;
+        modelId: string;
+        gateAvailable: boolean;
+        cases: unknown[];
+        rules: unknown[];
+        mcpSnippet: Record<string, unknown>;
+      };
+      assert.equal(initState.hasSession, false);
+      assert.equal(initState.runId, null);
+      assert.equal(initState.gateAvailable, false);
+      assert.deepEqual(initState.cases, []);
+      assert.deepEqual(initState.rules, []);
+      assert.deepEqual(initState.availableSheets, []);
+      assert.equal(initState.distillMode, "offline");
+      assert.equal(studio.getActiveSession(), null);
+
+      // Before compiling any gate: /api/mcp-config?format=ready -> 409; sanitized -> 200
+      const mcpBeforeRes = await fetch(`${studio.url}/api/mcp-config?format=ready`, { headers });
+      assert.equal(mcpBeforeRes.status, 409);
+      const mcpSanitizedBefore = (await (
+        await fetch(`${studio.url}/api/mcp-config?format=sanitized`, { headers })
+      ).json()) as { ok: boolean; data: { format: string; snippet: Record<string, unknown> } };
+      assert.equal(mcpSanitizedBefore.ok, true);
+      assert.equal(mcpSanitizedBefore.data.format, "sanitized");
+      assert.ok(JSON.stringify(mcpSanitizedBefore.data.snippet).includes("<DATACLINIC_ROOT>"));
+      assert.ok(JSON.stringify(mcpSanitizedBefore.data.snippet).includes("<GATE_DB>"));
+
+      // Connect SSE to verify session_changed broadcasts
+      sse = await connectSse(`${studio.url}/api/events?token=${encodeURIComponent(token)}`);
+      await sse.waitFor("connected");
+
+      // Upload validation: path traversal rejected (400), unsupported .exe rejected (400), oversized -> 413
+      const baseUrl = studio.url;
+      for (const badName of ["../evil.csv", "nested/evil.csv", "..\\evil.csv", "malware.exe"]) {
+        const badRes = await fetch(`${baseUrl}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Studio-Token": token,
+            "X-Filename": encodeURIComponent(badName),
+          },
+          body: uploadedCsvContent,
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for bad upload filename: ${badName}`);
+      }
+
+      const oversizedRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": token,
+          "X-Filename": encodeURIComponent("too_large.csv"),
+        },
+        body: "a,b\n" + "1,2\n".repeat(400),
+      });
+      assert.equal(oversizedRes.status, 413, "Oversized upload must return HTTP 413");
+
+      // Valid CSV upload -> 200 with safe metadata (zero host paths)
+      const uploadRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": token,
+          "X-Filename": encodeURIComponent("uploaded_sales.csv"),
+        },
+        body: uploadedCsvContent,
+      });
+      assert.equal(uploadRes.status, 200);
+      const uploadText = await uploadRes.text();
+      assert.equal(uploadText.includes("/Users/"), false);
+      assert.equal(uploadText.includes(runsDir), false);
+      const uploadJson = JSON.parse(uploadText) as {
+        ok: true;
+        data: { runId: string; filename: string; format: string; sheets: string[]; sizeBytes: number };
+      };
+      assert.equal(uploadJson.ok, true);
+      assert.equal(uploadJson.data.filename, "uploaded_sales.csv");
+      assert.equal(uploadJson.data.format, "csv");
+      assert.ok(uploadJson.data.runId.startsWith("studio-"));
+      assert.equal(uploadJson.data.sizeBytes, Buffer.byteLength(uploadedCsvContent, "utf8"));
+      const uploadedRunId = uploadJson.data.runId;
+
+      // Reject strategy: "single" under privacyMode: "offline" -> 400
+      const offlineSingleRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "upload",
+          runId: uploadedRunId,
+          privacyMode: "offline",
+          strategy: "single",
+        }),
+      });
+      assert.equal(offlineSingleRes.status, 400);
+      const offlineSingleBody = (await offlineSingleRes.json()) as {
+        ok: false;
+        error: { code: string; message: string };
+      };
+      assert.equal(offlineSingleBody.ok, false);
+      assert.ok(
+        offlineSingleBody.error.code === "PRIVACY_MODE_VIOLATION" ||
+          offlineSingleBody.error.message.includes("PRIVACY_MODE_VIOLATION"),
+      );
+
+      // Reject ../ traversal on runId -> 400
+      const traversalOpenRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: "../outside" }),
+      });
+      assert.equal(traversalOpenRes.status, 400);
+
+      // Open uploaded CSV -> diagnoses + compiles initial verified_gate.duckdb + emits session_changed
+      const openUploadRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "upload",
+          runId: uploadedRunId,
+          privacyMode: "offline",
+          strategy: "non-ai",
+        }),
+      });
+      assert.equal(openUploadRes.status, 200);
+      const openUploadBody = (await openUploadRes.json()) as {
+        ok: true;
+        data: { runId: string; sourceFile: string; pendingCount: number; healthIndex: { data_health_index: number } };
+      };
+      assert.equal(openUploadBody.ok, true);
+      assert.equal(openUploadBody.data.runId, uploadedRunId);
+      assert.equal(openUploadBody.data.sourceFile, "uploaded_sales.csv");
+      await sse.waitFor(
+        "session_changed",
+        (d) => (d as { payload?: { runId?: string } }).payload?.runId === uploadedRunId,
+      );
+
+      // GET /api/state stays sanitized (<DATACLINIC_ROOT>, <GATE_DB>, ZERO /Users/), while /api/mcp-config?format=ready returns real tsx + real .duckdb path
+      const activeStateText = await (await fetch(`${studio.url}/api/state`, { headers })).text();
+      assert.equal(activeStateText.includes("/Users/"), false, "/api/state must never leak /Users/");
+      const activeState = JSON.parse(activeStateText) as {
+        hasSession: boolean;
+        runId: string | null;
+        sourceFile: string;
+        gateAvailable: boolean;
+        distillMode: string;
+        mcpSnippet: { mcpServers: Record<string, { command: string; args: string[] }> };
+      };
+      assert.equal(activeState.hasSession, true);
+      assert.equal(activeState.runId, uploadedRunId);
+      assert.equal(activeState.sourceFile, "uploaded_sales.csv");
+      assert.equal(activeState.gateAvailable, true);
+      assert.ok(JSON.stringify(activeState.mcpSnippet).includes("<DATACLINIC_ROOT>"));
+      assert.ok(JSON.stringify(activeState.mcpSnippet).includes("<GATE_DB>"));
+
+      const readyMcpRes = await fetch(`${studio.url}/api/mcp-config?format=ready`, { headers });
+      assert.equal(readyMcpRes.status, 200);
+      const readyMcpBody = (await readyMcpRes.json()) as {
+        ok: true;
+        data: { format: string; snippet: { mcpServers: Record<string, { command: string; args: string[] }> } };
+      };
+      assert.equal(readyMcpBody.ok, true);
+      assert.equal(readyMcpBody.data.format, "ready");
+      const serverEntry = Object.values(readyMcpBody.data.snippet.mcpServers)[0];
+      assert.ok(serverEntry, "ready MCP snippet must contain a server entry");
+      assert.match(serverEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      assert.equal(serverEntry.args[serverEntry.args.length - 1], path.join(runsDir, uploadedRunId, "verified_gate.duckdb"));
+
+      // Live-switch distillMode via POST /api/session/settings and confirm GET /api/state reflects it
+      const settingsRes = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ distillMode: "redacted" }),
+      });
+      assert.equal(settingsRes.status, 200);
+      const afterSettingsState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        distillMode: string;
+      };
+      assert.equal(afterSettingsState.distillMode, "redacted");
+
+      // Inspect local path (valid file vs directory rejection)
+      const inspectDirRes = await fetch(`${studio.url}/api/sources/inspect-path`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: dir }),
+      });
+      assert.equal(inspectDirRes.status, 400);
+
+      const inspectPathRes = await fetch(`${studio.url}/api/sources/inspect-path`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: localCsvPath }),
+      });
+      assert.equal(inspectPathRes.status, 200);
+      const inspectPathText = await inspectPathRes.text();
+      assert.equal(inspectPathText.includes("/Users/"), false);
+      const inspectPathBody = JSON.parse(inspectPathText) as {
+        ok: true;
+        data: { filename: string; format: string; sizeBytes: number };
+      };
+      assert.equal(inspectPathBody.data.filename, "local_table.csv");
+      assert.equal(inspectPathBody.data.format, "csv");
+
+      // Open local path directly (read-only, without copying into runsDir/<runId>/source)
+      const openPathRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mode: "path",
+          path: localCsvPath,
+          privacyMode: "offline",
+          strategy: "non-ai",
+        }),
+      });
+      assert.equal(openPathRes.status, 200);
+      const openPathBody = (await openPathRes.json()) as {
+        ok: true;
+        data: { runId: string; sourceFile: string };
+      };
+      const pathRunId = openPathBody.data.runId;
+      assert.equal(openPathBody.data.sourceFile, "local_table.csv");
+      assert.equal(fs.readFileSync(localCsvPath, "utf8"), localCsvBefore, "Original local file must stay read-only");
+      assert.equal(
+        fs.existsSync(path.join(runsDir, pathRunId, "source")),
+        false,
+        "mode:'path' must not copy source file into runsDir/<runId>/source",
+      );
+
+      // POST /api/compile rewrites ready-to-paste mcp_config.snippet.json on disk using node_modules/.bin/tsx
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      assert.equal(compileRes.status, 200);
+      const onDiskMcpPath = path.join(runsDir, pathRunId, "mcp_config.snippet.json");
+      assert.ok(fs.existsSync(onDiskMcpPath), "POST /api/compile must write mcp_config.snippet.json");
+      const onDiskMcp = JSON.parse(fs.readFileSync(onDiskMcpPath, "utf8")) as {
+        mcpServers: Record<string, { command: string; args: string[] }>;
+      };
+      const onDiskEntry = Object.values(onDiskMcp.mcpServers)[0];
+      assert.match(onDiskEntry.command, /node_modules[/\\]\.bin[/\\]tsx(?:\.cmd)?$/);
+      assert.equal(onDiskEntry.args[onDiskEntry.args.length - 1], path.join(runsDir, pathRunId, "verified_gate.duckdb"));
+
+      // GET /api/runs lists both recent runs with zero host absolute paths
+      const runsRes = await fetch(`${studio.url}/api/runs`, { headers });
+      assert.equal(runsRes.status, 200);
+      const runsText = await runsRes.text();
+      assert.equal(runsText.includes("/Users/"), false);
+      assert.equal(runsText.includes(runsDir), false);
+      const runsBody = JSON.parse(runsText) as {
+        ok: true;
+        data: { runs: Array<{ runId: string; sourceFile: string; hasGate: boolean }> };
+      };
+      assert.ok(runsBody.data.runs.some((r) => r.runId === uploadedRunId && r.hasGate));
+      assert.ok(runsBody.data.runs.some((r) => r.runId === pathRunId && r.hasGate));
+
+      // Resume earlier run via mode: "run" -> switches live session back cleanly
+      const reopenRunRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: uploadedRunId }),
+      });
+      assert.equal(reopenRunRes.status, 200);
+      const resumedState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        hasSession: boolean;
+        runId: string;
+        sourceFile: string;
+      };
+      assert.equal(resumedState.hasSession, true);
+      assert.equal(resumedState.runId, uploadedRunId);
+      assert.equal(resumedState.sourceFile, "uploaded_sales.csv");
+    } finally {
+      sse?.close();
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 fixes #2/#3/#4/#5/#6/#7/#9: isolated sheet switching, missing-source 409 fail-closed, per-run persistent audit chains, symlink escape blocks, epoch-locked concurrency, and ownsInitialWorkspace", async () => {
+    const dir = makeTempDir("dataclinic-r1-hardening-");
+    const runsDir = path.join(dir, "runs");
+    const externalDir = path.join(dir, "external");
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(externalDir, { recursive: true });
+
+    const csvA = path.join(dir, "run_a.csv");
+    const csvB = path.join(dir, "run_b.csv");
+    const secretCsv = path.join(externalDir, "secret.csv");
+    fs.writeFileSync(
+      csvA,
+      ["编号,金额,备注", "A1,10.0,无", "A2,20,正常", "A3,1.66e12,无"].join("\n") + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      csvB,
+      ["编号,数量,说明", "B1,5.0,暂无", "B2,1.23e10,正常"].join("\n") + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(secretCsv, "id,secret\n1,TOP_SECRET_OUTSIDE_RUNS\n", "utf8");
+
+    let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    let studio2: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+    let initialWsClosed = false;
+
+    try {
+      // #9: ownsInitialWorkspace closes the initial workspace cleanly when switching sessions
+      const initDir = path.join(dir, "init");
+      fs.mkdirSync(initDir, { recursive: true });
+      const initManifest = path.join(initDir, "cases_manifest.json");
+      const rawInitWs = await createWorkspace({ sourcePath: csvA, cacheDir: path.join(dir, "cache") });
+      const wrappedInitWs = {
+        ...rawInitWs,
+        async close() {
+          initialWsClosed = true;
+          await rawInitWs.close();
+        },
+      };
+      writeManifest(initManifest, [
+        {
+          caseId: "init-case",
+          sourceSha256: rawInitWs.profile.sourceHash,
+          status: "AWAITING_HUMAN",
+          updatedAt: "2026-12-05T00:00:00.000Z",
+        },
+      ]);
+
+      studio = await startStudioServer({
+        manifestPath: initManifest,
+        rulesDirOrPath: initDir,
+        runsDir,
+        sourcePath: csvA,
+        ws: wrappedInitWs,
+        ownsInitialWorkspace: true,
+        outDir: initDir,
+        port: 0,
+      });
+
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+      };
+
+      // #2: Open csvA with explicit sheet "Sheet1" -> approves a case -> switches to "Sheet2" in a NEW isolated runDir
+      const openS1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: csvA, sheet: "Sheet1" }),
+      });
+      assert.equal(openS1.status, 200);
+      assert.equal(initialWsClosed, true, "#9: switching away must close owned initial workspace");
+      const openS1Data = ((await openS1.json()) as { data: { runId: string; sheetName: string | null } }).data;
+      const runS1 = openS1Data.runId;
+      assert.equal(openS1Data.sheetName, "Sheet1");
+
+      // Record availableSheets on Sheet1 report.json so we can verify invalid sheet rejection too
+      const s1State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+        auditSummary: { entryCount: number };
+      };
+      const pendingS1 = s1State.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(pendingS1, "expected an AWAITING_HUMAN case in Sheet1");
+
+      const approveS1 = await fetch(`${studio.url}/api/cases/${encodeURIComponent(pendingS1.caseId)}/decide`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          to: "APPROVED",
+          sourceSha256: s1State.sourceSha256,
+          caseVersion: pendingS1.caseVersion,
+        }),
+      });
+      assert.equal(approveS1.status, 200);
+      const s1ManifestBeforeSwitch = fs.readFileSync(path.join(runsDir, runS1, "cases_manifest.json"), "utf8");
+      const s1AuditCount = studio.engine.auditEntries.length;
+      assert.ok(s1AuditCount >= 2, "Run S1 should have compile + decide entries in its isolated audit chain");
+
+      // Switch to Sheet2 -> must allocate a brand-new runDir and leave Sheet1's manifest untouched
+      const switchS2 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sheet: "Sheet2" }),
+      });
+      assert.equal(switchS2.status, 200);
+      const switchS2Data = ((await switchS2.json()) as { data: { runId: string; sheetName: string } }).data;
+      const runS2 = switchS2Data.runId;
+      assert.notEqual(runS2, runS1, "#2: switching sheet must allocate a separate run directory");
+      assert.equal(switchS2Data.sheetName, "Sheet2");
+      assert.equal(
+        fs.readFileSync(path.join(runsDir, runS1, "cases_manifest.json"), "utf8"),
+        s1ManifestBeforeSwitch,
+        "#2: Sheet1 manifest must remain 100% untouched after switching to Sheet2",
+      );
+
+      // Switch back to Sheet1 -> restores original runS1 with APPROVED decision preserved!
+      const switchBackS1 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sheet: "Sheet1" }),
+      });
+      assert.equal(switchBackS1.status, 200);
+      const switchBackData = ((await switchBackS1.json()) as { data: { runId: string; sheetName: string } }).data;
+      assert.equal(switchBackData.runId, runS1, "#2: switching back to Sheet1 must restore existing run");
+      const restoredS1State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        cases: Array<{ caseId: string; status: string }>;
+      };
+      assert.equal(
+        restoredS1State.cases.find((c) => c.caseId === pendingS1.caseId)?.status,
+        "APPROVED",
+        "#2: prior human decision on Sheet1 must survive round-trip sheet switch",
+      );
+
+      // #5: Open Run B (csvB) -> isolated audit chain has ONLY Run B's compile entry (no bleed from Run A/S1)
+      const openB = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: csvB }),
+      });
+      assert.equal(openB.status, 200);
+      const runB = ((await openB.json()) as { data: { runId: string } }).data.runId;
+
+      const replayB = (await (
+        await fetch(`${studio.url}/api/export-replay?format=json`, { headers })
+      ).json()) as { auditChain: { entries: Array<{ seq: number; command: string }> } };
+      assert.equal(
+        replayB.auditChain.entries.length,
+        1,
+        "#5: Run B replay must contain only Run B's own audit chain (no bleed from Run S1)",
+      );
+      assert.equal(replayB.auditChain.entries[0].command, "compile");
+
+      // #4: Concurrent session switch + stale decision serialized with zero cross-session corruption
+      const stateB = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const pendingB = stateB.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(pendingB);
+      const [concOpen, concDecide] = await Promise.all([
+        fetch(`${studio.url}/api/session/open`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ mode: "run", runId: runS1 }),
+        }),
+        fetch(`${studio.url}/api/cases/${encodeURIComponent(pendingB.caseId)}/decide`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            to: "APPROVED",
+            sourceSha256: stateB.sourceSha256,
+            caseVersion: pendingB.caseVersion,
+          }),
+        }),
+      ]);
+      assert.equal(concOpen.status, 200);
+      assert.ok(
+        concDecide.status === 200 || concDecide.status === 409,
+        `#4: concurrent decide during session switch must either commit before switch or reject 409, got ${concDecide.status}`,
+      );
+      // Verify active session (runS1) manifest was NEVER corrupted by Run B's decision
+      assert.equal(
+        fs.readFileSync(path.join(runsDir, runS1, "cases_manifest.json"), "utf8"),
+        s1ManifestBeforeSwitch,
+      );
+
+      // #6: Symlink escape on upload/open (both parent dir `source/` symlink and leaf file symlink MUST be rejected)
+      const up1 = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": "legit.csv",
+        },
+        body: "id,val\n1,ok\n",
+      });
+      assert.equal(up1.status, 200);
+      const upRunId = ((await up1.json()) as { data: { runId: string } }).data.runId;
+      const upSourceDir = path.join(runsDir, upRunId, "source");
+
+      // Case A: replace `source/` dir with symlink to externalDir
+      fs.rmSync(upSourceDir, { recursive: true, force: true });
+      fs.symlinkSync(externalDir, upSourceDir);
+      const symDirOpen = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upRunId }),
+      });
+      assert.equal(symDirOpen.status, 400, "#6: symlinked parent source/ dir must be rejected");
+
+      // Case B: real `source/` dir containing symlinked leaf CSV pointing outside runsDir
+      fs.unlinkSync(upSourceDir);
+      fs.mkdirSync(upSourceDir);
+      fs.symlinkSync(secretCsv, path.join(upSourceDir, "escape.csv"));
+      const symLeafOpen = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upRunId }),
+      });
+      assert.equal(symLeafOpen.status, 400, "#6: symlinked leaf uploaded file must be rejected");
+
+      // #5 + #3: Restart a fresh Studio server on the same runsDir:
+      // 1) Reopen Run S1 -> verifies audit chain persisted on disk across restart
+      // 2) Delete csvB -> reopen Run B -> verifies sourceDrift: true and 409 SOURCE_HASH_DRIFT on decide, distill, compile!
+      await studio.close();
+      studio = undefined;
+
+      studio2 = await startStudioServer({ runsDir, port: 0 });
+      const headers2 = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio2.sessionToken,
+      };
+
+      const reopenS1AfterRestart = await fetch(`${studio2.url}/api/session/open`, {
+        method: "POST",
+        headers: headers2,
+        body: JSON.stringify({ mode: "run", runId: runS1 }),
+      });
+      assert.equal(reopenS1AfterRestart.status, 200);
+      const verifyS1AfterRestart = (await (
+        await fetch(`${studio2.url}/api/verify`, { headers: headers2 })
+      ).json()) as { valid: boolean; entryCount: number };
+      assert.equal(verifyS1AfterRestart.valid, true);
+      assert.equal(
+        verifyS1AfterRestart.entryCount,
+        s1AuditCount,
+        "#5: reopening Run S1 after server restart must restore its exact persisted audit chain",
+      );
+
+      // Delete csvB from disk, then restore Run B -> MUST fail closed!
+      fs.unlinkSync(csvB);
+      const reopenMissingB = await fetch(`${studio2.url}/api/session/open`, {
+        method: "POST",
+        headers: headers2,
+        body: JSON.stringify({ mode: "run", runId: runB }),
+      });
+      assert.equal(reopenMissingB.status, 200);
+
+      const missingBState = (await (
+        await fetch(`${studio2.url}/api/state`, { headers: headers2 })
+      ).json()) as {
+        sourceDrift: boolean;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      assert.equal(missingBState.sourceDrift, true, "#3: restored run with deleted source must report sourceDrift=true");
+
+      const targetCaseB = missingBState.cases[0];
+      assert.ok(targetCaseB);
+
+      const decideMissing = await fetch(
+        `${studio2.url}/api/cases/${encodeURIComponent(targetCaseB.caseId)}/decide`,
+        {
+          method: "POST",
+          headers: headers2,
+          body: JSON.stringify({
+            to: "APPROVED",
+            sourceSha256: missingBState.sourceSha256,
+            caseVersion: targetCaseB.caseVersion,
+          }),
+        },
+      );
+      assert.equal(decideMissing.status, 409, "#3: decide on missing-source restored run must fail with 409");
+      assert.equal(
+        ((await decideMissing.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
+
+      const distillMissing = await fetch(`${studio2.url}/api/rules/distill`, {
+        method: "POST",
+        headers: headers2,
+        body: JSON.stringify({
+          caseId: targetCaseB.caseId,
+          reason: "测试缺源文件熔断",
+          rejectFirst: true,
+          sourceSha256: missingBState.sourceSha256,
+          caseVersion: targetCaseB.caseVersion,
+        }),
+      });
+      assert.equal(distillMissing.status, 409, "#3: distill on missing-source restored run must fail with 409");
+      assert.equal(
+        ((await distillMissing.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
+
+      const compileMissing = await fetch(`${studio2.url}/api/compile`, {
+        method: "POST",
+        headers: headers2,
+        body: "{}",
+      });
+      assert.equal(compileMissing.status, 409, "#3: compile on missing-source restored run must fail with 409");
+      assert.equal(
+        ((await compileMissing.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
+
+      // Failed sheet switch when source file is missing must return 409 and leave Run B's manifest untouched
+      const bManifestBeforeFailedSwitch = fs.readFileSync(path.join(runsDir, runB, "cases_manifest.json"), "utf8");
+      const failedSheetSwitch = await fetch(`${studio2.url}/api/session/settings`, {
+        method: "POST",
+        headers: headers2,
+        body: JSON.stringify({ sheet: "NonExistentSheet" }),
+      });
+      assert.equal(failedSheetSwitch.status, 409);
+      assert.equal(
+        fs.readFileSync(path.join(runsDir, runB, "cases_manifest.json"), "utf8"),
+        bManifestBeforeFailedSwitch,
+      );
+    } finally {
+      await studio?.close();
+      await studio2?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 fix #8: Workbench UI clears conflicting upload/path selection state cleanly in both directions", () => {
+    const html = renderStudioHtml({ sessionToken: "tok" });
+    const m1 = html.match(/function applyLauncherPathInput\([\s\S]*?\n  \}/);
+    const m2 = html.match(/function applyLauncherUploadStart\([\s\S]*?\n  \}/);
+    const m3 = html.match(/function resolveLauncherOpenMode\([\s\S]*?\n  \}/);
+    assert.ok(m1 && m2 && m3, "Workbench launcher source-sync helpers must exist in Studio script");
+
+    const sandbox: Record<string, unknown> = { Boolean, String };
+    vm.runInNewContext(
+      `${m1[0]}\n${m2[0]}\n${m3[0]}\nthis.applyLauncherPathInput = applyLauncherPathInput;\nthis.applyLauncherUploadStart = applyLauncherUploadStart;\nthis.resolveLauncherOpenMode = resolveLauncherOpenMode;`,
+      sandbox,
+    );
+    const applyPath = sandbox.applyLauncherPathInput as (st: Record<string, unknown>, p: string) => boolean;
+    const applyUpload = sandbox.applyLauncherUploadStart as (st: Record<string, unknown>) => void;
+    const resolveMode = sandbox.resolveLauncherOpenMode as (st: Record<string, unknown>) => string | null;
+
+    const st: Record<string, unknown> = {
+      sourceMode: "upload",
+      runId: "studio-upload-1",
+      localPath: "",
+      filename: "uploaded.xlsx",
+      format: "xlsx",
+      sizeBytes: 1234,
+      sheets: ["Sheet1", "Sheet2"],
+      selectedSheet: "Sheet1",
+      error: "old err",
+    };
+    assert.equal(resolveMode(st), "upload");
+
+    // Typing into local path input after an upload MUST clear upload metadata & switch active mode to "path"
+    const hadSel = applyPath(st, "data/other.csv");
+    assert.equal(hadSel, true);
+    assert.equal(st.sourceMode, null);
+    assert.equal(st.runId, null);
+    assert.equal(st.filename, null);
+    assert.deepEqual(Array.from(st.sheets as string[]), []);
+    assert.equal(st.selectedSheet, "");
+    assert.equal(st.localPath, "data/other.csv");
+    assert.equal(resolveMode(st), "path");
+
+    // Picking/dropping a new upload MUST clear localPath & prior path metadata
+    applyUpload(st);
+    assert.equal(st.localPath, "");
+    assert.equal(st.sourceMode, null);
+    assert.equal(st.runId, null);
+    assert.equal(resolveMode(st), null);
+  });
 });
