@@ -11,7 +11,11 @@ import { writeManifest } from '../cases/store.js';
 import { RuleStore } from '../rules/store.js';
 import { computeRulesetSha256 } from '../rules/schema.js';
 import { isDeterministicProbeFinding } from '../inspect/agent-scan.js';
-import { runDeterministicProbes, type ProbePolicyOverlays } from '../inspect/probes.js';
+import {
+  queryActiveCdcRiskRowIds,
+  runDeterministicProbes,
+  type ProbePolicyOverlays,
+} from '../inspect/probes.js';
 import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
 import path from "node:path";
@@ -247,7 +251,7 @@ function parseHumanDecisionsFile(filePath: string): {
         cases
           .map((c) => {
             const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
-            return typeof dk === "string" && dk.trim() ? dk.trim() : "";
+            return typeof dk === "string" && dk.length > 0 ? dk : "";
           })
           .filter(Boolean),
       );
@@ -256,18 +260,18 @@ function parseHumanDecisionsFile(filePath: string): {
         cases
           .map((c) => {
             const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
-            return typeof sn === "string" && sn.trim() ? sn.trim() : "";
+            return typeof sn === "string" && sn.length > 0 ? sn : "";
           })
           .filter(Boolean),
       );
       if (sheetNames.size > 1) throw new Error("Manifest contains multiple sheet names");
       const hasMissingDatasetKey = cases.some((c) => {
         const dk = (c.uiHints as Record<string, unknown> | undefined)?.datasetKey;
-        return typeof dk !== "string" || dk.trim() === "";
+        return typeof dk !== "string" || dk.length === 0;
       });
       const hasMissingSheetName = cases.some((c) => {
         const sn = (c.uiHints as Record<string, unknown> | undefined)?.sheetName;
-        return typeof sn !== "string" || sn.trim() === "";
+        return typeof sn !== "string" || sn.length === 0;
       });
       return {
         pinnedSha256: cases[0].sourceSha256,
@@ -284,9 +288,9 @@ function parseHumanDecisionsFile(filePath: string): {
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     const datasetKey =
-      typeof obj.datasetKey === "string" && obj.datasetKey.trim() ? obj.datasetKey.trim() : undefined;
+      typeof obj.datasetKey === "string" && obj.datasetKey.length > 0 ? obj.datasetKey : undefined;
     const sheetName =
-      typeof obj.sheetName === "string" && obj.sheetName.trim() ? obj.sheetName.trim() : undefined;
+      typeof obj.sheetName === "string" && obj.sheetName.length > 0 ? obj.sheetName : undefined;
     if (Array.isArray(obj.decisions)) {
       return {
         pinnedSha256:
@@ -439,7 +443,7 @@ export async function runScan(argv: string[], quiet=false): Promise<unknown> {
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
-    sheet: values.sheet?.trim() || undefined,
+    sheet: values.sheet !== undefined && values.sheet.length > 0 ? values.sheet : undefined,
   });
 
   const outDir = values.out ? path.resolve(values.out) : defaultRunDir(filePath, values.strategy);
@@ -550,7 +554,7 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     cacheDir: values["cache-dir"],
     preferredPk: values.pk,
     plugin,
-    sheet: values.sheet?.trim() || undefined,
+    sheet: values.sheet !== undefined && values.sheet.length > 0 ? values.sheet : undefined,
   });
 
   const outDir = values.out
@@ -575,8 +579,8 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         );
       }
       const reportDatasetKey =
-        typeof existingReport.datasetKey === "string" && existingReport.datasetKey.trim()
-          ? existingReport.datasetKey.trim()
+        typeof existingReport.datasetKey === "string" && existingReport.datasetKey.length > 0
+          ? existingReport.datasetKey
           : undefined;
       if (reportDatasetKey && reportDatasetKey !== expectedDatasetKey) {
         throw new Error(
@@ -584,8 +588,8 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         );
       }
       const reportSheet =
-        typeof existingReport.sheetName === "string" && existingReport.sheetName.trim()
-          ? existingReport.sheetName.trim()
+        typeof existingReport.sheetName === "string" && existingReport.sheetName.length > 0
+          ? existingReport.sheetName
           : existingReport.profile?.sheetName;
       if (reportSheet && reportSheet !== ws.profile.sheetName) {
         throw new Error(
@@ -760,22 +764,21 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       )(regTarget, cases, { datasetKey });
     }
 
-    // Fail closed unconditionally if active soft-deleted CDC rows are present without QuarantineRows
-    // (including 100%-deleted datasets where state-machine does not auto-quarantine the whole table).
-    if (findings.some((f) => f.id === "nonai-cdc-active-soft-delete")) {
-      const softDelCase = cases.find((c) => c.findingId === "nonai-cdc-active-soft-delete");
-      const isQuarantined = Boolean(
-        softDelCase &&
-          softDelCase.status === "quarantined" &&
-          softDelCase.approvedOps.some((op) => op.op === "QuarantineRows"),
+    // Directly query active soft-delete / mirror CDC risk rows on ws independent of conflict_routing_policy rules.
+    const activeCdcRiskRowIds = await queryActiveCdcRiskRowIds(ws);
+
+    // Pre-compile fail-closed guard when active CDC soft-delete rows exist without any QuarantineRows disposition.
+    const hasAnyQuarantineOp = cases.some(
+      (c) =>
+        (c.status === "quarantined" || c.status === "approved_auto" || c.status === "approved_human") &&
+        c.approvedOps.some((op) => op.op === "QuarantineRows"),
+    );
+    if (activeCdcRiskRowIds.length > 0 && !hasAnyQuarantineOp) {
+      throw new ContractError(
+        "ILLEGAL_TRANSITION",
+        `Active soft-deleted/mirror CDC rows (${activeCdcRiskRowIds.length}) cannot enter clean_verified_view unquarantined.`,
+        { activeCdcRiskRowCount: activeCdcRiskRowIds.length },
       );
-      if (!isQuarantined) {
-        throw new ContractError(
-          "ILLEGAL_TRANSITION",
-          "Active soft-deleted CDC rows cannot enter clean_verified_view unquarantined.",
-          { findingId: "nonai-cdc-active-soft-delete" },
-        );
-      }
     }
 
     const pendingCaseIds = cases
@@ -812,6 +815,31 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
       extraSensitiveColumns,
       findings, policyOverlays, outboundPayloadHash, rulesSha256: computeRulesetSha256(rules),
     });
+
+    // Post-compile verification: confirm EVERY active soft-deleted/mirror CDC row was actually quarantined or deduplicated
+    // (catches custom QuarantineRows targeting wrong/0 rows or conflict_routing_policy skip attempts).
+    if (activeCdcRiskRowIds.length > 0) {
+      const isolatedRowIds = new Set<number>([
+        ...gateResult.dryRun.quarantineEntries.map((e) => e.rowId),
+        ...gateResult.dryRun.deduplicatedRowIds,
+      ]);
+      const escapedRowIds = activeCdcRiskRowIds.filter((rid) => !isolatedRowIds.has(rid));
+      if (escapedRowIds.length > 0) {
+        for (const staleArtifact of [
+          duckdbPath,
+          `${duckdbPath}.wal`,
+          path.join(outDir, "gate_receipt.json"),
+          path.join(outDir, "clinic.semantic.yaml"),
+        ]) {
+          fs.rmSync(staleArtifact, { force: true });
+        }
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${escapedRowIds.length} row(s) escaped).`,
+          { escapedRowCount: escapedRowIds.length },
+        );
+      }
+    }
 
     // Attach strictly redacted SAVEPOINT trialDiffs and sheet/dataset metadata into cases_manifest.json
     const excludedSensitiveSet = new Set(gateResult.meta.excluded_sensitive_columns);
@@ -1216,8 +1244,8 @@ async function cmdStudio(argv: string[]): Promise<void> {
       const sourcePath = source ? path.resolve(source) : undefined;
       const pinnedSourceSha256 = report?.profile?.sourceHash ?? report?.sourceHash;
       const reportSheet =
-        typeof report?.sheetName === "string" && report.sheetName.trim()
-          ? report.sheetName.trim()
+        typeof report?.sheetName === "string" && report.sheetName.length > 0
+          ? report.sheetName
           : report?.profile?.sheetName;
       const plugin = await loadPlugin(report?.pluginName);
       const sourceExistsOnDisk = Boolean(
@@ -1306,26 +1334,45 @@ async function cmdDeliver(argv: string[]): Promise<void> {
       format: { type: "string", default: "both" },
       out: { type: "string" },
       force: { type: "boolean", default: false },
+      ner: { type: "boolean", default: false },
+      "ner-model-dir": { type: "string" },
       "no-escape-formulas": { type: "boolean", default: false },
     },
   });
   if (!values.run) {
     throw new Error(
-      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--no-escape-formulas]",
+      "Usage: deliver --run <gate-run-dir> [--format xlsx|csv|both] [--out <path>] [--force] [--ner] [--ner-model-dir <dir>] [--no-escape-formulas]",
     );
   }
   const fmt = (values.format ?? "both").trim().toLowerCase();
   if (fmt !== "xlsx" && fmt !== "csv" && fmt !== "both") {
     throw new Error(`Invalid --format '${values.format}'. Expected one of: xlsx, csv, both`);
   }
-  const result = await exportDeliveryPack({
-    runDir: values.run,
-    format: fmt as DeliveryExportFormat,
-    out: values.out,
-    overwrite: values.force,
-    escapeFormulas: !values["no-escape-formulas"],
-  });
-  console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+  let nerRuntime: LocalNerRuntime | undefined;
+  if (values.ner || values["ner-model-dir"]) {
+    const resolvedNerDir = values["ner-model-dir"]
+      ? path.resolve(values["ner-model-dir"])
+      : resolveAstrLinkModelDir();
+    if (!resolvedNerDir) {
+      throw new Error(
+        "Local NER requested (--ner), but no verified AstrLink Guard model directory was found. Pass --ner-model-dir or run scripts/pull-ner-model.ts first.",
+      );
+    }
+    nerRuntime = await createLocalAstrLinkNer({ modelDir: resolvedNerDir, mode: "offline" });
+  }
+  try {
+    const result = await exportDeliveryPack({
+      runDir: values.run,
+      format: fmt as DeliveryExportFormat,
+      out: values.out,
+      overwrite: values.force,
+      escapeFormulas: !values["no-escape-formulas"],
+      nerBackend: nerRuntime,
+    });
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+  } finally {
+    await nerRuntime?.close();
+  }
 }
 
 export async function main(argv=process.argv.slice(2)): Promise<void> {

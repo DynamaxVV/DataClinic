@@ -204,14 +204,6 @@ const BARE_STAR_PROJECTION_RE =
 const NESTED_WILDCARD_RE =
   /(?:^|[\s,(])(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\.\s*)?\*(?:$|[\s,)])/i;
 
-const WHERE_COL_IDENT_PART =
-  `(?:"(?:""|[^"])+"|` + "`(?:``|[^`])+`" + `|\\[[^\\]]+\\]|[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff]*)`;
-const WHERE_COL_REF = `${WHERE_COL_IDENT_PART}(?:\\.${WHERE_COL_IDENT_PART})?`;
-const PURE_TRIM_EMPTY_CHECK_RE = new RegExp(
-  `^(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)\\s*=\\s*''|''\\s*=\\s*TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\))$`,
-  "i",
-);
-
 function stripOuterBalancedParens(expr: string): string {
   let cur = expr.trim();
   while (cur.startsWith("(") && cur.endsWith(")")) {
@@ -287,15 +279,13 @@ function splitTopLevelBoolTerms(expr: string): string[] {
 function assertSafeWhereSensitivePredicates(
   whereCodeOnly: string,
   sensitiveCols: ReadonlySet<string>,
-  allowTrimEmptyCheck = false,
 ): void {
   if (sensitiveCols.size === 0 || !whereCodeOnly.trim()) return;
   const terms = splitTopLevelBoolTerms(whereCodeOnly);
   for (const term of terms) {
     for (const col of sensitiveCols) {
       if (!sqlMentionsColumnInsensitive(term, col)) continue;
-      const ok = isPureNullityCondition(term) || (allowTrimEmptyCheck && PURE_TRIM_EMPTY_CHECK_RE.test(term));
-      if (!ok) {
+      if (!isPureNullityCondition(term)) {
         throw new Error(
           `Redaction guard: sensitive PII column '${col}' in WHERE predicate may only appear in IS [NOT] NULL checks.`,
         );
@@ -305,14 +295,12 @@ function assertSafeWhereSensitivePredicates(
 }
 
 /**
- * Scrub only proven-safe standalone conjuncts (`<col> IS [NOT] NULL` or `TRIM(<col>) = ''`) inside
- * a top-level WHERE clause body, leaving any non-safe expressions intact for the whole-query check.
+ * Scrub only strict pure-nullity standalone conjuncts (`<col> IS [NOT] NULL` matching `isPureNullityCondition`)
+ * inside a top-level WHERE clause body, leaving any comparisons (`= ''`, `TRIM(col) = ''`, etc.) intact.
  */
 function scrubSafeTopLevelWhereBody(whereBody: string): string {
   const terms = splitTopLevelBoolTerms(whereBody);
-  const unsafeTerms = terms.filter(
-    (t) => !isPureNullityCondition(t) && !PURE_TRIM_EMPTY_CHECK_RE.test(t),
-  );
+  const unsafeTerms = terms.filter((t) => !isPureNullityCondition(t));
   return unsafeTerms.join(" AND ");
 }
 

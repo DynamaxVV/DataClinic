@@ -431,6 +431,18 @@ describe("multi-format ingestion", () => {
     assert.deepEqual(parsedAccountSummary.headers, ["Account Summary"]);
     assert.equal(parsedAccountSummary.malformed.length, 2);
 
+    // 2f. Standalone "2024年" header without >= 2 non-year CJK chars must NOT be misclassified as a banner
+    const yearOnlyHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>2024年</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>东湖</t></is></c><c r="B2" t="inlineStr"><is><t>100</t></is></c></row>
+      <row r="3"><c r="A3" t="inlineStr"><is><t>西湖</t></is></c><c r="B3" t="inlineStr"><is><t>200</t></is></c></row>
+    </sheetData></worksheet>`;
+    const parsedYearOnly = readXlsx(
+      zip(workbookEntries().map((e) => (e.name === "xl/worksheets/sheet1.xml" ? { ...e, data: yearOnlyHeaderSheet } : e))),
+    );
+    assert.deepEqual(parsedYearOnly.headers, ["2024年"]);
+    assert.equal(parsedYearOnly.malformed.length, 2);
+
     // 3. Extreme sparse header cell XFD1 rejected without allocating 16k dense columns
     const sparseHeaderSheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="XFD1" t="inlineStr"><is><t>far</t></is></c></row></sheetData></worksheet>`;
     const sparseBuf = zip(
@@ -454,20 +466,20 @@ describe("multi-format ingestion", () => {
       await wsMulti.close();
     }
 
-    // 5. Parquet NaN/Infinity floats & DuckDBUnionValue/DuckDBVariantValue nulls normalize cleanly to SQL NULL
+    // 5. Parquet NaN/Infinity floats preserved as raw strings ("NaN"/"Infinity"/"-Infinity") for CSV parity while Union/Variant nulls stay SQL NULL
     assert.equal(formatParquetValue(new DuckDBUnionValue("a", null)), null);
     assert.equal(formatParquetValue(new DuckDBUnionValue("a", 42)), "42");
-    assert.equal(formatParquetValue(new DuckDBUnionValue("a", Number.NaN)), null);
+    assert.equal(formatParquetValue(new DuckDBUnionValue("a", Number.NaN)), "NaN");
     assert.equal(formatParquetValue(new DuckDBVariantValue(null)), null);
-    assert.equal(formatParquetValue(Number.POSITIVE_INFINITY), null);
-    assert.equal(formatParquetValue(Number.NEGATIVE_INFINITY), null);
+    assert.equal(formatParquetValue(Number.POSITIVE_INFINITY), "Infinity");
+    assert.equal(formatParquetValue(Number.NEGATIVE_INFINITY), "-Infinity");
 
     const specialParq = path.join(root, "union-nan.parquet");
     const inst = await DuckDBInstance.create(":memory:");
     const conn = await inst.connect();
     try {
       await conn.run(
-        `COPY (SELECT 1 AS id, 'NaN'::DOUBLE AS score UNION ALL SELECT 2, 'Infinity'::DOUBLE UNION ALL SELECT 3, 12.5::DOUBLE) TO '${specialParq.replaceAll("'", "''")}' (FORMAT PARQUET)`,
+        `COPY (SELECT 1 AS id, 'NaN'::DOUBLE AS score UNION ALL SELECT 2, 'Infinity'::DOUBLE UNION ALL SELECT 3, '-Infinity'::DOUBLE UNION ALL SELECT 4, 12.5::DOUBLE) TO '${specialParq.replaceAll("'", "''")}' (FORMAT PARQUET)`,
       );
     } finally {
       conn.closeSync();
@@ -476,9 +488,10 @@ describe("multi-format ingestion", () => {
     const wsParq = await createWorkspace({ sourcePath: specialParq, cacheDir });
     try {
       const q = await wsParq.query("SELECT * FROM dataset ORDER BY _row_id");
-      assert.equal(q.rows[0].score, null);
-      assert.equal(q.rows[1].score, null);
-      assert.equal(q.rows[2].score, "12.5");
+      assert.equal(q.rows[0].score, "NaN");
+      assert.equal(q.rows[1].score, "Infinity");
+      assert.equal(q.rows[2].score, "-Infinity");
+      assert.equal(q.rows[3].score, "12.5");
     } finally {
       await wsParq.close();
     }

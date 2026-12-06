@@ -188,6 +188,60 @@ interface EffectiveSentinelSpec {
   excludedTokens: Set<string>;
 }
 
+const CDC_TECH_COL_RE =
+  /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i;
+const CDC_SOFT_DELETE_COL_RE = /^(?:is_deleted|del_flag)$/i;
+const CDC_OP_TYPE_COL_RE = /(?:^cdc_op|^cd_operation$|^_?op_type$|插入.*更新.*删除)/i;
+const CDC_MIRROR_COL_RE = /(?:更新前数据|更新后数据)/i;
+const CDC_ACTIVE_SOFT_DELETE_VALS = [
+  "1",
+  "y",
+  "yes",
+  "true",
+  "t",
+  "d",
+  "del",
+  "delete",
+  "deleted",
+  "是",
+  "已删除",
+  "删除",
+] as const;
+const CDC_ACTIVE_OP_DELETE_VALS = ["d", "del", "delete", "deleted", "删除"] as const;
+
+/**
+ * Directly query `_row_id`s of all rows carrying active soft-delete flags (`is_deleted`/`del_flag`/`op_type`)
+ * or non-empty CDC mirror payloads (`更新前数据`/`更新后数据`), independent of `conflict_routing_policy` rules.
+ */
+export async function queryActiveCdcRiskRowIds(ws: Workspace): Promise<number[]> {
+  const { profile } = ws;
+  if (profile.rowCount <= 0) return [];
+  const pk = profile.primaryKey;
+  const predicates: string[] = [];
+  const softDelIn = CDC_ACTIVE_SOFT_DELETE_VALS.map(sqlLiteral).join(", ");
+  const opDelIn = CDC_ACTIVE_OP_DELETE_VALS.map(sqlLiteral).join(", ");
+
+  for (const col of profile.columns) {
+    if (col.name === pk || col.name === "_row_id") continue;
+    const colId = quoteIdent(col.name);
+    if (CDC_SOFT_DELETE_COL_RE.test(col.name)) {
+      predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${softDelIn}))`);
+    } else if (CDC_OP_TYPE_COL_RE.test(col.name)) {
+      predicates.push(`(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${opDelIn}))`);
+    } else if (CDC_MIRROR_COL_RE.test(col.name)) {
+      predicates.push(`(${colId} IS NOT NULL AND ${trimWsExpr(colId)} <> '')`);
+    }
+  }
+  if (predicates.length === 0) return [];
+  const res = await ws.query(
+    `SELECT _row_id FROM dataset WHERE ${predicates.join(" OR ")} ORDER BY _row_id ASC`,
+    profile.rowCount + 1,
+  );
+  return res.rows
+    .map((r) => Number(r._row_id))
+    .filter((id) => Number.isInteger(id) && id > 0);
+}
+
 function buildEffectiveSentinelSpec(
   colName: string,
   colId: string,
@@ -544,29 +598,24 @@ export async function runDeterministicProbes(
       c.name !== "_row_id" &&
       !trulyEmptySet.has(c.name) &&
       !allSentinelSet.has(c.name) &&
-      /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
-        c.name,
-      ),
+      CDC_TECH_COL_RE.test(c.name),
   );
   if (cdcCols.length > 0 && profile.rowCount > 0) {
-    const softDeleteColRe = /^(?:is_deleted|del_flag)$/i;
-    const opTypeColRe = /(?:^cdc_op|^cd_operation$|^_?op_type$|插入.*更新.*删除)/i;
-    const mirrorColRe = /(?:更新前数据|更新后数据)/i;
-    const activeSoftDeleteVals = new Set(["1", "y", "yes", "true", "t", "d", "del", "delete", "deleted", "是", "已删除", "删除"]);
-    const activeOpDeleteVals = new Set(["d", "del", "delete", "deleted", "删除"]);
+    const activeSoftDeleteVals = new Set<string>(CDC_ACTIVE_SOFT_DELETE_VALS);
+    const activeOpDeleteVals = new Set<string>(CDC_ACTIVE_OP_DELETE_VALS);
     const activeRiskCols: string[] = [];
     const softDeleteActiveCols: string[] = [];
     const softDeleteRowPredicates: string[] = [];
 
     for (const c of cdcCols) {
       const colId = quoteIdent(c.name);
-      if (mirrorColRe.test(c.name)) {
+      if (CDC_MIRROR_COL_RE.test(c.name)) {
         // Non-empty mirror snapshot column (already filtered out empty/all-sentinel above)
         activeRiskCols.push(c.name);
         continue;
       }
-      if (softDeleteColRe.test(c.name) || opTypeColRe.test(c.name)) {
-        const checkSet = softDeleteColRe.test(c.name) ? activeSoftDeleteVals : activeOpDeleteVals;
+      if (CDC_SOFT_DELETE_COL_RE.test(c.name) || CDC_OP_TYPE_COL_RE.test(c.name)) {
+        const checkSet = CDC_SOFT_DELETE_COL_RE.test(c.name) ? activeSoftDeleteVals : activeOpDeleteVals;
         const inSql = [...checkSet].map(sqlLiteral).join(", ");
         const pred = `(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${inSql}))`;
         const hitRes = await ws.query(
@@ -604,39 +653,37 @@ export async function runDeterministicProbes(
     }
     findings.push(verified);
 
-    // Emit a dedicated row-level finding for active soft-delete rows so they are immediately quarantined
-    // out of clean_verified_view with full row conservation while nonai-exposed-cdc-cols stays pending_review.
+    // Emit a dedicated row-level finding for active soft-delete rows (immune to conflict_routing_policy `skip`)
+    // so they are quarantined out of clean_verified_view with full row conservation.
     if (softDeleteRowPredicates.length > 0) {
       const softDelFindingId = "nonai-cdc-active-soft-delete";
       const softDelRoute = resolveConflictRouting(softDelFindingId, activeRules);
-      if (softDelRoute) {
+      if (softDelRoute && softDelRoute.route !== "skip") {
         appliedRuleIds.add(softDelRoute.ruleId);
         policyOverlays.conflictRouting[softDelFindingId] = softDelRoute;
       }
-      if (softDelRoute?.route !== "skip") {
-        const softDelDraft: FindingDraft = {
-          id: softDelFindingId,
-          kind: "constraint_ref",
-          tier: "deterministic",
-          severity: "high",
-          columns: softDeleteActiveCols,
-          title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
-          selector: {
-            type: "sql",
-            query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
-          },
-          rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记记录，若不隔离将导致已删除业务行混入下游洁净表。`,
-          suggestion: "将命中软删除标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
-        };
-        const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
-        const holdByRule = softDelRoute?.route === "hold_for_human";
-        verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
-        verifiedSoftDel.sourceRoles = [
-          ...(verifiedSoftDel.sourceRoles ?? []),
-          holdByRule ? "route:hold_for_human" : "route:quarantine",
-        ];
-        findings.push(verifiedSoftDel);
-      }
+      const softDelDraft: FindingDraft = {
+        id: softDelFindingId,
+        kind: "constraint_ref",
+        tier: "deterministic",
+        severity: "high",
+        columns: softDeleteActiveCols,
+        title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
+        selector: {
+          type: "sql",
+          query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
+        },
+        rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记记录，若不隔离将导致已删除业务行混入下游洁净表。`,
+        suggestion: "将命中软删除标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
+      };
+      const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
+      const holdByRule = softDelRoute?.route === "hold_for_human";
+      verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
+      verifiedSoftDel.sourceRoles = [
+        ...(verifiedSoftDel.sourceRoles ?? []),
+        holdByRule ? "route:hold_for_human" : "route:quarantine",
+      ];
+      findings.push(verifiedSoftDel);
     }
   }
 

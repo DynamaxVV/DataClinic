@@ -1135,6 +1135,22 @@ test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, colum
   assert.ok(dualElapsed < 1500, `outbound dual-kind 2,000 rows took ${dualElapsed.toFixed(0)}ms`);
   assert.equal(dualOut.json.includes('user_alias_0000'), false);
   assert.equal(dualOut.json.includes('user_alias_1999'), false);
+
+  // 13. Round 5 cross-family review regressions:
+  // (a) TRIM("姓名") = '' is strictly rejected in WHERE clause
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE TRIM("姓名") = ''`, sensitiveSet),
+    /Redaction guard/,
+  );
+
+  // (b) redactRowsForDisplay calls addExplicit for extraSensitiveColumns so AliceSmith is masked in free-text 备注
+  const aliasDisplayRows = await redactRowsForDisplay(
+    [{ patient_alias: 'AliceSmith', 备注: '联系 AliceSmith 确认' }],
+    undefined,
+    { pseudonymKey: key, extraSensitiveColumns: ['patient_alias'] },
+  );
+  assert.equal(aliasDisplayRows[0]['patient_alias'], '[REDACTED]');
+  assert.equal(String(aliasDisplayRows[0]['备注']).includes('AliceSmith'), false);
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

@@ -14,7 +14,7 @@ import {
   type LocalNerBackend,
 } from "../privacy/index.js";
 import { detectSensitiveColumns } from "../redaction.js";
-import { redactRowsForDisplay } from "../replay/builder.js";
+import { redactReplayData, redactRowsForDisplay } from "../replay/builder.js";
 import { RuleStore } from "../rules/store.js";
 import type { DataGateMeta, DiagnosticReport, TableProfile } from "../types.js";
 import { buildXlsxBuffer, escapeFormulaCell, type XlsxSheetInput } from "./xlsx-writer.js";
@@ -54,6 +54,8 @@ export interface DeliveryPackResult {
   afterHealthGrade: string;
   chainHeadHash: string;
   sourceSha256: string;
+  freeTextNerApplied: boolean;
+  freeTextNerStatus: string;
 }
 
 interface GateMetaRecord extends DataGateMeta {
@@ -85,28 +87,25 @@ function atomicWriteBuffer(targetPath: string, data: Buffer | string, overwrite:
           );
         }
         if (code === "EXDEV") {
-          const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-          let fd: number | undefined;
+          const stageTmp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
           try {
-            fd = fs.openSync(
-              targetPath,
-              fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-              0o600,
-            );
-            let written = 0;
-            while (written < buf.length) {
-              written += fs.writeSync(fd, buf, written, buf.length - written);
+            if (typeof data === "string") {
+              fs.writeFileSync(stageTmp, data, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            } else {
+              fs.writeFileSync(stageTmp, data, { flag: "wx", mode: 0o600 });
             }
-            fs.fsyncSync(fd);
-          } catch (exdevErr) {
-            if ((exdevErr as NodeJS.ErrnoException)?.code === "EEXIST") {
-              throw new Error(
-                `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
-              );
+            try {
+              fs.linkSync(stageTmp, targetPath);
+            } catch (linkErr) {
+              if ((linkErr as NodeJS.ErrnoException)?.code === "EEXIST") {
+                throw new Error(
+                  `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
+                );
+              }
+              throw linkErr;
             }
-            throw exdevErr;
           } finally {
-            if (fd !== undefined) fs.closeSync(fd);
+            if (fs.existsSync(stageTmp)) fs.unlinkSync(stageTmp);
           }
         } else {
           throw err;
@@ -769,7 +768,7 @@ export async function exportDeliveryPack(
     JSON.stringify(redactedQuarantineRecords[idx] ?? {}),
   ]);
 
-  // Sheet 3: 体检与守恒验收单
+  // Sheet 3: 体检与守恒验收单 (redact free-text metadata strings such as source_file basename via sharedChain)
   const deduplicatedRowCount = meta.deduplicated_rows ?? 0;
   const conservationBalanced =
     meta.raw_row_count ===
@@ -777,10 +776,28 @@ export async function exportDeliveryPack(
   const activeRulesCount = countActiveRules(runDir, summary?.rulesPath, Boolean(summary?.includeCanary));
   const afterHealth = resolveAfterHealth(runDir, meta, report, quarantinedCountByFinding);
   const chainHeadHash = meta.chain_head_hash ?? "";
+  const freeTextNerApplied = Boolean(options.nerBackend);
+  const freeTextNerStatus = freeTextNerApplied
+    ? "已启用本地离线 NER 扫描自由文本"
+    : "未启用本地 NER（仅执行确定性正则与已知敏感值匹配，自由文本中未出现在敏感列的未知姓名未经模型扫描）";
+
+  const { data: redactedReceiptMeta } = await redactReplayData(
+    {
+      sourceFile: path.basename(meta.source_file),
+      excludedCols: excludedSensitiveCols.length > 0 ? excludedSensitiveCols.join(", ") : "无",
+      droppedCols:
+        meta.dropped_redundant_columns.length > 0 ? meta.dropped_redundant_columns.join(", ") : "无",
+    },
+    {
+      pseudonymKey,
+      chain: sharedChain,
+      nerBackend: options.nerBackend,
+    },
+  );
 
   const receiptHeaders = ["核验项目", "验收结果", "说明"];
   const receiptMatrix: Array<[string, string | number, string]> = [
-    ["源文件", meta.source_file, "原始输入数据文件名"],
+    ["源文件", redactedReceiptMeta.sourceFile, "原始输入数据文件名（已脱敏）"],
     ["源表 SHA-256", meta.source_sha256, "原始源文件内容指纹（防漂移钉版）"],
     ["审计哈希链头 (chain_head_hash)", chainHeadHash, "audit_lineage_log 最终链头摘要，可用于离线验真"],
     ["原始总行数 (raw)", meta.raw_row_count, "导入快照的有效结构化记录总数"],
@@ -805,16 +822,17 @@ export async function exportDeliveryPack(
     ],
     [
       "物理剥离敏感列",
-      excludedSensitiveCols.length > 0 ? excludedSensitiveCols.join(", ") : "无",
+      redactedReceiptMeta.excludedCols,
       "已从 clean_verified_view 与交付表中物理移除",
     ],
     [
       "剥离冗余/技术列",
-      meta.dropped_redundant_columns.length > 0 ? meta.dropped_redundant_columns.join(", ") : "无",
+      redactedReceiptMeta.droppedCols,
       "全空列、全伪空列或 CDC 技术列",
     ],
     ["已生效规则数", activeRulesCount, `规则集 SHA-256: ${meta.rules_sha256 ?? "default"}`],
     ["隐私档位", meta.privacy_mode, "编译时的隐私运行模式"],
+    ["自由文本 NER 扫描状态", freeTextNerApplied ? "已启用 (ON)" : "未启用 (OFF)", freeTextNerStatus],
     ["闸门验收时间", meta.verified_at, `DataClinic Gate v${meta.gate_version}`],
     ["合规与口径声明", HEALTH_INDEX_COMPLIANCE_NOTICE, "非持牌机构官方测评结论"],
   ];
@@ -870,5 +888,7 @@ export async function exportDeliveryPack(
     afterHealthGrade: afterHealth.grade,
     chainHeadHash,
     sourceSha256: meta.source_sha256,
+    freeTextNerApplied,
+    freeTextNerStatus,
   };
 }

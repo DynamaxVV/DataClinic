@@ -710,6 +710,9 @@ export async function redactRowsForDisplay(
           for (const s of valueRules(text, k)) {
             chain.known.add(text.slice(s.start, s.end), s.kind);
           }
+          if (extraLower.has(k.toLowerCase())) {
+            chain.known.addExplicit(text, columnKind(k) ?? "NAME");
+          }
         } else {
           await chain.detect(text, k, false, true);
         }

@@ -723,6 +723,112 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     cli('gate', partialDelCsv, '--out', partialDelOut);
     const partialReceipt = JSON.parse(fs.readFileSync(path.join(partialDelOut, 'gate_receipt.json'), 'utf8'));
     assert.deepEqual(partialReceipt.row_conservation, { raw: 3, clean: 2, quarantined: 1, deduplicated: 0, balanced: true });
+
+    // 7. R5 regressions:
+    // (a) Custom QuarantineRows targeting wrong row fails closed post-compile and deletes invalid duckdb artifact
+    const wrongQOut = path.join(dir, 'wrong-q-out');
+    const wrongQDecPath = path.join(dir, 'wrong-q-decisions.json');
+    const partialManifest = JSON.parse(fs.readFileSync(path.join(partialDelOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    const softDelStudioCase = partialManifest.find((c) => c.findingId === 'nonai-cdc-active-soft-delete')!;
+    assert.ok(softDelStudioCase);
+    const wrongCustomCases = partialManifest.map((c) =>
+      c.findingId === 'nonai-cdc-active-soft-delete'
+        ? {
+            ...c,
+            status: 'QUARANTINED' as const,
+            uiHints: {
+              ...(c.uiHints ?? {}),
+              selectedOptionKey: 'CUSTOM',
+              approvedOps: [
+                {
+                  op: 'QuarantineRows',
+                  findingId: 'nonai-cdc-active-soft-delete',
+                  conflictKind: 'constraint_ref',
+                  selector: { type: 'sql', query: "SELECT id FROM dataset WHERE id = '1'" },
+                  reason: 'wrong row',
+                },
+              ],
+            },
+          }
+        : c,
+    );
+    fs.writeFileSync(wrongQDecPath, JSON.stringify(wrongCustomCases), 'utf8');
+    const wrongQRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--decisions', wrongQDecPath, '--out', wrongQOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(wrongQRun.status, 0);
+    assert.match(wrongQRun.stderr + wrongQRun.stdout, /ILLEGAL_TRANSITION|escaped/);
+    assert.equal(fs.existsSync(path.join(wrongQOut, 'verified_gate.duckdb')), false, 'escaped CDC rows must delete invalid duckdb');
+
+    // (b) conflict_routing_policy `skip` rule CANNOT bypass active soft-delete isolation
+    const { computeRulesetSha256, createRuleDraft } = await import('../src/rules/schema.js');
+    const skipRuleDir = path.join(dir, 'skip-cdc-rules');
+    fs.mkdirSync(skipRuleDir, { recursive: true });
+    const skipCdcRule = {
+      ...createRuleDraft({
+        id: 'rule-try-skip-cdc-soft-del',
+        type: 'conflict_routing_policy',
+        findingPattern: 'nonai-cdc-active-soft-delete',
+        route: 'skip',
+        rationale: '试图跳过软删除隔离',
+      }),
+      stage: 'enforced' as const,
+    };
+    fs.writeFileSync(
+      path.join(skipRuleDir, 'clinic.rules.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        rules_sha256: computeRulesetSha256([skipCdcRule]),
+        rules: [skipCdcRule],
+      }),
+      'utf8',
+    );
+    const skipCdcNoAutoOut = path.join(dir, 'skip-cdc-no-auto');
+    const skipCdcNoAuto = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', partialDelCsv, '--rules', skipRuleDir, '--no-auto-approve', '--out', skipCdcNoAutoOut],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(skipCdcNoAuto.status, 0);
+    assert.match(skipCdcNoAuto.stderr + skipCdcNoAuto.stdout, /ILLEGAL_TRANSITION|soft-deleted/);
+
+    // (c) Sheet name with trailing space ("Sheet A ") preserved without .trim() corruption across gate + --decisions
+    const spacedXlsx = path.join(dir, 'spaced-sheet.xlsx');
+    fs.writeFileSync(
+      spacedXlsx,
+      buildXlsxBuffer([
+        {
+          name: 'Sheet A ',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['1', '东湖', '暂无'],
+            ['2', '西湖', '暂无'],
+            ['3', '钱塘', '正常'],
+          ],
+        },
+        {
+          name: 'Sheet B',
+          headers: ['id', '名称', '备注'],
+          rows: [
+            ['10', '南湖', '正常'],
+          ],
+        },
+      ]),
+    );
+    const spacedOut1 = path.join(dir, 'spaced-out-1');
+    const spacedOut2 = path.join(dir, 'spaced-out-2');
+    cli('gate', spacedXlsx, '--sheet', 'Sheet A ', '--out', spacedOut1);
+    const spacedSummary = JSON.parse(fs.readFileSync(path.join(spacedOut1, 'gate_summary.json'), 'utf8')) as {
+      sheetName: string;
+      datasetKey: string;
+    };
+    assert.equal(spacedSummary.sheetName, 'Sheet A ');
+    assert.ok(spacedSummary.datasetKey.endsWith(':sheet:Sheet A '));
+    cli('gate', spacedXlsx, '--sheet', 'Sheet A ', '--decisions', path.join(spacedOut1, 'cases_manifest.json'), '--out', spacedOut2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

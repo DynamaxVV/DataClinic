@@ -73,9 +73,8 @@ function sanitizeSheetNames(sheets: readonly XlsxSheetInput[]): string[] {
     let base = s.name
       .replace(XML_INVALID_CTRL_RE, "")
       .replace(/[:\\/?*\[\]]/g, "_")
-      .trim()
       .replace(/^'+|'+$/g, "");
-    if (!base) base = `Sheet${idx + 1}`;
+    if (!base.trim()) base = `Sheet${idx + 1}`;
     base = base.slice(0, 31);
     let candidate = base;
     let suffix = 2;
@@ -202,7 +201,7 @@ export function buildXlsxBuffer(
           `XLSX sheet '${sheet.name}' row ${rIdx + 2} has ${r.length} columns, exceeding Excel limit (${EXCEL_MAX_COLS})`,
         );
       }
-      if (sheet.headers.length > 0 && r.length > sheet.headers.length) {
+      if (r.length > sheet.headers.length) {
         throw new Error(
           `XLSX sheet '${sheet.name}' row ${rIdx + 2} has ${r.length} cells, exceeding header count (${sheet.headers.length})`,
         );

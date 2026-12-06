@@ -348,13 +348,16 @@ interface SparseXlsxRow {
   hasNonTextCell: boolean;
 }
 
-const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const CJK_CHAR_GLOBAL_RE = /[\u4e00-\u9fff]/g;
+const YEAR_CJK_GLOBAL_RE = /(?:19|20)\d{2}\s*年/g;
 const UNMERGED_BANNER_TEXT_RE =
   /(?:(?:表|清单|明细|统计|汇总|台账|台帐|报告|报表)\s*$|(?:19|20)\d{2}\s*年)/;
 
 function looksLikeTitleBannerText(text: string): boolean {
   const t = text.trim();
-  if (t.length < 4 || !CJK_CHAR_RE.test(t)) return false;
+  if (t.length < 4) return false;
+  const nonYearCjk = t.replace(YEAR_CJK_GLOBAL_RE, "").match(CJK_CHAR_GLOBAL_RE);
+  if (!nonYearCjk || nonYearCjk.length < 2) return false;
   return UNMERGED_BANNER_TEXT_RE.test(t);
 }
 
@@ -607,7 +610,6 @@ export function formatParquetValue(value: unknown): string | null {
     return formatParquetValue(value.value);
   }
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
     return String(value);
   }
   return String(value).replaceAll("\0", "");

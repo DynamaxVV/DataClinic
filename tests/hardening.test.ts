@@ -149,12 +149,19 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
         /Redaction guard/,
       );
 
-      // Structural null count check must still work
+      // Structural pure-nullity check must still work, while TRIM(col) = '' comparison must be rejected
       const cntOut = await queryTool.execute("q2", {
-        sql: "SELECT COUNT(*) AS missing_cnt FROM dataset WHERE 联系电话 IS NULL OR TRIM(联系电话) = ''",
+        sql: "SELECT COUNT(*) AS non_null_cnt FROM dataset WHERE 联系电话 IS NOT NULL",
       });
       const cntText = (cntOut.content[0] as { text: string }).text;
-      assert.ok(cntText.includes('"missing_cnt": 1'));
+      assert.ok(cntText.includes('"non_null_cnt": 2'));
+      await assert.rejects(
+        () =>
+          queryTool.execute("q3", {
+            sql: "SELECT COUNT(*) AS missing_cnt FROM dataset WHERE TRIM(联系电话) = ''",
+          }),
+        /Redaction guard/,
+      );
     } finally {
       await ws.close();
     }

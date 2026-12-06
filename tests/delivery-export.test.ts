@@ -702,6 +702,68 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
         ).toFixed(1),
       );
       assert.equal(heavyDelivered.afterHealthScore, expectedHeavyComposite);
+
+      // 5. R5 regressions:
+      // (a) Empty headers with non-empty data row throws in xlsx-writer instead of silently dropping data
+      assert.throws(
+        () => buildXlsxBuffer([{ name: "EmptyHdr", headers: [], rows: [["x"]] }]),
+        /exceeding header count/,
+      );
+
+      // (b) Source filename PII (`13800138000.csv`) masked in Sheet 3 + freeTextNerApplied/freeTextNerStatus disclosed honestly
+      const phoneFileSource = path.join(dir, "13800138000.csv");
+      const phoneFileRunDir = path.join(dir, "phone-file-run");
+      fs.mkdirSync(phoneFileRunDir, { recursive: true });
+      fs.writeFileSync(phoneFileSource, "id,备注\n1,常规记录\n2,复核陈志明\n", "utf8");
+      const wsPhoneFile = await createWorkspace({ sourcePath: phoneFileSource, cacheDir: path.join(dir, "cache-pf") });
+      try {
+        const pfHealth = computeDataHealthIndex(wsPhoneFile.profile, []);
+        await compileVerifiedDuckDbGate({
+          sqlitePath: wsPhoneFile.sqlitePath,
+          profile: wsPhoneFile.profile,
+          healthIndex: pfHealth,
+          cases: [],
+          privacyMode: "offline",
+          duckdbPath: path.join(phoneFileRunDir, "verified_gate.duckdb"),
+          findings: [],
+        });
+
+        // Without NER: freeTextNerApplied=false and filename PII redacted in Sheet 3
+        const pfOff = await exportDeliveryPack({
+          runDir: phoneFileRunDir,
+          format: "xlsx",
+          out: path.join(dir, "pf-out-off"),
+        });
+        assert.equal(pfOff.freeTextNerApplied, false);
+        assert.ok(pfOff.freeTextNerStatus.includes("未启用"));
+        const pfSheet3Off = readXlsx(fs.readFileSync(pfOff.xlsxPath!), "体检与守恒验收单");
+        const pfSheet3Text = JSON.stringify(pfSheet3Off.rows);
+        assert.equal(pfSheet3Text.includes("13800138000"), false, "Sheet 3 leaked phone number in source filename");
+        assert.ok(pfSheet3Text.includes("自由文本 NER 扫描状态"));
+        assert.ok(pfSheet3Text.includes("未启用 (OFF)"));
+
+        // With NER: freeTextNerApplied=true and unknown free-text name 陈志明 redacted
+        const mockNer = {
+          async infer(text: string) {
+            const idx = text.indexOf("陈志明");
+            return idx >= 0 ? [{ kind: "NAME" as const, start: idx, end: idx + 3, confidence: 0.95 }] : [];
+          },
+        };
+        const pfOn = await exportDeliveryPack({
+          runDir: phoneFileRunDir,
+          format: "xlsx",
+          out: path.join(dir, "pf-out-on"),
+          nerBackend: mockNer,
+        });
+        assert.equal(pfOn.freeTextNerApplied, true);
+        assert.ok(pfOn.freeTextNerStatus.includes("已启用"));
+        const pfSheet1On = readXlsx(fs.readFileSync(pfOn.xlsxPath!), "洁净数据_已脱敏");
+        const pfSheet3On = readXlsx(fs.readFileSync(pfOn.xlsxPath!), "体检与守恒验收单");
+        assert.equal(JSON.stringify(pfSheet1On.rows).includes("陈志明"), false);
+        assert.ok(JSON.stringify(pfSheet3On.rows).includes("已启用 (ON)"));
+      } finally {
+        await wsPhoneFile.close();
+      }
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });
