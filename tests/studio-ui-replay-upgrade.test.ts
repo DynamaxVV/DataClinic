@@ -1266,9 +1266,11 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     const built = await makeSampleReplayPayload();
     const html = renderReplayHtml(built.payload, { sourceFile: "honest_meta.csv" });
 
-    // Major #4: sign-off clearly separates verified scope vs unanchored export metadata & uses fresh export ISO timestamp
+    // Major #4 & R2 #8: sign-off clearly separates verified scope vs unanchored export metadata & banner uses "受检载荷 SHA-256"
     assert.ok(html.includes("导出元信息（不计入载荷摘要）"));
     assert.ok(html.includes("载荷摘要覆盖 schema / cases / conservation / excludedColumns / meteringSummary，并逐条验算审计哈希链"));
+    assert.ok(html.includes("受检载荷 SHA-256"));
+    assert.equal(html.includes("全量载荷 SHA-256"), false);
     const lastAuditTs = built.payload.auditChain.entries[built.payload.auditChain.entries.length - 1].timestamp;
     assert.ok(html.includes(`末条审计 ${lastAuditTs}`));
 
@@ -1610,5 +1612,151 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     dom.dispatchDocEvent("keydown", { key: "r", target: { tagName: "BODY" } });
     await flushMicrotasks();
     assert.equal(decidePosts, 0, "A/Q/R shortcuts must not act on hidden cases when filtered queue is empty");
+  });
+
+  it("R2 polish: empty tamper-drill fails without synthetic steps, DETECTED/TRIALED are pending, loadState session switch closes compile modal & clears verify DOM, and matrix click resets hiding filter", async () => {
+    const token = "55667788".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+
+    // R2 #3: direct check of isPendingCase for DETECTED & TRIALED
+    const pendingMatch = studioHtml.match(/function isPendingCase\([\s\S]*?\n  \}/);
+    assert.ok(pendingMatch, "isPendingCase helper must exist in Studio script");
+    const fnSandbox: Record<string, unknown> = { Boolean };
+    vm.runInNewContext(`${pendingMatch[0]}\nthis.isPendingCase = isPendingCase;`, fnSandbox);
+    const isPendingCase = fnSandbox.isPendingCase as (c: { status: string } | null) => boolean;
+    for (const s of ["DETECTED", "TRIALED", "AWAITING_HUMAN", "RULE_DRAFTED"]) {
+      assert.equal(isPendingCase({ status: s }), true, `isPendingCase(${s}) must be true`);
+    }
+    for (const s of ["AUTO_APPROVED", "APPROVED", "QUARANTINED", "COMPILED", "ARCHIVED"]) {
+      assert.equal(isPendingCase({ status: s }), false, `isPendingCase(${s}) must be false`);
+    }
+
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    let activeNum = 1;
+    let verifyAvailable = true;
+
+    const makeState = (num: number) => ({
+      hasSession: true,
+      sessionId: `r2-sess-${num}`,
+      runId: `r2-run-${num}`,
+      sourceFile: num === 1 ? "s1.csv" : "s2.csv",
+      sheetName: `Sheet${num}`,
+      sourceSha256: (num === 1 ? "1" : "2").repeat(64),
+      privacyMode: "offline",
+      healthIndex: { score: 80, grade: "B", dimensions: [] },
+      conservation: { raw: 10, clean: 10, quarantined: 0, deduplicated: 0 },
+      excludedColumns: [],
+      cases:
+        num === 1
+          ? [
+              { caseId: "c-det-1", sourceSha256: "1".repeat(64), status: "DETECTED", title: "检出态", columns: ["列A"], caseVersion: "sha256:" + "1".repeat(64) },
+              { caseId: "c-tri-1", sourceSha256: "1".repeat(64), status: "TRIALED", title: "试算态", columns: ["列B"], caseVersion: "sha256:" + "2".repeat(64) },
+              {
+                caseId: "c-ok-1",
+                sourceSha256: "1".repeat(64),
+                status: "AUTO_APPROVED",
+                title: "已自动归一",
+                columns: ["列C"],
+                columnProfile: { name: "列C", inferredType: "integer", nullCount: 0, emptyCount: 0, distinctCount: 5 },
+                caseVersion: "sha256:" + "3".repeat(64),
+              },
+            ]
+          : [],
+      rules: [],
+      backtests: {},
+    });
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() {
+            return data;
+          },
+        });
+        if (url === "/api/state") return jsonRes(200, makeState(activeNum));
+        if (url === "/api/tamper-drill") return jsonRes(200, { ok: true, data: {} });
+        if (url === "/api/compile") {
+          return jsonRes(409, {
+            ok: false,
+            error: { code: "PENDING_CASES_BLOCK", message: "Pending cases remain", pendingCount: 2, pendingCaseIds: ["c-det-1", "c-tri-1"] },
+          });
+        }
+        if (url === "/api/verify") {
+          if (verifyAvailable) {
+            return jsonRes(200, {
+              ok: true,
+              valid: true,
+              nodes: [{ seq: 1, command: "compile", ok: true, shortHash: "112233445566" }],
+              gate: { available: true, ok: true, allChecksPassed: true, checks: [{ name: "chain", label: "哈希链", status: "pass", passed: true }] },
+            });
+          }
+          // Simulate slow/failed verify in session 2 so resetSessionPanels DOM wipe is observable
+          return jsonRes(500, { ok: false });
+        }
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-r2-polish.js" });
+    await flushMicrotasks();
+
+    // R2 #1: `{ ok: true, data: {} }` tamper drill MUST fail and MUST NOT synthesize default pass/blocked steps
+    dom.byId.get("tamper-drill-btn")!.click();
+    await flushMicrotasks();
+    const drillBox = dom.byId.get("tamper-drill-result")!;
+    const banner = drillBox.findAll((n) => n.getAttribute("data-drill-result") !== null)[0];
+    assert.equal(banner?.getAttribute("data-drill-result"), "fail", "empty tamper-drill payload must fail closed");
+    assert.equal(drillBox.findAll((n) => n.classList.contains("drill-step")).length, 0, "must not synthesize default pass/blocked steps");
+
+    // R2 #3: pending filter includes both DETECTED and TRIALED (2 items)
+    dom.byId.get("tab-btn-review")!.click();
+    dom.byId.get("filter-btn-pending")!.click();
+    assert.equal(dom.byId.get("case-queue")!.findAll((n) => n.classList.contains("queue-item")).length, 2);
+
+    // R2 #7: clicking processed column row in quality matrix while filtered to "pending" resets filter to "all" and renders detail
+    const matrixRows = dom.byId.get("column-quality-matrix")!.findAll((n) => n.classList.contains("matrix-row-clickable"));
+    const colCRow = matrixRows.find((r) => r.textContent.includes("列C"));
+    assert.ok(colCRow, "Column C row must be clickable");
+    colCRow.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("filter-btn-all")!.getAttribute("aria-selected"), "true", "matrix jump must reset hiding filter to all");
+    assert.ok(dom.byId.get("detail-panel")!.textContent.includes("已自动归一"));
+
+    // R2 #2 & #4: open compile confirm modal in Session 1, confirm verify DOM populated, then switch to Session 2 via loadState (#alert-reload)
+    assert.ok(dom.byId.get("verify-checks")!.textContent.includes("哈希链"));
+    assert.ok(dom.byId.get("chain-strip")!.textContent.includes("112233445566"));
+    dom.byId.get("compile-gate")!.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), true);
+
+    activeNum = 2;
+    verifyAvailable = false;
+    dom.byId.get("alert-reload")!.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false, "session switch in loadState must close open compile confirm modal");
+    assert.equal(dom.byId.get("verify-checks")!.textContent, "", "resetSessionPanels must clear stale #verify-checks DOM");
+    assert.equal(dom.byId.get("chain-strip")!.textContent, "", "resetSessionPanels must clear stale #chain-strip DOM");
   });
 });

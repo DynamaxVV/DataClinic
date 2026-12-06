@@ -1650,11 +1650,11 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   function isPendingCase(c) {
-    return Boolean(c && (c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED"));
+    return Boolean(c && ["AWAITING_HUMAN", "DETECTED", "TRIALED", "RULE_DRAFTED"].includes(c.status));
   }
 
   function isBlockingPendingCase(c) {
-    return Boolean(c && ["AWAITING_HUMAN", "DETECTED", "TRIALED", "RULE_DRAFTED"].includes(c.status));
+    return isPendingCase(c);
   }
 
   function computeSessionKey(st) {
@@ -1681,6 +1681,10 @@ const STUDIO_APP_SCRIPT = `(() => {
     if (nerMeta) nerMeta.textContent = "";
     const probeBox = document.getElementById("probe-result");
     if (probeBox) clearNode(probeBox);
+    const verifyChecks = document.getElementById("verify-checks");
+    if (verifyChecks) clearNode(verifyChecks);
+    const chainStrip = document.getElementById("chain-strip");
+    if (chainStrip) clearNode(chainStrip);
     renderOutboundDrawer(null);
   }
 
@@ -1723,6 +1727,9 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function selectCaseById(caseId) {
     if (!caseId) return;
+    if (caseFilter !== "all" && !getOrderedVisibleCases().some((c) => c.caseId === caseId)) {
+      caseFilter = "all";
+    }
     selectedCaseId = caseId;
     renderQueue();
     renderDetail();
@@ -3017,12 +3024,8 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   function evaluateTamperDrillPass(d, steps) {
     if (!d || typeof d !== "object") return false;
-    const hasFailedStep = Array.isArray(steps) && steps.some((st) => st.rawStatus === "fail");
-    if (hasFailedStep) return false;
-    if (typeof d.intactBefore === "boolean" || typeof d.tamperedDetected === "boolean") {
-      return d.intactBefore === true && d.tamperedDetected === true;
-    }
-    return Array.isArray(steps) && steps.length > 0;
+    const hasFailedStep = Array.isArray(steps) && steps.some((st) => st.rawStatus === "fail" || String(st.status || "").toLowerCase() === "fail");
+    return d.intactBefore === true && d.tamperedDetected === true && !hasFailedStep;
   }
 
   function renderTamperDrillResult(body) {
@@ -3036,74 +3039,44 @@ const STUDIO_APP_SCRIPT = `(() => {
       return;
     }
     const d = body.data || body;
-    let steps = [];
-    if (Array.isArray(d.steps) && d.steps.length) {
-      steps = d.steps.map((s, idx) => {
-        const rawStatus = String(s.status || (s.passed === false ? "fail" : "")).toLowerCase();
-        const stepTitle = s.label || s.title || s.name || ("步骤 " + (idx + 1));
-        const stepDetail = s.detail || s.message || "";
-        if (rawStatus === "pass") {
-          return { rawStatus: "pass", title: stepTitle, detail: stepDetail, badge: "PASS", tone: "ok", pillTone: "ok" };
-        }
-        if (rawStatus === "blocked") {
-          const codePart = s.errorCode || s.code || d.errorCode || "";
+    const steps = Array.isArray(d.steps) && d.steps.length
+      ? d.steps.map((s, idx) => {
+          const rawStatus = String(s.status || (s.passed === false ? "fail" : "")).toLowerCase();
+          const stepTitle = s.label || s.title || s.name || ("步骤 " + (idx + 1));
+          const stepDetail = s.detail || s.message || "";
+          if (rawStatus === "pass") {
+            return { rawStatus: "pass", title: stepTitle, detail: stepDetail, badge: "PASS", tone: "ok", pillTone: "ok" };
+          }
+          if (rawStatus === "blocked") {
+            const codePart = s.errorCode || s.code || d.errorCode || "";
+            return {
+              rawStatus: "blocked",
+              title: stepTitle,
+              detail: stepDetail,
+              badge: codePart ? ("已拦截 · " + codePart) : "已拦截",
+              tone: "ok",
+              pillTone: "accent"
+            };
+          }
+          if (rawStatus === "tampered" || rawStatus === "injected") {
+            return { rawStatus, title: stepTitle, detail: stepDetail, badge: "已注入篡改", tone: "warn", pillTone: "warn" };
+          }
           return {
-            rawStatus: "blocked",
+            rawStatus: "fail",
             title: stepTitle,
             detail: stepDetail,
-            badge: codePart ? ("已拦截 · " + codePart) : "已拦截",
-            tone: "ok",
-            pillTone: "accent"
+            badge: "FAIL" + (s.errorCode ? " · " + s.errorCode : ""),
+            tone: "bad",
+            pillTone: "bad"
           };
-        }
-        if (rawStatus === "tampered" || rawStatus === "injected") {
-          return { rawStatus, title: stepTitle, detail: stepDetail, badge: "已注入篡改", tone: "warn", pillTone: "warn" };
-        }
-        return {
-          rawStatus: "fail",
-          title: stepTitle,
-          detail: stepDetail,
-          badge: "FAIL" + (s.errorCode ? " · " + s.errorCode : ""),
-          tone: "bad",
-          pillTone: "bad"
-        };
-      });
-    } else {
-      const intactOk = d.intactBefore !== false;
-      const detectedOk = d.tamperedDetected !== false;
-      const errCode = (d.tamperVerify && d.tamperVerify.code) || d.errorCode || "CHAIN_BROKEN";
-      steps = [
-        {
-          rawStatus: intactOk ? "pass" : "fail",
-          title: "1. 隔离副本洁净验真",
-          detail: (d.cleanVerify && d.cleanVerify.message) || (intactOk ? "6/6 加密校验全部通过" : "洁净副本验真失败"),
-          badge: intactOk ? "PASS" : "FAIL",
-          tone: intactOk ? "ok" : "bad",
-          pillTone: intactOk ? "ok" : "bad"
-        },
-        {
-          rawStatus: "injected",
-          title: "2. 隔离沙箱注入篡改",
-          detail: (d.tamperInjected && d.tamperInjected.detail) || d.mutationSummary || "修改副本内记录（原文件零触碰）",
-          badge: "已注入篡改",
-          tone: "warn",
-          pillTone: "warn"
-        },
-        {
-          rawStatus: detectedOk ? "blocked" : "fail",
-          title: "3. 独立验真器即时拦截",
-          detail: (d.tamperVerify && d.tamperVerify.message) || d.errorMessage || (detectedOk ? "内容哈希与审计链失配，拒绝放行" : "篡改未被拦截"),
-          badge: detectedOk ? ("已拦截 · " + errCode) : "FAIL",
-          tone: detectedOk ? "ok" : "bad",
-          pillTone: detectedOk ? "accent" : "bad"
-        }
-      ];
-    }
+        })
+      : [];
 
     const overallPass = evaluateTamperDrillPass(d, steps);
+    const failReason = d.errorMessage || (d.intactBefore !== true ? "初始副本验真未通过" : d.tamperedDetected !== true ? "篡改未被拦截" : "存在失败步骤");
     const summaryText = overallPass
       ? ("防篡改演练通过 · " + (d.errorCode ? "检出 " + d.errorCode : "篡改已拦截"))
-      : ("防篡改演练失败 (FAIL) · " + (d.errorMessage || (d.intactBefore === false ? "初始副本验真失败" : d.tamperedDetected === false ? "篡改未被拦截" : "存在失败步骤")));
+      : ("防篡改演练失败 (FAIL) · " + failReason);
     box.appendChild(el("div", {
       className: "shield-banner " + (overallPass ? "ok" : "bad"),
       "data-drill-result": overallPass ? "pass" : "fail"
@@ -3112,17 +3085,19 @@ const STUDIO_APP_SCRIPT = `(() => {
       d.originalHeadHash ? el("code", { className: "mono-tag", textContent: String(d.originalHeadHash).slice(0, 12) }) : null
     ]));
 
-    const list = el("div", { className: "drill-steps" });
-    for (const st of steps) {
-      list.appendChild(el("div", { className: "drill-step " + st.tone, "data-step-status": st.rawStatus }, [
-        el("div", { className: "drill-step-left" }, [
-          el("strong", { textContent: st.title }),
-          st.detail ? el("span", { className: "muted", textContent: st.detail }) : null
-        ]),
-        el("span", { className: "pill " + st.pillTone, textContent: st.badge })
-      ]));
+    if (steps.length) {
+      const list = el("div", { className: "drill-steps" });
+      for (const st of steps) {
+        list.appendChild(el("div", { className: "drill-step " + st.tone, "data-step-status": st.rawStatus }, [
+          el("div", { className: "drill-step-left" }, [
+            el("strong", { textContent: st.title }),
+            st.detail ? el("span", { className: "muted", textContent: st.detail }) : null
+          ]),
+          el("span", { className: "pill " + st.pillTone, textContent: st.badge })
+        ]));
+      }
+      box.appendChild(list);
     }
-    box.appendChild(list);
   }
 
   function renderBatchRecheckResult(body) {
@@ -3277,17 +3252,20 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function downloadAuthedArtifact(downloadUrl, filename) {
     if (!downloadUrl) return;
+    const reqGen = sessionGen;
     const headers = {
       "X-Studio-Token": SESSION_TOKEN,
       ...(state && state.hasSession && state.sessionId ? { "X-Studio-Session-Id": state.sessionId } : {}),
       ...(state && state.hasSession && state.runId ? { "X-Studio-Run-Id": state.runId } : {})
     };
     const res = await fetch(downloadUrl, { headers });
+    if (reqGen !== sessionGen) return;
     if (!res.ok) {
       const err = await res.json().catch(() => null);
       throw new Error((err && err.error && err.error.message) || ("下载失败 (" + res.status + ")"));
     }
     const blob = await res.blob();
+    if (reqGen !== sessionGen) return;
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = blobUrl;
@@ -3423,10 +3401,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       renderTamperDrillResult(body);
       if (body && body.ok) {
         const d = body.data || body;
-        const steps = Array.isArray(d.steps)
-          ? d.steps.map((s) => ({ rawStatus: String(s.status || "").toLowerCase() }))
-          : [];
-        const okDrill = evaluateTamperDrillPass(d, steps.length ? steps : [{ rawStatus: d.intactBefore === false || d.tamperedDetected === false ? "fail" : "pass" }]);
+        const okDrill = evaluateTamperDrillPass(d, Array.isArray(d.steps) ? d.steps : []);
         showToast(okDrill ? "防篡改演练通过" : "防篡改演练未通过", okDrill ? "ok" : "bad");
       }
     } catch {
@@ -4217,6 +4192,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       selectedCaseId = null;
       demoPresetsCache.sqlProbes = [];
       demoPresetsCache.loadedForKey = null;
+      closeCompileConfirmModal();
       resetSessionPanels();
     }
     if (state.hasSession === false) {
@@ -4281,6 +4257,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       input.focus();
       return;
     }
+    const reqGen = sessionGen;
     const { body } = await apiJson("/api/rules/distill", {
       method: "POST",
       body: JSON.stringify({
@@ -4292,6 +4269,7 @@ const STUDIO_APP_SCRIPT = `(() => {
         autoBacktest: true
       })
     });
+    if (reqGen !== sessionGen) return;
     if (!body.ok) {
       if (body.error && (body.error.code === "STALE_CASE_VERSION" || body.error.code === "SOURCE_HASH_DRIFT")) {
         showAlertBanner(body.error.code + " · " + body.error.message);

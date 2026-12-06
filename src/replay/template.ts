@@ -633,7 +633,7 @@ const REPLAY_APP_SCRIPT = `(() => {
       banner.setAttribute("data-verify-state", "verified");
       badge.className = "pill ok";
       badge.textContent = "哈希链与载荷已离线验真";
-      detail.textContent = "已离线重算 " + result.entryCount + " 条审计记录与全量载荷 SHA-256，与导出锚点完全一致";
+      detail.textContent = "已离线重算 " + result.entryCount + " 条审计记录与受检载荷 SHA-256，与导出锚点完全一致";
       head.textContent = "链头哈希 " + result.headHash;
       if (payloadLine && result.payloadSha256) {
         payloadLine.textContent = "载荷摘要 " + result.payloadSha256;
