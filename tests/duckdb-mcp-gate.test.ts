@@ -2049,7 +2049,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
     // 1b. R5 Major: reconcileStudioCases invalidates COMPILED auto-origin cases when baseline.routingGate === "hold_for_human"
     //     (with identical affectedCount & findingFingerprint), while preserving human-origin COMPILED cases.
     {
-      const { reconcileStudioCases } = await import("../src/state-machine.js");
+      const { reconcileStudioCases, studioCasesToGate } = await import("../src/state-machine.js");
       const sha = "a".repeat(64);
       const holdBaseline: import("../src/types.js").GateCaseFile = {
         caseId: "case-r5-compiled-sent",
@@ -2265,6 +2265,76 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       assert.equal(resMalformedOps.newCases.length, 1);
       assert.equal(resMalformedOps.reconciledStudioCases.length, 1);
       assert.equal(resMalformedOps.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+
+      // (f) R7 Major: Non-drifted COMPILED case with malformed uiHints.approvedOps ({} or invalid element)
+      //     and selectedOptionKey: "B" (QuarantineRows) must fail closed in studioCasesToGate (never falling
+      //     back to Option A approved_human) and cleanly reopen as pending_review in reconcileStudioCases.
+      const multiOptionBaseline: import("../src/types.js").GateCaseFile = {
+        ...holdBaseline,
+        options: [
+          ...holdBaseline.options,
+          {
+            key: "B",
+            label: "隔离相关记录",
+            ops: [
+              {
+                op: "QuarantineRows",
+                findingId: "nonai-sentinel-备注",
+                conflictKind: "field_pollution",
+                selector: { type: "sql", query: "SELECT id FROM dataset" },
+                reason: "quarantine",
+              },
+            ],
+          },
+        ],
+      };
+      const nonDriftedMalformedCompiled: import("../src/contracts/case.js").Case = {
+        caseId: "case-r7-nondrifted-malformed-ops",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+          actor: "human-operator",
+          selectedOptionKey: "B",
+          approvedOps: {},
+        },
+      };
+      assert.throws(
+        () => studioCasesToGate([nonDriftedMalformedCompiled], [multiOptionBaseline]),
+        /no recorded disposition/,
+        "studioCasesToGate must fail closed on non-drifted COMPILED case with malformed non-array approvedOps",
+      );
+      const nonDriftedMalformedElem: import("../src/contracts/case.js").Case = {
+        ...nonDriftedMalformedCompiled,
+        caseId: "case-r7-nondrifted-malformed-elem",
+        uiHints: {
+          ...nonDriftedMalformedCompiled.uiHints,
+          approvedOps: [{}],
+        },
+      };
+      assert.throws(
+        () => studioCasesToGate([nonDriftedMalformedElem], [multiOptionBaseline]),
+        /no recorded disposition/,
+        "studioCasesToGate must fail closed on non-drifted COMPILED case with malformed approvedOps element",
+      );
+      const resNonDriftedMalformed = reconcileStudioCases(
+        [nonDriftedMalformedCompiled],
+        [multiOptionBaseline],
+      );
+      assert.equal(resNonDriftedMalformed.cases.length, 1);
+      assert.equal(
+        resNonDriftedMalformed.cases[0].status,
+        "pending_review",
+        "reconcileStudioCases must reopen non-drifted COMPILED case with malformed approvedOps instead of falling back to Option A approved_human",
+      );
+      assert.equal(resNonDriftedMalformed.cases[0].selectedOptionKey, null);
+      assert.equal(resNonDriftedMalformed.cases[0].approvedOps.length, 0);
+      assert.equal(resNonDriftedMalformed.newCases.length, 1);
+      assert.equal(resNonDriftedMalformed.reconciledStudioCases.length, 1);
+      assert.equal(resNonDriftedMalformed.reconciledStudioCases[0].status, "AWAITING_HUMAN");
     }
 
     // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view

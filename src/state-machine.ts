@@ -621,12 +621,23 @@ function resolveCompiledPriorStatus(
   }
   if (prior === "human-operator" && typeof selected === "string") {
     const approvedOps = c.uiHints?.approvedOps;
-    return Array.isArray(approvedOps) &&
-      approvedOps.some(
-        (op) => op && typeof op === "object" && (op as { op?: unknown }).op === "QuarantineRows",
-      )
-      ? "QUARANTINED"
-      : "APPROVED";
+    if (approvedOps !== undefined) {
+      if (
+        !Array.isArray(approvedOps) ||
+        approvedOps.some(
+          (op) =>
+            !op ||
+            typeof op !== "object" ||
+            typeof (op as { op?: unknown }).op !== "string",
+        )
+      ) {
+        return null;
+      }
+      return approvedOps.some((op) => (op as { op?: unknown }).op === "QuarantineRows")
+        ? "QUARANTINED"
+        : "APPROVED";
+    }
+    return "APPROVED";
   }
   return null;
 }
@@ -803,6 +814,10 @@ function isAutoApprovedInvalidated(c: Case, base: GateCaseFile): boolean {
   );
 }
 
+function isMalformedCompiledDisposition(c: Case): boolean {
+  return c.status === "COMPILED" && resolveCompiledPriorStatus(c) === null;
+}
+
 export function reconcileStudioCases(
   cases: readonly Case[],
   baseline: readonly GateCaseFile[],
@@ -859,7 +874,7 @@ export function reconcileStudioCases(
       c.status === "QUARANTINED" ||
       c.status === "COMPILED"
     ) {
-      if (!isAutoApprovedInvalidated(c, base) && !drifted) {
+      if (!isAutoApprovedInvalidated(c, base) && !isMalformedCompiledDisposition(c) && !drifted) {
         validNonArchivedFindings.add(c.findingId);
       }
     } else {
@@ -927,12 +942,14 @@ export function reconcileStudioCases(
 
     if (
       isAutoApprovedInvalidated(c, base) ||
+      isMalformedCompiledDisposition(c) ||
       ((c.status === "APPROVED" || c.status === "QUARANTINED" || c.status === "COMPILED") &&
         hasCaseSnapshotDrifted(c, base))
     ) {
-      // Stale decision (or AUTO_APPROVED whose baseline now requires human review / drifted):
-      // never silently reuse stale ops; exclude stale record and reopen once unless superseded
-      // by a valid non-ARCHIVED decision or a matching non-drifted ARCHIVED record.
+      // Stale decision (or AUTO_APPROVED whose baseline now requires human review / drifted,
+      // or COMPILED with missing/malformed disposition): never silently reuse stale or ambiguous
+      // ops; exclude stale record and reopen once unless superseded by a valid non-ARCHIVED
+      // decision or a matching non-drifted ARCHIVED record.
       if (
         !validNonArchivedFindings.has(c.findingId) &&
         !preferredArchivedByFinding.has(c.findingId)
