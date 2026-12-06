@@ -22,7 +22,14 @@ export async function withTimeout<T>(conn:DuckDBConnection, action:(check:()=>vo
     reject('execution','Query execution rejected',String(error));
   } finally {clearTimeout(timer);}
 }
+export const MAX_RESPONSE_BYTES=512*1024;
 export async function lockQueryConnection(conn:DuckDBConnection,check:()=>void=()=>{}):Promise<void> {
+  check();
+  await conn.run("SET memory_limit = '512MB'");
+  check();
+  await conn.run('SET threads = 2');
+  check();
+  await conn.run("SET max_temp_directory_size = '0B'");
   check();
   await conn.run('SET enable_external_access = false');
   check();

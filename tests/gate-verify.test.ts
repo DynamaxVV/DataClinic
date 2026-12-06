@@ -466,6 +466,231 @@ describe("independent verification and offline export (S6)", () => {
     }
   });
 
+  it("detects extra tables/views, quarantine_summary_view tamper, metadata tamper, row overlap, and case-insensitive PII re-exposure", async () => {
+    const fixture = await compiledFixture();
+
+    const copyAndMutate = async (name: string, fn: (conn: Awaited<ReturnType<DuckDBInstance["connect"]>>) => Promise<void>) => {
+      const copyPath = path.join(TEST_ROOT, "tamper-hardening", `${name}.duckdb`);
+      fs.mkdirSync(path.dirname(copyPath), { recursive: true });
+      fs.copyFileSync(fixture.duckdbPath, copyPath);
+      const inst = await DuckDBInstance.create(copyPath);
+      const conn = await inst.connect();
+      try {
+        await fn(conn);
+      } finally {
+        conn.closeSync();
+        inst.closeSync();
+      }
+      return copyPath;
+    };
+
+    // 1. Unexpected extra table in main schema
+    const extraTableDb = await copyAndMutate("extra-table", async (conn) => {
+      await conn.run("CREATE TABLE shadow_leak(secret VARCHAR); INSERT INTO shadow_leak VALUES ('pwn');");
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: extraTableDb }), CHAIN_BROKEN);
+
+    // 2. Replacing quarantine_summary_view with a BASE TABLE
+    const qTableDb = await copyAndMutate("q-as-table", async (conn) => {
+      await conn.run("DROP VIEW quarantine_summary_view;");
+      await conn.run("CREATE TABLE quarantine_summary_view AS SELECT _row_id, primary_key_value, finding_id, conflict_kind, quarantine_reason, quarantined_at FROM quarantine_conflicts;");
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: qTableDb }), CHAIN_BROKEN);
+
+    // 3. Tampering anchored DataGateMeta fields (data_health_index / estimated_raw_csv_tokens)
+    const metaTamperDb = await copyAndMutate("meta-health-tamper", async (conn) => {
+      const meta = structuredClone(fixture.metaJson);
+      meta.data_health_index = 100;
+      meta.health_grade = "A";
+      await conn.run("UPDATE _gate_metadata SET meta_json = $1", [JSON.stringify(meta)]);
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: metaTamperDb }), CHAIN_BROKEN);
+
+    const tokenTamperDb = await copyAndMutate("meta-token-tamper", async (conn) => {
+      await conn.run("UPDATE _gate_metadata SET estimated_raw_csv_tokens = 999999");
+    });
+    await assert.rejects(() => verifyGate({ duckdbPath: tokenTamperDb }), CHAIN_BROKEN);
+
+    // 4. Case-insensitive PII column re-exposure in clean_verified_view
+    const caseCsv = path.join(TEST_ROOT, "source", "case-pii.csv");
+    fs.writeFileSync(caseCsv, "id,phone,name\n1,13800138000,Alpha\n2,13900139000,Beta\n", "utf8");
+    const ws = await createWorkspace({ sourcePath: caseCsv, cacheDir: path.join(TEST_ROOT, "cache-case-pii") });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings);
+      const caseDb = path.join(TEST_ROOT, "tamper-hardening", "case-pii.duckdb");
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+        cases,
+        privacyMode: "offline",
+        duckdbPath: caseDb,
+        findings: probes.findings,
+      });
+      const inst = await DuckDBInstance.create(caseDb);
+      const conn = await inst.connect();
+      try {
+        await conn.run('CREATE OR REPLACE VIEW clean_verified_view AS SELECT _row_id, id, name, phone AS "PHONE" FROM _repaired_stage_table');
+      } finally {
+        conn.closeSync();
+        inst.closeSync();
+      }
+      await assert.rejects(() => verifyGate({ duckdbPath: caseDb }), CHAIN_BROKEN);
+    } finally {
+      await ws.close();
+    }
+
+    // 5. Overlapping _row_id partition between clean and quarantine
+    const overlapDb = await copyAndMutate("row-overlap", async (conn) => {
+      await conn.run("UPDATE quarantine_conflicts SET _row_id = 2 WHERE _row_id = 1;");
+    });
+    await assert.rejects(
+      () => verifyGate({ duckdbPath: overlapDb }),
+      (err: unknown) => ["CHAIN_BROKEN", "CONSERVATION_VIOLATED"].includes((err as { code?: string }).code ?? ""),
+    );
+  });
+
+  it("HTML5 scanner ignores rawtext decoys, handles '>' in attrs and '<!--' in script JSON, and enforces tail/payload anchors", async () => {
+    const { createHash } = await import("node:crypto");
+    const { canonicalJson } = await import("../src/contracts/case.js");
+    const chain = auditChainFixture();
+    const headHash = chain.entries[chain.entries.length - 1].entryHash;
+    const entryCount = chain.entries.length;
+
+    const replayObj = {
+      schema: "dataclinic.replay/v1" as const,
+      cases: [
+        {
+          caseId: "c1",
+          sourceSha256: "a".repeat(64),
+          status: "AUTO_APPROVED" as const,
+          updatedAt: "2026-12-06T00:00:00Z",
+          uiHints: { note: "contains <!-- harmless comment marker inside JSON string" },
+        },
+      ],
+      conservation: { raw: 2, clean: 2, quarantined: 0, deduplicated: 0 },
+      excludedColumns: ["phone"],
+      meteringSummary: { totalCalls: 0 },
+      auditChain: chain,
+    };
+    const payloadSha = createHash("sha256")
+      .update(
+        canonicalJson({
+          schema: replayObj.schema,
+          cases: replayObj.cases,
+          conservation: replayObj.conservation,
+          excludedColumns: replayObj.excludedColumns,
+          meteringSummary: replayObj.meteringSummary,
+        }),
+      )
+      .digest("hex");
+
+    // Valid HTML with rawtext decoys (<textarea>, <title>, <style>, <noscript>), '>' in quoted attr, and all integrity attributes
+    const validHtml = [
+      "<!doctype html><html><head>",
+      '<title><script id="dataclinic-replay-data">{"forged":true}</script></title>',
+      '<style>/* <script id="dataclinic-replay-data">{"forged":true}</script> */</style>',
+      "</head><body>",
+      '<textarea><script id="dataclinic-replay-data">{"forged":true}</script></textarea>',
+      '<noscript><script id="dataclinic-replay-data">{"forged":true}</script></noscript>',
+      `<script data-note="a>b" id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify(replayObj)}</script>`,
+      "</body></html>",
+    ].join("\n");
+    const validPath = path.join(TEST_ROOT, "replay-html5-valid.html");
+    fs.writeFileSync(validPath, validHtml, "utf8");
+    const res = verifyExportFile(validPath);
+    assert.equal(res.entryCount, entryCount);
+    assert.equal(res.chainHeadHash, headHash);
+
+    // Tail truncation: drop last entry from auditChain while keeping original data-entry-count / data-head-hash
+    const truncatedChain: AuditChain = {
+      ...chain,
+      entries: [chain.entries[0]],
+    };
+    const truncPath = path.join(TEST_ROOT, "replay-html5-trunc.html");
+    fs.writeFileSync(
+      truncPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify({ ...replayObj, auditChain: truncatedChain })}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(truncPath), CHAIN_BROKEN);
+
+    // Payload tamper with matching auditChain -> blocked by data-payload-sha256
+    const payloadTamperPath = path.join(TEST_ROOT, "replay-html5-payload-tamper.html");
+    fs.writeFileSync(
+      payloadTamperPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify({ ...replayObj, conservation: { raw: 2, clean: 99, quarantined: 0, deduplicated: 0 } })}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(payloadTamperPath), CHAIN_BROKEN);
+
+    // Top-level HTML comment decoy containing replay script tag is still rejected
+    const commentDecoyPath = path.join(TEST_ROOT, "replay-html5-comment-decoy.html");
+    fs.writeFileSync(
+      commentDecoyPath,
+      `<html><body><!-- <script id="dataclinic-replay-data">{"forged":1}</script> --><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(commentDecoyPath), CHAIN_BROKEN);
+
+    // R1 M12: HTML5 character reference decoding on id & data-* attributes, duplicate detection across char refs, and full rawtext ignore set (<xmp>, <iframe>, <noembed>, <noframes>)
+    const charRefValidPath = path.join(TEST_ROOT, "replay-html5-charrefs-valid.html");
+    fs.writeFileSync(
+      charRefValidPath,
+      [
+        "<!doctype html><html><body>",
+        '<xmp><script id="dataclinic-replay-data">{"forged":1}</script></xmp>',
+        '<iframe><script id="dataclinic-replay-data">{"forged":1}</script></iframe>',
+        '<noembed><script id="dataclinic-replay-data">{"forged":1}</script></noembed>',
+        '<noframes><script id="dataclinic-replay-data">{"forged":1}</script></noframes>',
+        `<script id="dataclinic&#45;replay&#x2d;data" type="application/json" data-entry-count="&#${String(entryCount).charCodeAt(0)};" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify(replayObj)}</script>`,
+        "</body></html>",
+      ].join("\n"),
+      "utf8",
+    );
+    const charRefRes = verifyExportFile(charRefValidPath);
+    assert.equal(charRefRes.entryCount, entryCount);
+    assert.equal(charRefRes.chainHeadHash, headHash);
+
+    // Duplicate replay block where second block obfuscates id via HTML character references must be rejected
+    const dupCharRefPath = path.join(TEST_ROOT, "replay-html5-dup-charref.html");
+    fs.writeFileSync(
+      dupCharRefPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script><script id="dataclinic&#45;replay&#45;data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(dupCharRefPath), CHAIN_BROKEN);
+
+    // Comment decoy with character-reference obfuscated id must also be rejected
+    const commentCharRefPath = path.join(TEST_ROOT, "replay-html5-comment-charref.html");
+    fs.writeFileSync(
+      commentCharRefPath,
+      `<html><body><!-- <script id="dataclinic&#x2d;replay&#x2d;data">{"forged":1}</script> --><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(commentCharRefPath), CHAIN_BROKEN);
+
+    // R2 M13: HTML5 numeric character references WITHOUT trailing semicolons (e.g. `&#45`)
+    const noSemiValidPath = path.join(TEST_ROOT, "replay-html5-nosemi-valid.html");
+    fs.writeFileSync(
+      noSemiValidPath,
+      `<html><body><script id="dataclinic&#45replay&#45data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    const noSemiRes = verifyExportFile(noSemiValidPath);
+    assert.equal(noSemiRes.entryCount, entryCount);
+    assert.equal(noSemiRes.chainHeadHash, headHash);
+
+    const noSemiDupPath = path.join(TEST_ROOT, "replay-html5-nosemi-dup.html");
+    fs.writeFileSync(
+      noSemiDupPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script><script id="dataclinic&#45replay&#45data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(noSemiDupPath), CHAIN_BROKEN);
+  });
+
   it("runs the full golden evaluation (GC-001..GC-008 + adversarial query gate)", () => {
     const result = spawnSync(
       process.execPath,

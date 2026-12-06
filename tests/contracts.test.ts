@@ -244,3 +244,93 @@ test('CLI handles flags before the source, directory inputs, and malformed execu
   assert.equal(entries.length,4);assert.equal(entries.filter(e=>!e.ok).length,3);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+test('concurrent DataClinicEngine instances lock and tail-reload engine_audit.jsonl without seq collisions or replay',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dc-engine-lock-'));
+ try {
+  const auditPath=path.join(dir,'engine_audit.jsonl');
+  const secret=Buffer.alloc(32,9);
+  const authA=new CapabilityAuthority(secret),authB=new CapabilityAuthority(secret);
+  const engineA=new DataClinicEngine({auditPath,authority:authA,handlers:{decide:()=>({status:'APPROVED',caseVersion:binding.caseVersion})}});
+  const engineB=new DataClinicEngine({auditPath,authority:authB,handlers:{decide:()=>({status:'APPROVED',caseVersion:binding.caseVersion})}});
+  const results=await Promise.all([
+   engineA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+   engineB.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+   engineA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+   engineB.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+  ]);
+  assert.ok(results.every(r=>r.ok));
+  assert.deepEqual(results.map(r=>r.audit.seq).sort((a,b)=>a-b),[1,2,3,4]);
+  // Fresh engine verifies unbroken hash chain across all 4 interleaved writes
+  const reloaded=new DataClinicEngine({auditPath,authority:new CapabilityAuthority(secret)});
+  assert.equal(reloaded.auditEntries.length,4);
+  // Cross-instance one-time capability replay is blocked via tail-reload before consumption
+  const token=authA.issue({purpose:'allow_expose',...binding,to:'APPROVED'},'human-operator');
+  const first=await engineA.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:token},'human-operator');
+  assert.equal(first.ok,true);
+  const replay=await engineB.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:token},'human-operator');
+  assert.equal(errorCode(replay),'CAPABILITY_REQUIRED');
+
+  // Blocker #4: concurrent cross-engine race with the SAME capabilityToken and async handler must allow strictly 1 execution
+  let handlerCalls=0;
+  const slowHandler=async()=>{
+   handlerCalls+=1;
+   await new Promise((r)=>setTimeout(r,60));
+   return {status:'APPROVED',caseVersion:binding.caseVersion};
+  };
+  const raceAuthA=new CapabilityAuthority(secret),raceAuthB=new CapabilityAuthority(secret);
+  const raceA=new DataClinicEngine({auditPath,authority:raceAuthA,handlers:{decide:slowHandler}});
+  const raceB=new DataClinicEngine({auditPath,authority:raceAuthB,handlers:{decide:slowHandler}});
+  const raceToken=raceAuthA.issue({purpose:'allow_expose',...binding,to:'APPROVED'},'human-operator');
+  const [resA,resB]=await Promise.all([
+   raceA.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:raceToken},'human-operator'),
+   raceB.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:raceToken},'human-operator'),
+  ]);
+  const winners=[resA,resB].filter((r)=>r.ok);
+  const losers=[resA,resB].filter((r)=>!r.ok);
+  assert.equal(winners.length,1,'exactly one concurrent caller may consume a one-time capability');
+  assert.equal(losers.length,1);
+  assert.equal(errorCode(losers[0]),'CAPABILITY_REQUIRED');
+  assert.equal(handlerCalls,1,'async handler must execute strictly once for a one-time capability');
+  assert.equal(fs.existsSync(`${auditPath}.jti-reserved.json`),false,'reservation sidecar must be cleaned after completion');
+
+  // M13: live-PID audit lock with old mtime must never be stolen
+  const lockPath=`${auditPath}.lock`;
+  const oldTime=new Date(Date.now()-120_000);
+  fs.writeFileSync(lockPath,JSON.stringify({pid:process.pid,lockToken:'live-owner',createdAt:oldTime.toISOString()}));
+  fs.utimesSync(lockPath,oldTime,oldTime);
+  try {
+   await assert.rejects(
+    ()=>raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+    /Audit log busy/i,
+   );
+   assert.equal(fs.existsSync(lockPath),true,'live-PID audit lock must not be unlinked');
+  } finally {
+   fs.rmSync(lockPath,{force:true});
+  }
+
+  // R2 B5: dead-PID audit lock recovery serialized via `.recovery` mutex
+  const recPath=`${lockPath}.recovery`;
+  fs.writeFileSync(lockPath,JSON.stringify({pid:9999999,lockToken:'dead-owner',createdAt:oldTime.toISOString()}));
+  fs.writeFileSync(recPath,JSON.stringify({pid:process.pid,lockToken:'active-recovery',createdAt:new Date().toISOString()}));
+  try {
+   await assert.rejects(
+    ()=>raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+    /Audit log busy/i,
+   );
+   assert.equal(fs.existsSync(lockPath),true,'dead audit lock must not be unlinked while another live recovery mutex is held');
+  } finally {
+   fs.rmSync(recPath,{force:true});
+  }
+  // Concurrent recovery contention on a dead-PID audit lock succeeds cleanly without breaking chain or leaving lock files
+  const [recResA,recResB]=await Promise.all([
+   raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+   raceB.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+  ]);
+  assert.equal(recResA.ok,true);
+  assert.equal(recResB.ok,true);
+  assert.equal(fs.existsSync(lockPath),false);
+  assert.equal(fs.existsSync(recPath),false);
+  const postRecEngine=new DataClinicEngine({auditPath,authority:new CapabilityAuthority(secret)});
+  assert.ok(postRecEngine.auditEntries.length>=8);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

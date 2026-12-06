@@ -8,6 +8,7 @@ import {
 } from "../inspect/agent-scan.js";
 import { PROBE_SENTINEL_TOKENS } from "../inspect/probes.js";
 import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../llm.js";
+import { columnKind, columnRules, valueRules } from "../privacy/index.js";
 import { redactProfileForPrompt, scrubInlinePii, truncatePromptText } from "../redaction.js";
 import type { TableProfile, VerifiedFinding } from "../types.js";
 import { createRuleDraft, RULE_TYPES, validateClinicRule } from "./schema.js";
@@ -34,6 +35,19 @@ export interface DistillRuleResult {
   outboundAudit?: OutboundGateResult;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rationaleMentionsColumn(rationale: string, colName: string): boolean {
+  if (!colName) return false;
+  if (/^[A-Za-z0-9_]+$/.test(colName)) {
+    const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(colName)}(?![A-Za-z0-9_])`);
+    return re.test(rationale);
+  }
+  return rationale.includes(colName);
+}
+
 function findMentionedColumns(profile: TableProfile, rationale: string): string[] {
   // Match longest column names first to avoid partial prefix shadowing
   const sorted = [...profile.columns]
@@ -42,7 +56,7 @@ function findMentionedColumns(profile: TableProfile, rationale: string): string[
     .sort((a, b) => b.length - a.length);
   const matched: string[] = [];
   for (const name of sorted) {
-    if (name && rationale.includes(name)) {
+    if (rationaleMentionsColumn(rationale, name)) {
       matched.push(name);
     }
   }
@@ -56,11 +70,16 @@ function resolveTargetColumn(
   if (input.columnHint && input.profile.columns.some((c) => c.name === input.columnHint)) {
     return input.columnHint;
   }
-  const mentioned = findMentionedColumns(input.profile, input.rationale);
-  if (mentioned.length > 0) return mentioned[0];
-  if (input.finding?.columns && input.finding.columns.length > 0) {
+  // Prioritize the finding's primary column over unanchored substring scans
+  if (
+    input.finding?.columns &&
+    input.finding.columns.length > 0 &&
+    input.profile.columns.some((c) => c.name === input.finding!.columns[0])
+  ) {
     return input.finding.columns[0];
   }
+  const mentioned = findMentionedColumns(input.profile, input.rationale);
+  if (mentioned.length > 0) return mentioned[0];
   if (fallbackPredicate) {
     const found = input.profile.columns.find(fallbackPredicate);
     if (found) return found.name;
@@ -98,9 +117,10 @@ function extractSentinelTokensFromRationale(
   const quoted = extractQuotedTokens(rationale).filter((t) => !colNames.has(t));
   if (quoted.length > 0) return quoted;
 
-  // Zero-sentinel findings naturally discuss 0 / 零值 without requiring quotes
+  // Zero-sentinel / explicit 0元 / 零值 rationales naturally discuss 0 without requiring quotes
   if (
-    finding?.id.startsWith("nonai-zero-sentinel-") &&
+    (finding?.id.startsWith("nonai-zero-sentinel-") ||
+      /(?:^|[^\d.])0\s*元|零元|零值/.test(rationale)) &&
     (/(?:^|[^\d.])0(?:\.0+)?(?:[^\d.]|$)/.test(rationale) || rationale.includes("零"))
   ) {
     return ["0"];
@@ -140,10 +160,16 @@ function parseNumericBounds(rationale: string): {
   let disallowZero: boolean | undefined;
   let disallowSciNotation: boolean | undefined;
 
+  const allowZeroKeepRe =
+    /(?:(?:0|零)\s*元?\s*(?:表示|代表|是|属于)?\s*(?:免费|合法|有效|正常|真实|合理)|不是缺|不是缺失|不是空|不是伪空|不要转|别转|保留|允许为?\s*0|允许为?\s*零|not\s+missing)/i;
+  const explicitDisallowZeroRe =
+    /(?:不能为\s*0|不得为\s*0|不为\s*0|禁止为\s*0|不能等于\s*0|不能是\s*0|不得是\s*0|不允许为?\s*0|非零|大于\s*0|>\s*0|disallow\s*zero|non-?zero)/i;
+  const zeroYuanRejectRe =
+    /(?:(?:0|零)\s*元)[^\n]{0,20}(?:异常|错误|无效|隔离|拦截|禁止|不能|不得)/i;
+
   if (
-    /(?:不能为\s*0|不得为\s*0|不为\s*0|禁止为\s*0|不能等于\s*0|0\s*元|零元|非零|大于\s*0|>\s*0|disallow\s*zero|non-?zero)/i.test(
-      rationale,
-    )
+    explicitDisallowZeroRe.test(rationale) ||
+    (!allowZeroKeepRe.test(rationale) && zeroYuanRejectRe.test(rationale))
   ) {
     disallowZero = true;
   }
@@ -242,7 +268,7 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
       );
     }
 
-    const requireFilter = !/(?:不需要过滤|允许直接汇总|不限制|false)/i.test(rationale);
+    const requireFilter = !/(?:不需要过滤|允许直接汇总|不限制|\bfalse\b)/i.test(rationale);
     return createRuleDraft({
       type: "metric_mix_guard",
       valueColumn,
@@ -255,7 +281,7 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
 
   // 2. column_privacy_policy
   const isPrivacyIntent =
-    /(?:假名|假名化|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|allow_expose|force_exclude)/i.test(
+    /(?:假名|假名化|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|不要放开|不得放开|禁止放开|不能放开|放开.*原值|允许展示|允许公开|允许暴露|禁止暴露|不得暴露|不要暴露|强制排除|allow_expose|force_exclude)/i.test(
       rationale,
     );
   if (isPrivacyIntent) {
@@ -268,10 +294,16 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
         "Cannot resolve target column for column_privacy_policy",
       );
     }
+    const denyExposeRe =
+      /(?:不要放开|不得放开|禁止放开|不能放开|不可放开|禁止暴露|不得暴露|不要暴露|不能暴露|不要展示|禁止展示|禁止公开|不得公开|不可公开|不要保留原值|必须脱敏|强制排除|强制屏蔽|强制剥离|force_exclude)/i;
+    const allowExposeRe =
+      /(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|非敏感|无需脱敏|不脱敏|不需要脱敏|allow_expose)/i;
     let decision: PrivacyDecision = "force_exclude";
     if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
       decision = "pseudonymize";
-    } else if (/(?:放开|保留原值|允许展示|允许公开|不是敏感|不脱敏|allow_expose)/i.test(rationale)) {
+    } else if (denyExposeRe.test(rationale)) {
+      decision = "force_exclude";
+    } else if (allowExposeRe.test(rationale)) {
       decision = "allow_expose";
     }
     return createRuleDraft({
@@ -302,7 +334,7 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
     );
   const isSentinelExclude =
     isZeroKeepIntent ||
-    /(?:不是缺|不是缺失|不是空|不是伪空|不要转.*空|别转成?空|不要转.*null|别转.*null|表示不适用|保留原值|保留.*不转|有效值|not\s+missing|exclude)/i.test(
+    /(?:不是缺|不是缺失|不是空|不是伪空|不要转.*空|别转成?空|不要转.*null|别转.*null|表示不适用|表示免费|保留原值|保留.*不转|请保留|有效值|not\s+missing|exclude)/i.test(
       rationale,
     );
   const isSentinelInclude =
@@ -310,9 +342,11 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
       rationale,
     );
   if (
-    (!bounds.disallowZero && (isSentinelExclude || isSentinelInclude)) ||
-    input.finding?.id.startsWith("nonai-sentinel-") ||
-    input.finding?.id === "nonai-all-sentinel-empty-col"
+    !bounds.disallowZero &&
+    (isSentinelExclude ||
+      isSentinelInclude ||
+      input.finding?.id.startsWith("nonai-sentinel-") ||
+      input.finding?.id === "nonai-all-sentinel-empty-col")
   ) {
     const col = resolveTargetColumn(
       input,
@@ -467,6 +501,22 @@ function buildCompactDistillSchema(
   });
 }
 
+function isSensitivePrimaryKey(profile: TableProfile): boolean {
+  const pkCol = profile.columns.find((c) => c.name === profile.primaryKey);
+  if (!pkCol) return false;
+  if (columnKind(pkCol.name) !== undefined) return true;
+  const samples: string[] = [];
+  for (const tv of pkCol.topValues) samples.push(tv.value);
+  for (const pb of pkCol.patternSketch) samples.push(...pb.examples);
+  for (const row of profile.sampleRows) {
+    const val = row[pkCol.name];
+    if (typeof val === "string" && val.trim() !== "") samples.push(val);
+  }
+  return samples.some(
+    (s) => columnRules(s, pkCol.name).length > 0 || valueRules(s, pkCol.name).length > 0,
+  );
+}
+
 /**
  * Distill a closed `ClinicRule` draft from human rationale.
  * - `mode === "offline"` (default): deterministic template distillation, zero network calls.
@@ -494,9 +544,24 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
   assertCompliantLlmConfig(endpoint, modelId);
 
   const redacted = redactProfileForPrompt(input.profile);
+  const sensitiveColumns = [...redacted.sensitiveColumns];
+  let redactedColumns = redacted.columns;
+  if (isSensitivePrimaryKey(input.profile) && !sensitiveColumns.includes(input.profile.primaryKey)) {
+    sensitiveColumns.push(input.profile.primaryKey);
+    redactedColumns = redacted.columns.map((c) =>
+      c.name === input.profile.primaryKey
+        ? {
+            ...c,
+            redacted: true,
+            topValues: c.topValues.map((tv) => ({ value: "[REDACTED]", count: tv.count })),
+          }
+        : c,
+    );
+  }
+
   const compactSchema = buildCompactDistillSchema(
     input.profile,
-    redacted.columns,
+    redactedColumns,
     rationale,
     input.finding,
   );
@@ -524,7 +589,7 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
     modelId,
     sourceSha256: input.profile.sourceHash,
     payload: requestPayload,
-    redactedColumns: redacted.sensitiveColumns,
+    redactedColumns: sensitiveColumns,
     zeroRawRowsAsserted: true,
     outPath: input.outboundPayloadPath,
   });
@@ -560,10 +625,11 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
   const timeoutMs = input.timeoutMs ?? 30_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let resp: Response;
+  let data: { choices?: { message?: { content?: string } }[] };
   try {
-    resp = await fetcher(url, {
+    const resp = await fetcher(url, {
       method: "POST",
+      redirect: "error",
       signal: controller.signal,
       headers: {
         "content-type": "application/json",
@@ -579,18 +645,18 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
         ],
       }),
     });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(`Distill LLM HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+    }
+
+    data = (await resp.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
   } finally {
     clearTimeout(timer);
   }
-
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => "");
-    throw new Error(`Distill LLM HTTP ${resp.status}: ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await resp.json()) as {
-    choices?: { message?: { content?: string } }[];
-  };
   const content = data?.choices?.[0]?.message?.content;
   if (typeof content !== "string" || !content.trim()) {
     throw new ContractError("SCHEMA_INVALID", "Distill LLM returned empty content");
@@ -626,6 +692,27 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
   delete normalized.backtestSummary;
 
   const rule = validateClinicRule(normalized);
+  const validColumns = new Set(input.profile.columns.map((c) => c.name));
+  if ("column" in rule && !validColumns.has(rule.column)) {
+    throw new ContractError(
+      "SCHEMA_INVALID",
+      `Distilled rule references unknown column '${rule.column}'`,
+    );
+  }
+  if (rule.type === "metric_mix_guard") {
+    if (!validColumns.has(rule.valueColumn)) {
+      throw new ContractError(
+        "SCHEMA_INVALID",
+        `Distilled metric_mix_guard references unknown valueColumn '${rule.valueColumn}'`,
+      );
+    }
+    if (!validColumns.has(rule.dimensionColumn)) {
+      throw new ContractError(
+        "SCHEMA_INVALID",
+        `Distilled metric_mix_guard references unknown dimensionColumn '${rule.dimensionColumn}'`,
+      );
+    }
+  }
   return {
     rule,
     source: "llm",

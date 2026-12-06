@@ -136,7 +136,7 @@ test('B-1 compound normalization then quarantine retains original records and ac
  const result=trialCandidate(file,[normalize('strip_dot_zero'),{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset WHERE _row_id=1'}},{...base,op:'DeduplicateExactRows',columns:['id']}],'id');
  assert.equal(result.residual,0);assert.equal(result.quarantined[0].value,'120.0');assert.equal(result.rows[0].value,'120');assert.equal(result.rows.length+result.quarantined.length,3);
  const dedupFirst=trialCandidate(file,[{...base,op:'DeduplicateExactRows',columns:['id']},{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset'}}],'id');
- assert.equal(dedupFirst.residual,0);assert.equal(dedupFirst.rows.length,0);assert.equal(dedupFirst.quarantined.length,2);
+ assert.equal(dedupFirst.residual,0);assert.equal(dedupFirst.rows.length,0);assert.equal(dedupFirst.quarantined.length,3);
 }));
 test('M-1 rejection audits retain requested target on busy locks, missing cases and corrupt manifests',()=>fixture(dir=>{
  const file=path.join(dir,'cases.json'),events:CaseAudit[]=[];writeManifest(file,[fresh()]);const store=new CaseStore(file,e=>events.push(e));
@@ -236,3 +236,411 @@ test('Round 2 polish: ARCHIVED excluded from readyCaseIds, trailing-slash symlin
  const customRes=computeResidual(customOp,[{_row_id:1,value:'真实业务值'}],[{_row_id:1,value:null}]);
  assert.equal(customRes.residual,0);assert.equal(customRes.riskTier,'escalate');
 }));
+
+test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespace->NULL, 暂无*/excludeSentinels, strip_dot_zero, CDC drop, QuarantineRows raw+never_autofix, and control-totals guards',()=>fixture(dir=>{
+ // 1. [DropRedundantColumns, DeduplicateExactRows] hoists DeduplicateExactRows before DropRedundantColumns without crashing
+ const compoundFile=path.join(dir,'compound.sqlite');
+ {
+  const db=new DatabaseSync(compoundFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, code TEXT, note TEXT, cdc_op_time TEXT); INSERT INTO dataset VALUES (1,'a','007.0','暂无配建','2026-01-01'),(2,'a','007.0','暂无配建','2026-01-01'),(3,'b','  ','无','2026-01-02'),(4,'c',' 120.0000 ','暂无自定义说明','2026-01-03')");
+  db.close();
+ }
+ const hoisted=trialCandidate(compoundFile,[
+  {...base,op:'DropRedundantColumns',columns:['cdc_op_time']},
+  {...base,op:'DeduplicateExactRows',columns:['id','code','note','cdc_op_time']},
+ ],'id');
+ assert.equal(hoisted.residual,0,'non-empty CDC column drop + hoisted dedup must have zero residual');
+ assert.equal(hoisted.rows.length,3);
+ assert.equal('cdc_op_time' in hoisted.rows[0],false);
+
+ // 2. TEXT affinity preserves leading zeros ("007.0" -> "007"), strip_dot_zero only strips 1-3 zeros ("120.0000" unchanged), trim_whitespace turns blank into NULL
+ const normRes=trialCandidate(compoundFile,[
+  {...base,op:'NormalizeColumnFormat',column:'code',rule:'trim_whitespace'},
+  {...base,op:'NormalizeColumnFormat',column:'code',rule:'strip_dot_zero'},
+ ],'id');
+ assert.equal(normRes.residual,0);
+ assert.equal(normRes.rows.find(r=>r._row_id===1)?.code,'007');
+ assert.equal(normRes.rows.find(r=>r._row_id===3)?.code,null);
+ assert.equal(normRes.rows.find(r=>r._row_id===4)?.code,'120.0000');
+
+ // Residual rejects leading-zero stripping ("007" -> "7" or "007.0" -> "7") and 4-zero strip ("120.0000" -> "120")
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'007'}],[{_row_id:1,value:'7'}]).residual>0);
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'007.0'}],[{_row_id:1,value:'7'}]).residual>0);
+ assert.ok(computeResidual(normalize('strip_dot_zero'),[{_row_id:1,value:'120.0000'}],[{_row_id:1,value:'120'}]).residual>0);
+
+ // 3. sentinel_to_null respects 暂无* prefix and excludeSentinels
+ const sentRes=trialCandidate(compoundFile,[
+  {...base,op:'NormalizeColumnFormat',column:'note',rule:'sentinel_to_null',excludeSentinels:['无']},
+ ],'id');
+ assert.equal(sentRes.residual,0);
+ assert.equal(sentRes.rows.find(r=>r._row_id===1)?.note,null,'暂无配建 matches 暂无* prefix');
+ assert.equal(sentRes.rows.find(r=>r._row_id===4)?.note,null,'暂无自定义说明 matches 暂无* prefix');
+ assert.equal(sentRes.rows.find(r=>r._row_id===3)?.note,'无','excludeSentinels preserves 无');
+
+ // 4. MapDictionaryValue trims keys and rejects unsafe whereSql SQLi
+ const mapRes=trialCandidate(compoundFile,[
+  {...base,op:'MapDictionaryValue',column:'code',mapping:{'120.0000':'120'}},
+ ],'id');
+ assert.equal(mapRes.residual,0);
+ assert.equal(mapRes.rows.find(r=>r._row_id===4)?.code,'120');
+ assert.throws(
+  ()=>trialCandidate(compoundFile,[
+   {...base,op:'MapDictionaryValue',column:'code',mapping:{'007.0':'7'},whereSql:'1=1 UNION SELECT _row_id FROM dataset'},
+  ],'id'),
+  {code:'SCHEMA_INVALID'},
+ );
+
+ // 5. QuarantineRows evaluates against untouched raw dataset (survives earlier DropRedundantColumns) and extracts referenced columns for playbook never_autofix
+ const qAfterDrop=trialCandidate(compoundFile,[
+  {...base,op:'DropRedundantColumns',columns:['cdc_op_time']},
+  {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql:'SELECT _row_id FROM dataset WHERE "cdc_op_time" = \'2026-01-03\''}},
+ ],'id');
+ assert.equal(qAfterDrop.residual,0);
+ assert.equal(qAfterDrop.quarantined.length,1);
+ assert.ok(qAfterDrop.columns.includes('cdc_op_time'));
+ const qOnly=trialCandidate(compoundFile,[
+  {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql:'SELECT _row_id FROM dataset WHERE "code" = \'007.0\''}},
+ ],'id');
+ assert.ok(qOnly.columns.includes('code'));
+ const pb=parsePlaybook('restrictions:\n  - never_autofix: { column: code }\n');
+ assert.equal(selectAndDecide([candidate('q',qOnly)],pb).status,'AWAITING_HUMAN');
+
+  // 6. controlTotals guards against JS Infinity/NaN and hex/octal/Infinity string coercion
+ assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:Infinity}],'id',['val']),{code:'SCHEMA_INVALID'});
+ assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:NaN}],'id',['val']),{code:'SCHEMA_INVALID'});
+ const hexTotals=controlTotals([{_row_id:1,id:'a',hex:'0x10',inf:'Infinity',bin:'0b10',dec:'12.5'}],'id',['hex','inf','bin','dec']);
+ assert.equal(hexTotals.numericSums.hex,undefined,'hex string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.inf,undefined,'Infinity string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.bin,undefined,'binary string must not coerce to numeric sum');
+ assert.equal(hexTotals.numericSums.dec,12.5);
+
+ // 7. R1 M4/M5: [NormalizeColumnFormat, DeduplicateExactRows] runs dedup on untouched raw rows so repairs cannot manufacture synthetic duplicates
+ const noSynthFile=path.join(dir,'no-synth-dup.sqlite');
+ {
+  const db=new DatabaseSync(noSynthFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT); INSERT INTO dataset VALUES (1,'a','120'),(2,'a','120.0')");
+  db.close();
+ }
+ const noSynth=trialCandidate(noSynthFile,[
+  {...base,op:'NormalizeColumnFormat',column:'value',rule:'strip_dot_zero'},
+  {...base,op:'DeduplicateExactRows',columns:['id','value']},
+ ],'id');
+ assert.equal(noSynth.residual,0);
+ assert.equal(noSynth.rows.length,2,'repairs must not manufacture fake duplicates before DeduplicateExactRows');
+ assert.deepEqual(noSynth.rows.map(r=>r.value),['120','120']);
+
+ // 8. R1 M6: QuarantineRows selector column extraction matches SQLite case-insensitively (uppercase "CODE" / CODE triggers never_autofix for lowercase code)
+ for (const sql of [
+  'SELECT _row_id FROM dataset WHERE "CODE" = \'007.0\'',
+  'SELECT _row_id FROM dataset WHERE CODE = \'007.0\'',
+ ]) {
+  const qUpper=trialCandidate(compoundFile,[
+   {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql}},
+  ],'id');
+  assert.ok(qUpper.columns.includes('code'),`expected canonical lowercase 'code' in extracted columns for: ${sql}`);
+  assert.equal(selectAndDecide([candidate('q-ci',qUpper)],pb).status,'AWAITING_HUMAN');
+ }
+
+ // 9. R2 M9: Quarantine ALWAYS runs before DeduplicateExactRows (2 identical rows: quarantine row 1 keeps row 2, 0 deduplicated)
+ //    and MapDictionaryValue normalizes whitespace-bearing mapping keys consistently & rejects conflicting trimmed keys
+ const identicalTwoFile=path.join(dir,'identical-two.sqlite');
+ {
+  const db=new DatabaseSync(identicalTwoFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT); INSERT INTO dataset VALUES (1,'a',' 120.0 '),(2,'a',' 120.0 ')");
+  db.close();
+ }
+ const qBeforeDedup=trialCandidate(identicalTwoFile,[
+  {...base,op:'DeduplicateExactRows',columns:['id','value']},
+  {...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset WHERE _row_id=1'}},
+ ],'id');
+ assert.equal(qBeforeDedup.residual,0);
+ assert.equal(qBeforeDedup.quarantined.length,1);
+ assert.equal(qBeforeDedup.rows.length,1,'QuarantineRows must run before DeduplicateExactRows so row 2 survives instead of being deduped');
+
+ const trimmedKeyMap=trialCandidate(identicalTwoFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{' 120.0 ':'120'}},
+ ],'id');
+ assert.equal(trimmedKeyMap.residual,0);
+ assert.deepEqual(trimmedKeyMap.rows.map(r=>r.value),['120','120']);
+ assert.throws(
+  ()=>trialCandidate(identicalTwoFile,[
+   {...base,op:'MapDictionaryValue',column:'value',mapping:{'120.0':'120',' 120.0 ':'999'}},
+  ],'id'),
+  {code:'SCHEMA_INVALID'},
+ );
+
+ // 10. R3 M11: MapDictionaryValue trims ASCII spaces (0x20) only, preserving tabs ('\tA\t') identically to SQL TRIM
+ const tabFile=path.join(dir,'tab-trim.sqlite');
+ {
+  const db=new DatabaseSync(tabFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT)");
+  const ins=db.prepare("INSERT INTO dataset VALUES (?, ?, ?)");
+  ins.run(1,'a','\tA\t');
+  ins.run(2,'b','  A  ');
+  db.close();
+ }
+ const asciiTrimTrial=trialCandidate(tabFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{A:'Alpha'}},
+ ],'id');
+ assert.equal(asciiTrimTrial.residual,0);
+ assert.equal(asciiTrimTrial.rows.find(r=>r._row_id===1)?.value,'\tA\t','tabs must not be trimmed by ASCII-space MapDictionaryValue');
+ assert.equal(asciiTrimTrial.rows.find(r=>r._row_id===2)?.value,'Alpha');
+ const tabKeyTrial=trialCandidate(tabFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{' \tA\t ':'Tabbed',A:'Alpha'}},
+ ],'id');
+ assert.equal(tabKeyTrial.residual,0);
+ assert.equal(tabKeyTrial.rows.find(r=>r._row_id===1)?.value,'Tabbed');
+ assert.equal(tabKeyTrial.rows.find(r=>r._row_id===2)?.value,'Alpha');
+}));
+
+test('R2 M11 & M12: rule-specific suppression in reconcileStudioCases and ARCHIVED fingerprint reopen without duplicates',async()=>{
+ const {reconcileStudioCases}=await import('../src/state-machine.js');
+ const {createRuleDraft}=await import('../src/rules/schema.js');
+
+ const makeGateCase=(overrides:Partial<import('../src/types.js').GateCaseFile>={}):import('../src/types.js').GateCaseFile=>({
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  kind:'entity_topology',
+  severity:'high',
+  routingGate:'hold_for_human',
+  status:'pending_review',
+  title:'主键冲突',
+  columns:['id'],
+  affectedCount:2,
+  findingFingerprint:'fp-v1',
+  options:[{key:'Q',label:'隔离',ops:[{op:'QuarantineRows',findingId:'nonai-dup-pk-id',conflictKind:'entity_topology',selector:{type:'ids',rowIds:[1,2]},reason:'conflict'}]}],
+  selectedOptionKey:null,
+  approvedOps:[],
+  actor:'unassigned',
+  updatedAt:'2026-12-06T00:00:00Z',
+  ...overrides,
+ });
+
+ // M11: unrelated active rule MUST NOT allow dropping a missing COMPILED/APPROVED/QUARANTINED case
+ const missingCompiled:Case={
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['id']},
+ };
+ const unrelatedRule={
+  ...createRuleDraft({id:'r-unrelated',type:'sentinel_override',column:'备注',excludeTokens:['无'],rationale:'无关规则'}),
+  stage:'enforced' as const,
+ };
+ const nonSkipRoutingRule={
+  ...createRuleDraft({id:'r-quarantine-only',type:'conflict_routing_policy',findingPattern:'nonai-dup-pk-',route:'quarantine',rationale:'非skip路由不会隐藏病灶'}),
+  stage:'enforced' as const,
+ };
+ assert.throws(
+  ()=>reconcileStudioCases([missingCompiled],[],{activeRules:[unrelatedRule]}),
+  {code:'ILLEGAL_TRANSITION'},
+ );
+ assert.throws(
+  ()=>reconcileStudioCases([missingCompiled],[],{activeRules:[nonSkipRoutingRule]}),
+  {code:'ILLEGAL_TRANSITION'},
+ );
+
+ // Matching active skip rule cleanly suppresses the missing COMPILED case
+ const matchingSkipRule={
+  ...createRuleDraft({id:'r-skip-pk',type:'conflict_routing_policy',findingPattern:'nonai-dup-pk-',route:'skip',rationale:'跳过该主键冲突'}),
+  stage:'enforced' as const,
+ };
+ const suppressedOk=reconcileStudioCases([missingCompiled],[],{activeRules:[matchingSkipRule]});
+ assert.equal(suppressedOk.cases.length,0);
+
+ // M12: ARCHIVED case with SAME affectedCount (2 === 2) but CHANGED findingFingerprint MUST reopen and NOT retain stale ARCHIVED
+ const archivedSameCountDiffFp:Case={
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v1'},
+ };
+ const baselineV2=makeGateCase({affectedCount:2,findingFingerprint:'fp-v2'});
+ const reopenedRes=reconcileStudioCases([archivedSameCountDiffFp],[baselineV2]);
+ assert.equal(reopenedRes.cases.length,1,'must not retain stale ARCHIVED alongside reopened pending_review');
+ assert.equal(reopenedRes.cases[0].status,'pending_review');
+ assert.equal(reopenedRes.newCases.length,1);
+ assert.equal(reopenedRes.reconciledStudioCases.length,1);
+ assert.equal(reopenedRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+
+ // Second pass when caller persisted both stale ARCHIVED and reopened APPROVED case: drop superseded ARCHIVED without duplicating or reopening again
+ const reopenedApproved:Case={
+  caseId:reopenedRes.newCases[0].caseId,
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'QUARANTINED',
+  updatedAt:'2026-12-06T00:01:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v2',selectedOptionKey:'Q'},
+ };
+ const secondPass=reconcileStudioCases([archivedSameCountDiffFp,reopenedApproved],[baselineV2]);
+ assert.equal(secondPass.cases.length,1,'superseded ARCHIVED must not duplicate active reopened case');
+ assert.equal(secondPass.cases[0].status,'quarantined');
+ assert.equal(secondPass.newCases.length,0,'must not re-open an already-reopened finding');
+ assert.equal(secondPass.reconciledStudioCases.length,1);
+
+ // R3 M5: exact isFindingSuppressedByActiveRules matching for numeric_guard (min-only must NOT suppress sci-notation or zero-sentinel)
+ const missingSciCompiled:Case={
+  caseId:'case-sci-amt',
+  findingId:'nonai-sci-notation-金额',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['金额']},
+ };
+ const missingZeroCompiled:Case={
+  caseId:'case-zero-amt',
+  findingId:'nonai-zero-sentinel-金额',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['金额']},
+ };
+ const minOnlyGuard={
+  ...createRuleDraft({id:'ng-min-only',type:'numeric_guard',column:'金额',min:0,action:'quarantine',rationale:'金额非负'}),
+  stage:'enforced' as const,
+ };
+ const disallowZeroTrueGuard={
+  ...createRuleDraft({id:'ng-disallow-zero',type:'numeric_guard',column:'金额',disallowZero:true,action:'quarantine',rationale:'禁止0'}),
+  stage:'enforced' as const,
+ };
+ const allowZeroGuard={
+  ...createRuleDraft({id:'ng-allow-zero',type:'numeric_guard',column:'金额',min:0,disallowZero:false,action:'hold_for_human',rationale:'允许0'}),
+  stage:'enforced' as const,
+ };
+ const allowSciGuard={
+  ...createRuleDraft({id:'ng-allow-sci',type:'numeric_guard',column:'金额',min:0,disallowSciNotation:false,action:'hold_for_human',rationale:'允许科学计数法'}),
+  stage:'enforced' as const,
+ };
+ assert.throws(()=>reconcileStudioCases([missingSciCompiled],[],{activeRules:[minOnlyGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingZeroCompiled],[],{activeRules:[minOnlyGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingZeroCompiled],[],{activeRules:[disallowZeroTrueGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.throws(()=>reconcileStudioCases([missingSciCompiled],[],{activeRules:[allowZeroGuard]}),{code:'ILLEGAL_TRANSITION'});
+ assert.equal(reconcileStudioCases([missingZeroCompiled],[],{activeRules:[allowZeroGuard]}).cases.length,0);
+ assert.equal(reconcileStudioCases([missingSciCompiled],[],{activeRules:[allowSciGuard]}).cases.length,0);
+
+ // R3 M6: stale APPROVED / QUARANTINED / COMPILED decisions whose findingFingerprint shifted are invalidated & reopened as pending_review
+ for (const staleStatus of ['APPROVED','QUARANTINED','COMPILED'] as const) {
+  const staleDecision:Case={
+   caseId:`case-stale-${staleStatus}`,
+   findingId:'nonai-dup-pk-id',
+   sourceSha256,
+   status:staleStatus,
+   updatedAt:'2026-12-06T00:00:00Z',
+   uiHints:{affectedCount:2,findingFingerprint:'fp-v1',selectedOptionKey:'Q'},
+  };
+  const invRes=reconcileStudioCases([staleDecision],[baselineV2]);
+  assert.equal(invRes.cases.length,1,`stale ${staleStatus} must not stay alongside reopened case`);
+  assert.equal(invRes.cases[0].status,'pending_review',`stale ${staleStatus} must be invalidated to pending_review`);
+  assert.equal(invRes.newCases.length,1);
+  assert.equal(invRes.reconciledStudioCases.length,1);
+  assert.equal(invRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+ }
+
+ // R3 Minor #15: multiple ARCHIVED records for the same findingId deduplicate cleanly
+ const archivedStale1:Case={
+  caseId:'case-arch-1',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v0'},
+ };
+ const archivedStale2:Case={
+  caseId:'case-arch-2',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:01:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v1'},
+ };
+ const archivedMatching:Case={
+  caseId:'case-arch-3',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:02:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v2'},
+ };
+ // Prefer matching ARCHIVED when present (1 retained, 0 reopened)
+ const dedupMatchRes=reconcileStudioCases([archivedStale1,archivedMatching,archivedStale2],[baselineV2]);
+ assert.equal(dedupMatchRes.cases.length,1);
+ assert.equal(dedupMatchRes.cases[0].status,'skipped');
+ assert.equal(dedupMatchRes.newCases.length,0);
+ assert.equal(dedupMatchRes.reconciledStudioCases.length,1);
+ assert.equal(dedupMatchRes.reconciledStudioCases[0].caseId,'case-arch-3');
+ // When all ARCHIVED entries are stale, reopen at most ONE pending_review and drop duplicates
+ const dedupStaleRes=reconcileStudioCases([archivedStale1,archivedStale2],[baselineV2]);
+ assert.equal(dedupStaleRes.cases.length,1);
+ assert.equal(dedupStaleRes.cases[0].status,'pending_review');
+ assert.equal(dedupStaleRes.newCases.length,1);
+ assert.equal(dedupStaleRes.reconciledStudioCases.length,1);
+
+ // R4 M2: AUTO_APPROVED case must reopen to pending_review if baseline now requires hold_for_human OR drifted
+ const autoBaseHold=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'hold_for_human',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-1',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const persistedAuto:Case={
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  sourceSha256,
+  status:'AUTO_APPROVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:4,findingFingerprint:'fp-auto-1',selectedOptionKey:'A'},
+ };
+ const autoHoldRes=reconcileStudioCases([persistedAuto],[autoBaseHold]);
+ assert.equal(autoHoldRes.cases.length,1);
+ assert.equal(autoHoldRes.cases[0].status,'pending_review','AUTO_APPROVED must reopen when baseline routingGate becomes hold_for_human');
+ assert.equal(autoHoldRes.newCases.length,1);
+ assert.equal(autoHoldRes.reconciledStudioCases.length,1);
+ assert.equal(autoHoldRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+
+ const autoBaseDrifted=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'auto_recommend',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-2',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const autoDriftRes=reconcileStudioCases([persistedAuto],[autoBaseDrifted]);
+ assert.equal(autoDriftRes.cases.length,1);
+ assert.equal(autoDriftRes.cases[0].status,'pending_review','AUTO_APPROVED must reopen when findingFingerprint drifted');
+ assert.equal(autoDriftRes.newCases.length,1);
+
+ const autoBaseValid=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'auto_recommend',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-1',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const autoKeepRes=reconcileStudioCases([persistedAuto],[autoBaseValid]);
+ assert.equal(autoKeepRes.cases.length,1);
+ assert.equal(autoKeepRes.cases[0].status,'approved_auto');
+ assert.equal(autoKeepRes.newCases.length,0);
+
+ // R4 Minor #4: affectedCount mismatch MUST still trigger drift even when findingFingerprint strings match
+ const sameFpDiffCount:Case={
+  caseId:'case-same-fp-diff-cnt',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'QUARANTINED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:99,findingFingerprint:'fp-v2',selectedOptionKey:'Q'},
+ };
+ const diffCountRes=reconcileStudioCases([sameFpDiffCount],[baselineV2]);
+ assert.equal(diffCountRes.cases.length,1);
+ assert.equal(diffCountRes.cases[0].status,'pending_review','affectedCount mismatch must trigger drift even if findingFingerprint matches');
+ assert.equal(diffCountRes.newCases.length,1);
+});

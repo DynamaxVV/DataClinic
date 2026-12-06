@@ -1728,3 +1728,916 @@ describe("Wide-table context budget guards and reasoning-tag resilience", () => 
     }
   });
 });
+
+describe("Rule flywheel hardening: self-contradiction skip, store tamper/conflicts/stale-lock, locale-independent hash & distill fixes", () => {
+  it("skips self-contradiction on sourceCaseId, deduplicates row counts, and filters line:N synthetic IDs in backtestRule", async () => {
+    const csvPath = path.join(testRoot, "bt-hardening.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,合作类型,合同金额",
+        "1,无,100",
+        "2,无,200",
+        "3,直签,300",
+        '4,"broken,quote,extra,cols',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({ sourcePath: csvPath, cacheDir: path.join(testRoot, "cache-bt-harden") });
+    try {
+      const store = new RuleStore(path.join(testRoot, "bt-harden-store"));
+      const originEntry = store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-origin-1",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "rejected",
+        rationale: "'无'是有效值",
+        preservedTokens: ["无"],
+      });
+      // Aligned rule distilled from the SAME sourceCaseId must not self-contradict
+      const alignedSameCaseRule = createRuleDraft({
+        id: "r-same-case-aligned",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "同案卷保留'无'",
+        sourceCaseId: "case-origin-1",
+      });
+      const btAligned = await backtestRule({
+        ws,
+        draftRule: alignedSameCaseRule,
+        regressionEntries: [originEntry],
+      });
+      assert.equal(btAligned.summary.contradictions, 0, "aligned rule must not self-contradict its sourceCaseId");
+
+      // Opposite rule (explicit semantic contradiction: includeTokens:['无'] vs preservedTokens:['无'])
+      // MUST contradict EVEN when sourceCaseId matches (Blocker #3)
+      const oppositeSameCaseRule = createRuleDraft({
+        id: "r-same-case-opposite",
+        type: "sentinel_override",
+        column: "合作类型",
+        includeTokens: ["无"],
+        rationale: "同案卷反向规则必须检出矛盾",
+        sourceCaseId: "case-origin-1",
+      });
+      const btOpposite = await backtestRule({
+        ws,
+        draftRule: oppositeSameCaseRule,
+        regressionEntries: [originEntry],
+      });
+      assert.equal(btOpposite.summary.contradictions, 1, "explicit semantic contradiction must be caught even on same sourceCaseId");
+
+      // Generic disposition-only rejection (without explicit numericVerdict) still skips self-contradiction on same sourceCaseId
+      const bareRejectedNumeric = store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-num-bare",
+        findingId: "nonai-zero-sentinel-金额",
+        kind: "field_pollution",
+        columns: ["金额"],
+        decision: "rejected",
+        rationale: "人工驳回",
+      });
+      const sameCaseNumRule = createRuleDraft({
+        id: "r-num-bare-same",
+        type: "numeric_guard",
+        column: "金额",
+        min: 0,
+        action: "hold_for_human",
+        rationale: "金额非负",
+        sourceCaseId: "case-num-bare",
+      });
+      const btBareSame = await backtestRule({
+        ws,
+        draftRule: sameCaseNumRule,
+        regressionEntries: [bareRejectedNumeric],
+      });
+      assert.equal(btBareSame.summary.contradictions, 0);
+
+      // Explicit numericVerdict contradiction on the SAME sourceCaseId MUST still contradict (Blocker #3)
+      const explicitAllowZeroEntry = store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-num-explicit",
+        findingId: "nonai-zero-sentinel-金额",
+        kind: "field_pollution",
+        columns: ["金额"],
+        decision: "rejected",
+        rationale: "0元免费允许保留",
+        numericVerdict: { column: "金额", allowZero: true },
+      });
+      const oppositeSameCaseNumRule = createRuleDraft({
+        id: "r-num-opposite-same",
+        type: "numeric_guard",
+        column: "金额",
+        disallowZero: true,
+        action: "quarantine",
+        rationale: "同案卷反向规则",
+        sourceCaseId: "case-num-explicit",
+      });
+      const btOppositeNum = await backtestRule({
+        ws,
+        draftRule: oppositeSameCaseNumRule,
+        regressionEntries: [explicitAllowZeroEntry],
+      });
+      assert.equal(btOppositeNum.summary.contradictions, 1, "explicit numericVerdict contradiction must not be masked by same sourceCaseId");
+
+      // A rule from a DIFFERENT sourceCaseId MUST still contradict
+      const otherCaseRule = createRuleDraft({
+        id: "r-other-case",
+        type: "sentinel_override",
+        column: "合作类型",
+        includeTokens: ["无"],
+        rationale: "跨案卷冲突测试",
+        sourceCaseId: "case-other-2",
+      });
+      const btOther = await backtestRule({
+        ws,
+        draftRule: otherCaseRule,
+        regressionEntries: [originEntry],
+      });
+      assert.equal(btOther.summary.contradictions, 1);
+
+      // Conflict routing policy removing nonai-malformed-rows (with line:N IDs) must not crash fetchRowsByIds
+      const skipMalformed = createRuleDraft({
+        id: "r-skip-malformed",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-malformed-rows",
+        route: "skip",
+        rationale: "跳过已隔离的损坏行告警",
+      });
+      const btMalformed = await backtestRule({ ws, draftRule: skipMalformed });
+      assert.equal(btMalformed.currentTableImpact.eliminatedFalsePositiveRows, 1);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("hardens RuleStore against summary overwrite, failed>0 bypass, binding mismatch, stray entryHash, missing newline, stale locks, active conflicts, and enforces canary<enforced ordering", () => {
+    const dir = path.join(testRoot, "store-hardening");
+    const auth = new CapabilityAuthority(Buffer.alloc(32, 7));
+    const store = new RuleStore(dir, { authority: auth });
+
+    const r1 = createRuleDraft({
+      id: "r-fail-gate",
+      type: "numeric_guard",
+      column: "合同金额",
+      disallowZero: true,
+      action: "quarantine",
+      rationale: "金额不能为0",
+    });
+    store.addDraft(r1);
+    store.transitionStage(r1.id, "backtested", {
+      backtestSummary: { passed: 1, failed: 2, contradictions: 0 },
+    });
+
+    // Cannot overwrite backtestSummary during backtested -> canary
+    assert.throws(
+      () =>
+        store.transitionStage(r1.id, "canary", {
+          backtestSummary: { passed: 3, failed: 0, contradictions: 0 },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+    );
+
+    // failed > 0 (even with contradictions === 0) requires force + capability override
+    assert.throws(
+      () => store.transitionStage(r1.id, "canary"),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
+    );
+
+    // Mismatched capabilityBinding.ruleId or stage is rejected
+    const baseBinding = {
+      caseId: "c1",
+      sourceSha256: "a".repeat(64),
+      caseVersion: `sha256:${"b".repeat(64)}`,
+      ruleId: r1.id,
+      stage: "canary" as const,
+    };
+    const tok = auth.issue({ purpose: "force_commit", ...baseBinding }, "human-operator");
+    assert.throws(
+      () =>
+        store.transitionStage(r1.id, "canary", {
+          force: true,
+          capabilityToken: tok,
+          capabilityBinding: { ...baseBinding, ruleId: "wrong-rule" },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
+    );
+    store.transitionStage(r1.id, "canary", {
+      force: true,
+      capabilityToken: tok,
+      capabilityBinding: baseBinding,
+    });
+
+    // Stale lock recovery (dead PID)
+    fs.writeFileSync(`${store.rulesPath}.lock`, JSON.stringify({ pid: 9999999, createdAt: new Date().toISOString() }));
+    const rPrivA = createRuleDraft({
+      id: "r-priv-exclude",
+      type: "column_privacy_policy",
+      column: "联系电话",
+      decision: "force_exclude",
+      rationale: "排除电话",
+    });
+    store.addDraft(rPrivA);
+    store.transitionStage(rPrivA.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    store.transitionStage(rPrivA.id, "canary");
+
+    // Conflicting active rule on same column (force_exclude vs allow_expose) is rejected
+    const rPrivB = createRuleDraft({
+      id: "r-priv-expose",
+      type: "column_privacy_policy",
+      column: "联系电话",
+      decision: "allow_expose",
+      rationale: "尝试冲突放开",
+    });
+    store.addDraft(rPrivB);
+    store.transitionStage(rPrivB.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    assert.throws(
+      () => store.transitionStage(rPrivB.id, "canary"),
+      (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+    );
+
+    // Enforced rules are ordered AFTER canary so last-write-wins probe overlays give enforced precedence
+    const rEnf = createRuleDraft({
+      id: "a-enforced-first-alpha",
+      type: "numeric_guard",
+      column: "数量",
+      min: 1,
+      action: "quarantine",
+      rationale: "数量至少为1",
+    });
+    store.addDraft(rEnf);
+    store.transitionStage(rEnf.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+    store.transitionStage(rEnf.id, "canary");
+    const enfBinding = {
+      caseId: "c1",
+      sourceSha256: "a".repeat(64),
+      caseVersion: `sha256:${"b".repeat(64)}`,
+      ruleId: rEnf.id,
+      stage: "enforced" as const,
+    };
+    store.transitionStage(rEnf.id, "enforced", {
+      capabilityToken: auth.issue({ purpose: "enforce_rule", ...enfBinding }, "human-operator"),
+      capabilityBinding: enfBinding,
+    });
+    const active = store.getActiveRules({ includeCanary: true });
+    assert.equal(active.at(-1)?.stage, "enforced");
+    assert.equal(active[0]?.stage, "canary");
+
+    // appendRegression strips stray entryHash/seq/prevHash and handles file missing trailing newline
+    const e1 = store.appendRegression({
+      sourceSha256: "a".repeat(64),
+      caseId: "c-stray",
+      findingId: "f-stray",
+      kind: "field_pollution",
+      columns: ["备注"],
+      decision: "skipped",
+      ...({ entryHash: "f".repeat(64), seq: 99, prevHash: "e".repeat(64) } as Record<string, unknown>),
+    });
+    assert.equal(e1.seq, 1);
+    assert.notEqual(e1.entryHash, "f".repeat(64));
+    // Strip trailing newline on disk and append second entry -> chain stays valid
+    const raw = fs.readFileSync(store.regressionPath, "utf8").replace(/\n+$/, "");
+    fs.writeFileSync(store.regressionPath, raw, "utf8");
+    const e2 = store.appendRegression({
+      sourceSha256: "a".repeat(64),
+      caseId: "c-stray-2",
+      findingId: "f-stray-2",
+      kind: "field_pollution",
+      columns: ["备注"],
+      decision: "approved",
+    });
+    assert.equal(e2.seq, 2);
+    assert.equal(store.readRegressions().length, 2);
+
+    // computeRulesetSha256 uses locale-independent code-point order
+    const rLower = createRuleDraft({ id: "z-rule", type: "numeric_guard", column: "数量", min: 0, action: "quarantine", rationale: "r1" });
+    const rUmlaut = createRuleDraft({ id: "ä-rule", type: "numeric_guard", column: "数量", max: 9, action: "quarantine", rationale: "r2" });
+    assert.equal(
+      computeRulesetSha256([rLower, rUmlaut]),
+      computeRulesetSha256([rUmlaut, rLower]),
+    );
+  });
+
+  it("fixes offline distill template inversions and hardens LLM distill (unknown col, redirect:error, body timeout, sensitive PK)", async () => {
+    const profile: TableProfile = {
+      tableName: "dataset",
+      sourcePath: "distill-hardening.csv",
+      sourceHash: "d".repeat(64),
+      rowCount: 10,
+      malformedRowCount: 0,
+      primaryKey: "手机号",
+      columns: [
+        { name: "手机号", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 10, uniqueRatio: 1, topValues: [{ value: "13800138000", count: 1 }], patternSketch: [] },
+        { name: "id", inferredType: "int", nullCount: 0, emptyCount: 0, distinctCount: 10, uniqueRatio: 1, topValues: [{ value: "1", count: 1 }], patternSketch: [] },
+        { name: "费用", inferredType: "float", nullCount: 0, emptyCount: 0, distinctCount: 5, uniqueRatio: 0.5, topValues: [{ value: "0", count: 4 }], patternSketch: [] },
+        { name: "备注", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 3, uniqueRatio: 0.3, topValues: [{ value: "0", count: 3 }], patternSketch: [] },
+        { name: "指标名称", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 2, uniqueRatio: 0.2, topValues: [{ value: "人数", count: 5 }], patternSketch: [] },
+        { name: "指标值", inferredType: "float", nullCount: 0, emptyCount: 0, distinctCount: 5, uniqueRatio: 0.5, topValues: [{ value: "100", count: 2 }], patternSketch: [] },
+      ],
+      sampleRows: [{ 手机号: "13800138000", id: "1", 费用: "0", 备注: "0", 指标名称: "人数", 指标值: "100" }],
+    };
+
+    // 1. "0元表示免费，不是缺失，请保留" -> sentinel_override excludeTokens:['0'], NOT disallowZero numeric_guard
+    const freeZero = distillRuleOffline({
+      profile,
+      columnHint: "费用",
+      rationale: "0元表示免费，不是缺失，请保留",
+    });
+    assert.equal(freeZero.type, "sentinel_override");
+    if (freeZero.type === "sentinel_override") {
+      assert.equal(freeZero.column, "费用");
+      assert.deepEqual(freeZero.excludeTokens, ["0"]);
+    }
+
+    // 2. "不要放开/禁止暴露" takes precedence over "放开"
+    const denyExpose = distillRuleOffline({
+      profile,
+      rationale: "不要放开手机号原值，必须禁止暴露",
+    });
+    assert.equal(denyExpose.type, "column_privacy_policy");
+    if (denyExpose.type === "column_privacy_policy") {
+      assert.equal(denyExpose.column, "手机号");
+      assert.equal(denyExpose.decision, "force_exclude");
+    }
+
+    // 3. Word-boundary \bfalse\b in metric_mix_guard does not flip on "falsehood"
+    const mixKeep = distillRuleOffline({
+      profile,
+      rationale: "混指标禁止直接汇总，避免 falsehood 统计误报",
+    });
+    assert.equal(mixKeep.type, "metric_mix_guard");
+    if (mixKeep.type === "metric_mix_guard") {
+      assert.equal(mixKeep.requireFilterOnAggregate, true);
+    }
+
+    // 4. Prioritize finding.columns[0] over unanchored substring ("invalid" must not match ASCII col "id")
+    const fakeFinding: VerifiedFinding = {
+      id: "nonai-sentinel-备注",
+      kind: "field_pollution",
+      tier: "deterministic",
+      severity: "medium",
+      columns: ["备注"],
+      title: "备注列伪空值",
+      selector: { type: "sql", query: "SELECT 手机号 FROM dataset" },
+      rootCause: "test",
+      suggestion: "test",
+      affectedCount: 3,
+      affectedRatio: 0.3,
+      matchedIds: ["13800138000"],
+      sampleRows: [],
+    };
+    const prioritizeFindingCol = distillRuleOffline({
+      profile,
+      finding: fakeFinding,
+      rationale: "invalid token '0' is valid here, not missing",
+    });
+    assert.equal(prioritizeFindingCol.type, "sentinel_override");
+    if (prioritizeFindingCol.type === "sentinel_override") {
+      assert.equal(prioritizeFindingCol.column, "备注");
+    }
+
+    // 5. Explicit disallowZero on nonai-sentinel-* routes to numeric_guard
+    const overrideDisallowZero = distillRuleOffline({
+      profile,
+      finding: fakeFinding,
+      rationale: "不能为0，异常行直接隔离",
+    });
+    assert.equal(overrideDisallowZero.type, "numeric_guard");
+    if (overrideDisallowZero.type === "numeric_guard") {
+      assert.equal(overrideDisallowZero.disallowZero, true);
+    }
+
+    // 6. Online LLM distill: redirect:'error', sensitive PK masked in outbound payload, and unknown column rejected
+    let seenRedirect: string | undefined;
+    let capturedBody = "";
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile,
+          rationale: "费用不能为0",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          fetchImpl: async (_url, init) => {
+            seenRedirect = init?.redirect;
+            capturedBody = String(init?.body ?? "");
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        type: "numeric_guard",
+                        column: "不存在的幻觉列",
+                        disallowZero: true,
+                        action: "quarantine",
+                        rationale: "hallucinated column",
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+    );
+    assert.equal(seenRedirect, "error");
+    assert.equal(capturedBody.includes("13800138000"), false, "sensitive primary key topValues must be redacted before LLM outbound");
+
+    // 7. AbortController timeout remains active across resp.json() body read
+    await assert.rejects(
+      () =>
+        distillRule({
+          profile,
+          rationale: "费用不能为0",
+          mode: "redacted",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          timeoutMs: 60,
+          fetchImpl: async (_url, init) => {
+            const signal = init?.signal;
+            const resp = new Response(null, { status: 200 });
+            Object.defineProperty(resp, "json", {
+              value: () =>
+                new Promise((_resolve, reject) => {
+                  signal?.addEventListener("abort", () => reject(new Error("body-aborted-on-timeout")), { once: true });
+                }),
+            });
+            return resp;
+          },
+        }),
+      /body-aborted-on-timeout/,
+    );
+
+    // 8. Minor #17: non-sensitive PK column ('id') must NOT be falsely flagged sensitive by isSensitivePrimaryKey
+    const nonSensitivePkProfile: TableProfile = {
+      ...profile,
+      primaryKey: "id",
+      columns: [
+        {
+          name: "id",
+          inferredType: "text",
+          nullCount: 0,
+          emptyCount: 0,
+          distinctCount: 2,
+          uniqueRatio: 1,
+          topValues: [{ value: "ROW-001", count: 1 }, { value: "ROW-002", count: 1 }],
+          patternSketch: [],
+        },
+        ...profile.columns.filter((c) => c.name !== "手机号"),
+      ],
+      sampleRows: [{ id: "ROW-001", 备注: "未知", 费用: "0", 指标名: "总计", 数值: "100" }],
+    };
+    let capturedNonSensitiveBody = "";
+    await distillRule({
+      profile: nonSensitivePkProfile,
+      rationale: "费用不能为0",
+      mode: "redacted",
+      endpoint: "https://api.deepseek.com/v1",
+      modelId: "deepseek-chat",
+      fetchImpl: async (_url, init) => {
+        capturedNonSensitiveBody = String(init?.body ?? "");
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    type: "numeric_guard",
+                    column: "费用",
+                    disallowZero: true,
+                    action: "quarantine",
+                    rationale: "费用不能为0",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    assert.equal(
+      capturedNonSensitiveBody.includes("ROW-001"),
+      true,
+      "non-sensitive primary key topValues must not be falsely masked (columnKind !== undefined)",
+    );
+  });
+
+  it("R1 hardening: stale backtest guard + recordBacktestSummary (M7), overlapping routing prefix & sheet datasetKey isolation (M8), live-PID lock protection (M13)", async () => {
+    const csvPath = path.join(testRoot, "r1-rules-store.csv");
+    fs.writeFileSync(
+      csvPath,
+      "id,合作类型,金额\n1,无,100\n2,未知,200\n3,直签,300\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "cache-r1-rules-store"),
+    });
+    try {
+      const store = new RuleStore(path.join(testRoot, "r1-store"));
+
+      // 1. M7: stale backtest guard blocks promotion when golden_regression.jsonl advances after backtest
+      const r1 = createRuleDraft({
+        id: "r1-stale-guard",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "保留'无'",
+      });
+      store.addDraft(r1);
+      store.transitionStage(r1.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+      // Append a new regression entry AFTER backtesting
+      store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-new-human",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "approved",
+        rationale: "新增回归记录",
+        preservedTokens: ["无"],
+      });
+      assert.throws(
+        () => store.transitionStage(r1.id, "canary"),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "promotion to canary must reject stale backtest after regression ledger changes",
+      );
+      // Re-record fresh backtest summary -> promotion now succeeds
+      store.recordBacktestSummary(r1.id, { passed: 2, failed: 0, contradictions: 0 });
+      store.transitionStage(r1.id, "canary");
+
+      // Another regression appended during canary also requires re-backtest before enforced
+      store.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-new-human-2",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "approved",
+        rationale: "灰度期间新增回归记录",
+        preservedTokens: ["无"],
+      });
+      assert.throws(
+        () => store.transitionStage(r1.id, "enforced", { actor: "human-operator", confirmed: true }),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "promotion to enforced must reject stale backtest after regression ledger changes",
+      );
+      store.recordBacktestSummary(r1.id, { passed: 3, failed: 0, contradictions: 0 });
+      store.transitionStage(r1.id, "enforced", { actor: "human-operator", confirmed: true });
+      // Enforced rule cannot have backtestSummary overwritten
+      assert.throws(
+        () => store.recordBacktestSummary(r1.id, { passed: 4, failed: 0, contradictions: 0 }),
+        (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+      );
+
+      // 2. M8 part 1: overlapping conflict_routing_policy prefixes with conflicting routes are rejected
+      const broadRoute = createRuleDraft({
+        id: "route-broad",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-dup-pk-",
+        route: "quarantine",
+        rationale: "所有主键冲突默认隔离",
+      });
+      const narrowRoute = createRuleDraft({
+        id: "route-narrow",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-dup-pk-id",
+        route: "hold_for_human",
+        rationale: "id列人工复核",
+      });
+      const disjointRoute = createRuleDraft({
+        id: "route-disjoint",
+        type: "conflict_routing_policy",
+        findingPattern: "nonai-time-inversion-",
+        route: "hold_for_human",
+        rationale: "时间倒挂人工复核",
+      });
+      store.addDraft(broadRoute);
+      store.transitionStage(broadRoute.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+      store.transitionStage(broadRoute.id, "canary");
+      store.addDraft(narrowRoute);
+      store.transitionStage(narrowRoute.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+      assert.throws(
+        () => store.transitionStage(narrowRoute.id, "canary"),
+        (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+        "overlapping conflict_routing_policy prefix with conflicting route must be rejected",
+      );
+      store.addDraft(disjointRoute);
+      store.transitionStage(disjointRoute.id, "backtested", { backtestSummary: { passed: 1, failed: 0, contradictions: 0 } });
+      store.transitionStage(disjointRoute.id, "canary");
+
+      // 3. M8 part 2: multi-sheet datasetKey isolates regression entries sharing identical sourceSha256
+      const sheetStore = new RuleStore(path.join(testRoot, "r1-sheet-store"));
+      const sheet1Entry = sheetStore.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        caseId: "case-sheet1",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "rejected",
+        rationale: "Sheet1保留'无'",
+        preservedTokens: ["无"],
+      });
+      const sheet2Rule = createRuleDraft({
+        id: "r-sheet2",
+        type: "sentinel_override",
+        column: "合作类型",
+        includeTokens: ["无"],
+        rationale: "Sheet2将'无'归一化为空",
+      });
+      const btSheet2 = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [sheet1Entry],
+        datasetKey: "workbook.xlsx:sheet:Sheet2",
+      });
+      assert.equal(btSheet2.summary.contradictions, 0, "Sheet2 backtest must not inherit Sheet1 regression via shared workbook SHA");
+      const btSheet1 = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [sheet1Entry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+      });
+      assert.equal(btSheet1.summary.contradictions, 1, "Sheet1 backtest must still catch Sheet1 contradiction");
+
+      // 4. M13: live-PID lock file with old mtime (> 60s ago) must NEVER be stolen
+      const lockFile = `${store.rulesPath}.lock`;
+      const oldIso = new Date(Date.now() - 120_000).toISOString();
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, lockToken: "live-holder", createdAt: oldIso }));
+      const oldDate = new Date(Date.now() - 120_000);
+      fs.utimesSync(lockFile, oldDate, oldDate);
+      try {
+        assert.throws(
+          () => store.setEnabled(disjointRoute.id, false),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "live PID lock must never be stolen regardless of age",
+        );
+        assert.equal(fs.existsSync(lockFile), true, "live PID lock must remain untouched on disk");
+      } finally {
+        fs.rmSync(lockFile, { force: true });
+      }
+
+      // 5. R2 B3: approved decision carrying preservedTokens (e.g. Option A on mixed-sentinel) MUST contradict includeTokens
+      const approvedPreserveEntry = sheetStore.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-opt-a-approved",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "approved",
+        choiceKey: "A",
+        rationale: "仅归一化明确伪空值，保留'无'",
+        preservedTokens: ["无"],
+      });
+      const btApprovedPreserve = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [approvedPreserveEntry],
+      });
+      assert.equal(
+        btApprovedPreserve.summary.contradictions,
+        1,
+        "preservedTokens on decision='approved' (Option A) must still contradict includeTokens",
+      );
+
+      // 6. R2 B4: strict sheet isolation in BOTH directions (sheet datasetKey ignores untagged; omitted datasetKey ignores :sheet: entries)
+      const btSheet1IgnoresUntagged = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [approvedPreserveEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+      });
+      assert.equal(
+        btSheet1IgnoresUntagged.summary.contradictions,
+        0,
+        "sheet-scoped backtest must not match untagged regression entries via shared sourceSha256",
+      );
+      const btUnkeyedIgnoresSheet = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [sheet1Entry],
+      });
+      assert.equal(
+        btUnkeyedIgnoresSheet.summary.contradictions,
+        0,
+        "un-keyed backtest (omitted datasetKey) must exclude :sheet:-scoped entries sharing sourceSha256",
+      );
+
+      // 7. R2 B5: dead-lock recovery serialized via `.recovery` mutex — live `.recovery` blocks unlinking lockFile; dead lock recovers cleanly once `.recovery` is free
+      const recMutexFile = `${lockFile}.recovery`;
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: 9999999, lockToken: "dead-holder", createdAt: oldIso }));
+      fs.writeFileSync(recMutexFile, JSON.stringify({ pid: process.pid, lockToken: "active-rec", createdAt: new Date().toISOString() }));
+      try {
+        assert.throws(
+          () => store.setEnabled(disjointRoute.id, false),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "active .recovery mutex must block racing recovery from unlinking lockFile",
+        );
+        assert.equal(fs.existsSync(lockFile), true, "lockFile must remain untouched while another holder owns .recovery");
+      } finally {
+        fs.rmSync(recMutexFile, { force: true });
+      }
+      // Now recovery succeeds cleanly and leaves neither .lock nor .recovery behind
+      store.setEnabled(disjointRoute.id, false);
+      assert.equal(fs.existsSync(lockFile), false);
+      assert.equal(fs.existsSync(recMutexFile), false);
+
+      // 8. R2 M10: expectedAnchor binding rejects stale mid-backtest ledger appends on both transitionStage('backtested') and recordBacktestSummary
+      const anchorRule = createRuleDraft({
+        id: "r2-anchor-bind",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "锚定并发测试",
+      });
+      sheetStore.addDraft(anchorRule);
+      const preAnchor = sheetStore.getRegressionAnchor();
+      // Simulate concurrent regression append while async backtestRule() is running
+      sheetStore.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-concurrent-mid-bt",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "skipped",
+        rationale: "并发追加",
+      });
+      assert.throws(
+        () =>
+          sheetStore.transitionStage(anchorRule.id, "backtested", {
+            backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+            expectedAnchor: preAnchor,
+          }),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "transitionStage('backtested') must reject stale expectedAnchor after concurrent ledger append",
+      );
+      assert.throws(
+        () =>
+          sheetStore.recordBacktestSummary(
+            anchorRule.id,
+            { passed: 1, failed: 0, contradictions: 0 },
+            { expectedAnchor: preAnchor },
+          ),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "recordBacktestSummary must reject stale expectedAnchor after concurrent ledger append",
+      );
+      const freshAnchor = sheetStore.getRegressionAnchor();
+      sheetStore.transitionStage(anchorRule.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+        expectedAnchor: freshAnchor,
+      });
+      sheetStore.recordBacktestSummary(
+        anchorRule.id,
+        { passed: 2, failed: 0, contradictions: 0 },
+        { expectedAnchor: freshAnchor },
+      );
+
+      // 9. R3 M7: Unified lock across rulesPath & regressionPath — live lock on rulesPath blocks appendRegression too
+      const unifiedLockPath = `${sheetStore.rulesPath}.lock`;
+      fs.writeFileSync(
+        unifiedLockPath,
+        JSON.stringify({ pid: process.pid, lockToken: "unified-holder", createdAt: new Date().toISOString() }),
+      );
+      try {
+        assert.throws(
+          () =>
+            sheetStore.appendRegression({
+              sourceSha256: ws.profile.sourceHash,
+              caseId: "case-blocked-by-unified-lock",
+              findingId: "nonai-sentinel-合作类型",
+              kind: "field_pollution",
+              columns: ["合作类型"],
+              decision: "skipped",
+              rationale: "blocked",
+            }),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "appendRegression must serialize on the same unified rulesPath lock as transitionStage/recordBacktestSummary",
+        );
+      } finally {
+        fs.rmSync(unifiedLockPath, { force: true });
+      }
+
+      // 10. R3 Minor #16: scope='source' enforces BOTH datasetKey AND sourceSha256 for :sheet: datasets,
+      //     while scope='dataset' matches across different workbook SHA versions of the same sheet
+      const otherShaSheetEntry = sheetStore.appendRegression({
+        sourceSha256: "b".repeat(64),
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        caseId: "case-other-sha-sheet1",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "rejected",
+        rationale: "旧版本Sheet1保留'无'",
+        preservedTokens: ["无"],
+      });
+      const btSourceStrict = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [otherShaSheetEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        regressionScope: "source",
+      });
+      assert.equal(
+        btSourceStrict.summary.contradictions,
+        0,
+        "scope='source' must require matching sourceSha256 even when :sheet: datasetKey matches",
+      );
+      const btDatasetAcrossVersions = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [otherShaSheetEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+        regressionScope: "dataset",
+      });
+      assert.equal(
+        btDatasetAcrossVersions.summary.contradictions,
+        1,
+        "scope='dataset' matches across sourceSha256 versions of the same :sheet: datasetKey",
+      );
+
+      // 11. R4 M3: Shared regression ledger lock across custom `domain.rules.json` RuleStore and CLI `appendHumanGoldenRegression`
+      const { appendHumanGoldenRegression } = await import("../src/state-machine.js");
+      const sharedDir = path.join(testRoot, "r4-shared-reg-lock");
+      fs.mkdirSync(sharedDir, { recursive: true });
+      const customRulesPath = path.join(sharedDir, "domain.rules.json");
+      const sharedRegPath = path.join(sharedDir, "golden_regression.jsonl");
+      const domainStore = new RuleStore(customRulesPath, { regressionPath: sharedRegPath });
+      const domainRule = createRuleDraft({
+        id: "r4-domain-rule",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "自定义规则库共享回归锁",
+      });
+      domainStore.addDraft(domainRule);
+      domainStore.transitionStage(domainRule.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+
+      const sharedRegLockPath = `${path.resolve(sharedRegPath)}.lock`;
+      const phantomDefaultRulesLock = `${path.join(sharedDir, "clinic.rules.json")}.lock`;
+      fs.writeFileSync(
+        sharedRegLockPath,
+        JSON.stringify({ pid: process.pid, lockToken: "shared-reg-holder", createdAt: new Date().toISOString() }),
+      );
+      const humanDecisionCase: import("../src/types.js").GateCaseFile = {
+        caseId: "case-r4-human",
+        findingId: "nonai-sentinel-合作类型",
+        sourceSha256: ws.profile.sourceHash,
+        kind: "field_pollution",
+        severity: "medium",
+        routingGate: "hold_for_human",
+        status: "skipped",
+        title: "人工跳过",
+        columns: ["合作类型"],
+        affectedCount: 1,
+        options: [],
+        selectedOptionKey: "SKIP",
+        approvedOps: [],
+        actor: "human-operator",
+        note: "保留'无'",
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        // Live lock on shared regressionPath MUST block BOTH custom domain.rules.json promotion AND CLI appendHumanGoldenRegression
+        assert.throws(
+          () => domainStore.transitionStage(domainRule.id, "canary"),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "custom domain.rules.json RuleStore must acquire shared regressionPath lock",
+        );
+        assert.throws(
+          () => appendHumanGoldenRegression(sharedRegPath, [humanDecisionCase]),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "appendHumanGoldenRegression must serialize on the same shared regressionPath lock",
+        );
+      } finally {
+        fs.rmSync(sharedRegLockPath, { force: true });
+      }
+
+      // After releasing shared regression lock, appendHumanGoldenRegression writes cleanly (without touching default clinic.rules.json.lock)
+      // and domainStore immediately sees the newly appended entry and rejects stale promotion!
+      const appended = appendHumanGoldenRegression(sharedRegPath, [humanDecisionCase]);
+      assert.equal(appended, 1);
+      assert.equal(fs.existsSync(sharedRegLockPath), false);
+      assert.equal(fs.existsSync(phantomDefaultRulesLock), false);
+      assert.throws(
+        () => domainStore.transitionStage(domainRule.id, "canary"),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "domainStore must observe appendHumanGoldenRegression entry and reject stale backtest promotion",
+      );
+      domainStore.recordBacktestSummary(domainRule.id, { passed: 2, failed: 0, contradictions: 0 });
+      domainStore.transitionStage(domainRule.id, "canary");
+    } finally {
+      await ws.close();
+    }
+  });
+});

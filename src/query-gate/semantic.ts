@@ -71,7 +71,11 @@ export function loadSemanticConfig(file:string):SemanticConfig {
     return config;
   } catch(error) {reject('semantic','Invalid semantic configuration',String(error));}
 }
-export function resolveQuery(request:QueryRequest,config?:SemanticConfig):{sql:string; values:Record<string,DuckDBValue>; provenance:Provenance} {
+export function resolveQuery(
+  request:QueryRequest,
+  config?:SemanticConfig,
+  options?:{varcharColumns?:ReadonlySet<string>},
+):{sql:string; values:Record<string,DuckDBValue>; provenance:Provenance} {
   if(typeof request==='string') return {sql:request,values:{},provenance:'free_sql'};
   if('template' in request) {
     const t=config && Object.hasOwn(config.templates,request.template)?config.templates[request.template]:undefined;
@@ -90,7 +94,10 @@ export function resolveQuery(request:QueryRequest,config?:SemanticConfig):{sql:s
   validateLiterals(filters);
   const values:Record<string,DuckDBValue>={};
   const where=m.dimensions.map((key,i)=>{values['d'+i]=filters[key];return quoteIdent(key)+' = $d'+i;}).join(' AND ');
-  return {sql:'SELECT SUM('+quoteIdent(m.column)+') AS value FROM clean_verified_view WHERE '+where,values,provenance:'metric'};
+  const colExpr=options?.varcharColumns?.has(m.column.toLowerCase())
+    ?'CAST(NULLIF(TRIM('+quoteIdent(m.column)+"), '') AS DOUBLE)"
+    :quoteIdent(m.column);
+  return {sql:'SELECT SUM('+colExpr+') AS value FROM clean_verified_view WHERE '+where,values,provenance:'metric'};
 }
 function validateLiterals(values:Record<string,DuckDBValue>):void {
   if(Object.values(values).some(v=>v===null || !['string','number','boolean'].includes(typeof v) || (typeof v==='number' && !Number.isFinite(v))))
@@ -155,7 +162,7 @@ export function checkMetricMix(ast:Ast,config?:SemanticConfig,values:Record<stri
       let aggregates=false;
       const windows:Ast[]=[];
       for(const expression of [...n.select_list,n.having,n.qualify,...n.modifiers]) walkExpression(expression,e=>{
-        if(e.class==='FUNCTION' && ['sum','avg','total','min','max','median','list','array_agg','first','last','any_value','stddev','variance','stddev_pop','stddev_samp','var_pop','var_samp','string_agg'].includes(e.function_name)) {
+        if(e.class==='FUNCTION' && ['sum','avg','total','min','max','median','list','array_agg','first','last','any_value','stddev','variance','stddev_pop','stddev_samp','var_pop','var_samp','string_agg'].includes(String(e.function_name??'').toLowerCase())) {
           // Guard aggregates conservatively: STAR/COLUMNS must not hide protected columns.
           aggregates=true;
         }

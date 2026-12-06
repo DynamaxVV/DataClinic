@@ -186,7 +186,7 @@ test('Studio decisions serialize with compile, canary privacy stays closed and r
     fs.copyFileSync(path.join(out, 'cases_manifest.json'), priorDecisions);
     const compiled = await post('/api/compile', {});
     assert.equal(compiled.response.status, 200, JSON.stringify(compiled.json));
-    assert.deepEqual(compiled.json.conservation, {raw: 6, clean: 2, quarantined: 3, deduplicated: 1});
+    assert.deepEqual(compiled.json.conservation, {raw: 6, clean: 3, quarantined: 2, deduplicated: 1});
     assert.ok(studio.engine.auditEntries.some((entry) => entry.command === 'compile' && entry.ok));
     const concurrent = await Promise.all([post('/api/compile', {}), post('/api/compile', {})]);
     assert.deepEqual(concurrent.map((r) => r.response.status), [200, 200]);

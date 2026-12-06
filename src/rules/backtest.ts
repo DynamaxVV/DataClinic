@@ -113,13 +113,28 @@ function filterRegressionEntriesByScope(
   if (scope === "all") {
     return { scoped: [...entries], skippedUnrelatedCount: 0 };
   }
+  const isMultiSheetDataset = Boolean(datasetKey && datasetKey.includes(":sheet:"));
   const scoped: GoldenRegressionEntry[] = [];
   let skippedUnrelatedCount = 0;
   for (const entry of entries) {
-    const matchesSource = entry.sourceSha256 === sourceSha256;
-    const matchesDataset =
-      scope === "dataset" && datasetKey !== undefined && entry.datasetKey === datasetKey;
-    if (matchesSource || matchesDataset) {
+    let included = false;
+    const entryIsMultiSheet = Boolean(entry.datasetKey && entry.datasetKey.includes(":sheet:"));
+    if (isMultiSheetDataset) {
+      // Multi-sheet workbooks share one raw file SHA-256 across sheets:
+      // isolate regression checks strictly by matching datasetKey (including :sheet:<name>),
+      // and when scope === "source", also require exact sourceSha256 match.
+      const matchesDataset = entry.datasetKey === datasetKey;
+      included = scope === "source" ? matchesDataset && entry.sourceSha256 === sourceSha256 : matchesDataset;
+    } else if (entryIsMultiSheet) {
+      // Non-sheet or un-keyed runs must never inherit sheet-scoped entries via shared raw sourceSha256.
+      included = false;
+    } else {
+      const matchesSource = entry.sourceSha256 === sourceSha256;
+      const matchesDataset =
+        scope === "dataset" && datasetKey !== undefined && entry.datasetKey === datasetKey;
+      included = matchesSource || matchesDataset;
+    }
+    if (included) {
       scoped.push(entry);
     } else {
       skippedUnrelatedCount += 1;
@@ -128,10 +143,17 @@ function filterRegressionEntriesByScope(
   return { scoped, skippedUnrelatedCount };
 }
 
+function filterFetchableRowIds(ids: readonly (string | number)[]): (string | number)[] {
+  return ids.filter((id) => typeof id === "number" || !/^line:\d+$/i.test(id));
+}
+
 function checkContradiction(
   rule: ClinicRule,
   entry: GoldenRegressionEntry,
 ): string | null {
+  // Never blanket-skip same-origin cases: explicit semantic contradictions (e.g. includeTokens vs preservedTokens)
+  // must STILL fail; only skip generic disposition-only heuristics for the exact originating case.
+  const isSameOriginCase = Boolean(rule.sourceCaseId && entry.caseId === rule.sourceCaseId);
   switch (rule.type) {
     case "sentinel_override": {
       const targetsCol =
@@ -151,6 +173,7 @@ function checkContradiction(
           return `历史裁决已批准将列「${rule.column}」的占位词 '${overlap}' 转为 NULL，与新规则 excludeTokens 冲突`;
         }
         if (
+          !isSameOriginCase &&
           treated.length === 0 &&
           (entry.findingId === `nonai-sentinel-${rule.column}` ||
             entry.findingId === `nonai-zero-sentinel-${rule.column}` ||
@@ -160,10 +183,9 @@ function checkContradiction(
         }
       }
 
-      if (
-        includedLower.size > 0 &&
-        (entry.decision === "rejected" || entry.decision === "skipped")
-      ) {
+      if (includedLower.size > 0) {
+        // Check explicit preservedTokens regardless of decision (e.g. 'approved' Option A on a
+        // mixed-sentinel case records preservedTokens alongside decision='approved').
         const preserved = (entry.preservedTokens ?? []).map((t) => t.trim().toLowerCase());
         const overlap = preserved.find((t) => includedLower.has(t));
         if (overlap) {
@@ -200,6 +222,7 @@ function checkContradiction(
         return `历史裁决允许列「${rule.column}」上限高达 ${entry.numericVerdict.max}，与新规则 max=${rule.max} 冲突`;
       }
       if (
+        !isSameOriginCase &&
         (entry.decision === "rejected" || entry.decision === "skipped") &&
         ((rule.disallowZero && entry.findingId === `nonai-zero-sentinel-${rule.column}`) ||
           (rule.disallowSciNotation && entry.findingId === `nonai-sci-notation-${rule.column}`))
@@ -221,9 +244,15 @@ function checkContradiction(
       const pat = rule.findingPattern.trim();
       const matches = entry.findingId === pat || entry.findingId.startsWith(pat);
       if (!matches) return null;
-      const prevRoute = decisionToRoute(entry);
-      if (prevRoute && prevRoute !== rule.route) {
-        return `历史裁决对 '${entry.findingId}' 采用路由 '${prevRoute}'，与新规则 '${rule.route}' 冲突`;
+      const explicitRoute = entry.conflictRoute;
+      if (explicitRoute && explicitRoute !== rule.route) {
+        return `历史裁决对 '${entry.findingId}' 采用路由 '${explicitRoute}'，与新规则 '${rule.route}' 冲突`;
+      }
+      if (!explicitRoute && !isSameOriginCase) {
+        const inferredRoute = decisionToRoute(entry);
+        if (inferredRoute && inferredRoute !== rule.route) {
+          return `历史裁决对 '${entry.findingId}' 采用路由 '${inferredRoute}'，与新规则 '${rule.route}' 冲突`;
+        }
       }
       return null;
     }
@@ -239,6 +268,7 @@ function checkContradiction(
         return `历史裁决对指标列「${rule.valueColumn}」/维度列「${rule.dimensionColumn}」的过滤约束设定相反`;
       }
       if (
+        !isSameOriginCase &&
         rule.requireFilterOnAggregate &&
         (entry.decision === "rejected" || entry.decision === "skipped") &&
         entry.findingId === `nonai-metric-mix-${rule.valueColumn}`
@@ -274,8 +304,8 @@ async function buildSampleDiffs(
   const flippedFindingIds: string[] = [];
   const sampleDiffs: BacktestSampleDiff[] = [];
 
-  let addedHitRows = 0;
-  let eliminatedFalsePositiveRows = 0;
+  const addedRowIdSet = new Set<string>();
+  const eliminatedRowIdSet = new Set<string>();
   const targetCol =
     "column" in draftRule
       ? draftRule.column
@@ -289,8 +319,9 @@ async function buildSampleDiffs(
 
     if (!prev && next) {
       addedFindingIds.push(id);
-      addedHitRows += next.matchedIds.length;
-      const sampleIds = next.matchedIds.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
+      for (const rid of next.matchedIds) addedRowIdSet.add(String(rid));
+      const fetchable = filterFetchableRowIds(next.matchedIds);
+      const sampleIds = fetchable.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
       if (sampleIds.length > 0) {
         const rows = await ws.fetchRowsByIds(sampleIds, sampleIds.length);
         const pk = ws.profile.primaryKey;
@@ -311,7 +342,7 @@ async function buildSampleDiffs(
 
     if (prev && !next) {
       removedFindingIds.push(id);
-      eliminatedFalsePositiveRows += prev.matchedIds.length;
+      for (const rid of prev.matchedIds) eliminatedRowIdSet.add(String(rid));
       if (afterSkippedSet.has(id) && sampleDiffs.length < maxSamples) {
         flippedFindingIds.push(id);
         sampleDiffs.push({
@@ -320,7 +351,8 @@ async function buildSampleDiffs(
           detail: `路由策略变更: ${before.policyOverlays.conflictRouting[id]?.route ?? "default"} -> skip (移入 skippedFindings)`,
         });
       }
-      const sampleIds = prev.matchedIds.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
+      const fetchable = filterFetchableRowIds(prev.matchedIds);
+      const sampleIds = fetchable.slice(0, Math.max(0, maxSamples - sampleDiffs.length));
       if (sampleIds.length > 0) {
         const rows = await ws.fetchRowsByIds(sampleIds, sampleIds.length);
         const pk = ws.profile.primaryKey;
@@ -347,8 +379,8 @@ async function buildSampleDiffs(
       const addedRowIds = next.matchedIds.filter((rid) => !prevSet.has(String(rid)));
       const removedRowIds = prev.matchedIds.filter((rid) => !nextSet.has(String(rid)));
 
-      addedHitRows += addedRowIds.length;
-      eliminatedFalsePositiveRows += removedRowIds.length;
+      for (const rid of addedRowIds) addedRowIdSet.add(String(rid));
+      for (const rid of removedRowIds) eliminatedRowIdSet.add(String(rid));
 
       const prevRoute = before.policyOverlays.conflictRouting[id]?.route;
       const nextRoute = after.policyOverlays.conflictRouting[id]?.route;
@@ -358,8 +390,9 @@ async function buildSampleDiffs(
         flippedFindingIds.push(id);
       }
 
-      if (addedRowIds.length > 0 && sampleDiffs.length < maxSamples) {
-        const take = addedRowIds.slice(0, maxSamples - sampleDiffs.length);
+      const fetchableAdded = filterFetchableRowIds(addedRowIds);
+      if (fetchableAdded.length > 0 && sampleDiffs.length < maxSamples) {
+        const take = fetchableAdded.slice(0, maxSamples - sampleDiffs.length);
         const rows = await ws.fetchRowsByIds(take, take.length);
         const pk = ws.profile.primaryKey;
         const col = targetCol ?? next.columns[0];
@@ -375,8 +408,9 @@ async function buildSampleDiffs(
         }
       }
 
-      if (removedRowIds.length > 0 && sampleDiffs.length < maxSamples) {
-        const take = removedRowIds.slice(0, maxSamples - sampleDiffs.length);
+      const fetchableRemoved = filterFetchableRowIds(removedRowIds);
+      if (fetchableRemoved.length > 0 && sampleDiffs.length < maxSamples) {
+        const take = fetchableRemoved.slice(0, maxSamples - sampleDiffs.length);
         const rows = await ws.fetchRowsByIds(take, take.length);
         const pk = ws.profile.primaryKey;
         const col = targetCol ?? prev.columns[0];
@@ -401,6 +435,9 @@ async function buildSampleDiffs(
       }
     }
   }
+
+  const addedHitRows = addedRowIdSet.size;
+  const eliminatedFalsePositiveRows = eliminatedRowIdSet.size;
 
   if (draftRule.type === "column_privacy_policy" && sampleDiffs.length < maxSamples) {
     const prevDec = before.policyOverlays.columnPrivacy[draftRule.column]?.decision;
