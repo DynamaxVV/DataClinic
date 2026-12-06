@@ -3599,4 +3599,201 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("R2 hardening: blocks same-source cross-run decisions, preserves upload approvals on re-open, rejects symlinked source on run restore, and detects drift on 0-case tables", async () => {
+    const dir = makeTempDir("dc-r2-hardening-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const sharedCsv = path.join(dir, "shared.csv");
+    fs.writeFileSync(
+      sharedCsv,
+      ["批次号,金额", "1.23E+10,100", "1.24E+10,200", "100003,300"].join("\n") + "\n",
+      "utf8",
+    );
+    const cleanCsv = path.join(dir, "clean_zero_cases.csv");
+    fs.writeFileSync(
+      cleanCsv,
+      ["编号,名称,数值", "C1,甲,10", "C2,乙,20", "C3,丙,30"].join("\n") + "\n",
+      "utf8",
+    );
+    const outsideDir = path.join(dir, "outside");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "secret.csv"), "id,val\n1,stolen\n", "utf8");
+
+    const studio = await startStudioServer({ runsDir, host: "127.0.0.1", port: 0 });
+    const headers = {
+      "X-Studio-Token": studio.sessionToken,
+      "Content-Type": "application/json",
+      Origin: studio.url,
+    };
+
+    try {
+      // 1. Same-source cross-run decision isolation: Run 1 and Run 2 share identical sourceSha256 & caseId
+      const open1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: sharedCsv }),
+      });
+      assert.equal(open1.status, 200);
+      const st1 = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      assert.ok(st1.sessionId);
+      const case1 = st1.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(case1);
+
+      const open2 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: sharedCsv }),
+      });
+      assert.equal(open2.status, 200);
+      const st2 = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        auditSummary: { entryCount: number };
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      assert.notEqual(st2.runId, st1.runId);
+      assert.notEqual(st2.sessionId, st1.sessionId);
+      const run2AuditBefore = st2.auditSummary.entryCount;
+
+      // Stale decide targeting Run 1's sessionId/runId MUST be rejected with 409 without mutating Run 2 or its audit chain
+      const staleCrossRun = await fetch(`${studio.url}/api/cases/${encodeURIComponent(case1.caseId)}/decide`, {
+        method: "POST",
+        headers: {
+          ...headers,
+          "X-Studio-Session-Id": st1.sessionId,
+          "X-Studio-Run-Id": st1.runId,
+        },
+        body: JSON.stringify({
+          to: "APPROVED",
+          sourceSha256: st1.sourceSha256,
+          caseVersion: case1.caseVersion,
+        }),
+      });
+      assert.equal(staleCrossRun.status, 409, "stale decision from Run 1 must not mutate same-source Run 2");
+      const st2After = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        auditSummary: { entryCount: number };
+        cases: Array<{ caseId: string; status: string }>;
+      };
+      assert.equal(st2After.cases.find((c) => c.caseId === case1.caseId)?.status, "AWAITING_HUMAN");
+      assert.equal(st2After.auditSummary.entryCount, run2AuditBefore, "rejected cross-run request must not bleed into Run 2 audit chain");
+
+      // 2. Re-opening an already-initialized upload run MUST preserve approved human cases
+      const upRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("uploaded_once.csv"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: fs.readFileSync(sharedCsv),
+      });
+      assert.equal(upRes.status, 200);
+      const upRunId = ((await upRes.json()) as { data: { runId: string } }).data.runId;
+
+      const openUp1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upRunId }),
+      });
+      assert.equal(openUp1.status, 200);
+      const stUp = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const upCase = stUp.cases.find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(upCase);
+      const decUp = await fetch(`${studio.url}/api/cases/${encodeURIComponent(upCase.caseId)}/decide`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": stUp.sessionId },
+        body: JSON.stringify({
+          to: "APPROVED",
+          sourceSha256: stUp.sourceSha256,
+          caseVersion: upCase.caseVersion,
+        }),
+      });
+      assert.equal(decUp.status, 200);
+
+      // Re-open the SAME upload runId via mode:"upload" -> MUST restore existing APPROVED status, NOT wipe it!
+      const openUpAgain = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upRunId }),
+      });
+      assert.equal(openUpAgain.status, 200);
+      const stUpAfterReopen = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        cases: Array<{ caseId: string; status: string }>;
+      };
+      assert.equal(
+        stUpAfterReopen.cases.find((c) => c.caseId === upCase.caseId)?.status,
+        "APPROVED",
+        "re-opening an initialized upload run must preserve earlier human decisions",
+      );
+
+      // 3. Restoring a historical run via mode:"run" MUST reject symlinked runDir/source escaping runsDir
+      const upSourceDir = path.join(runsDir, upRunId, "source");
+      fs.rmSync(upSourceDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, upSourceDir);
+      const restoreSymlinked = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: upRunId }),
+      });
+      assert.equal(
+        restoreSymlinked.status,
+        400,
+        "mode:'run' restore must reject symlinked source directory inside runsDir",
+      );
+
+      // 4. Zero-case clean table: modifying source on disk triggers sourceDrift=true and 409 on compile
+      const openClean = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: cleanCsv }),
+      });
+      assert.equal(openClean.status, 200);
+      const stClean = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        runId: string;
+        cases: unknown[];
+        sourceDrift: boolean;
+      };
+      assert.equal(stClean.cases.length, 0, "clean fixture should have 0 cases");
+      assert.equal(stClean.sourceDrift, false);
+
+      fs.appendFileSync(cleanCsv, "C4,丁,40\n", "utf8");
+      const stCleanDrifted = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceDrift: boolean;
+      };
+      assert.equal(stCleanDrifted.sourceDrift, true, "0-case table must detect source modification drift");
+      const compileCleanDrifted = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      assert.equal(compileCleanDrifted.status, 409, "compile on drifted 0-case table must fail closed with 409");
+
+      // Restoring the 0-case run after source modification must ALSO preserve pinned hash and report drift
+      const reopenClean = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "run", runId: stClean.runId }),
+      });
+      assert.equal(reopenClean.status, 200);
+      const stCleanRestored = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceDrift: boolean;
+      };
+      assert.equal(stCleanRestored.sourceDrift, true, "restored 0-case run must still report sourceDrift=true");
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

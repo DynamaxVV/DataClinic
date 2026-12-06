@@ -2016,9 +2016,23 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   async function apiJson(url, options) {
+    const isSessionScoped =
+      typeof url === "string" &&
+      !url.startsWith("/api/state") &&
+      !url.startsWith("/api/runs") &&
+      !url.startsWith("/api/sources/") &&
+      !url.startsWith("/api/session/open");
+    const sessionHeaders =
+      isSessionScoped && state && state.hasSession
+        ? {
+            ...(state.sessionId ? { "X-Studio-Session-Id": state.sessionId } : {}),
+            ...(state.runId ? { "X-Studio-Run-Id": state.runId } : {}),
+          }
+        : {};
     const headers = {
       "Content-Type": "application/json",
       "X-Studio-Token": SESSION_TOKEN,
+      ...sessionHeaders,
       ...(options && options.headers ? options.headers : {})
     };
     const res = await fetch(url, { ...options, headers });
