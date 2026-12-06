@@ -9,3 +9,4 @@
 5. **共享缓存前置**：所有运行测试与生成工作区的命令必须先执行 `source /Volumes/E/cache-env.sh` 挂载 `/Volumes/ECache`，不得绕过共享缓存校验。
 6. **兼容过渡策略**：S0 在新建 `src/contracts/`、`src/engine.ts`、`src/ingest/`、`src/surfaces/cli.ts` 时，保留现有 `src/csv-loader.ts`、`src/workspace.ts`、`src/sqlite-worker.ts`、`src/types.ts` 的兼容导出（re-export），确保既有 `tests/*.test.ts` 与后续未迁移模块在每个波次合入后始终全绿，等对应波次完成后再逐步收口。
 7. **断点留痕机制**：每个波次派单前、Review 后、合入后立即更新 `HANDOFF.md` 并 commit，确保任何模型额度耗尽或会话切换时可直接从 `HANDOFF.md` 续跑。
+8. **多格式接入、工作台无参启动与 MCP 开箱即用（方案一）**：`src/ingest/` 支持 `.xlsx`（纯 Node 零依赖多 Sheet OOXML 解析 + 防 Zip 炸弹）、`.tsv`、`.parquet`（复用 `@duckdb/node-api` 内置 parquet 扩展）与现有 `.csv`/`.jsonl`，并保留按声明扩展名校验魔数的防伪装铁律（伪装成 `.csv` 的 `.xls`/`.xlsx` 仍按 `GC-001` 严格拦截；正规 `.xls` 给出清晰转存提示而不引入带旧 CVE 的 `xlsx@0.18.5`）；Local Studio 支持无参一键启动（`npm run studio` / `npm start`）、网页拖拽/本机路径/历史任务开表与多 Sheet 切换；MCP 配置统一经 `src/mcp/config-snippet.ts` 使用 `<repo>/node_modules/.bin/tsx` 生成跨目录即贴即用 JSON，同时保持 `GET /api/state` 脱敏占位并新增受 `X-Studio-Token` 保护的 `GET /api/mcp-config`。

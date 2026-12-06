@@ -254,6 +254,8 @@ export interface CreateWorkspaceOptions {
   preferredPk?: string;
   plugin?: DiagnosticPlugin;
   queryTimeoutMs?: number;
+  /** Optional worksheet selector (name or 0-based index) for multi-sheet .xlsx files. */
+  sheet?: string | number;
 }
 
 export async function createWorkspace(options: CreateWorkspaceOptions): Promise<Workspace> {

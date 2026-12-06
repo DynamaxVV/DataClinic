@@ -74,10 +74,22 @@ export interface ColumnStats {
   patternSketch: PatternBucket[];
 }
 
+export type TableFormat = "csv" | "tsv" | "jsonl" | "xlsx" | "parquet";
+
+export interface TableSourceInspection {
+  sourcePath: string;
+  format: TableFormat;
+  sheets: string[];
+  defaultSheet?: string;
+}
+
 export interface TableProfile {
   tableName: string;
   sourcePath: string;
   sourceHash: string;
+  sourceFormat?: TableFormat;
+  sheetName?: string;
+  availableSheets?: string[];
   detectedEncoding?: string;
   rowCount: number;
   malformedRowCount: number;
