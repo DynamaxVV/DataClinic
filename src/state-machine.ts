@@ -620,9 +620,11 @@ function resolveCompiledPriorStatus(
     return "AUTO_APPROVED";
   }
   if (prior === "human-operator" && typeof selected === "string") {
-    return (c.uiHints?.approvedOps as RepairOp[] | undefined)?.some(
-      (op) => op.op === "QuarantineRows",
-    )
+    const approvedOps = c.uiHints?.approvedOps;
+    return Array.isArray(approvedOps) &&
+      approvedOps.some(
+        (op) => op && typeof op === "object" && (op as { op?: unknown }).op === "QuarantineRows",
+      )
       ? "QUARANTINED"
       : "APPROVED";
   }
@@ -929,8 +931,12 @@ export function reconcileStudioCases(
         hasCaseSnapshotDrifted(c, base))
     ) {
       // Stale decision (or AUTO_APPROVED whose baseline now requires human review / drifted):
-      // never silently reuse stale ops; exclude stale record and reopen once unless superseded.
-      if (!validNonArchivedFindings.has(c.findingId)) {
+      // never silently reuse stale ops; exclude stale record and reopen once unless superseded
+      // by a valid non-ARCHIVED decision or a matching non-drifted ARCHIVED record.
+      if (
+        !validNonArchivedFindings.has(c.findingId) &&
+        !preferredArchivedByFinding.has(c.findingId)
+      ) {
         reopenOnce(base);
       }
       continue;

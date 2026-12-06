@@ -1896,15 +1896,16 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
     try {
       const col = wsLong.profile.columns.find((c) => c.name === "长占位列");
       assert.ok(col);
-      // Construct profile snapshot where topValues only holds the 8 truncated >80-char entries
+      // Construct profile snapshot where topValues holds the 8 csv-loader-truncated 80-char '...' entries
       // (omitting rare '无') while sampleRows holds raw untruncated strings so naive observed.size >= distinctCount.
       const truncatedTopValues = col.topValues
         .filter((tv) => tv.value !== "无")
-        .slice(0, 8)
-        .map((tv) => ({
-          value: tv.value.length > 80 ? `${tv.value.slice(0, 80)}…` : tv.value,
-          count: tv.count,
-        }));
+        .slice(0, 8);
+      assert.equal(truncatedTopValues.length, 8);
+      assert.ok(
+        truncatedTopValues.every((tv) => tv.value.length === 80 && tv.value.endsWith("...")),
+        "csv-loader must truncate >80-char topValues entries to 80 chars ending in ASCII '...'",
+      );
       const craftedProfile = {
         ...wsLong.profile,
         columns: wsLong.profile.columns.map((c) =>
@@ -1935,30 +1936,84 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       assert.equal(built[0]?.routingGate, "hold_for_human", "truncated >80-char topValues must never bypass hold_for_human");
       assert.equal(built[0]?.status, "pending_review");
 
-      // R5 Minor: Independently test truncation guard when distinctTop.size === colStats.distinctCount (count check alone would pass)
-      const equalCountTruncatedProfile = {
+      // R6 Minor: Independently test BOTH truncation guard branches when distinctTop.size === colStats.distinctCount
+      // (a) Isolated Unicode ellipsis branch: length < 80 (exact 78 <= 80), endsWith("…") === true
+      const unicodeEllipsisTop = [
+        { value: `暂无详细信息_1_${"甲".repeat(68)}…`, count: 10 },
+        { value: `暂无详细信息_2_${"乙".repeat(68)}…`, count: 7 },
+      ];
+      for (const tv of unicodeEllipsisTop) {
+        assert.equal(tv.value.length, 78);
+        assert.ok(tv.value.length < 80 && tv.value.endsWith("…"));
+      }
+      const unicodeEllipsisSamples = [
+        { id: "1", 长占位列: unicodeEllipsisTop[0].value },
+        { id: "2", 长占位列: unicodeEllipsisTop[1].value },
+      ];
+      const unicodeEllipsisProfile = {
         ...wsLong.profile,
         columns: wsLong.profile.columns.map((c) =>
           c.name === "长占位列"
             ? {
                 ...c,
                 distinctCount: 2,
-                topValues: truncatedTopValues.slice(0, 2),
+                topValues: unicodeEllipsisTop,
                 patternSketch: [],
               }
             : c,
         ),
-        sampleRows: wsLong.profile.sampleRows.filter((r) => r["长占位列"] !== "无").slice(0, 2),
+        sampleRows: unicodeEllipsisSamples,
       };
-      const builtEqualTrunc = buildGateCaseFiles(equalCountTruncatedProfile, [allSentinelFinding], {
-        autoApproveDeterministic: true,
-      });
-      assert.equal(
-        builtEqualTrunc[0]?.routingGate,
-        "hold_for_human",
-        "truncation guard alone must hold when distinctTop.size === distinctCount and entries are truncated (>80 chars / '…')",
+      const builtUnicodeEllipsis = buildGateCaseFiles(
+        unicodeEllipsisProfile,
+        [{ ...allSentinelFinding, sampleRows: unicodeEllipsisSamples }],
+        { autoApproveDeterministic: true },
       );
-      assert.equal(builtEqualTrunc[0]?.status, "pending_review");
+      assert.equal(
+        builtUnicodeEllipsis[0]?.routingGate,
+        "hold_for_human",
+        "isolated Unicode '…' truncation guard (length < 80) must hold when distinctTop.size === distinctCount",
+      );
+      assert.equal(builtUnicodeEllipsis[0]?.status, "pending_review");
+
+      // (b) Isolated length guard branch: length === 83 (> 80), ending in ASCII '...' without Unicode '…'
+      const asciiLongTop = [
+        { value: `暂无详细信息_1_${"甲".repeat(71)}...`, count: 10 },
+        { value: `暂无详细信息_2_${"乙".repeat(71)}...`, count: 7 },
+      ];
+      for (const tv of asciiLongTop) {
+        assert.equal(tv.value.length, 83);
+        assert.ok(tv.value.length > 80 && tv.value.endsWith("...") && !tv.value.endsWith("…"));
+      }
+      const asciiLongSamples = [
+        { id: "1", 长占位列: asciiLongTop[0].value },
+        { id: "2", 长占位列: asciiLongTop[1].value },
+      ];
+      const asciiLongProfile = {
+        ...wsLong.profile,
+        columns: wsLong.profile.columns.map((c) =>
+          c.name === "长占位列"
+            ? {
+                ...c,
+                distinctCount: 2,
+                topValues: asciiLongTop,
+                patternSketch: [],
+              }
+            : c,
+        ),
+        sampleRows: asciiLongSamples,
+      };
+      const builtAsciiLong = buildGateCaseFiles(
+        asciiLongProfile,
+        [{ ...allSentinelFinding, sampleRows: asciiLongSamples }],
+        { autoApproveDeterministic: true },
+      );
+      assert.equal(
+        builtAsciiLong[0]?.routingGate,
+        "hold_for_human",
+        "isolated >80-char ASCII '...' length guard must hold when distinctTop.size === distinctCount",
+      );
+      assert.equal(builtAsciiLong[0]?.status, "pending_review");
 
       // Positive control: 2 short untruncated unambiguous sentinels with distinctTop.size === distinctCount auto-recommend cleanly
       const shortControlProfile = {
@@ -2120,6 +2175,96 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       assert.equal(resHumanFb.cases[0].status, "approved_human");
       assert.equal(resHumanFb.cases[0].actor, "human-operator");
       assert.equal(resHumanFb.newCases.length, 0);
+
+      // (d) R6 Major: Invalidated auto-origin COMPILED + matching non-drifted ARCHIVED (both orders)
+      //     must retain ONLY the single ARCHIVED ('skipped') record with zero reopened duplicates;
+      //     when the ARCHIVED record has drifted, reopen ONCE cleanly.
+      const archivedNonDrifted: import("../src/contracts/case.js").Case = {
+        caseId: "case-r6-archived-valid",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "ARCHIVED",
+        updatedAt: "2026-12-06T00:01:00Z",
+        uiHints: {
+          affectedCount: 4,
+          findingFingerprint: "fp-r5-same",
+        },
+      };
+      const archivedDrifted: import("../src/contracts/case.js").Case = {
+        caseId: "case-r6-archived-drifted",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "ARCHIVED",
+        updatedAt: "2026-12-06T00:01:00Z",
+        uiHints: {
+          affectedCount: 99,
+          findingFingerprint: "fp-r6-drifted",
+        },
+      };
+
+      const resAutoThenArchived = reconcileStudioCases(
+        [compiledAutoEvidence, archivedNonDrifted],
+        [holdBaseline],
+      );
+      assert.equal(resAutoThenArchived.cases.length, 1);
+      assert.equal(
+        resAutoThenArchived.cases[0].status,
+        "skipped",
+        "[COMPILED(auto), ARCHIVED(non-drifted)] must retain single ARCHIVED ('skipped') without infinite reopen",
+      );
+      assert.equal(resAutoThenArchived.newCases.length, 0);
+      assert.equal(resAutoThenArchived.reconciledStudioCases.length, 1);
+      assert.equal(resAutoThenArchived.reconciledStudioCases[0].status, "ARCHIVED");
+
+      const resArchivedThenAuto = reconcileStudioCases(
+        [archivedNonDrifted, compiledAutoEvidence],
+        [holdBaseline],
+      );
+      assert.equal(resArchivedThenAuto.cases.length, 1);
+      assert.equal(
+        resArchivedThenAuto.cases[0].status,
+        "skipped",
+        "[ARCHIVED(non-drifted), COMPILED(auto)] must retain single ARCHIVED ('skipped') with zero reopened duplicates",
+      );
+      assert.equal(resArchivedThenAuto.newCases.length, 0);
+      assert.equal(resArchivedThenAuto.reconciledStudioCases.length, 1);
+      assert.equal(resArchivedThenAuto.reconciledStudioCases[0].status, "ARCHIVED");
+
+      const resAutoThenDriftedArchived = reconcileStudioCases(
+        [compiledAutoEvidence, archivedDrifted],
+        [holdBaseline],
+      );
+      assert.equal(resAutoThenDriftedArchived.cases.length, 1);
+      assert.equal(
+        resAutoThenDriftedArchived.cases[0].status,
+        "pending_review",
+        "[COMPILED(auto), ARCHIVED(drifted)] must reopen cleanly once",
+      );
+      assert.equal(resAutoThenDriftedArchived.newCases.length, 1);
+      assert.equal(resAutoThenDriftedArchived.reconciledStudioCases.length, 1);
+      assert.equal(resAutoThenDriftedArchived.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+
+      // (e) R6 Minor: Drifted COMPILED case with non-array uiHints.approvedOps ({}) and no COMPILED transition evidence
+      //     must not throw TypeError in resolveCompiledPriorStatus and must reopen cleanly as pending_review.
+      const compiledNonArrayApprovedOps: import("../src/contracts/case.js").Case = {
+        caseId: "case-r6-malformed-ops",
+        findingId: "nonai-sentinel-备注",
+        sourceSha256: sha,
+        status: "COMPILED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        uiHints: {
+          actor: "human-operator",
+          selectedOptionKey: "A",
+          approvedOps: {},
+          affectedCount: 999,
+        },
+      };
+      const resMalformedOps = reconcileStudioCases([compiledNonArrayApprovedOps], [holdBaseline]);
+      assert.equal(resMalformedOps.cases.length, 1);
+      assert.equal(resMalformedOps.cases[0].status, "pending_review");
+      assert.equal(resMalformedOps.newCases.length, 1);
+      assert.equal(resMalformedOps.reconciledStudioCases.length, 1);
+      assert.equal(resMalformedOps.reconciledStudioCases[0].status, "AWAITING_HUMAN");
     }
 
     // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view
