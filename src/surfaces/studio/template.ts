@@ -1029,6 +1029,7 @@ html, body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   gap: 14px;
+  align-items: start;
 }
 .health-body {
   display: grid;
@@ -1152,6 +1153,8 @@ html, body {
   justify-content: space-between;
   gap: 8px;
 }
+.sub-label > :first-child { min-width: 0; }
+.sub-label > :last-child:not(:first-child) { white-space: nowrap; flex: none; }
 .chip-list {
   display: flex;
   flex-wrap: wrap;
@@ -1705,26 +1708,32 @@ td.wrap-cell { white-space: normal; overflow-wrap: anywhere; min-width: 140px; }
 
 .drill-steps { display: grid; gap: 8px; }
 .drill-step {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 12px;
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   font-size: 13px;
 }
+.drill-step > .pill {
+  justify-self: end;
+  flex: none;
+}
 .drill-step.ok { border-left: 3px solid var(--ok); }
 .drill-step.warn { border-left: 3px solid var(--c); }
 .drill-step.bad { border-left: 3px solid var(--bad); }
 .drill-step-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  display: grid;
+  gap: 2px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.drill-step-left strong {
+  color: var(--ink);
+  font-weight: 700;
 }
 
 .export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
