@@ -2116,6 +2116,38 @@ const STUDIO_APP_SCRIPT = `(() => {
     launcherState.error = "";
   }
 
+  function applyLauncherPathInput(st, nextPath) {
+    const hadSelection = Boolean(st.sourceMode || st.runId || st.filename || (st.sheets && st.sheets.length));
+    st.localPath = String(nextPath == null ? "" : nextPath);
+    st.sourceMode = null;
+    st.runId = null;
+    st.filename = null;
+    st.format = null;
+    st.sizeBytes = null;
+    st.sheets = [];
+    st.selectedSheet = "";
+    st.error = "";
+    return hadSelection;
+  }
+
+  function applyLauncherUploadStart(st) {
+    st.localPath = "";
+    st.sourceMode = null;
+    st.runId = null;
+    st.filename = null;
+    st.format = null;
+    st.sizeBytes = null;
+    st.sheets = [];
+    st.selectedSheet = "";
+    st.error = "";
+  }
+
+  function resolveLauncherOpenMode(st) {
+    if (st.sourceMode === "upload" && st.runId) return "upload";
+    if (st.sourceMode === "path") return "path";
+    return String(st.localPath || "").trim() ? "path" : null;
+  }
+
   function renderActiveLauncher() {
     if (switcherOpen) {
       const modalBody = document.getElementById("switcher-modal-body");
@@ -2159,9 +2191,9 @@ const STUDIO_APP_SCRIPT = `(() => {
 
   async function uploadSelectedFile(file) {
     if (!file) return;
+    applyLauncherUploadStart(launcherState);
     launcherState.busy = true;
     launcherState.busyText = "上传并校验中…";
-    launcherState.error = "";
     renderActiveLauncher();
     try {
       const res = await fetch("/api/sources/upload", {
@@ -2207,10 +2239,9 @@ const STUDIO_APP_SCRIPT = `(() => {
       renderActiveLauncher();
       return false;
     }
-    launcherState.localPath = p;
+    applyLauncherPathInput(launcherState, p);
     launcherState.busy = true;
     launcherState.busyText = "识别文件中…";
-    launcherState.error = "";
     renderActiveLauncher();
     try {
       const { body } = await apiJson("/api/sources/inspect-path", {
@@ -2246,11 +2277,8 @@ const STUDIO_APP_SCRIPT = `(() => {
   }
 
   async function openFromLauncher() {
-    let mode = launcherState.sourceMode;
     const rawPath = launcherState.localPath.trim();
-    if (!mode && rawPath) {
-      mode = "path";
-    }
+    const mode = resolveLauncherOpenMode(launcherState);
     if (!mode) {
       launcherState.error = "请先选择表格文件或输入本机文件路径";
       renderActiveLauncher();
@@ -2448,22 +2476,30 @@ const STUDIO_APP_SCRIPT = `(() => {
       ]));
     }
 
+    const pathInputId = isModal ? "modal-path-input" : "launcher-path-input";
     const pathInput = el("input", {
       type: "text",
       className: "path-input",
-      id: isModal ? "modal-path-input" : "launcher-path-input",
+      id: pathInputId,
       placeholder: "或输入本机文件路径直开（例如 data/sample.csv）",
       "aria-label": "本机文件路径",
       value: launcherState.localPath,
       disabled: launcherState.busy
     });
     pathInput.addEventListener("input", () => {
-      launcherState.localPath = pathInput.value;
-      if (launcherState.sourceMode === "path") {
-        launcherState.sourceMode = null;
-        launcherState.filename = null;
-        launcherState.sheets = [];
-        launcherState.selectedSheet = "";
+      const selStart = pathInput.selectionStart;
+      const selEnd = pathInput.selectionEnd;
+      fileInput.value = "";
+      const hadSelection = applyLauncherPathInput(launcherState, pathInput.value);
+      if (hadSelection) {
+        renderActiveLauncher();
+        const nextInput = document.getElementById(pathInputId);
+        if (nextInput) {
+          nextInput.focus();
+          if (typeof selStart === "number" && typeof selEnd === "number") {
+            try { nextInput.setSelectionRange(selStart, selEnd); } catch {}
+          }
+        }
       }
     });
     pathInput.addEventListener("keydown", (ev) => {

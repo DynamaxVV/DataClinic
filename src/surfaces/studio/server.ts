@@ -233,6 +233,8 @@ export interface StudioServerOptions {
   sourceFile?: string;
   /** Optional read-only Workspace for real-time rule backtesting & column profiles. */
   ws?: Workspace;
+  /** Whether Studio owns closing the initial `ws` on session switch or server shutdown (default false). */
+  ownsInitialWorkspace?: boolean;
   /** Optional TableProfile (defaults to ws.profile). */
   profile?: TableProfile;
   /** Optional findings list to enrich case cards & offline rule distillation. */
@@ -1636,7 +1638,7 @@ function makeStudioRunId(filename: string): string {
   const stamp =
     `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
     `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const rand4 = randomBytes(2).toString("hex");
+  const randHex = randomBytes(8).toString("hex");
   const stem = path.basename(filename, path.extname(filename));
   const slug =
     stem
@@ -1644,7 +1646,73 @@ function makeStudioRunId(filename: string): string {
       .replace(/^-+|-+$/g, "")
       .slice(0, 24)
       .toLowerCase() || "table";
-  return `studio-${stamp}-${rand4}-${slug}`;
+  return `studio-${stamp}-${randHex}-${slug}`;
+}
+
+function assertNoSymlinkInside(
+  baseDir: string,
+  targetPath: string,
+): { realBase: string; realTarget: string } {
+  const absBase = path.resolve(baseDir);
+  const absTarget = path.resolve(targetPath);
+  const rel = path.relative(absBase, absTarget);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new ContractError("SCHEMA_INVALID", "Path escapes base directory");
+  }
+  let realBase: string;
+  try {
+    realBase = fs.realpathSync(absBase);
+  } catch {
+    throw new ContractError("SCHEMA_INVALID", "Base directory does not exist");
+  }
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = absBase;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      throw new ContractError("SCHEMA_INVALID", "Target path does not exist");
+    }
+    if (st.isSymbolicLink()) {
+      throw new ContractError("SCHEMA_INVALID", "Refused symbolic link inside runs directory");
+    }
+  }
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(absTarget);
+  } catch {
+    throw new ContractError("SCHEMA_INVALID", "Target path could not be resolved");
+  }
+  if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
+    throw new ContractError("SCHEMA_INVALID", "Resolved path escapes runs directory");
+  }
+  return { realBase, realTarget };
+}
+
+function createExclusiveRunDir(
+  runsDir: string,
+  filename: string,
+): { runId: string; runDir: string; createdByThisCall: true } {
+  const resolvedRunsDir = path.resolve(runsDir);
+  fs.mkdirSync(resolvedRunsDir, { recursive: true });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const runId = makeStudioRunId(filename);
+    const runDir = path.resolve(resolvedRunsDir, runId);
+    if (path.dirname(runDir) !== resolvedRunsDir) {
+      throw new ContractError("SCHEMA_INVALID", "Invalid run target directory");
+    }
+    try {
+      fs.mkdirSync(runDir, { mode: 0o700 });
+      assertNoSymlinkInside(resolvedRunsDir, runDir);
+      return { runId, runDir, createdByThisCall: true };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  throw new ContractError("SCHEMA_INVALID", "Failed to allocate unique run directory");
 }
 
 function resolveSafeRunDir(runsDir: string, rawRunId: unknown): { runId: string; runDir: string } {
@@ -1667,6 +1735,7 @@ function resolveSafeRunDir(runsDir: string, rawRunId: unknown): { runId: string;
   if (path.dirname(runDir) !== resolvedRunsDir) {
     throw new ContractError("SCHEMA_INVALID", "runId escapes runs directory");
   }
+  assertNoSymlinkInside(resolvedRunsDir, runDir);
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(runDir);
@@ -1680,11 +1749,19 @@ function resolveSafeRunDir(runsDir: string, rawRunId: unknown): { runId: string;
 }
 
 function writeFileAtomic(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
   const tmp = `${filePath}.${randomUUID()}.tmp`;
+  const flags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number | undefined;
   try {
-    fd = fs.openSync(tmp, "wx", 0o600);
+    fd = fs.openSync(tmp, flags, 0o600);
     if (typeof data === "string") {
       fs.writeFileSync(fd, data, "utf8");
     } else {
@@ -1741,25 +1818,96 @@ function mergeStudioScanFindings(findings: VerifiedFinding[]): VerifiedFinding[]
   ];
 }
 
-function findUploadedSourceFile(runDir: string): string {
+function findUploadedSourceFile(runsDir: string, runDir: string): string {
   const sourceDir = path.join(runDir, "source");
   if (!fs.existsSync(sourceDir)) {
     throw new ContractError("SCHEMA_INVALID", "Uploaded source directory not found for run");
   }
+  assertNoSymlinkInside(runsDir, sourceDir);
+  const srcDirStat = fs.lstatSync(sourceDir);
+  if (srcDirStat.isSymbolicLink() || !srcDirStat.isDirectory()) {
+    throw new ContractError("SCHEMA_INVALID", "Refused invalid or symlinked uploaded source directory");
+  }
   const entries = fs.readdirSync(sourceDir, { withFileTypes: true });
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   for (const entry of entries) {
-    if (entry.name.startsWith(".") || !entry.isFile()) continue;
+    if (entry.name.startsWith(".")) continue;
     const candidate = path.join(sourceDir, entry.name);
-    let st: fs.Stats;
+    assertNoSymlinkInside(runsDir, candidate);
+    let fd: number | undefined;
     try {
-      st = fs.lstatSync(candidate);
-    } catch {
+      fd = fs.openSync(candidate, openFlags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) continue;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP") {
+        throw new ContractError("SCHEMA_INVALID", "Refused symbolic link in uploaded source");
+      }
       continue;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error
+        }
+      }
     }
-    if (st.isSymbolicLink() || !st.isFile()) continue;
     if (isSupportedTableExtension(candidate)) return candidate;
   }
   throw new ContractError("SCHEMA_INVALID", "No supported uploaded table file found for run");
+}
+
+function findExistingRunForSheet(
+  runsDir: string,
+  sourcePath: string,
+  liveSourceSha256: string,
+  targetSheetName: string,
+): string | null {
+  const resolvedRunsDir = path.resolve(runsDir);
+  if (!fs.existsSync(resolvedRunsDir)) return null;
+  const absTargetSource = path.resolve(sourcePath);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(resolvedRunsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  let best: { runId: string; mtimeMs: number } | null = null;
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+    const runDir = path.join(resolvedRunsDir, entry.name);
+    const manifestPath = path.join(runDir, "cases_manifest.json");
+    const reportPath = path.join(runDir, "report.json");
+    try {
+      assertNoSymlinkInside(resolvedRunsDir, runDir);
+      assertNoSymlinkInside(resolvedRunsDir, manifestPath);
+      assertNoSymlinkInside(resolvedRunsDir, reportPath);
+      const mStat = fs.lstatSync(manifestPath);
+      const rStat = fs.lstatSync(reportPath);
+      if (!mStat.isFile() || !rStat.isFile()) continue;
+      const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
+        sourcePath?: string;
+        sourceHash?: string;
+        sheetName?: string | null;
+        profile?: { sheetName?: string };
+      };
+      if (typeof report.sourcePath !== "string" || !report.sourcePath.trim()) continue;
+      if (path.resolve(report.sourcePath) !== absTargetSource) continue;
+      if (report.sourceHash !== liveSourceSha256) continue;
+      const savedSheet = report.sheetName ?? report.profile?.sheetName ?? null;
+      if (savedSheet !== targetSheetName) continue;
+      const mtimeMs = Math.max(mStat.mtimeMs, rStat.mtimeMs);
+      if (!best || mtimeMs > best.mtimeMs) {
+        best = { runId: entry.name, mtimeMs };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return best ? best.runId : null;
 }
 
 interface RecentRunSummary {
@@ -1948,6 +2096,7 @@ function buildProbePresets(outDir?: string, findings?: readonly VerifiedFinding[
 }
 
 interface ActiveSession {
+  sessionId: string;
   runId: string | null;
   manifestPath: string;
   outDir?: string;
@@ -1960,6 +2109,7 @@ interface ActiveSession {
   availableSheets: string[];
   caseStore: CaseStore;
   ruleStore: RuleStore;
+  engine: DataClinicEngine;
   ws?: Workspace;
   ownsWs: boolean;
   profile?: TableProfile;
@@ -1988,6 +2138,8 @@ interface StagedInitialCompile {
   outDir: string;
   sourcePath: string;
   sourceDisplayName: string;
+  sheetName: string | null;
+  availableSheets: string[];
   ws: Workspace;
   profile: TableProfile;
   healthIndex: ReturnType<typeof computeDataHealthIndex>;
@@ -2006,7 +2158,8 @@ interface StagedInitialCompile {
  * Start the zero-dependency Local Studio HTTP + SSE review server bound to 127.0.0.1 (or ::1).
  * Supports both pre-loaded run mode (`manifestPath`) and zero-arg Workbench launcher mode (`runsDir`).
  * All mutations execute with strict Host/Origin/`X-Studio-Token` protection, `caseVersion` optimistic
- * locking, live `sourceSha256` drift detection, shared async mutation lock, and SSE broadcasting.
+ * locking, live `sourceSha256` drift detection, unified async session lock + epoch binding,
+ * per-run isolated audit chains, and SSE broadcasting.
  */
 export async function startStudioServer(options: StudioServerOptions = {}): Promise<StudioServerHandle> {
   const host = options.host ?? "127.0.0.1";
@@ -2028,64 +2181,13 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   let defaultDistillMode: "offline" | "redacted" | "local-llm" = options.distillMode ?? "offline";
   let defaultModelId = options.modelId ?? DEFAULT_STUDIO_MODEL_ID;
 
-  // Inert fallback stores used only if handle.caseStore/ruleStore is read in launcher mode before opening a session
+  // Inert fallback stores & launcher engine used only before a session is opened
   const fallbackCaseStore = new CaseStore(path.join(runsDir, ".no-active-session-manifest.json"));
   const fallbackRuleStore = new RuleStore(runsDir);
+  const launcherEngine = new DataClinicEngine({ authority });
 
   let activeSession: ActiveSession | null = null;
-  if (options.manifestPath) {
-    const absManifest = path.resolve(options.manifestPath);
-    const initialOutDir = options.outDir ? path.resolve(options.outDir) : undefined;
-    const initialRulesPath = options.rulesDirOrPath ?? initialOutDir ?? path.dirname(absManifest);
-    const initialProfile = options.profile ?? options.ws?.profile;
-    const initialFindings = new Map<string, VerifiedFinding>();
-    for (const finding of options.findings ?? []) {
-      initialFindings.set(finding.id, finding);
-    }
-    const rawDisplayName =
-      options.sourceFile ??
-      (options.sourcePath ? path.basename(options.sourcePath) : initialProfile?.tableName ?? "dataset");
-    const sourceDisplayName = path.basename(rawDisplayName) || "dataset";
-    const initialRunId =
-      initialOutDir && path.dirname(initialOutDir) === runsDir ? path.basename(initialOutDir) : null;
-
-    activeSession = {
-      runId: initialRunId,
-      manifestPath: absManifest,
-      outDir: initialOutDir,
-      sourcePath: options.sourcePath,
-      sourceSha256: options.sourceSha256,
-      getSourceSha256: options.getSourceSha256,
-      sourceDisplayName,
-      sourceFormat: initialProfile?.sourceFormat ?? null,
-      sheetName: initialProfile?.sheetName ?? null,
-      availableSheets: initialProfile?.availableSheets ? [...initialProfile.availableSheets] : [],
-      caseStore: new CaseStore(absManifest),
-      ruleStore: new RuleStore(initialRulesPath, { regressionPath: options.regressionPath }),
-      ws: options.ws,
-      ownsWs: false,
-      profile: initialProfile,
-      findingsById: initialFindings,
-      backtestCache: new Map<string, BacktestReport>(),
-      latestConservation: undefined,
-      getConservation: options.getConservation,
-      initialConservation: options.conservation,
-      latestExcludedColumns: [...(options.excludedColumns ?? [])],
-      extraSensitiveColumns: options.extraSensitiveColumns,
-      latestHealthIndex: options.healthIndex,
-      privacyMode: options.privacyMode ?? "offline",
-      outboundPayloadHash: options.outboundPayloadHash,
-      includeCanary: options.includeCanary ?? false,
-      distillMode: defaultDistillMode,
-      modelId: defaultModelId,
-      datasetKey: options.datasetKey,
-      plugin: options.plugin,
-      meteringSummary: { ...(options.meteringSummary ?? {}) },
-      lastCompiledManifestSig: null,
-      lastCompiledOpsByCaseId: new Map<string, string>(),
-      lastCompiledOpsByFindingId: new Map<string, string>(),
-    };
-  }
+  let sessionEpoch = 0;
 
   const requireSession = (): ActiveSession => {
     if (!activeSession) {
@@ -2094,7 +2196,15 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     return activeSession;
   };
 
-  let stagedInitialCompile: StagedInitialCompile | null = null;
+  const assertSessionEpoch = (expectedEpoch: number, expectedSessionId: string | null): ActiveSession => {
+    if (!activeSession || sessionEpoch !== expectedEpoch || activeSession.sessionId !== expectedSessionId) {
+      throw new ContractError(
+        "STALE_CASE_VERSION",
+        "Active Studio session changed while request was queued; reload and retry",
+      );
+    }
+    return activeSession;
+  };
 
   const eventHistory: StudioEvent[] = [];
   let nextEventSeq = 0;
@@ -2372,37 +2482,169 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         session.lastCompiledManifestSig === currentManifestSig(session),
     );
 
-  const engine = new DataClinicEngine({
-    authority,
-    auditPath: options.auditPath,
-    handlers: {
-      compile: async (cmd) => {
-        if (cmd.type !== "compile") throw new ContractError("SCHEMA_INVALID", "Expected compile");
+  /**
+   * Build an isolated per-run `DataClinicEngine` bound to a single session and persisted to that
+   * run's own `engine_audit.jsonl` (never leaking entries across runs).
+   */
+  const createRunEngine = (params: {
+    getSession: () => ActiveSession;
+    auditPath?: string;
+    initialStage?: StagedInitialCompile;
+  }): DataClinicEngine => {
+    if (params.auditPath) {
+      fs.mkdirSync(path.dirname(params.auditPath), { recursive: true });
+    }
+    let pendingStage: StagedInitialCompile | undefined = params.initialStage;
 
-        if (stagedInitialCompile) {
-          const staged = stagedInitialCompile;
-          stagedInitialCompile = null;
+    return new DataClinicEngine({
+      authority,
+      auditPath: params.auditPath,
+      handlers: {
+        compile: async (cmd) => {
+          if (cmd.type !== "compile") throw new ContractError("SCHEMA_INVALID", "Expected compile");
+
+          if (pendingStage) {
+            const staged = pendingStage;
+            pendingStage = undefined;
+            let tempDir: string | undefined;
+            try {
+              fs.mkdirSync(staged.outDir, { recursive: true });
+              tempDir = fs.mkdtempSync(path.join(staged.outDir, ".compile-"));
+              const result = await compileVerifiedDuckDbGate({
+                sqlitePath: staged.ws.sqlitePath,
+                profile: staged.profile,
+                healthIndex: staged.healthIndex,
+                cases: staged.cases,
+                privacyMode: staged.privacyMode,
+                duckdbPath: path.join(tempDir, "verified_gate.duckdb"),
+                findings: staged.findings,
+                policyOverlays: staged.policyOverlays,
+                rulesSha256: computeRulesetSha256(staged.rules),
+                outboundPayloadHash: staged.outboundPayloadHash,
+                extraSensitiveColumns: staged.extraSensitiveColumns,
+              });
+              const finalDuckdbPath = path.join(staged.outDir, "verified_gate.duckdb");
+              const mcpConfigPath = path.join(staged.outDir, "mcp_config.snippet.json");
+              const readyMcpSnippet = buildReadyMcpConfigSnippet({
+                sourceFile: staged.sourceDisplayName,
+                duckdbPath: finalDuckdbPath,
+                repoRoot,
+              });
+              fs.writeFileSync(
+                path.join(tempDir, "mcp_config.snippet.json"),
+                JSON.stringify(readyMcpSnippet, null, 2),
+                "utf8",
+              );
+              const summary = {
+                meta: result.meta,
+                healthIndex: staged.healthIndex,
+                sheetName: staged.sheetName,
+                availableSheets: staged.availableSheets,
+                extraSensitiveColumns: staged.extraSensitiveColumns ?? [],
+                rulesPath: staged.rulesPath,
+                includeCanary: staged.includeCanary,
+                cleanViewDdl: result.cleanViewDdl,
+                duckdbPath: finalDuckdbPath,
+                mcpConfigPath,
+              };
+              fs.writeFileSync(path.join(tempDir, "gate_summary.json"), JSON.stringify(summary, null, 2));
+              for (const name of [
+                "verified_gate.duckdb",
+                "gate_receipt.json",
+                "clinic.semantic.yaml",
+                "gate_summary.json",
+                "mcp_config.snippet.json",
+              ]) {
+                const file = path.join(tempDir, name);
+                if (fs.existsSync(file)) fs.renameSync(file, path.join(staged.outDir, name));
+                else if (name === "clinic.semantic.yaml") fs.rmSync(path.join(staged.outDir, name), { force: true });
+              }
+              const conservation = {
+                raw: result.meta.raw_row_count,
+                clean: result.meta.clean_row_count,
+                quarantined: result.meta.quarantined_conflict_rows,
+                deduplicated: result.deduplicatedRows,
+              };
+              return { ...result, conservation };
+            } finally {
+              if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+            }
+          }
+
+          const session = params.getSession();
+          // Fail closed with SOURCE_HASH_DRIFT if source file is missing even when ws was not loaded
+          if (session.sourcePath) {
+            computeActualSourceSha256(session);
+          }
+          if (!session.ws || !session.profile || !session.outDir || !session.sourcePath) {
+            throw new ContractError("SCHEMA_INVALID", "Compilation requires a source workspace and output directory");
+          }
           let tempDir: string | undefined;
           try {
-            fs.mkdirSync(staged.outDir, { recursive: true });
-            tempDir = fs.mkdtempSync(path.join(staged.outDir, ".compile-"));
-            const result = await compileVerifiedDuckDbGate({
-              sqlitePath: staged.ws.sqlitePath,
-              profile: staged.profile,
-              healthIndex: staged.healthIndex,
-              cases: staged.cases,
-              privacyMode: staged.privacyMode,
-              duckdbPath: path.join(tempDir, "verified_gate.duckdb"),
-              findings: staged.findings,
-              policyOverlays: staged.policyOverlays,
-              rulesSha256: computeRulesetSha256(staged.rules),
-              outboundPayloadHash: staged.outboundPayloadHash,
-              extraSensitiveColumns: staged.extraSensitiveColumns,
+            const currentCases = session.caseStore.read();
+            const actualHash = computeActualSourceSha256(session);
+            if (
+              cmd.sourcePath !== session.sourcePath ||
+              cmd.sourceSha256 !== session.profile.sourceHash ||
+              cmd.caseVersion !== caseVersion({ sourceSha256: session.profile.sourceHash })
+            ) {
+              throw new ContractError("SOURCE_HASH_DRIFT", "Compile binding is stale");
+            }
+            if (actualHash !== session.profile.sourceHash || currentCases.some((c) => c.sourceSha256 !== actualHash)) {
+              throw new ContractError("SOURCE_HASH_DRIFT", "Source changed; rescan required");
+            }
+            const ruleFile = session.ruleStore.read();
+            const rules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
+            const probes = await runDeterministicProbes(session.ws, {
+              plugin: session.plugin,
+              rules,
+              includeCanary: session.includeCanary,
             });
-            const finalDuckdbPath = path.join(staged.outDir, "verified_gate.duckdb");
-            const mcpConfigPath = path.join(staged.outDir, "mcp_config.snippet.json");
+            const probeIds = new Set(probes.findings.map((f) => f.id));
+            const findings = [
+              ...probes.findings,
+              ...[...session.findingsById.values()].filter(
+                (f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id),
+              ),
+            ];
+            const baseline = buildGateCaseFiles(session.profile, findings, { rules });
+            const { cases, newCases } = reconcileStudioCases(currentCases, baseline);
+            const healthIndex = computeDataHealthIndex(session.profile, findings);
+            fs.mkdirSync(session.outDir, { recursive: true });
+            tempDir = fs.mkdtempSync(path.join(session.outDir, ".compile-"));
+            const oldSemantic = path.join(session.outDir, "clinic.semantic.yaml");
+            if (fs.existsSync(oldSemantic)) fs.copyFileSync(oldSemantic, path.join(tempDir, "clinic.semantic.yaml"));
+            const outboundPayloadHash = session.outboundPayloadHash
+              ? readOutboundPayloadHash(
+                  path.join(session.outDir, "outbound_payload.json"),
+                  actualHash,
+                  session.outboundPayloadHash,
+                )
+              : undefined;
+            const result = await compileVerifiedDuckDbGate({
+              sqlitePath: session.ws.sqlitePath,
+              profile: session.profile,
+              healthIndex,
+              cases,
+              privacyMode: session.privacyMode,
+              duckdbPath: path.join(tempDir, "verified_gate.duckdb"),
+              findings,
+              policyOverlays: probes.policyOverlays,
+              rulesSha256: computeRulesetSha256(rules),
+              outboundPayloadHash,
+              extraSensitiveColumns: session.extraSensitiveColumns,
+            });
+            if (
+              computeActualSourceSha256(session) !== actualHash ||
+              JSON.stringify(session.caseStore.read()) !== JSON.stringify(currentCases) ||
+              session.ruleStore.read().rules_sha256 !== ruleFile.rules_sha256
+            ) {
+              throw new ContractError("SOURCE_HASH_DRIFT", "Source, cases or rules changed during compilation; retry");
+            }
+            const finalDuckdbPath = path.join(session.outDir, "verified_gate.duckdb");
+            const mcpConfigPath = path.join(session.outDir, "mcp_config.snippet.json");
             const readyMcpSnippet = buildReadyMcpConfigSnippet({
-              sourceFile: staged.sourceDisplayName,
+              sourceFile: session.sourceDisplayName,
               duckdbPath: finalDuckdbPath,
               repoRoot,
             });
@@ -2413,15 +2655,18 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             );
             const summary = {
               meta: result.meta,
-              healthIndex: staged.healthIndex,
-              extraSensitiveColumns: staged.extraSensitiveColumns ?? [],
-              rulesPath: staged.rulesPath,
-              includeCanary: staged.includeCanary,
+              healthIndex,
+              sheetName: session.sheetName,
+              availableSheets: [...session.availableSheets],
+              extraSensitiveColumns: session.extraSensitiveColumns ?? [],
+              rulesPath: session.ruleStore.rulesPath,
+              includeCanary: session.includeCanary,
               cleanViewDdl: result.cleanViewDdl,
               duckdbPath: finalDuckdbPath,
               mcpConfigPath,
             };
             fs.writeFileSync(path.join(tempDir, "gate_summary.json"), JSON.stringify(summary, null, 2));
+            if (newCases.length) writeManifest(session.manifestPath, [...currentCases, ...toStudioCases(newCases)]);
             for (const name of [
               "verified_gate.duckdb",
               "gate_receipt.json",
@@ -2430,373 +2675,327 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               "mcp_config.snippet.json",
             ]) {
               const file = path.join(tempDir, name);
-              if (fs.existsSync(file)) fs.renameSync(file, path.join(staged.outDir, name));
-              else if (name === "clinic.semantic.yaml") fs.rmSync(path.join(staged.outDir, name), { force: true });
+              if (fs.existsSync(file)) fs.renameSync(file, path.join(session.outDir, name));
+              else if (name === "clinic.semantic.yaml") fs.rmSync(path.join(session.outDir, name), { force: true });
             }
-            const conservation = {
+            session.latestConservation = {
               raw: result.meta.raw_row_count,
               clean: result.meta.clean_row_count,
               quarantined: result.meta.quarantined_conflict_rows,
               deduplicated: result.deduplicatedRows,
             };
-            return { ...result, conservation };
+            for (const finding of findings) session.findingsById.set(finding.id, finding);
+            session.latestExcludedColumns = [...result.meta.excluded_sensitive_columns];
+            session.latestHealthIndex = { score: healthIndex.data_health_index, grade: healthIndex.grade };
+            session.lastCompiledOpsByCaseId = new Map(cases.map((gc) => [gc.caseId, JSON.stringify(gc.approvedOps)]));
+            session.lastCompiledOpsByFindingId = new Map(
+              cases.map((gc) => [gc.findingId, JSON.stringify(gc.approvedOps)]),
+            );
+            return { ...result, conservation: session.latestConservation };
           } finally {
             if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
           }
-        }
+        },
 
-        const session = requireSession();
-        if (!session.ws || !session.profile || !session.outDir || !session.sourcePath) {
-          throw new ContractError("SCHEMA_INVALID", "Compilation requires a source workspace and output directory");
-        }
-        let tempDir: string | undefined;
-        try {
-          const currentCases = session.caseStore.read();
-          const actualHash = computeActualSourceSha256(session);
-          if (
-            cmd.sourcePath !== session.sourcePath ||
-            cmd.sourceSha256 !== session.profile.sourceHash ||
-            cmd.caseVersion !== caseVersion({ sourceSha256: session.profile.sourceHash })
-          ) {
-            throw new ContractError("SOURCE_HASH_DRIFT", "Compile binding is stale");
-          }
-          if (actualHash !== session.profile.sourceHash || currentCases.some((c) => c.sourceSha256 !== actualHash)) {
-            throw new ContractError("SOURCE_HASH_DRIFT", "Source changed; rescan required");
-          }
-          const ruleFile = session.ruleStore.read();
-          const rules = session.ruleStore.getActiveRules({ includeCanary: session.includeCanary });
-          const probes = await runDeterministicProbes(session.ws, {
-            plugin: session.plugin,
-            rules,
-            includeCanary: session.includeCanary,
-          });
-          const probeIds = new Set(probes.findings.map((f) => f.id));
-          const findings = [
-            ...probes.findings,
-            ...[...session.findingsById.values()].filter(
-              (f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id),
-            ),
-          ];
-          const baseline = buildGateCaseFiles(session.profile, findings, { rules });
-          const { cases, newCases } = reconcileStudioCases(currentCases, baseline);
-          const healthIndex = computeDataHealthIndex(session.profile, findings);
-          fs.mkdirSync(session.outDir, { recursive: true });
-          tempDir = fs.mkdtempSync(path.join(session.outDir, ".compile-"));
-          const oldSemantic = path.join(session.outDir, "clinic.semantic.yaml");
-          if (fs.existsSync(oldSemantic)) fs.copyFileSync(oldSemantic, path.join(tempDir, "clinic.semantic.yaml"));
-          const outboundPayloadHash = session.outboundPayloadHash
-            ? readOutboundPayloadHash(
-                path.join(session.outDir, "outbound_payload.json"),
-                actualHash,
-                session.outboundPayloadHash,
-              )
-            : undefined;
-          const result = await compileVerifiedDuckDbGate({
-            sqlitePath: session.ws.sqlitePath,
-            profile: session.profile,
-            healthIndex,
-            cases,
-            privacyMode: session.privacyMode,
-            duckdbPath: path.join(tempDir, "verified_gate.duckdb"),
-            findings,
-            policyOverlays: probes.policyOverlays,
-            rulesSha256: computeRulesetSha256(rules),
-            outboundPayloadHash,
-            extraSensitiveColumns: session.extraSensitiveColumns,
-          });
-          if (
-            computeActualSourceSha256(session) !== actualHash ||
-            JSON.stringify(session.caseStore.read()) !== JSON.stringify(currentCases) ||
-            session.ruleStore.read().rules_sha256 !== ruleFile.rules_sha256
-          ) {
-            throw new ContractError("SOURCE_HASH_DRIFT", "Source, cases or rules changed during compilation; retry");
-          }
-          const finalDuckdbPath = path.join(session.outDir, "verified_gate.duckdb");
-          const mcpConfigPath = path.join(session.outDir, "mcp_config.snippet.json");
-          const readyMcpSnippet = buildReadyMcpConfigSnippet({
-            sourceFile: session.sourceDisplayName,
-            duckdbPath: finalDuckdbPath,
-            repoRoot,
-          });
-          fs.writeFileSync(
-            path.join(tempDir, "mcp_config.snippet.json"),
-            JSON.stringify(readyMcpSnippet, null, 2),
-            "utf8",
-          );
-          const summary = {
-            meta: result.meta,
-            healthIndex,
-            extraSensitiveColumns: session.extraSensitiveColumns ?? [],
-            rulesPath: session.ruleStore.rulesPath,
-            includeCanary: session.includeCanary,
-            cleanViewDdl: result.cleanViewDdl,
-            duckdbPath: finalDuckdbPath,
-            mcpConfigPath,
+        get_case_evidence: (cmd) => {
+          if (cmd.type !== "get_case_evidence") throw new ContractError("SCHEMA_INVALID", "Expected get_case_evidence");
+          const session = params.getSession();
+          const ev = session.caseStore.getCaseEvidence(cmd.caseId);
+          return {
+            case: ev.case,
+            caseVersion: ev.caseVersion,
+            evidence: normalizeEvidenceRecords(ev.evidence),
           };
-          fs.writeFileSync(path.join(tempDir, "gate_summary.json"), JSON.stringify(summary, null, 2));
-          if (newCases.length) writeManifest(session.manifestPath, [...currentCases, ...toStudioCases(newCases)]);
-          for (const name of [
-            "verified_gate.duckdb",
-            "gate_receipt.json",
-            "clinic.semantic.yaml",
-            "gate_summary.json",
-            "mcp_config.snippet.json",
-          ]) {
-            const file = path.join(tempDir, name);
-            if (fs.existsSync(file)) fs.renameSync(file, path.join(session.outDir, name));
-            else if (name === "clinic.semantic.yaml") fs.rmSync(path.join(session.outDir, name), { force: true });
+        },
+
+        decide: (cmd) => {
+          if (cmd.type !== "decide") throw new ContractError("SCHEMA_INVALID", "Expected decide");
+          const session = params.getSession();
+          const actualSourceSha256 = computeActualSourceSha256(session, cmd.sourceSha256);
+          const current = session.caseStore.read().find((item) => item.caseId === cmd.caseId);
+          if (current && cmd.to === "QUARANTINED") {
+            const choices = current.uiHints?.options;
+            const affected = current.uiHints?.affectedCount;
+            const hasQuarantine =
+              Array.isArray(choices) &&
+              choices.some(
+                (option) =>
+                  option &&
+                  typeof option === "object" &&
+                  Array.isArray(option.ops) &&
+                  option.ops.some((op: { op?: string }) => op.op === "QuarantineRows"),
+              );
+            if (
+              (Array.isArray(choices) && !hasQuarantine) ||
+              (session.profile && typeof affected === "number" && affected >= session.profile.rowCount)
+            ) {
+              throw new ContractError("ILLEGAL_TRANSITION", "This case has no quarantine option");
+            }
           }
-          session.latestConservation = {
-            raw: result.meta.raw_row_count,
-            clean: result.meta.clean_row_count,
-            quarantined: result.meta.quarantined_conflict_rows,
-            deduplicated: result.deduplicatedRows,
-          };
-          for (const finding of findings) session.findingsById.set(finding.id, finding);
-          session.latestExcludedColumns = [...result.meta.excluded_sensitive_columns];
-          session.latestHealthIndex = { score: healthIndex.data_health_index, grade: healthIndex.grade };
-          session.lastCompiledOpsByCaseId = new Map(cases.map((gc) => [gc.caseId, JSON.stringify(gc.approvedOps)]));
-          session.lastCompiledOpsByFindingId = new Map(
-            cases.map((gc) => [gc.findingId, JSON.stringify(gc.approvedOps)]),
-          );
-          return { ...result, conservation: session.latestConservation };
-        } finally {
-          if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
-        }
-      },
-
-      get_case_evidence: (cmd) => {
-        if (cmd.type !== "get_case_evidence") throw new ContractError("SCHEMA_INVALID", "Expected get_case_evidence");
-        const session = requireSession();
-        const ev = session.caseStore.getCaseEvidence(cmd.caseId);
-        return {
-          case: ev.case,
-          caseVersion: ev.caseVersion,
-          evidence: normalizeEvidenceRecords(ev.evidence),
-        };
-      },
-
-      decide: (cmd) => {
-        if (cmd.type !== "decide") throw new ContractError("SCHEMA_INVALID", "Expected decide");
-        const session = requireSession();
-        const actualSourceSha256 = computeActualSourceSha256(session, cmd.sourceSha256);
-        const current = session.caseStore.read().find((item) => item.caseId === cmd.caseId);
-        if (current && cmd.to === "QUARANTINED") {
-          const choices = current.uiHints?.options;
-          const affected = current.uiHints?.affectedCount;
-          const hasQuarantine =
-            Array.isArray(choices) &&
-            choices.some(
-              (option) =>
-                option &&
-                typeof option === "object" &&
-                Array.isArray(option.ops) &&
-                option.ops.some((op: { op?: string }) => op.op === "QuarantineRows"),
-            );
-          if (
-            (Array.isArray(choices) && !hasQuarantine) ||
-            (session.profile && typeof affected === "number" && affected >= session.profile.rowCount)
-          ) {
-            throw new ContractError("ILLEGAL_TRANSITION", "This case has no quarantine option");
-          }
-        }
-        const updated = session.caseStore.transition(cmd.caseId, cmd.to, {
-          actualSourceSha256,
-          expectedSourceSha256: cmd.sourceSha256,
-          expectedCaseVersion: cmd.caseVersion,
-          reason: cmd.reason,
-        });
-
-        const regDecision = statusToRegressionDecision(updated.status);
-        if (regDecision) {
-          const finding = updated.findingId ? session.findingsById.get(updated.findingId) : undefined;
-          const cols =
-            finding?.columns.filter((col) => col.trim().length > 0) ??
-            (Array.isArray(updated.uiHints?.columns)
-              ? updated.uiHints.columns.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-              : []);
-          const kind: IssueKind =
-            finding && VALID_ISSUE_KINDS.has(finding.kind) ? finding.kind : "format_type";
-          session.ruleStore.appendRegression({
-            sourceSha256: updated.sourceSha256,
-            ...(session.datasetKey ? { datasetKey: session.datasetKey } : {}),
-            caseId: updated.caseId,
-            findingId: updated.findingId?.trim() || updated.caseId,
-            kind,
-            columns: cols,
-            decision: regDecision,
-            ...(cmd.reason ? { rationale: cmd.reason } : {}),
-            ...(cmd.privacyDecision ? { privacyDecision: cmd.privacyDecision } : {}),
-          });
-        }
-
-        return {
-          caseVersion: caseVersion(updated),
-          status: updated.status,
-        };
-      },
-
-      distill: async (cmd) => {
-        if (cmd.type !== "distill") throw new ContractError("SCHEMA_INVALID", "Expected distill");
-        const session = requireSession();
-        const c = session.caseStore.read().find((item) => item.caseId === cmd.caseId);
-        if (!c) throw new ContractError("SCHEMA_INVALID", `Unknown case '${cmd.caseId}'`);
-
-        // Live source hash check before mutating anything
-        const actualSourceSha256 = computeActualSourceSha256(session, c.sourceSha256);
-        if (actualSourceSha256 !== c.sourceSha256) {
-          // Trigger standard CaseStore drift handling so nonterminal cases become STALE
-          session.caseStore.transition(c.caseId, "RULE_DRAFTED", {
+          const updated = session.caseStore.transition(cmd.caseId, cmd.to, {
             actualSourceSha256,
-            expectedSourceSha256: c.sourceSha256,
-            expectedCaseVersion: caseVersion(c),
+            expectedSourceSha256: cmd.sourceSha256,
+            expectedCaseVersion: cmd.caseVersion,
+            reason: cmd.reason,
           });
-        }
 
-        // Strict state-machine gate: only REJECTED cases may be distilled into rule drafts
-        if (c.status !== "REJECTED") {
-          throw new ContractError(
-            "ILLEGAL_TRANSITION",
-            `Only REJECTED cases may be distilled into rule drafts (current status: ${c.status})`,
-          );
-        }
+          const regDecision = statusToRegressionDecision(updated.status);
+          if (regDecision) {
+            const finding = updated.findingId ? session.findingsById.get(updated.findingId) : undefined;
+            const cols =
+              finding?.columns.filter((col) => col.trim().length > 0) ??
+              (Array.isArray(updated.uiHints?.columns)
+                ? updated.uiHints.columns.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                : []);
+            const kind: IssueKind =
+              finding && VALID_ISSUE_KINDS.has(finding.kind) ? finding.kind : "format_type";
+            session.ruleStore.appendRegression({
+              sourceSha256: updated.sourceSha256,
+              ...(session.datasetKey ? { datasetKey: session.datasetKey } : {}),
+              caseId: updated.caseId,
+              findingId: updated.findingId?.trim() || updated.caseId,
+              kind,
+              columns: cols,
+              decision: regDecision,
+              ...(cmd.reason ? { rationale: cmd.reason } : {}),
+              ...(cmd.privacyDecision ? { privacyDecision: cmd.privacyDecision } : {}),
+            });
+          }
 
-        if (!session.profile) {
-          throw new ContractError("SCHEMA_INVALID", "Table profile is required to distill rules");
-        }
+          return {
+            caseVersion: caseVersion(updated),
+            status: updated.status,
+          };
+        },
 
-        // Stateless deterministic column resolution (zero shared mutable state across concurrent requests)
-        const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
-        const columnHint = resolveColumnHintForCase(session, c);
-        const distillMode = session.distillMode;
-        const distilled =
-          distillMode === "offline"
-            ? {
-                rule: distillRuleOffline({
+        distill: async (cmd) => {
+          if (cmd.type !== "distill") throw new ContractError("SCHEMA_INVALID", "Expected distill");
+          const session = params.getSession();
+          const c = session.caseStore.read().find((item) => item.caseId === cmd.caseId);
+          if (!c) throw new ContractError("SCHEMA_INVALID", `Unknown case '${cmd.caseId}'`);
+
+          // Live source hash check before mutating anything
+          const actualSourceSha256 = computeActualSourceSha256(session, c.sourceSha256);
+          if (actualSourceSha256 !== c.sourceSha256) {
+            // Trigger standard CaseStore drift handling so nonterminal cases become STALE
+            session.caseStore.transition(c.caseId, "RULE_DRAFTED", {
+              actualSourceSha256,
+              expectedSourceSha256: c.sourceSha256,
+              expectedCaseVersion: caseVersion(c),
+            });
+          }
+
+          // Strict state-machine gate: only REJECTED cases may be distilled into rule drafts
+          if (c.status !== "REJECTED") {
+            throw new ContractError(
+              "ILLEGAL_TRANSITION",
+              `Only REJECTED cases may be distilled into rule drafts (current status: ${c.status})`,
+            );
+          }
+
+          if (!session.profile) {
+            throw new ContractError("SCHEMA_INVALID", "Table profile is required to distill rules");
+          }
+
+          // Stateless deterministic column resolution
+          const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
+          const columnHint = resolveColumnHintForCase(session, c);
+          const distillMode = session.distillMode;
+          const distilled =
+            distillMode === "offline"
+              ? {
+                  rule: distillRuleOffline({
+                    profile: session.profile,
+                    finding,
+                    caseId: c.caseId,
+                    rationale: cmd.reason,
+                    columnHint,
+                  }),
+                }
+              : await distillRule({
                   profile: session.profile,
                   finding,
                   caseId: c.caseId,
                   rationale: cmd.reason,
                   columnHint,
-                }),
-              }
-            : await distillRule({
-                profile: session.profile,
-                finding,
-                caseId: c.caseId,
-                rationale: cmd.reason,
-                columnHint,
-                mode: distillMode,
-                modelId: session.modelId,
-                outboundPayloadPath: session.outDir
-                  ? path.join(session.outDir, "distill_outbound_payload.json")
-                  : undefined,
-              });
+                  mode: distillMode,
+                  modelId: session.modelId,
+                  outboundPayloadPath: session.outDir
+                    ? path.join(session.outDir, "distill_outbound_payload.json")
+                    : undefined,
+                });
 
-        // Pre-check semantic duplicate before mutating caseStore so neither store gets half-updated
-        const fp = ruleFingerprint(distilled.rule);
-        const existingRules = session.ruleStore.read().rules;
-        if (existingRules.some((r) => r.id === distilled.rule.id)) {
-          throw new ContractError("SCHEMA_INVALID", `Rule id '${distilled.rule.id}' already exists`);
-        }
-        const dup = existingRules.find((r) => r.stage !== "archived" && ruleFingerprint(r) === fp);
-        if (dup) {
-          throw new ContractError(
-            "SCHEMA_INVALID",
-            `Semantically duplicate rule already exists ('${dup.id}', fingerprint ${fp})`,
-          );
-        }
+          // Pre-check semantic duplicate before mutating caseStore so neither store gets half-updated
+          const fp = ruleFingerprint(distilled.rule);
+          const existingRules = session.ruleStore.read().rules;
+          if (existingRules.some((r) => r.id === distilled.rule.id)) {
+            throw new ContractError("SCHEMA_INVALID", `Rule id '${distilled.rule.id}' already exists`);
+          }
+          const dup = existingRules.find((r) => r.stage !== "archived" && ruleFingerprint(r) === fp);
+          if (dup) {
+            throw new ContractError(
+              "SCHEMA_INVALID",
+              `Semantically duplicate rule already exists ('${dup.id}', fingerprint ${fp})`,
+            );
+          }
 
-        // Atomically transition case REJECTED -> RULE_DRAFTED FIRST; if this fails, zero orphan draft is written
-        session.caseStore.transition(c.caseId, "RULE_DRAFTED", {
-          actualSourceSha256,
-          expectedSourceSha256: c.sourceSha256,
-          expectedCaseVersion: caseVersion(c),
-          reason: `Rule drafted: ${distilled.rule.id}`,
-        });
-
-        const { rule } = session.ruleStore.addDraft(distilled.rule);
-        return { ruleId: rule.id };
-      },
-
-      backtest: async (cmd) => {
-        if (cmd.type !== "backtest") throw new ContractError("SCHEMA_INVALID", "Expected backtest");
-        const session = requireSession();
-        const draftRule = session.ruleStore.getRule(cmd.ruleId);
-        if (!draftRule) throw new ContractError("SCHEMA_INVALID", `Unknown rule '${cmd.ruleId}'`);
-
-        // Fail-Closed when no read-only Workspace is attached: never fabricate a 0/0/0 backtest pass
-        if (!session.ws) {
-          throw new ContractError(
-            "ILLEGAL_TRANSITION",
-            "Read-only Workspace is required to backtest rules against snapshot data",
-          );
-        }
-
-        const existingRules = session.ruleStore.read().rules.filter((r) => r.id !== draftRule.id);
-        const regressionEntries = session.ruleStore.readRegressions();
-        const report = await backtestRule({
-          ws: session.ws,
-          draftRule,
-          existingRules,
-          regressionEntries,
-          datasetKey: session.datasetKey,
-          plugin: session.plugin,
-        });
-        session.backtestCache.set(draftRule.id, report);
-
-        if (draftRule.stage === "draft") {
-          session.ruleStore.transitionStage(draftRule.id, "backtested", { backtestSummary: report.summary });
-        }
-
-        return report.summary;
-      },
-
-      commit_rule: (cmd) => {
-        if (cmd.type !== "commit_rule") throw new ContractError("SCHEMA_INVALID", "Expected commit_rule");
-        const session = requireSession();
-        const cases = session.caseStore.read();
-        const currentCase = cases.find((item) => item.caseId === cmd.caseId);
-        if (!currentCase) throw new ContractError("SCHEMA_INVALID", `Unknown case '${cmd.caseId}'`);
-
-        const actualSourceSha256 = computeActualSourceSha256(session, currentCase.sourceSha256);
-        if (actualSourceSha256 !== currentCase.sourceSha256) {
-          throw new ContractError("SOURCE_HASH_DRIFT", "Source changed; rescan required");
-        }
-        if (cmd.sourceSha256 !== currentCase.sourceSha256) {
-          throw new ContractError("SOURCE_HASH_DRIFT", "Client source binding is stale");
-        }
-        if (cmd.caseVersion !== caseVersion(currentCase)) {
-          throw new ContractError("STALE_CASE_VERSION", "Case changed; reload before committing rule");
-        }
-
-        const { rule } = session.ruleStore.transitionStage(cmd.ruleId, cmd.stage, {
-          force: cmd.force,
-          actor: "human-operator",
-          confirmed: true,
-        });
-
-        if (
-          currentCase.status === "RULE_DRAFTED" &&
-          (cmd.stage === "canary" || cmd.stage === "enforced" || cmd.stage === "archived")
-        ) {
-          session.caseStore.transition(currentCase.caseId, "ARCHIVED", {
+          // Atomically transition case REJECTED -> RULE_DRAFTED FIRST; if this fails, zero orphan draft is written
+          session.caseStore.transition(c.caseId, "RULE_DRAFTED", {
             actualSourceSha256,
-            expectedSourceSha256: currentCase.sourceSha256,
-            expectedCaseVersion: caseVersion(currentCase),
-            reason: `Rule ${rule.id} committed (${rule.stage})`,
+            expectedSourceSha256: c.sourceSha256,
+            expectedCaseVersion: caseVersion(c),
+            reason: `Rule drafted: ${distilled.rule.id}`,
           });
-        }
 
-        return { ruleId: rule.id, stage: rule.stage };
+          const { rule } = session.ruleStore.addDraft(distilled.rule);
+          return { ruleId: rule.id };
+        },
+
+        backtest: async (cmd) => {
+          if (cmd.type !== "backtest") throw new ContractError("SCHEMA_INVALID", "Expected backtest");
+          const session = params.getSession();
+          const draftRule = session.ruleStore.getRule(cmd.ruleId);
+          if (!draftRule) throw new ContractError("SCHEMA_INVALID", `Unknown rule '${cmd.ruleId}'`);
+
+          // Fail-Closed when no read-only Workspace is attached: never fabricate a 0/0/0 backtest pass
+          if (!session.ws) {
+            throw new ContractError(
+              "ILLEGAL_TRANSITION",
+              "Read-only Workspace is required to backtest rules against snapshot data",
+            );
+          }
+
+          const existingRules = session.ruleStore.read().rules.filter((r) => r.id !== draftRule.id);
+          const regressionEntries = session.ruleStore.readRegressions();
+          const report = await backtestRule({
+            ws: session.ws,
+            draftRule,
+            existingRules,
+            regressionEntries,
+            datasetKey: session.datasetKey,
+            plugin: session.plugin,
+          });
+          session.backtestCache.set(draftRule.id, report);
+
+          if (draftRule.stage === "draft") {
+            session.ruleStore.transitionStage(draftRule.id, "backtested", { backtestSummary: report.summary });
+          }
+
+          return report.summary;
+        },
+
+        commit_rule: (cmd) => {
+          if (cmd.type !== "commit_rule") throw new ContractError("SCHEMA_INVALID", "Expected commit_rule");
+          const session = params.getSession();
+          const cases = session.caseStore.read();
+          const currentCase = cases.find((item) => item.caseId === cmd.caseId);
+          if (!currentCase) throw new ContractError("SCHEMA_INVALID", `Unknown case '${cmd.caseId}'`);
+
+          const actualSourceSha256 = computeActualSourceSha256(session, currentCase.sourceSha256);
+          if (actualSourceSha256 !== currentCase.sourceSha256) {
+            throw new ContractError("SOURCE_HASH_DRIFT", "Source changed; rescan required");
+          }
+          if (cmd.sourceSha256 !== currentCase.sourceSha256) {
+            throw new ContractError("SOURCE_HASH_DRIFT", "Client source binding is stale");
+          }
+          if (cmd.caseVersion !== caseVersion(currentCase)) {
+            throw new ContractError("STALE_CASE_VERSION", "Case changed; reload before committing rule");
+          }
+
+          const { rule } = session.ruleStore.transitionStage(cmd.ruleId, cmd.stage, {
+            force: cmd.force,
+            actor: "human-operator",
+            confirmed: true,
+          });
+
+          if (
+            currentCase.status === "RULE_DRAFTED" &&
+            (cmd.stage === "canary" || cmd.stage === "enforced" || cmd.stage === "archived")
+          ) {
+            session.caseStore.transition(currentCase.caseId, "ARCHIVED", {
+              actualSourceSha256,
+              expectedSourceSha256: currentCase.sourceSha256,
+              expectedCaseVersion: caseVersion(currentCase),
+              reason: `Rule ${rule.id} committed (${rule.stage})`,
+            });
+          }
+
+          return { ruleId: rule.id, stage: rule.stage };
+        },
       },
-    },
-  });
+    });
+  };
+
+  if (options.manifestPath) {
+    const absManifest = path.resolve(options.manifestPath);
+    const initialOutDir = options.outDir ? path.resolve(options.outDir) : undefined;
+    const initialRulesPath = options.rulesDirOrPath ?? initialOutDir ?? path.dirname(absManifest);
+    const initialProfile = options.profile ?? options.ws?.profile;
+    const initialFindings = new Map<string, VerifiedFinding>();
+    for (const finding of options.findings ?? []) {
+      initialFindings.set(finding.id, finding);
+    }
+    const rawDisplayName =
+      options.sourceFile ??
+      (options.sourcePath ? path.basename(options.sourcePath) : initialProfile?.tableName ?? "dataset");
+    const sourceDisplayName = path.basename(rawDisplayName) || "dataset";
+    const initialRunId =
+      initialOutDir && path.dirname(initialOutDir) === runsDir ? path.basename(initialOutDir) : null;
+    const initialAuditPath =
+      options.auditPath ?? (initialOutDir ? path.join(initialOutDir, "engine_audit.jsonl") : undefined);
+
+    let initialSession!: ActiveSession;
+    const initialEngine = createRunEngine({
+      getSession: () => initialSession,
+      auditPath: initialAuditPath,
+    });
+
+    initialSession = {
+      sessionId: randomUUID(),
+      runId: initialRunId,
+      manifestPath: absManifest,
+      outDir: initialOutDir,
+      sourcePath: options.sourcePath,
+      sourceSha256: options.sourceSha256,
+      getSourceSha256: options.getSourceSha256,
+      sourceDisplayName,
+      sourceFormat: initialProfile?.sourceFormat ?? null,
+      sheetName: initialProfile?.sheetName ?? null,
+      availableSheets: initialProfile?.availableSheets ? [...initialProfile.availableSheets] : [],
+      caseStore: new CaseStore(absManifest),
+      ruleStore: new RuleStore(initialRulesPath, { regressionPath: options.regressionPath }),
+      engine: initialEngine,
+      ws: options.ws,
+      ownsWs: Boolean(options.ws && options.ownsInitialWorkspace === true),
+      profile: initialProfile,
+      findingsById: initialFindings,
+      backtestCache: new Map<string, BacktestReport>(),
+      latestConservation: undefined,
+      getConservation: options.getConservation,
+      initialConservation: options.conservation,
+      latestExcludedColumns: [...(options.excludedColumns ?? [])],
+      extraSensitiveColumns: options.extraSensitiveColumns,
+      latestHealthIndex: options.healthIndex,
+      privacyMode: options.privacyMode ?? "offline",
+      outboundPayloadHash: options.outboundPayloadHash,
+      includeCanary: options.includeCanary ?? false,
+      distillMode: defaultDistillMode,
+      modelId: defaultModelId,
+      datasetKey: options.datasetKey,
+      plugin: options.plugin,
+      meteringSummary: { ...(options.meteringSummary ?? {}) },
+      lastCompiledManifestSig: null,
+      lastCompiledOpsByCaseId: new Map<string, string>(),
+      lastCompiledOpsByFindingId: new Map<string, string>(),
+    };
+    activeSession = initialSession;
+    sessionEpoch = 1;
+  }
 
   const studioHtml = renderStudioHtml({ sessionToken });
 
-  // Shared FIFO async mutex serializing session mutations (open, upload, settings, compile)
-  // as well as DuckDB / receipt / semantic artifact reads (verify, probe-query).
+  // Unified FIFO async mutex serializing ALL session mutations (open, upload, settings, compile,
+  // decide, distill, backtest, commit) and ws/DuckDB reads (evidence, verify, probe-query, export-replay).
   let sessionLockTail: Promise<void> = Promise.resolve();
   const withSessionLock = async <T>(fn: () => Promise<T>): Promise<T> => {
     const prev = sessionLockTail;
@@ -2813,14 +3012,267 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   };
 
   /**
-   * Diagnose a source table, write report + manifest, compile initial DuckDB gate,
-   * and atomically swap `activeSession`. Must ONLY be called while holding `withSessionLock`.
+   * Restore an existing run directory under `runsDir` into `activeSession`.
+   * Preserves `report.sourcePath` even when deleted (so downstream mutations fail closed with 409 SOURCE_HASH_DRIFT),
+   * enforces sheet consistency, and restores the run's isolated `engine_audit.jsonl`.
+   * Must ONLY be called while holding `withSessionLock`.
+   */
+  const openExistingRunIntoSession = async (params: {
+    runId: string;
+    requestedSheet?: string | number;
+    distillMode: "offline" | "redacted" | "local-llm";
+    modelId: string;
+    includeCanary?: boolean;
+  }) => {
+    const { runId, runDir } = resolveSafeRunDir(runsDir, params.runId);
+    const manifestPath = path.join(runDir, "cases_manifest.json");
+    assertNoSymlinkInside(runsDir, manifestPath);
+    let manifestStat: fs.Stats;
+    try {
+      manifestStat = fs.lstatSync(manifestPath);
+    } catch {
+      throw new ContractError("SCHEMA_INVALID", `Run manifest not found: ${runId}`);
+    }
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+      throw new ContractError("SCHEMA_INVALID", `Invalid run manifest: ${runId}`);
+    }
+
+    const nextCaseStore = new CaseStore(manifestPath);
+    const loadedCases = nextCaseStore.read();
+
+    const reportPath = path.join(runDir, "report.json");
+    let report:
+      | (DiagnosticReport & {
+          sourceFormat?: string | null;
+          sheetName?: string | null;
+          availableSheets?: string[];
+        })
+      | undefined;
+    if (fs.existsSync(reportPath)) {
+      assertNoSymlinkInside(runsDir, reportPath);
+      report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as DiagnosticReport & {
+        sourceFormat?: string | null;
+        sheetName?: string | null;
+        availableSheets?: string[];
+      };
+    }
+
+    const summaryPath = path.join(runDir, "gate_summary.json");
+    let summary:
+      | {
+          rulesPath?: string;
+          includeCanary?: boolean;
+          extraSensitiveColumns?: string[];
+          sheetName?: string | null;
+          availableSheets?: string[];
+          meta?: {
+            source_file?: string;
+            raw_row_count: number;
+            clean_row_count: number;
+            quarantined_conflict_rows: number;
+            deduplicated_rows: number;
+            excluded_sensitive_columns: string[];
+            data_health_index?: number;
+            health_grade?: string;
+          };
+        }
+      | undefined;
+    if (fs.existsSync(summaryPath)) {
+      assertNoSymlinkInside(runsDir, summaryPath);
+      summary = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+    }
+
+    const rulesTarget =
+      summary?.rulesPath && fs.existsSync(summary.rulesPath) ? summary.rulesPath : runDir;
+    const nextRuleStore = new RuleStore(rulesTarget);
+
+    // Preserve declared report.sourcePath even if the file was deleted on disk so drift checks fail closed (409).
+    let resolvedSourcePath: string | undefined;
+    if (typeof report?.sourcePath === "string" && report.sourcePath.trim()) {
+      resolvedSourcePath = path.resolve(report.sourcePath);
+    } else {
+      try {
+        resolvedSourcePath = findUploadedSourceFile(runsDir, runDir);
+      } catch {
+        resolvedSourcePath = undefined;
+      }
+    }
+
+    const expectedSheet =
+      typeof report?.sheetName === "string" && report.sheetName.trim()
+        ? report.sheetName.trim()
+        : typeof report?.profile?.sheetName === "string" && report.profile.sheetName.trim()
+          ? report.profile.sheetName.trim()
+          : typeof summary?.sheetName === "string" && summary.sheetName.trim()
+            ? summary.sheetName.trim()
+            : undefined;
+
+    if (
+      params.requestedSheet !== undefined &&
+      expectedSheet !== undefined &&
+      String(params.requestedSheet) !== expectedSheet
+    ) {
+      throw new ContractError(
+        "SCHEMA_INVALID",
+        `Run '${runId}' belongs to sheet '${expectedSheet}'; switch sheet via /api/session/settings instead`,
+      );
+    }
+
+    let loadedWs: Workspace | undefined;
+    if (resolvedSourcePath && fs.existsSync(resolvedSourcePath)) {
+      if (expectedSheet) {
+        const insp = await inspectTableSource(resolvedSourcePath);
+        if (insp.sheets.length > 0 && !insp.sheets.includes(expectedSheet)) {
+          throw new ContractError(
+            "SOURCE_HASH_DRIFT",
+            `Sheet '${expectedSheet}' no longer exists in source workbook`,
+          );
+        }
+      }
+      loadedWs = await createWorkspace({
+        sourcePath: resolvedSourcePath,
+        preferredPk: report?.profile?.primaryKey,
+        sheet: expectedSheet,
+      });
+      if (expectedSheet && loadedWs.profile.sheetName && loadedWs.profile.sheetName !== expectedSheet) {
+        await loadedWs.close();
+        throw new ContractError(
+          "SOURCE_HASH_DRIFT",
+          `Loaded sheet '${loadedWs.profile.sheetName}' does not match expected sheet '${expectedSheet}'`,
+        );
+      }
+    }
+
+    try {
+      const auditPath = path.join(runDir, "engine_audit.jsonl");
+      if (fs.existsSync(auditPath)) {
+        assertNoSymlinkInside(runsDir, auditPath);
+      }
+
+      const loadedProfile = loadedWs?.profile ?? report?.profile;
+      const findingsMap = new Map<string, VerifiedFinding>();
+      for (const f of report?.findings ?? []) findingsMap.set(f.id, f);
+
+      const rawName =
+        summary?.meta?.source_file ??
+        (resolvedSourcePath ? path.basename(resolvedSourcePath) : loadedProfile?.tableName ?? runId);
+      const sourceDisplayName = path.basename(rawName) || runId;
+      const healthSummary: StudioHealthSummary | undefined = report?.healthIndex
+        ? { score: report.healthIndex.data_health_index, grade: report.healthIndex.grade }
+        : typeof summary?.meta?.data_health_index === "number" && summary.meta.health_grade
+          ? { score: summary.meta.data_health_index, grade: summary.meta.health_grade }
+          : undefined;
+
+      let nextSession!: ActiveSession;
+      const runEngine = createRunEngine({
+        getSession: () => nextSession,
+        auditPath,
+      });
+
+      nextSession = {
+        sessionId: randomUUID(),
+        runId,
+        manifestPath,
+        outDir: runDir,
+        sourcePath: resolvedSourcePath,
+        sourceDisplayName,
+        sourceFormat: loadedProfile?.sourceFormat ?? report?.sourceFormat ?? null,
+        sheetName: loadedProfile?.sheetName ?? expectedSheet ?? null,
+        availableSheets: loadedProfile?.availableSheets
+          ? [...loadedProfile.availableSheets]
+          : Array.isArray(report?.availableSheets)
+            ? [...report.availableSheets]
+            : Array.isArray(summary?.availableSheets)
+              ? [...summary.availableSheets]
+              : [],
+        caseStore: nextCaseStore,
+        ruleStore: nextRuleStore,
+        engine: runEngine,
+        ws: loadedWs,
+        ownsWs: Boolean(loadedWs),
+        profile: loadedProfile,
+        findingsById: findingsMap,
+        backtestCache: new Map<string, BacktestReport>(),
+        latestConservation: summary?.meta
+          ? {
+              raw: summary.meta.raw_row_count,
+              clean: summary.meta.clean_row_count,
+              quarantined: summary.meta.quarantined_conflict_rows,
+              deduplicated: summary.meta.deduplicated_rows ?? 0,
+            }
+          : undefined,
+        latestExcludedColumns: [...(summary?.meta?.excluded_sensitive_columns ?? [])],
+        extraSensitiveColumns: summary?.extraSensitiveColumns,
+        latestHealthIndex: healthSummary,
+        privacyMode: report?.privacyMode ?? "offline",
+        outboundPayloadHash: report?.outboundPayloadHash,
+        includeCanary: params.includeCanary === true || Boolean(summary?.includeCanary),
+        distillMode: params.distillMode,
+        modelId: params.modelId,
+        meteringSummary: {},
+        lastCompiledManifestSig: null,
+        lastCompiledOpsByCaseId: new Map<string, string>(),
+        lastCompiledOpsByFindingId: new Map<string, string>(),
+      };
+
+      const prevSession = activeSession;
+      activeSession = nextSession;
+      sessionEpoch += 1;
+      defaultDistillMode = nextSession.distillMode;
+      defaultModelId = nextSession.modelId;
+
+      if (prevSession?.ownsWs && prevSession.ws && prevSession.ws !== loadedWs) {
+        try {
+          await prevSession.ws.close();
+        } catch {
+          // Ignore old workspace close errors
+        }
+      }
+
+      const pendingCount = loadedCases.filter(
+        (c) => c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED",
+      ).length;
+
+      broadcast("session_changed", {
+        runId: nextSession.runId,
+        sourceFile: nextSession.sourceDisplayName,
+        sourceFormat: nextSession.sourceFormat,
+        sheetName: nextSession.sheetName,
+      });
+
+      return {
+        runId: nextSession.runId,
+        sourceFile: nextSession.sourceDisplayName,
+        sourceFormat: nextSession.sourceFormat,
+        sheetName: nextSession.sheetName,
+        availableSheets: nextSession.availableSheets,
+        healthIndex: report?.healthIndex ?? healthSummary ?? null,
+        pendingCount,
+      };
+    } catch (err) {
+      if (loadedWs) {
+        try {
+          await loadedWs.close();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      throw err;
+    }
+  };
+
+  /**
+   * Diagnose a source table, write report + manifest, compile initial DuckDB gate using that run's
+   * isolated `engine_audit.jsonl`, and atomically swap `activeSession`.
+   * Must ONLY be called while holding `withSessionLock`.
    */
   const diagnoseAndCompileIntoSession = async (params: {
     runId: string | null;
     outDir: string;
     sourcePath: string;
     sheet?: string | number;
+    effectiveSheetName?: string | null;
+    availableSheetsHint?: string[];
     privacyMode: PrivacyMode;
     strategy: "non-ai" | "single";
     modelId: string;
@@ -2888,6 +3340,17 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       const gateCases = buildGateCaseFiles(ws.profile, findings, { rules: activeRules });
       const studioCases = toStudioCases(gateCases);
 
+      const resolvedSheetName =
+        ws.profile.sheetName ??
+        params.effectiveSheetName ??
+        (params.sheet !== undefined ? String(params.sheet) : null);
+      const resolvedAvailableSheets =
+        ws.profile.availableSheets && ws.profile.availableSheets.length > 0
+          ? [...ws.profile.availableSheets]
+          : params.availableSheetsHint
+            ? [...params.availableSheetsHint]
+            : [];
+
       const { report, jsonPath } = await writeReportArtifacts(params.outDir, {
         ws,
         strategyId,
@@ -2898,8 +3361,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         ...report,
         sourcePath: absSource,
         sourceFormat: ws.profile.sourceFormat ?? null,
-        sheetName: ws.profile.sheetName ?? null,
-        availableSheets: ws.profile.availableSheets ?? [],
+        sheetName: resolvedSheetName,
+        availableSheets: resolvedAvailableSheets,
         privacyMode: params.privacyMode,
         ...(outboundPayloadHash ? { outboundPayloadHash } : {}),
         healthIndex,
@@ -2911,40 +3374,43 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       writeManifest(manifestPath, studioCases);
 
       const sourceDisplayName = path.basename(absSource) || ws.profile.tableName || "dataset";
+      const runAuditPath = path.join(params.outDir, "engine_audit.jsonl");
 
-      stagedInitialCompile = {
-        outDir: params.outDir,
-        sourcePath: absSource,
-        sourceDisplayName,
-        ws,
-        profile: ws.profile,
-        healthIndex,
-        cases: gateCases,
-        findings,
-        policyOverlays,
-        rules: activeRules,
-        rulesPath: ruleStore.rulesPath,
-        privacyMode: params.privacyMode,
-        outboundPayloadHash,
-        extraSensitiveColumns: [],
-        includeCanary: params.includeCanary,
-      };
+      let nextSession!: ActiveSession;
+      const runEngine = createRunEngine({
+        getSession: () => nextSession,
+        auditPath: runAuditPath,
+        initialStage: {
+          outDir: params.outDir,
+          sourcePath: absSource,
+          sourceDisplayName,
+          sheetName: resolvedSheetName,
+          availableSheets: resolvedAvailableSheets,
+          ws,
+          profile: ws.profile,
+          healthIndex,
+          cases: gateCases,
+          findings,
+          policyOverlays,
+          rules: activeRules,
+          rulesPath: ruleStore.rulesPath,
+          privacyMode: params.privacyMode,
+          outboundPayloadHash,
+          extraSensitiveColumns: [],
+          includeCanary: params.includeCanary,
+        },
+      });
 
-      let compileEnv: Envelope<unknown>;
-      try {
-        compileEnv = await engine.execute(
-          {
-            type: "compile",
-            sourcePath: absSource,
-            caseId: "studio-open",
-            sourceSha256: ws.profile.sourceHash,
-            caseVersion: caseVersion({ sourceSha256: ws.profile.sourceHash }),
-          },
-          "human-operator",
-        );
-      } finally {
-        stagedInitialCompile = null;
-      }
+      const compileEnv = await runEngine.execute(
+        {
+          type: "compile",
+          sourcePath: absSource,
+          caseId: "studio-open",
+          sourceSha256: ws.profile.sourceHash,
+          caseVersion: caseVersion({ sourceSha256: ws.profile.sourceHash }),
+        },
+        "human-operator",
+      );
 
       if (!compileEnv.ok) {
         throw new ContractError(compileEnv.error.code, compileEnv.error.message);
@@ -2965,17 +3431,19 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       for (const f of findings) findingsMap.set(f.id, f);
 
       const nextCaseStore = new CaseStore(manifestPath);
-      const nextSession: ActiveSession = {
+      nextSession = {
+        sessionId: randomUUID(),
         runId: params.runId,
         manifestPath,
         outDir: params.outDir,
         sourcePath: absSource,
         sourceDisplayName,
         sourceFormat: ws.profile.sourceFormat ?? null,
-        sheetName: ws.profile.sheetName ?? null,
-        availableSheets: ws.profile.availableSheets ? [...ws.profile.availableSheets] : [],
+        sheetName: resolvedSheetName,
+        availableSheets: resolvedAvailableSheets,
         caseStore: nextCaseStore,
         ruleStore,
+        engine: runEngine,
         ws,
         ownsWs: true,
         profile: ws.profile,
@@ -3002,6 +3470,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
       const prevSession = activeSession;
       activeSession = nextSession;
+      sessionEpoch += 1;
       defaultDistillMode = nextSession.distillMode;
       defaultModelId = nextSession.modelId;
 
@@ -3044,9 +3513,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
   };
 
   const buildStudioState = async () => {
+    const activeEngine = activeSession?.engine ?? launcherEngine;
     const chainCheck = verifyAuditChain({
       schema: "dataclinic.audit-chain/v1",
-      entries: [...engine.auditEntries],
+      entries: [...activeEngine.auditEntries],
     });
 
     if (!activeSession) {
@@ -3271,14 +3741,14 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         }
 
         const uploadResult = await withSessionLock(async () => {
-          const runId = makeStudioRunId(safeFilename);
-          const runDir = path.resolve(runsDir, runId);
-          if (path.dirname(runDir) !== runsDir) {
-            throw new ContractError("SCHEMA_INVALID", "Invalid upload target directory");
-          }
-          const savedPath = path.join(runDir, "source", safeFilename);
-          writeFileAtomic(savedPath, fileBytes);
+          const { runId, runDir, createdByThisCall } = createExclusiveRunDir(runsDir, safeFilename);
           try {
+            const sourceDir = path.join(runDir, "source");
+            fs.mkdirSync(sourceDir, { mode: 0o700 });
+            assertNoSymlinkInside(runsDir, sourceDir);
+            const savedPath = path.join(sourceDir, safeFilename);
+            writeFileAtomic(savedPath, fileBytes);
+            assertNoSymlinkInside(runsDir, savedPath);
             const inspection = await inspectTableSource(savedPath);
             return {
               runId,
@@ -3289,7 +3759,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               sizeBytes: fileBytes.length,
             };
           } catch (err) {
-            fs.rmSync(runDir, { recursive: true, force: true });
+            if (createdByThisCall) {
+              fs.rmSync(runDir, { recursive: true, force: true });
+            }
             const msg = scrubLocalPaths(err instanceof Error ? err.message : String(err), runsDir);
             throw new ContractError("SCHEMA_INVALID", `Source inspection failed: ${msg}`);
           }
@@ -3392,172 +3864,36 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const openData = await withSessionLock(async () => {
           if (mode === "run") {
-            const { runId, runDir } = resolveSafeRunDir(runsDir, body.runId);
-            const manifestPath = path.join(runDir, "cases_manifest.json");
-            let manifestStat: fs.Stats;
-            try {
-              manifestStat = fs.lstatSync(manifestPath);
-            } catch {
-              throw new ContractError("SCHEMA_INVALID", `Run manifest not found: ${runId}`);
-            }
-            if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
-              throw new ContractError("SCHEMA_INVALID", `Invalid run manifest: ${runId}`);
-            }
-
-            const nextCaseStore = new CaseStore(manifestPath);
-            const loadedCases = nextCaseStore.read();
-
-            const reportPath = path.join(runDir, "report.json");
-            const report = fs.existsSync(reportPath)
-              ? (JSON.parse(fs.readFileSync(reportPath, "utf8")) as DiagnosticReport & {
-                  sourceFormat?: string | null;
-                  sheetName?: string | null;
-                  availableSheets?: string[];
-                })
-              : undefined;
-            const summaryPath = path.join(runDir, "gate_summary.json");
-            const summary = fs.existsSync(summaryPath)
-              ? (JSON.parse(fs.readFileSync(summaryPath, "utf8")) as {
-                  rulesPath?: string;
-                  includeCanary?: boolean;
-                  extraSensitiveColumns?: string[];
-                  meta?: {
-                    source_file?: string;
-                    raw_row_count: number;
-                    clean_row_count: number;
-                    quarantined_conflict_rows: number;
-                    deduplicated_rows: number;
-                    excluded_sensitive_columns: string[];
-                    data_health_index?: number;
-                    health_grade?: string;
-                  };
-                })
-              : undefined;
-
-            const rulesTarget =
-              summary?.rulesPath && fs.existsSync(summary.rulesPath) ? summary.rulesPath : runDir;
-            const nextRuleStore = new RuleStore(rulesTarget);
-
-            let resolvedSourcePath: string | undefined;
-            if (report?.sourcePath && fs.existsSync(report.sourcePath)) {
-              resolvedSourcePath = path.resolve(report.sourcePath);
-            } else {
-              try {
-                resolvedSourcePath = findUploadedSourceFile(runDir);
-              } catch {
-                resolvedSourcePath = undefined;
-              }
-            }
-
-            const requestedSheet = sheet ?? report?.sheetName ?? report?.profile?.sheetName ?? undefined;
-            let loadedWs: Workspace | undefined;
-            if (resolvedSourcePath) {
-              loadedWs = await createWorkspace({
-                sourcePath: resolvedSourcePath,
-                preferredPk: report?.profile?.primaryKey,
-                sheet: requestedSheet,
-              });
-            }
-
-            const loadedProfile = loadedWs?.profile ?? report?.profile;
-            const findingsMap = new Map<string, VerifiedFinding>();
-            for (const f of report?.findings ?? []) findingsMap.set(f.id, f);
-
-            const rawName =
-              summary?.meta?.source_file ??
-              (resolvedSourcePath ? path.basename(resolvedSourcePath) : loadedProfile?.tableName ?? runId);
-            const sourceDisplayName = path.basename(rawName) || runId;
-            const healthSummary: StudioHealthSummary | undefined = report?.healthIndex
-              ? { score: report.healthIndex.data_health_index, grade: report.healthIndex.grade }
-              : typeof summary?.meta?.data_health_index === "number" && summary.meta.health_grade
-                ? { score: summary.meta.data_health_index, grade: summary.meta.health_grade }
-                : undefined;
-
-            const nextSession: ActiveSession = {
-              runId,
-              manifestPath,
-              outDir: runDir,
-              sourcePath: resolvedSourcePath,
-              sourceDisplayName,
-              sourceFormat: loadedProfile?.sourceFormat ?? report?.sourceFormat ?? null,
-              sheetName: loadedProfile?.sheetName ?? report?.sheetName ?? null,
-              availableSheets: loadedProfile?.availableSheets
-                ? [...loadedProfile.availableSheets]
-                : Array.isArray(report?.availableSheets)
-                  ? [...report.availableSheets]
-                  : [],
-              caseStore: nextCaseStore,
-              ruleStore: nextRuleStore,
-              ws: loadedWs,
-              ownsWs: Boolean(loadedWs),
-              profile: loadedProfile,
-              findingsById: findingsMap,
-              backtestCache: new Map<string, BacktestReport>(),
-              latestConservation: summary?.meta
-                ? {
-                    raw: summary.meta.raw_row_count,
-                    clean: summary.meta.clean_row_count,
-                    quarantined: summary.meta.quarantined_conflict_rows,
-                    deduplicated: summary.meta.deduplicated_rows ?? 0,
-                  }
-                : undefined,
-              latestExcludedColumns: [...(summary?.meta?.excluded_sensitive_columns ?? [])],
-              extraSensitiveColumns: summary?.extraSensitiveColumns,
-              latestHealthIndex: healthSummary,
-              privacyMode: report?.privacyMode ?? "offline",
-              outboundPayloadHash: report?.outboundPayloadHash,
-              includeCanary: body.includeCanary === true || Boolean(summary?.includeCanary),
+            return openExistingRunIntoSession({
+              runId: typeof body.runId === "string" ? body.runId : "",
+              requestedSheet: sheet,
               distillMode,
               modelId,
-              meteringSummary: {},
-              lastCompiledManifestSig: null,
-              lastCompiledOpsByCaseId: new Map<string, string>(),
-              lastCompiledOpsByFindingId: new Map<string, string>(),
-            };
-
-            const prevSession = activeSession;
-            activeSession = nextSession;
-            defaultDistillMode = nextSession.distillMode;
-            defaultModelId = nextSession.modelId;
-
-            if (prevSession?.ownsWs && prevSession.ws && prevSession.ws !== loadedWs) {
-              try {
-                await prevSession.ws.close();
-              } catch {
-                // Ignore old workspace close errors
-              }
-            }
-
-            const pendingCount = loadedCases.filter(
-              (c) => c.status === "AWAITING_HUMAN" || c.status === "RULE_DRAFTED",
-            ).length;
-
-            broadcast("session_changed", {
-              runId: nextSession.runId,
-              sourceFile: nextSession.sourceDisplayName,
-              sourceFormat: nextSession.sourceFormat,
-              sheetName: nextSession.sheetName,
+              includeCanary,
             });
-
-            return {
-              runId: nextSession.runId,
-              sourceFile: nextSession.sourceDisplayName,
-              sourceFormat: nextSession.sourceFormat,
-              sheetName: nextSession.sheetName,
-              availableSheets: nextSession.availableSheets,
-              healthIndex: report?.healthIndex ?? healthSummary ?? null,
-              pendingCount,
-            };
           }
 
           let runId: string;
           let outDir: string;
           let sourcePath: string;
+          let createdByThisCall = false;
+          let inspectedSheets: string[] = [];
+          let resolvedSheetName: string | null = null;
+
           if (mode === "upload") {
             const resolved = resolveSafeRunDir(runsDir, body.runId);
             runId = resolved.runId;
             outDir = resolved.runDir;
-            sourcePath = findUploadedSourceFile(outDir);
+            sourcePath = findUploadedSourceFile(runsDir, outDir);
+            const insp = await inspectTableSource(sourcePath);
+            inspectedSheets = insp.sheets;
+            if (sheet !== undefined) {
+              resolvedSheetName = String(sheet);
+            } else if (insp.defaultSheet) {
+              resolvedSheetName = insp.defaultSheet;
+            } else if (insp.sheets.length > 0) {
+              resolvedSheetName = insp.sheets[0];
+            }
           } else {
             const absPath = expandLocalPath(body.path);
             if (!fs.existsSync(absPath)) {
@@ -3573,14 +3909,25 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
                 `Unsupported file extension. Supported: ${SUPPORTED_TABLE_EXTENSIONS.join(", ")}`,
               );
             }
+            let insp: Awaited<ReturnType<typeof inspectTableSource>>;
             try {
-              await inspectTableSource(absPath);
+              insp = await inspectTableSource(absPath);
             } catch (err) {
               const msg = scrubLocalPaths(err instanceof Error ? err.message : String(err), runsDir);
               throw new ContractError("SCHEMA_INVALID", `Source inspection failed: ${msg}`);
             }
-            runId = makeStudioRunId(path.basename(absPath));
-            outDir = path.resolve(runsDir, runId);
+            inspectedSheets = insp.sheets;
+            if (sheet !== undefined) {
+              resolvedSheetName = String(sheet);
+            } else if (insp.defaultSheet) {
+              resolvedSheetName = insp.defaultSheet;
+            } else if (insp.sheets.length > 0) {
+              resolvedSheetName = insp.sheets[0];
+            }
+            const created = createExclusiveRunDir(runsDir, path.basename(absPath));
+            runId = created.runId;
+            outDir = created.runDir;
+            createdByThisCall = created.createdByThisCall;
             sourcePath = absPath;
           }
 
@@ -3595,6 +3942,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               outDir,
               sourcePath,
               sheet,
+              effectiveSheetName: resolvedSheetName,
+              availableSheetsHint: inspectedSheets,
               privacyMode,
               strategy,
               modelId,
@@ -3603,7 +3952,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               includeCanary,
             });
           } catch (err) {
-            if (mode === "path") {
+            if (createdByThisCall) {
               fs.rmSync(outDir, { recursive: true, force: true });
             }
             throw err;
@@ -3640,37 +3989,106 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               ? body.sheet.trim()
               : undefined;
 
-        const settingsData = await withSessionLock(async () => {
-          if (nextDistillMode !== undefined) {
-            defaultDistillMode = nextDistillMode;
-            if (activeSession) activeSession.distillMode = nextDistillMode;
-          }
-          if (nextModelId !== undefined) {
-            defaultModelId = nextModelId;
-            if (activeSession) activeSession.modelId = nextModelId;
-          }
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
 
-          if (
-            requestedSheet !== undefined &&
-            activeSession &&
-            activeSession.sourcePath &&
-            String(requestedSheet) !== String(activeSession.sheetName ?? "")
-          ) {
-            const targetOutDir = activeSession.outDir ?? path.dirname(activeSession.manifestPath);
-            await diagnoseAndCompileIntoSession({
-              runId: activeSession.runId,
-              outDir: targetOutDir,
-              sourcePath: activeSession.sourcePath,
-              sheet: requestedSheet,
-              privacyMode: activeSession.privacyMode,
-              strategy: "non-ai",
-              modelId: activeSession.modelId,
-              distillMode: activeSession.distillMode,
-              rulesPath: fs.existsSync(activeSession.ruleStore.rulesPath)
-                ? activeSession.ruleStore.rulesPath
-                : undefined,
-              includeCanary: activeSession.includeCanary,
-            });
+        const settingsData = await withSessionLock(async () => {
+          if (requestedSheet !== undefined) {
+            const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+            if (!session.sourcePath) {
+              throw new ContractError("SCHEMA_INVALID", "Active session has no sourcePath to switch worksheet");
+            }
+            const liveSourceSha256 = computeActualSourceSha256(session);
+            const insp = await inspectTableSource(session.sourcePath);
+
+            let targetSheetName: string;
+            if (insp.sheets.length > 0) {
+              if (typeof requestedSheet === "number") {
+                if (requestedSheet < 0 || requestedSheet >= insp.sheets.length) {
+                  throw new ContractError("SCHEMA_INVALID", `Sheet index ${requestedSheet} out of range`);
+                }
+                targetSheetName = insp.sheets[requestedSheet];
+              } else if (insp.sheets.includes(requestedSheet)) {
+                targetSheetName = requestedSheet;
+              } else if (/^\d+$/.test(requestedSheet)) {
+                const idx = Number.parseInt(requestedSheet, 10);
+                if (idx < 0 || idx >= insp.sheets.length) {
+                  throw new ContractError("SCHEMA_INVALID", `Sheet index ${requestedSheet} out of range`);
+                }
+                targetSheetName = insp.sheets[idx];
+              } else {
+                throw new ContractError("SCHEMA_INVALID", `Sheet '${requestedSheet}' not found in workbook`);
+              }
+            } else {
+              if (
+                session.availableSheets.length > 0 &&
+                !session.availableSheets.includes(String(requestedSheet))
+              ) {
+                throw new ContractError("SCHEMA_INVALID", `Sheet '${String(requestedSheet)}' not found`);
+              }
+              targetSheetName = String(requestedSheet);
+            }
+
+            if (nextDistillMode !== undefined) {
+              defaultDistillMode = nextDistillMode;
+              session.distillMode = nextDistillMode;
+            }
+            if (nextModelId !== undefined) {
+              defaultModelId = nextModelId;
+              session.modelId = nextModelId;
+            }
+
+            if (targetSheetName !== (session.sheetName ?? "")) {
+              const existingRunId = findExistingRunForSheet(
+                runsDir,
+                session.sourcePath,
+                liveSourceSha256,
+                targetSheetName,
+              );
+              if (existingRunId) {
+                await openExistingRunIntoSession({
+                  runId: existingRunId,
+                  distillMode: session.distillMode,
+                  modelId: session.modelId,
+                  includeCanary: session.includeCanary,
+                });
+              } else {
+                const created = createExclusiveRunDir(runsDir, path.basename(session.sourcePath));
+                try {
+                  await diagnoseAndCompileIntoSession({
+                    runId: created.runId,
+                    outDir: created.runDir,
+                    sourcePath: session.sourcePath,
+                    sheet: targetSheetName,
+                    effectiveSheetName: targetSheetName,
+                    availableSheetsHint:
+                      insp.sheets.length > 0 ? insp.sheets : [...session.availableSheets],
+                    privacyMode: session.privacyMode,
+                    strategy: "non-ai",
+                    modelId: session.modelId,
+                    distillMode: session.distillMode,
+                    rulesPath: fs.existsSync(session.ruleStore.rulesPath)
+                      ? session.ruleStore.rulesPath
+                      : undefined,
+                    includeCanary: session.includeCanary,
+                  });
+                } catch (err) {
+                  if (created.createdByThisCall) {
+                    fs.rmSync(created.runDir, { recursive: true, force: true });
+                  }
+                  throw err;
+                }
+              }
+            }
+          } else {
+            if (nextDistillMode !== undefined) {
+              defaultDistillMode = nextDistillMode;
+              if (activeSession) activeSession.distillMode = nextDistillMode;
+            }
+            if (nextModelId !== undefined) {
+              defaultModelId = nextModelId;
+              if (activeSession) activeSession.modelId = nextModelId;
+            }
           }
 
           return {
@@ -3691,55 +4109,68 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         if (format !== "ready" && format !== "sanitized") {
           throw new ContractError("SCHEMA_INVALID", "format must be 'ready' or 'sanitized'");
         }
-        const displayName = activeSession?.sourceDisplayName ?? "dataset";
-        if (format === "sanitized") {
-          sendJson(res, 200, {
-            ok: true,
-            data: {
-              format: "sanitized",
-              snippet: buildSanitizedMcpConfigSnippet(displayName),
-            },
-          });
-          return;
-        }
+        const mcpResp = await withSessionLock(async () => {
+          const displayName = activeSession?.sourceDisplayName ?? "dataset";
+          if (format === "sanitized") {
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                data: {
+                  format: "sanitized",
+                  snippet: buildSanitizedMcpConfigSnippet(displayName),
+                },
+              },
+            };
+          }
 
-        const duckdbPath = activeSession?.outDir
-          ? path.join(activeSession.outDir, "verified_gate.duckdb")
-          : undefined;
-        if (!duckdbPath || !fs.existsSync(duckdbPath)) {
-          sendJson(res, 409, {
-            ok: false,
-            error: {
-              code: "SCHEMA_INVALID",
-              message: "Gate not compiled yet; compile verified_gate.duckdb first",
+          const duckdbPath = activeSession?.outDir
+            ? path.join(activeSession.outDir, "verified_gate.duckdb")
+            : undefined;
+          if (!duckdbPath || !fs.existsSync(duckdbPath)) {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: {
+                  code: "SCHEMA_INVALID",
+                  message: "Gate not compiled yet; compile verified_gate.duckdb first",
+                },
+              },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                format: "ready",
+                snippet: buildReadyMcpConfigSnippet({
+                  sourceFile: displayName,
+                  duckdbPath,
+                  repoRoot,
+                }),
+              },
             },
-          });
-          return;
-        }
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            format: "ready",
-            snippet: buildReadyMcpConfigSnippet({
-              sourceFile: displayName,
-              duckdbPath,
-              repoRoot,
-            }),
-          },
+          };
         });
+        sendJson(res, mcpResp.status, mcpResp.body);
         return;
       }
 
       if (method === "GET" && pathname === "/api/state") {
-        sendJson(res, 200, await buildStudioState());
+        const statePayload = await withSessionLock(() => buildStudioState());
+        sendJson(res, 200, statePayload);
         return;
       }
 
       if (method === "POST" && pathname === "/api/compile") {
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
         const env = await withSessionLock(async () => {
-          const session = requireSession();
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
           const sourceHash = session.profile?.sourceHash ?? "0".repeat(64);
-          const compileEnv = await engine.execute(
+          const compileEnv = await session.engine.execute(
             {
               type: "compile",
               sourcePath: session.sourcePath ?? "missing-source",
@@ -3765,70 +4196,75 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       }
 
       if (method === "GET" && pathname === "/api/cases") {
-        if (!activeSession) {
-          sendJson(res, 200, {
+        const casesPayload = await withSessionLock(async () => {
+          if (!activeSession) {
+            return {
+              ok: true,
+              sourceSha256: "0".repeat(64),
+              sourceDrift: false,
+              cases: [],
+            };
+          }
+          const session = activeSession;
+          const rawCases = session.caseStore.read();
+          const cases = await Promise.all(rawCases.map((c) => enrichCaseSummary(session, c)));
+          let liveSha = rawCases[0]?.sourceSha256 ?? "0".repeat(64);
+          let sourceDrift = false;
+          try {
+            liveSha = computeActualSourceSha256(session, rawCases[0]?.sourceSha256);
+            if (rawCases.some((c) => c.sourceSha256 !== liveSha)) sourceDrift = true;
+          } catch (err) {
+            if (err instanceof ContractError && err.code === "SOURCE_HASH_DRIFT") sourceDrift = true;
+            else throw err;
+          }
+          return {
             ok: true,
-            sourceSha256: "0".repeat(64),
-            sourceDrift: false,
-            cases: [],
-          });
-          return;
-        }
-        const session = activeSession;
-        const rawCases = session.caseStore.read();
-        const cases = await Promise.all(rawCases.map((c) => enrichCaseSummary(session, c)));
-        let liveSha = rawCases[0]?.sourceSha256 ?? "0".repeat(64);
-        let sourceDrift = false;
-        try {
-          liveSha = computeActualSourceSha256(session, rawCases[0]?.sourceSha256);
-          if (rawCases.some((c) => c.sourceSha256 !== liveSha)) sourceDrift = true;
-        } catch (err) {
-          if (err instanceof ContractError && err.code === "SOURCE_HASH_DRIFT") sourceDrift = true;
-          else throw err;
-        }
-        sendJson(res, 200, {
-          ok: true,
-          sourceSha256: liveSha,
-          sourceDrift,
-          cases,
+            sourceSha256: liveSha,
+            sourceDrift,
+            cases,
+          };
         });
+        sendJson(res, 200, casesPayload);
         return;
       }
 
       if (method === "GET" && pathname === "/api/outbound") {
-        if (!activeSession) {
-          sendJson(res, 200, {
+        const outboundPayload = await withSessionLock(async () => {
+          if (!activeSession) {
+            return {
+              ok: true,
+              mode: options.privacyMode ?? "offline",
+              totalBytes: 0,
+              files: [],
+            };
+          }
+          const session = activeSession;
+          const knownCols = new Set((session.profile?.columns ?? []).map((c) => c.name));
+          const inspected = await inspectOutboundFiles(
+            session.outDir,
+            summaryPseudonymKey,
+            options.nerBackend,
+            knownCols,
+          );
+          return {
             ok: true,
-            mode: options.privacyMode ?? "offline",
-            totalBytes: 0,
-            files: [],
-          });
-          return;
-        }
-        const session = activeSession;
-        const knownCols = new Set((session.profile?.columns ?? []).map((c) => c.name));
-        const inspected = await inspectOutboundFiles(
-          session.outDir,
-          summaryPseudonymKey,
-          options.nerBackend,
-          knownCols,
-        );
-        sendJson(res, 200, {
-          ok: true,
-          mode: session.privacyMode,
-          totalBytes: inspected.totalBytes,
-          files: inspected.files,
+            mode: session.privacyMode,
+            totalBytes: inspected.totalBytes,
+            files: inspected.files,
+          };
         });
+        sendJson(res, 200, outboundPayload);
         return;
       }
 
       if (method === "GET" && pathname === "/api/verify") {
         const verifyPayload = await withSessionLock(async () => {
+          const activeEngine = activeSession?.engine ?? launcherEngine;
           const chainCheck = verifyAuditChain({
             schema: "dataclinic.audit-chain/v1",
-            entries: [...engine.auditEntries],
+            entries: [...activeEngine.auditEntries],
           });
-          const nodes = engine.auditEntries.map((entry) => ({
+          const nodes = activeEngine.auditEntries.map((entry) => ({
             seq: entry.seq,
             command: entry.command,
             ok: entry.ok,
@@ -3986,57 +4422,66 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
       const evidenceMatch = pathname.match(/^\/api\/cases\/([^/]+)\/evidence$/);
       if (method === "GET" && evidenceMatch) {
-        const session = requireSession();
         const caseId = safeDecodePathParam(evidenceMatch[1]);
-        const env = await engine.execute({ type: "get_case_evidence", caseId }, "human-operator");
-        if (!env.ok) {
-          sendJson(res, httpStatusForErrorCode(env.error.code), env);
-          return;
-        }
-        const targetCase = (env.data as { case: Case }).case;
-        const enriched = enrichCaseDetail(session, targetCase);
-        if (enriched.columnProfile) {
-          enriched.columnProfile = await maskColumnProfile(session, enriched.columnProfile);
-        }
-        const explicitCol =
-          typeof targetCase.uiHints?.column === "string" && targetCase.uiHints.column.trim()
-            ? targetCase.uiHints.column.trim()
-            : undefined;
-        const primaryCol = explicitCol ?? enriched.columns[0] ?? resolveColumnHintForCase(session, targetCase);
-        const finding = targetCase.findingId ? session.findingsById.get(targetCase.findingId) : undefined;
-        const columnSummary = await computeColumnSummary({
-          ws: session.ws,
-          profile: session.profile,
-          targetCase,
-          primaryCol,
-          finding,
-          excludedColumns: session.latestExcludedColumns,
-          extraSensitiveColumns: session.extraSensitiveColumns,
-          rules: session.ruleStore.read().rules,
-          includeCanary: session.includeCanary,
-          isCompiled: isGateCompiledForCurrentManifest(session),
-          compiledOpsJson:
-            (targetCase.findingId ? session.lastCompiledOpsByFindingId.get(targetCase.findingId) : undefined) ??
-            session.lastCompiledOpsByCaseId.get(targetCase.caseId),
-          pseudonymKey: summaryPseudonymKey,
-          nerBackend: options.nerBackend,
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        const evResp = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          const env = await session.engine.execute({ type: "get_case_evidence", caseId }, "human-operator");
+          if (!env.ok) {
+            return { status: httpStatusForErrorCode(env.error.code), body: env };
+          }
+          const targetCase = (env.data as { case: Case }).case;
+          const enriched = enrichCaseDetail(session, targetCase);
+          if (enriched.columnProfile) {
+            enriched.columnProfile = await maskColumnProfile(session, enriched.columnProfile);
+          }
+          const explicitCol =
+            typeof targetCase.uiHints?.column === "string" && targetCase.uiHints.column.trim()
+              ? targetCase.uiHints.column.trim()
+              : undefined;
+          const primaryCol = explicitCol ?? enriched.columns[0] ?? resolveColumnHintForCase(session, targetCase);
+          const finding = targetCase.findingId ? session.findingsById.get(targetCase.findingId) : undefined;
+          const columnSummary = await computeColumnSummary({
+            ws: session.ws,
+            profile: session.profile,
+            targetCase,
+            primaryCol,
+            finding,
+            excludedColumns: session.latestExcludedColumns,
+            extraSensitiveColumns: session.extraSensitiveColumns,
+            rules: session.ruleStore.read().rules,
+            includeCanary: session.includeCanary,
+            isCompiled: isGateCompiledForCurrentManifest(session),
+            compiledOpsJson:
+              (targetCase.findingId ? session.lastCompiledOpsByFindingId.get(targetCase.findingId) : undefined) ??
+              session.lastCompiledOpsByCaseId.get(targetCase.caseId),
+            pseudonymKey: summaryPseudonymKey,
+            nerBackend: options.nerBackend,
+          });
+          if (columnSummary) {
+            enriched.columnSummary = columnSummary;
+          }
+          return {
+            status: 200,
+            body: {
+              ...env,
+              data: {
+                ...(env.data as Record<string, unknown>),
+                view: enriched,
+                ...(columnSummary ? { columnSummary } : {}),
+              },
+            },
+          };
         });
-        if (columnSummary) {
-          enriched.columnSummary = columnSummary;
-        }
-        sendJson(res, 200, {
-          ...env,
-          data: {
-            ...(env.data as Record<string, unknown>),
-            view: enriched,
-            ...(columnSummary ? { columnSummary } : {}),
-          },
-        });
+        sendJson(res, evResp.status, evResp.body);
         return;
       }
 
       const decideMatch = pathname.match(/^\/api\/cases\/([^/]+)\/decide$/);
       if (method === "POST" && decideMatch) {
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
         requireSession();
         const caseId = safeDecodePathParam(decideMatch[1]);
         const body = await readJsonBody(req);
@@ -4070,10 +4515,13 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           ...(capabilityToken !== undefined ? { capabilityToken } : {}),
         };
 
-        const env = (await engine.execute(command, "human-operator")) as Envelope<{
-          caseVersion: string;
-          status: CaseStatus;
-        }>;
+        const env = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          return (await session.engine.execute(command, "human-operator")) as Envelope<{
+            caseVersion: string;
+            status: CaseStatus;
+          }>;
+        });
         if (!env.ok) {
           sendJson(res, httpStatusForErrorCode(env.error.code), env);
           return;
@@ -4089,176 +4537,205 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       }
 
       if (method === "GET" && pathname === "/api/rules") {
-        if (!activeSession) {
-          sendJson(res, 200, {
+        const rulesPayload = await withSessionLock(async () => {
+          if (!activeSession) {
+            return {
+              ok: true,
+              version: 0,
+              rulesSha256: computeRulesetSha256([]),
+              rules: [],
+              backtests: {},
+            };
+          }
+          const session = activeSession;
+          const rulesFile = session.ruleStore.read();
+          const backtests: Record<string, BacktestReport> = {};
+          for (const [id, report] of session.backtestCache.entries()) {
+            backtests[id] = report;
+          }
+          return {
             ok: true,
-            version: 0,
-            rulesSha256: computeRulesetSha256([]),
-            rules: [],
-            backtests: {},
-          });
-          return;
-        }
-        const session = activeSession;
-        const rulesFile = session.ruleStore.read();
-        const backtests: Record<string, BacktestReport> = {};
-        for (const [id, report] of session.backtestCache.entries()) {
-          backtests[id] = report;
-        }
-        sendJson(res, 200, {
-          ok: true,
-          version: rulesFile.version,
-          rulesSha256: rulesFile.rules_sha256,
-          rules: rulesFile.rules,
-          backtests,
+            version: rulesFile.version,
+            rulesSha256: rulesFile.rules_sha256,
+            rules: rulesFile.rules,
+            backtests,
+          };
         });
+        sendJson(res, 200, rulesPayload);
         return;
       }
 
       if (method === "POST" && pathname === "/api/rules/distill") {
-        const session = requireSession();
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        requireSession();
         const body = await readJsonBody(req);
         const caseId = typeof body.caseId === "string" ? body.caseId : "";
         const reason = typeof body.reason === "string" ? body.reason.trim() : "";
         const rejectFirst = body.rejectFirst === true;
-        const autoBacktest =
-          body.autoBacktest === undefined ? Boolean(session.ws) : body.autoBacktest === true;
+        const explicitAutoBacktest = body.autoBacktest;
         const suppliedSourceSha = typeof body.sourceSha256 === "string" ? body.sourceSha256 : "";
         const suppliedCaseVersion = typeof body.caseVersion === "string" ? body.caseVersion : "";
 
-        if (rejectFirst) {
-          const rejectEnv = await engine.execute(
-            {
-              type: "decide",
+        const distillResp = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          const autoBacktest =
+            explicitAutoBacktest === undefined ? Boolean(session.ws) : explicitAutoBacktest === true;
+
+          if (rejectFirst) {
+            const rejectEnv = await session.engine.execute(
+              {
+                type: "decide",
+                caseId,
+                sourceSha256: suppliedSourceSha,
+                caseVersion: suppliedCaseVersion,
+                to: "REJECTED",
+                reason,
+              },
+              "human-operator",
+            );
+            if (!rejectEnv.ok) {
+              return { status: httpStatusForErrorCode(rejectEnv.error.code), body: rejectEnv };
+            }
+            broadcast("case_updated", {
               caseId,
-              sourceSha256: suppliedSourceSha,
-              caseVersion: suppliedCaseVersion,
-              to: "REJECTED",
-              reason,
+              status: "REJECTED",
+              caseVersion: rejectEnv.caseVersion,
+              auditSeq: rejectEnv.audit.seq,
+            });
+          } else {
+            // M2: Enforce sourceSha256 + caseVersion optimistic lock before executing distill
+            const targetCase = session.caseStore.read().find((item) => item.caseId === caseId);
+            if (!targetCase) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: { code: "SCHEMA_INVALID", message: `Unknown case '${caseId}'` },
+                },
+              };
+            }
+            const actualSha = computeActualSourceSha256(session, targetCase.sourceSha256);
+            if (actualSha !== targetCase.sourceSha256) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: { code: "SOURCE_HASH_DRIFT", message: "Source changed; rescan required" },
+                },
+              };
+            }
+            if (!suppliedSourceSha || suppliedSourceSha !== targetCase.sourceSha256) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: { code: "SOURCE_HASH_DRIFT", message: "Client source binding is missing or stale" },
+                },
+              };
+            }
+            if (!suppliedCaseVersion || suppliedCaseVersion !== caseVersion(targetCase)) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: { code: "STALE_CASE_VERSION", message: "Case changed; reload before distilling" },
+                },
+              };
+            }
+          }
+
+          const distillEnv = (await session.engine.execute(
+            { type: "distill", caseId, reason },
+            "human-operator",
+          )) as Envelope<{ ruleId: string }>;
+
+          if (!distillEnv.ok) {
+            return { status: httpStatusForErrorCode(distillEnv.error.code), body: distillEnv };
+          }
+
+          const ruleId = distillEnv.data.ruleId;
+          broadcast("rule_distilled", { caseId, ruleId, auditSeq: distillEnv.audit.seq });
+
+          let backtestSummary: { passed: number; failed: number; contradictions: number } | null = null;
+          let finalAudit = distillEnv.audit;
+          if (autoBacktest) {
+            const btEnv = (await session.engine.execute(
+              { type: "backtest", ruleId },
+              "human-operator",
+            )) as Envelope<{ passed: number; failed: number; contradictions: number }>;
+            if (!btEnv.ok) {
+              return { status: httpStatusForErrorCode(btEnv.error.code), body: btEnv };
+            }
+            backtestSummary = btEnv.data;
+            finalAudit = btEnv.audit;
+            broadcast("rule_backtested", { ruleId, summary: btEnv.data, auditSeq: btEnv.audit.seq });
+          }
+
+          const updatedCase = session.caseStore.read().find((item) => item.caseId === caseId);
+          const updatedRule = session.ruleStore.getRule(ruleId) as ClinicRule;
+
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                ruleId,
+                rule: updatedRule,
+                backtestSummary,
+                backtest: session.backtestCache.get(ruleId) ?? null,
+                caseStatus: updatedCase?.status ?? null,
+                caseVersion: updatedCase ? caseVersion(updatedCase) : null,
+              },
+              ...(updatedCase ? { caseVersion: caseVersion(updatedCase) } : {}),
+              audit: finalAudit,
             },
-            "human-operator",
-          );
-          if (!rejectEnv.ok) {
-            sendJson(res, httpStatusForErrorCode(rejectEnv.error.code), rejectEnv);
-            return;
-          }
-          broadcast("case_updated", {
-            caseId,
-            status: "REJECTED",
-            caseVersion: rejectEnv.caseVersion,
-            auditSeq: rejectEnv.audit.seq,
-          });
-        } else {
-          // M2: Enforce sourceSha256 + caseVersion optimistic lock before executing distill
-          const targetCase = session.caseStore.read().find((item) => item.caseId === caseId);
-          if (!targetCase) {
-            sendJson(res, 400, {
-              ok: false,
-              error: { code: "SCHEMA_INVALID", message: `Unknown case '${caseId}'` },
-            });
-            return;
-          }
-          const actualSha = computeActualSourceSha256(session, targetCase.sourceSha256);
-          if (actualSha !== targetCase.sourceSha256) {
-            sendJson(res, 409, {
-              ok: false,
-              error: { code: "SOURCE_HASH_DRIFT", message: "Source changed; rescan required" },
-            });
-            return;
-          }
-          if (!suppliedSourceSha || suppliedSourceSha !== targetCase.sourceSha256) {
-            sendJson(res, 409, {
-              ok: false,
-              error: { code: "SOURCE_HASH_DRIFT", message: "Client source binding is missing or stale" },
-            });
-            return;
-          }
-          if (!suppliedCaseVersion || suppliedCaseVersion !== caseVersion(targetCase)) {
-            sendJson(res, 409, {
-              ok: false,
-              error: { code: "STALE_CASE_VERSION", message: "Case changed; reload before distilling" },
-            });
-            return;
-          }
-        }
-
-        const distillEnv = (await engine.execute(
-          { type: "distill", caseId, reason },
-          "human-operator",
-        )) as Envelope<{ ruleId: string }>;
-
-        if (!distillEnv.ok) {
-          sendJson(res, httpStatusForErrorCode(distillEnv.error.code), distillEnv);
-          return;
-        }
-
-        const ruleId = distillEnv.data.ruleId;
-        broadcast("rule_distilled", { caseId, ruleId, auditSeq: distillEnv.audit.seq });
-
-        let backtestSummary: { passed: number; failed: number; contradictions: number } | null = null;
-        let finalAudit = distillEnv.audit;
-        if (autoBacktest) {
-          const btEnv = (await engine.execute(
-            { type: "backtest", ruleId },
-            "human-operator",
-          )) as Envelope<{ passed: number; failed: number; contradictions: number }>;
-          if (!btEnv.ok) {
-            sendJson(res, httpStatusForErrorCode(btEnv.error.code), btEnv);
-            return;
-          }
-          backtestSummary = btEnv.data;
-          finalAudit = btEnv.audit;
-          broadcast("rule_backtested", { ruleId, summary: btEnv.data, auditSeq: btEnv.audit.seq });
-        }
-
-        const updatedCase = session.caseStore.read().find((item) => item.caseId === caseId);
-        const updatedRule = session.ruleStore.getRule(ruleId) as ClinicRule;
-
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            ruleId,
-            rule: updatedRule,
-            backtestSummary,
-            backtest: session.backtestCache.get(ruleId) ?? null,
-            caseStatus: updatedCase?.status ?? null,
-            caseVersion: updatedCase ? caseVersion(updatedCase) : null,
-          },
-          ...(updatedCase ? { caseVersion: caseVersion(updatedCase) } : {}),
-          audit: finalAudit,
+          };
         });
+
+        sendJson(res, distillResp.status, distillResp.body);
         return;
       }
 
       const backtestMatch = pathname.match(/^\/api\/rules\/([^/]+)\/backtest$/);
       if (method === "POST" && backtestMatch) {
-        const session = requireSession();
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        requireSession();
         const ruleId = safeDecodePathParam(backtestMatch[1]);
-        const env = (await engine.execute({ type: "backtest", ruleId }, "human-operator")) as Envelope<{
-          passed: number;
-          failed: number;
-          contradictions: number;
-        }>;
-        if (!env.ok) {
-          sendJson(res, httpStatusForErrorCode(env.error.code), env);
-          return;
-        }
-        broadcast("rule_backtested", { ruleId, summary: env.data, auditSeq: env.audit.seq });
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            summary: env.data,
-            report: session.backtestCache.get(ruleId) ?? null,
-            rule: session.ruleStore.getRule(ruleId) ?? null,
-          },
-          audit: env.audit,
+        const btResp = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          const env = (await session.engine.execute({ type: "backtest", ruleId }, "human-operator")) as Envelope<{
+            passed: number;
+            failed: number;
+            contradictions: number;
+          }>;
+          if (!env.ok) {
+            return { status: httpStatusForErrorCode(env.error.code), body: env };
+          }
+          broadcast("rule_backtested", { ruleId, summary: env.data, auditSeq: env.audit.seq });
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                summary: env.data,
+                report: session.backtestCache.get(ruleId) ?? null,
+                rule: session.ruleStore.getRule(ruleId) ?? null,
+              },
+              audit: env.audit,
+            },
+          };
         });
+        sendJson(res, btResp.status, btResp.body);
         return;
       }
 
       const commitMatch = pathname.match(/^\/api\/rules\/([^/]+)\/commit$/);
       if (method === "POST" && commitMatch) {
-        const session = requireSession();
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        requireSession();
         const ruleId = safeDecodePathParam(commitMatch[1]);
         const body = await readJsonBody(req);
         const caseId = body.caseId as string;
@@ -4292,34 +4769,40 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           ...(capabilityToken !== undefined ? { capabilityToken } : {}),
         };
 
-        const env = (await engine.execute(command, "human-operator")) as Envelope<{
-          ruleId: string;
-          stage: RuleStage;
-        }>;
-        if (!env.ok) {
-          sendJson(res, httpStatusForErrorCode(env.error.code), env);
-          return;
-        }
+        const commitResp = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          const env = (await session.engine.execute(command, "human-operator")) as Envelope<{
+            ruleId: string;
+            stage: RuleStage;
+          }>;
+          if (!env.ok) {
+            return { status: httpStatusForErrorCode(env.error.code), body: env };
+          }
 
-        const updatedCase = session.caseStore.read().find((item) => item.caseId === caseId);
-        broadcast("rule_committed", {
-          ruleId,
-          stage: env.data.stage,
-          caseId,
-          caseStatus: updatedCase?.status ?? null,
-          auditSeq: env.audit.seq,
-        });
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            ...env.data,
-            rule: session.ruleStore.getRule(ruleId) ?? null,
+          const updatedCase = session.caseStore.read().find((item) => item.caseId === caseId);
+          broadcast("rule_committed", {
+            ruleId,
+            stage: env.data.stage,
+            caseId,
             caseStatus: updatedCase?.status ?? null,
-            caseVersion: updatedCase ? caseVersion(updatedCase) : null,
-          },
-          ...(updatedCase ? { caseVersion: caseVersion(updatedCase) } : {}),
-          audit: env.audit,
+            auditSeq: env.audit.seq,
+          });
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                ...env.data,
+                rule: session.ruleStore.getRule(ruleId) ?? null,
+                caseStatus: updatedCase?.status ?? null,
+                caseVersion: updatedCase ? caseVersion(updatedCase) : null,
+              },
+              ...(updatedCase ? { caseVersion: caseVersion(updatedCase) } : {}),
+              audit: env.audit,
+            },
+          };
         });
+        sendJson(res, commitResp.status, commitResp.body);
         return;
       }
 
@@ -4378,54 +4861,72 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       }
 
       if ((method === "GET" || method === "POST") && pathname === "/api/export-replay") {
-        const session = requireSession();
-        const rawCases = session.caseStore.read();
-        const replayResult = await buildReplayPayload(
-          {
-            cases: rawCases,
-            auditEntries: engine.auditEntries,
-            conservation: computeConservation(session, rawCases),
-            excludedColumns: session.latestExcludedColumns,
-            meteringSummary: session.meteringSummary,
-          },
-          {
-            nerBackend: options.nerBackend,
-            requireNer: options.requireNerOnReplay,
-          },
-        );
+        const expectedEpoch = sessionEpoch;
+        const expectedSessionId = activeSession?.sessionId ?? null;
+        const exportFormat = parsedUrl.searchParams.get("format");
+        const exported = await withSessionLock(async () => {
+          const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          const rawCases = session.caseStore.read();
+          const replayResult = await buildReplayPayload(
+            {
+              cases: rawCases,
+              auditEntries: session.engine.auditEntries,
+              conservation: computeConservation(session, rawCases),
+              excludedColumns: session.latestExcludedColumns,
+              meteringSummary: session.meteringSummary,
+            },
+            {
+              nerBackend: options.nerBackend,
+              requireNer: options.requireNerOnReplay,
+            },
+          );
 
-        broadcast("replay_exported", {
-          payloadSha256: replayResult.payloadSha256,
-          entryCount: replayResult.chainVerification.entryCount,
-          caseCount: replayResult.payload.cases.length,
-          nerEnabled: replayResult.nerEnabled,
-          privacyWarnings: replayResult.privacyWarnings,
+          broadcast("replay_exported", {
+            payloadSha256: replayResult.payloadSha256,
+            entryCount: replayResult.chainVerification.entryCount,
+            caseCount: replayResult.payload.cases.length,
+            nerEnabled: replayResult.nerEnabled,
+            privacyWarnings: replayResult.privacyWarnings,
+          });
+
+          const warningHeader: Record<string, string> =
+            replayResult.privacyWarnings.length > 0
+              ? { "X-Privacy-Warnings": encodeURIComponent(replayResult.privacyWarnings.join(" | ")) }
+              : {};
+
+          if (exportFormat === "json") {
+            return {
+              kind: "json" as const,
+              warningHeader,
+              body: JSON.stringify(replayResult.payload),
+            };
+          }
+
+          const safeHeader = await redactReplayData({ sourceFile: session.sourceDisplayName });
+          const html = renderReplayHtml(replayResult.payload, {
+            sourceFile: safeHeader.data.sourceFile,
+            healthScore: session.latestHealthIndex?.score,
+            healthGrade: session.latestHealthIndex?.grade,
+          });
+          return {
+            kind: "html" as const,
+            warningHeader,
+            body: html,
+          };
         });
 
-        const warningHeader =
-          replayResult.privacyWarnings.length > 0
-            ? { "X-Privacy-Warnings": encodeURIComponent(replayResult.privacyWarnings.join(" | ")) }
-            : {};
-
-        if (parsedUrl.searchParams.get("format") === "json") {
+        if (exported.kind === "json") {
           res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
             "Cross-Origin-Resource-Policy": "same-origin",
-            ...warningHeader,
+            ...exported.warningHeader,
           });
-          res.end(JSON.stringify(replayResult.payload));
+          res.end(exported.body);
           return;
         }
-
-        const safeHeader = await redactReplayData({ sourceFile: session.sourceDisplayName });
-        const html = renderReplayHtml(replayResult.payload, {
-          sourceFile: safeHeader.data.sourceFile,
-          healthScore: session.latestHealthIndex?.score,
-          healthGrade: session.latestHealthIndex?.grade,
-        });
 
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -4434,11 +4935,11 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           "X-Content-Type-Options": "nosniff",
           "X-Frame-Options": "DENY",
           "Cross-Origin-Resource-Policy": "same-origin",
-          ...warningHeader,
+          ...exported.warningHeader,
           "Content-Security-Policy":
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
         });
-        res.end(html);
+        res.end(exported.body);
         return;
       }
 
@@ -4495,7 +4996,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     port: actualPort,
     url,
     sessionToken,
-    engine,
+    get engine() {
+      return activeSession?.engine ?? launcherEngine;
+    },
     authority,
     get caseStore() {
       return activeSession?.caseStore ?? fallbackCaseStore;
@@ -4526,13 +5029,15 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());
       });
-      if (activeSession?.ownsWs && activeSession.ws) {
-        try {
-          await activeSession.ws.close();
-        } catch {
-          // Ignore workspace close errors
+      await withSessionLock(async () => {
+        if (activeSession?.ownsWs && activeSession.ws) {
+          try {
+            await activeSession.ws.close();
+          } catch {
+            // Ignore workspace close errors
+          }
         }
-      }
+      });
     },
   };
 }

@@ -893,6 +893,7 @@ async function cmdStudio(argv: string[]): Promise<void> {
           sourcePath,
           runbooksDir,
           ws,
+          ownsInitialWorkspace: Boolean(ws),
           plugin,
           findings: report?.findings,
           healthIndex: report?.healthIndex
@@ -935,7 +936,6 @@ async function cmdStudio(argv: string[]): Promise<void> {
   const shutdown = async () => {
     await handle.close();
     await nerRuntime?.close();
-    await ws?.close();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
