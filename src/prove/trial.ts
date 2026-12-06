@@ -4,7 +4,7 @@ import { RepairOpSchema, type RepairOp, type RiskTier } from '../contracts/repai
 import { ContractError } from '../contracts/envelope.js';
 import { canonicalJson } from '../contracts/case.js';
 import { quoteIdent } from '../csv-loader.js';
-import { validateSafeWhereSql } from '../dsl.js';
+import { normalizeDictionaryMapping, validateSafeWhereSql } from '../dsl.js';
 import { hash, readSnapshot, rowHash, extractControlTotals, controlTotals, type Row } from './control-totals.js';
 import { computeResidual, expectedStripDotZero, isSentinel } from './residual.js';
 export interface TrialResult { fingerprint:string; rowsChanged:number; changeRatio:number; residual:number; violations:string[]; riskTier:RiskTier; columns:string[]; cellDiffSamples:{rowId:string|number|null;column:string;before:unknown;after:unknown}[]; rows:Row[]; quarantined:Row[]; rollbackVerified:boolean }
@@ -93,20 +93,23 @@ function extractReferencedColumnsFromSql(sql: string, knownColumns: readonly str
   return [...referenced];
 }
 function orderOpsForTrial(ops: readonly RepairOp[]): RepairOp[] {
-  // Execute row-partitioning ops (QuarantineRows, DeduplicateExactRows) against untouched raw
-  // snapshot rows before column normalizations or column drops so repairs cannot manufacture
-  // synthetic duplicates and column drops cannot break dedup, while preserving caller order
-  // between QuarantineRows and DeduplicateExactRows.
-  const rowPartitionOps: RepairOp[] = [];
+  // Always execute QuarantineRows -> DeduplicateExactRows -> column transforms to match
+  // `previewRepairOpsWithSavepoint` (`src/dsl.ts`) and `compileVerifiedDuckDbGate`
+  // (`src/gate/duckdb-compiler.ts`): Quarantine always wins on rows matching both, and dedup
+  // always compares untouched raw rows before column normalizations or column drops.
+  const quarantineOps: RepairOp[] = [];
+  const dedupOps: RepairOp[] = [];
   const columnTransformOps: RepairOp[] = [];
   for (const op of ops) {
-    if (op.op === 'QuarantineRows' || op.op === 'DeduplicateExactRows') {
-      rowPartitionOps.push(op);
+    if (op.op === 'QuarantineRows') {
+      quarantineOps.push(op);
+    } else if (op.op === 'DeduplicateExactRows') {
+      dedupOps.push(op);
     } else {
       columnTransformOps.push(op);
     }
   }
-  return [...rowPartitionOps, ...columnTransformOps];
+  return [...quarantineOps, ...dedupOps, ...columnTransformOps];
 }
 function select(db:DatabaseSync,sql:string,primaryKey:string): {rows:Row[];key:string} {
   if(!singleSelect(sql)) throw new ContractError('SCHEMA_INVALID','Expected single read-only selector');
@@ -161,10 +164,18 @@ export function trialCandidate(file:string, ops:RepairOp[], primaryKey='_row_id'
         let partition:Row[]=[];
         if(op.op==='DropRedundantColumns') for(const c of new Set(op.columns)) db.exec(`ALTER TABLE dataset DROP COLUMN ${q(c)}`);
         else if(op.op==='NormalizeColumnFormat' || op.op==='MapDictionaryValue') {
-          if (op.op === 'MapDictionaryValue' && op.whereSql) {
-            const whereCheck = validateSafeWhereSql(op.whereSql, new Set(names));
-            if (!whereCheck.ok) {
-              throw new ContractError('SCHEMA_INVALID', whereCheck.reason);
+          let normalizedMapping: Map<string, string | null> | undefined;
+          if (op.op === 'MapDictionaryValue') {
+            const mapCheck = normalizeDictionaryMapping(op.mapping);
+            if (!mapCheck.ok) {
+              throw new ContractError('SCHEMA_INVALID', mapCheck.reason);
+            }
+            normalizedMapping = mapCheck.normalized;
+            if (op.whereSql) {
+              const whereCheck = validateSafeWhereSql(op.whereSql, new Set(names));
+              if (!whereCheck.ok) {
+                throw new ContractError('SCHEMA_INVALID', whereCheck.reason);
+              }
             }
           }
           const eligible=op.op==='MapDictionaryValue' && op.whereSql?new Set(select(db,`SELECT _row_id FROM dataset WHERE (${op.whereSql})`,primaryKey).rows.map(r=>r._row_id)):null;
@@ -173,10 +184,8 @@ export function trialCandidate(file:string, ops:RepairOp[], primaryKey='_row_id'
             const v=r[op.column]; let next=v;
             if(op.op==='MapDictionaryValue') {
               if((!eligible || eligible.has(r._row_id)) && v!==null) {
-                const rawKey = String(v);
-                const trimmedKey = rawKey.trim();
-                if (Object.hasOwn(op.mapping, rawKey)) next = op.mapping[rawKey];
-                else if (Object.hasOwn(op.mapping, trimmedKey)) next = op.mapping[trimmedKey];
+                const trimmedKey = String(v).trim();
+                if (normalizedMapping!.has(trimmedKey)) next = normalizedMapping!.get(trimmedKey)!;
               }
             }
             else if(v!==null) {

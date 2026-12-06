@@ -118,10 +118,14 @@ function filterRegressionEntriesByScope(
   let skippedUnrelatedCount = 0;
   for (const entry of entries) {
     let included = false;
+    const entryIsMultiSheet = Boolean(entry.datasetKey && entry.datasetKey.includes(":sheet:"));
     if (isMultiSheetDataset) {
       // Multi-sheet workbooks share one raw file SHA-256 across sheets:
       // isolate regression checks strictly by matching datasetKey (including :sheet:<name>).
       included = entry.datasetKey === datasetKey;
+    } else if (entryIsMultiSheet) {
+      // Non-sheet or un-keyed runs must never inherit sheet-scoped entries via shared raw sourceSha256.
+      included = false;
     } else {
       const matchesSource = entry.sourceSha256 === sourceSha256;
       const matchesDataset =
@@ -177,10 +181,9 @@ function checkContradiction(
         }
       }
 
-      if (
-        includedLower.size > 0 &&
-        (entry.decision === "rejected" || entry.decision === "skipped")
-      ) {
+      if (includedLower.size > 0) {
+        // Check explicit preservedTokens regardless of decision (e.g. 'approved' Option A on a
+        // mixed-sentinel case records preservedTokens alongside decision='approved').
         const preserved = (entry.preservedTokens ?? []).map((t) => t.trim().toLowerCase());
         const overlap = preserved.find((t) => includedLower.has(t));
         if (overlap) {

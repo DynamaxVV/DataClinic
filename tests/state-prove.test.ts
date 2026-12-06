@@ -136,7 +136,7 @@ test('B-1 compound normalization then quarantine retains original records and ac
  const result=trialCandidate(file,[normalize('strip_dot_zero'),{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset WHERE _row_id=1'}},{...base,op:'DeduplicateExactRows',columns:['id']}],'id');
  assert.equal(result.residual,0);assert.equal(result.quarantined[0].value,'120.0');assert.equal(result.rows[0].value,'120');assert.equal(result.rows.length+result.quarantined.length,3);
  const dedupFirst=trialCandidate(file,[{...base,op:'DeduplicateExactRows',columns:['id']},{...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset'}}],'id');
- assert.equal(dedupFirst.residual,0);assert.equal(dedupFirst.rows.length,0);assert.equal(dedupFirst.quarantined.length,2);
+ assert.equal(dedupFirst.residual,0);assert.equal(dedupFirst.rows.length,0);assert.equal(dedupFirst.quarantined.length,3);
 }));
 test('M-1 rejection audits retain requested target on busy locks, missing cases and corrupt manifests',()=>fixture(dir=>{
  const file=path.join(dir,'cases.json'),events:CaseAudit[]=[];writeManifest(file,[fresh()]);const store=new CaseStore(file,e=>events.push(e));
@@ -340,4 +340,123 @@ test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespac
   assert.ok(qUpper.columns.includes('code'),`expected canonical lowercase 'code' in extracted columns for: ${sql}`);
   assert.equal(selectAndDecide([candidate('q-ci',qUpper)],pb).status,'AWAITING_HUMAN');
  }
+
+ // 9. R2 M9: Quarantine ALWAYS runs before DeduplicateExactRows (2 identical rows: quarantine row 1 keeps row 2, 0 deduplicated)
+ //    and MapDictionaryValue normalizes whitespace-bearing mapping keys consistently & rejects conflicting trimmed keys
+ const identicalTwoFile=path.join(dir,'identical-two.sqlite');
+ {
+  const db=new DatabaseSync(identicalTwoFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT); INSERT INTO dataset VALUES (1,'a',' 120.0 '),(2,'a',' 120.0 ')");
+  db.close();
+ }
+ const qBeforeDedup=trialCandidate(identicalTwoFile,[
+  {...base,op:'DeduplicateExactRows',columns:['id','value']},
+  {...base,op:'QuarantineRows',conflictKind:'test',selector:{sql:'SELECT _row_id FROM dataset WHERE _row_id=1'}},
+ ],'id');
+ assert.equal(qBeforeDedup.residual,0);
+ assert.equal(qBeforeDedup.quarantined.length,1);
+ assert.equal(qBeforeDedup.rows.length,1,'QuarantineRows must run before DeduplicateExactRows so row 2 survives instead of being deduped');
+
+ const trimmedKeyMap=trialCandidate(identicalTwoFile,[
+  {...base,op:'MapDictionaryValue',column:'value',mapping:{' 120.0 ':'120'}},
+ ],'id');
+ assert.equal(trimmedKeyMap.residual,0);
+ assert.deepEqual(trimmedKeyMap.rows.map(r=>r.value),['120','120']);
+ assert.throws(
+  ()=>trialCandidate(identicalTwoFile,[
+   {...base,op:'MapDictionaryValue',column:'value',mapping:{'120.0':'120',' 120.0 ':'999'}},
+  ],'id'),
+  {code:'SCHEMA_INVALID'},
+ );
 }));
+
+test('R2 M11 & M12: rule-specific suppression in reconcileStudioCases and ARCHIVED fingerprint reopen without duplicates',async()=>{
+ const {reconcileStudioCases}=await import('../src/state-machine.js');
+ const {createRuleDraft}=await import('../src/rules/schema.js');
+
+ const makeGateCase=(overrides:Partial<import('../src/types.js').GateCaseFile>={}):import('../src/types.js').GateCaseFile=>({
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  kind:'entity_topology',
+  severity:'high',
+  routingGate:'hold_for_human',
+  status:'pending_review',
+  title:'主键冲突',
+  columns:['id'],
+  affectedCount:2,
+  findingFingerprint:'fp-v1',
+  options:[{key:'Q',label:'隔离',ops:[{op:'QuarantineRows',findingId:'nonai-dup-pk-id',conflictKind:'entity_topology',selector:{type:'ids',rowIds:[1,2]},reason:'conflict'}]}],
+  selectedOptionKey:null,
+  approvedOps:[],
+  actor:'unassigned',
+  updatedAt:'2026-12-06T00:00:00Z',
+  ...overrides,
+ });
+
+ // M11: unrelated active rule MUST NOT allow dropping a missing COMPILED/APPROVED/QUARANTINED case
+ const missingCompiled:Case={
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'COMPILED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{columns:['id']},
+ };
+ const unrelatedRule={
+  ...createRuleDraft({id:'r-unrelated',type:'sentinel_override',column:'备注',excludeTokens:['无'],rationale:'无关规则'}),
+  stage:'enforced' as const,
+ };
+ const nonSkipRoutingRule={
+  ...createRuleDraft({id:'r-quarantine-only',type:'conflict_routing_policy',findingPattern:'nonai-dup-pk-',route:'quarantine',rationale:'非skip路由不会隐藏病灶'}),
+  stage:'enforced' as const,
+ };
+ assert.throws(
+  ()=>reconcileStudioCases([missingCompiled],[],{activeRules:[unrelatedRule]}),
+  {code:'ILLEGAL_TRANSITION'},
+ );
+ assert.throws(
+  ()=>reconcileStudioCases([missingCompiled],[],{activeRules:[nonSkipRoutingRule]}),
+  {code:'ILLEGAL_TRANSITION'},
+ );
+
+ // Matching active skip rule cleanly suppresses the missing COMPILED case
+ const matchingSkipRule={
+  ...createRuleDraft({id:'r-skip-pk',type:'conflict_routing_policy',findingPattern:'nonai-dup-pk-',route:'skip',rationale:'跳过该主键冲突'}),
+  stage:'enforced' as const,
+ };
+ const suppressedOk=reconcileStudioCases([missingCompiled],[],{activeRules:[matchingSkipRule]});
+ assert.equal(suppressedOk.cases.length,0);
+
+ // M12: ARCHIVED case with SAME affectedCount (2 === 2) but CHANGED findingFingerprint MUST reopen and NOT retain stale ARCHIVED
+ const archivedSameCountDiffFp:Case={
+  caseId:'case-001-nonai-dup-pk-id',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'ARCHIVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v1'},
+ };
+ const baselineV2=makeGateCase({affectedCount:2,findingFingerprint:'fp-v2'});
+ const reopenedRes=reconcileStudioCases([archivedSameCountDiffFp],[baselineV2]);
+ assert.equal(reopenedRes.cases.length,1,'must not retain stale ARCHIVED alongside reopened pending_review');
+ assert.equal(reopenedRes.cases[0].status,'pending_review');
+ assert.equal(reopenedRes.newCases.length,1);
+ assert.equal(reopenedRes.reconciledStudioCases.length,1);
+ assert.equal(reopenedRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+
+ // Second pass when caller persisted both stale ARCHIVED and reopened APPROVED case: drop superseded ARCHIVED without duplicating or reopening again
+ const reopenedApproved:Case={
+  caseId:reopenedRes.newCases[0].caseId,
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'QUARANTINED',
+  updatedAt:'2026-12-06T00:01:00Z',
+  uiHints:{affectedCount:2,findingFingerprint:'fp-v2',selectedOptionKey:'Q'},
+ };
+ const secondPass=reconcileStudioCases([archivedSameCountDiffFp,reopenedApproved],[baselineV2]);
+ assert.equal(secondPass.cases.length,1,'superseded ARCHIVED must not duplicate active reopened case');
+ assert.equal(secondPass.cases[0].status,'quarantined');
+ assert.equal(secondPass.newCases.length,0,'must not re-open an already-reopened finding');
+ assert.equal(secondPass.reconciledStudioCases.length,1);
+});

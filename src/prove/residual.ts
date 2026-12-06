@@ -1,5 +1,5 @@
 import type { RepairOp, RiskTier } from '../contracts/repair.js';
-import { DEFAULT_SENTINEL_TOKENS } from '../dsl.js';
+import { DEFAULT_SENTINEL_TOKENS, normalizeDictionaryMapping } from '../dsl.js';
 import { canonicalJson } from '../contracts/case.js';
 import { rowHash, type Row } from './control-totals.js';
 
@@ -94,13 +94,14 @@ export function computeResidual(op: RepairOp, before: Row[], after: Row[], quara
           if (old[col] === null) {
             fail('Value outside declared mapping');
           } else {
-            const rawKey = String(old[col]);
-            const trimmedKey = rawKey.trim();
-            const hasExact = Object.hasOwn(op.mapping, rawKey);
-            const hasTrimmed = Object.hasOwn(op.mapping, trimmedKey);
-            const expected = hasExact ? op.mapping[rawKey] : hasTrimmed ? op.mapping[trimmedKey] : undefined;
-            if ((!hasExact && !hasTrimmed) || next[col] !== expected) {
-              fail('Value outside declared mapping');
+            const mapCheck = normalizeDictionaryMapping(op.mapping);
+            if (!mapCheck.ok) {
+              fail(mapCheck.reason);
+            } else {
+              const trimmedKey = String(old[col]).trim();
+              if (!mapCheck.normalized.has(trimmedKey) || next[col] !== mapCheck.normalized.get(trimmedKey)) {
+                fail('Value outside declared mapping');
+              }
             }
           }
         } else fail('Unrelated cell changed '+col);

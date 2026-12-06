@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { ContractError } from "../contracts/envelope.js";
 import type { MeteringReceipt } from "../types.js";
 
 export interface RecordMeteringInput {
@@ -46,19 +47,77 @@ export class GateMeteringLedger {
 
   constructor(sqlitePath: string) {
     this.sqlitePath = sqlitePath === ":memory:" ? ":memory:" : path.resolve(sqlitePath);
+    let expectedFileIdentity: { dev: number; ino: number } | undefined;
     if (this.sqlitePath !== ":memory:") {
       fs.mkdirSync(path.dirname(this.sqlitePath), { recursive: true });
-      if (!fs.existsSync(this.sqlitePath)) {
-        fs.closeSync(fs.openSync(this.sqlitePath, "a", 0o600));
-      } else {
-        try {
-          fs.chmodSync(this.sqlitePath, 0o600);
-        } catch {
-          // Ignore chmod failures on non-POSIX filesystems
+      try {
+        const preStat = fs.lstatSync(this.sqlitePath);
+        if (preStat.isSymbolicLink() || !preStat.isFile()) {
+          throw new ContractError(
+            "SCHEMA_INVALID",
+            `Refusing to open symlink or non-regular metering ledger: ${this.sqlitePath}`,
+          );
         }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+
+      const openFlags =
+        fs.constants.O_RDWR |
+        fs.constants.O_CREAT |
+        (fs.constants.O_NOFOLLOW ?? 0);
+      let fd: number;
+      try {
+        fd = fs.openSync(this.sqlitePath, openFlags, 0o600);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+          throw new ContractError(
+            "SCHEMA_INVALID",
+            `Refusing to follow symlink for metering ledger: ${this.sqlitePath}`,
+          );
+        }
+        throw err;
+      }
+      try {
+        const fdStat = fs.fstatSync(fd);
+        if (!fdStat.isFile()) {
+          throw new ContractError(
+            "SCHEMA_INVALID",
+            `Metering ledger path is not a regular file: ${this.sqlitePath}`,
+          );
+        }
+        expectedFileIdentity = { dev: fdStat.dev, ino: fdStat.ino };
+        try {
+          fs.fchmodSync(fd, 0o600);
+        } catch {
+          // Ignore fchmod failures on non-POSIX filesystems
+        }
+      } finally {
+        fs.closeSync(fd);
       }
     }
     this.db = new DatabaseSync(this.sqlitePath);
+    if (expectedFileIdentity) {
+      let postStat: fs.Stats;
+      try {
+        postStat = fs.lstatSync(this.sqlitePath);
+      } catch (err) {
+        this.db.close();
+        throw err;
+      }
+      if (
+        postStat.isSymbolicLink() ||
+        !postStat.isFile() ||
+        postStat.dev !== expectedFileIdentity.dev ||
+        postStat.ino !== expectedFileIdentity.ino
+      ) {
+        this.db.close();
+        throw new ContractError(
+          "SCHEMA_INVALID",
+          `Metering ledger identity changed during open (possible symlink race): ${this.sqlitePath}`,
+        );
+      }
+    }
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("BEGIN IMMEDIATE;");

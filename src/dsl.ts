@@ -80,6 +80,32 @@ export function sqlStringLiteral(val: string): string {
   return `'${val.replaceAll("'", "''")}'`;
 }
 
+/**
+ * Normalize `MapDictionaryValue.mapping` keys by trimming whitespace consistently across
+ * SQLite savepoint previews, DuckDB compilation, and proof-sandbox trial/residual checks.
+ * Fails closed when two distinct keys normalize to the same trimmed key with conflicting targets.
+ */
+export function normalizeDictionaryMapping(
+  mapping: Record<string, string | null>,
+): { ok: true; normalized: Map<string, string | null> } | { ok: false; reason: string } {
+  const entries = Object.entries(mapping ?? {});
+  if (entries.length === 0) {
+    return { ok: false, reason: "MapDictionaryValue mapping dictionary cannot be empty." };
+  }
+  const normalized = new Map<string, string | null>();
+  for (const [rawKey, targetVal] of entries) {
+    const trimmedKey = rawKey.trim();
+    if (normalized.has(trimmedKey) && normalized.get(trimmedKey) !== targetVal) {
+      return {
+        ok: false,
+        reason: `MapDictionaryValue mapping has conflicting keys normalizing to '${trimmedKey}'.`,
+      };
+    }
+    normalized.set(trimmedKey, targetVal);
+  }
+  return { ok: true, normalized };
+}
+
 const SAFE_WHERE_KEYWORDS = new Set([
   "and",
   "or",
@@ -89,7 +115,6 @@ const SAFE_WHERE_KEYWORDS = new Set([
   "null",
   "true",
   "false",
-  "like",
   "glob",
   "between",
   "case",
@@ -530,12 +555,9 @@ export function validateRepairOpSchema(
           reason: `Column '${op.column}' does not exist in dataset.`,
         };
       }
-      const entries = Object.entries(op.mapping ?? {});
-      if (entries.length === 0) {
-        return {
-          ok: false,
-          reason: "MapDictionaryValue mapping dictionary cannot be empty.",
-        };
+      const mappingCheck = normalizeDictionaryMapping(op.mapping ?? {});
+      if (!mappingCheck.ok) {
+        return mappingCheck;
       }
       if (op.whereSql !== undefined) {
         const whereCheck = validateSafeWhereSql(op.whereSql, colNames);
@@ -732,12 +754,15 @@ export function buildMapDictionarySqlExpr(
   mapping: Record<string, string | null>,
   whereSql?: string,
 ): { nextExpr: string; changedPredicate: string } {
-  const entries = Object.entries(mapping);
+  const normalizedResult = normalizeDictionaryMapping(mapping);
+  if (!normalizedResult.ok) {
+    throw new Error(normalizedResult.reason);
+  }
   const whenClauses: string[] = [];
   const matchKeys: string[] = [];
 
-  for (const [fromVal, toVal] of entries) {
-    const fromLit = sqlStringLiteral(fromVal);
+  for (const [trimmedFromVal, toVal] of normalizedResult.normalized.entries()) {
+    const fromLit = sqlStringLiteral(trimmedFromVal);
     const toLit = toVal === null ? "NULL" : sqlStringLiteral(toVal);
     matchKeys.push(fromLit);
     whenClauses.push(`WHEN TRIM(${colExpr}) = ${fromLit} THEN ${toLit}`);

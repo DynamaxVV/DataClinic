@@ -692,7 +692,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       assert.equal(sentCase.status, "pending_review", "unresolved ambiguous '--' alongside '未知' must hold for human review");
       assert.equal(sentCase.options[0]?.key, "A");
       if (sentCase.options[0]?.ops[0]?.op === "NormalizeColumnFormat") {
-        assert.deepEqual(sentCase.options[0].ops[0].excludeSentinels?.sort(), ["--", "无"].sort());
+        assert.deepEqual(sentCase.options[0].ops[0].excludeSentinels?.sort(), ["-", "--", "/", "无"].sort());
       }
       assert.equal(sentCase.options[1]?.key, "B");
       if (sentCase.options[1]?.ops[0]?.op === "NormalizeColumnFormat") {
@@ -720,7 +720,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       assert.equal(resolvedSentCase.status, "approved_auto");
       assert.equal(resolvedSentCase.approvedOps[0]?.op, "NormalizeColumnFormat");
       if (resolvedSentCase.approvedOps[0]?.op === "NormalizeColumnFormat") {
-        assert.deepEqual(resolvedSentCase.approvedOps[0].excludeSentinels?.sort(), ["--", "无"].sort());
+        assert.deepEqual(resolvedSentCase.approvedOps[0].excludeSentinels?.sort(), ["-", "--", "/", "无"].sort());
       }
 
       // Inject a MapDictionaryValue & QuarantineRows carrying raw PII in reason/whereSql/selector/mapping to verify full audit redaction
@@ -991,6 +991,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           ws: wsBig,
           draftRule: contradictingNumeric,
           regressionEntries: [entries[0]],
+          datasetKey: "big.xlsx:sheet:Sheet1",
         });
         assert.equal(bt.summary.contradictions, 1, "backtestRule must catch contradiction from populated numericVerdict");
       } finally {
@@ -1042,7 +1043,11 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       const optA = mixedColCase.options[0].ops[0];
       assert.equal(optA?.op, "NormalizeColumnFormat");
       if (optA?.op === "NormalizeColumnFormat") {
-        assert.deepEqual(optA.excludeSentinels, ["无"], "Option A must normalize only unambiguous tokens and preserve '无'");
+        assert.deepEqual(
+          optA.excludeSentinels?.sort(),
+          ["-", "--", "/", "无"].sort(),
+          "Option A must exclude ALL un-included AMBIGUOUS_SENTINEL_TOKENS so rare unseen tokens stay protected",
+        );
       }
       const optB = mixedColCase.options[1].ops[0];
       assert.equal(optB?.op, "NormalizeColumnFormat");
@@ -1051,9 +1056,10 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       }
       assert.equal(mixedColCase.options[2].ops[0]?.op, "QuarantineRows");
 
-      // 2. Minor #18: whereSql rejects DuckDB-only ILIKE and TRY_CAST
+      // 2. Minor #18 + R2 Major #8: whereSql rejects DuckDB-only ILIKE/TRY_CAST and dialect-divergent LIKE
       for (const badWhere of [
         "\"状态\" ILIKE '正常'",
+        "\"状态\" LIKE '正常%'",
         "TRY_CAST(\"id\" AS INT) = 1",
       ]) {
         const check = validateRepairOpSchema(ws.profile, {
@@ -1189,39 +1195,38 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         await engine.close();
       }
 
-      // 4. M1: verifyOpenedGateIdentity rejects file stat swap, chain_head_hash mismatch, conservation mismatch, and audit head mismatch
+      // 4. M1 + R2 M6: verifyOpenedGateIdentity rejects file stat swap, chain_head_hash mismatch, audit count mismatch,
+      //    content tamper with matching chain_head_hash, and symlinked DuckDB paths
       const verifiedOk = await verifyGateSafe({ duckdbPath: dbPath, receiptPath });
       assert.equal(verifiedOk.ok, true);
       if (verifiedOk.ok) {
         const realStat = fs.statSync(dbPath);
+        const canonicalDbPath = fs.realpathSync(dbPath);
+        const baseExpected = {
+          statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
+          canonicalDbPath,
+          chainHeadHash: verifiedOk.report.chain.headHash,
+          chainEntryCount: verifiedOk.report.chain.entryCount,
+          conservation: {
+            raw: verifiedOk.report.conservation.raw,
+            clean: verifiedOk.report.conservation.clean,
+            quarantined: verifiedOk.report.conservation.quarantined,
+          },
+          contentHashes: verifiedOk.report.contentHashes,
+        };
         const inst = await DuckDBInstance.create(dbPath, { access_mode: "READ_ONLY" });
         const conn = await inst.connect();
         try {
           // Exact match succeeds
-          const okId = await verifyOpenedGateIdentity(conn, dbPath, {
-            statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
-            chainHeadHash: verifiedOk.report.chain.headHash,
-            chainEntryCount: verifiedOk.report.chain.entryCount,
-            conservation: {
-              raw: verifiedOk.report.conservation.raw,
-              clean: verifiedOk.report.conservation.clean,
-              quarantined: verifiedOk.report.conservation.quarantined,
-            },
-          });
+          const okId = await verifyOpenedGateIdentity(conn, dbPath, baseExpected);
           assert.equal(okId.meta.clean_row_count, 3);
 
           // Inode/file identity mismatch fails closed with CHAIN_BROKEN
           await assert.rejects(
             () =>
               verifyOpenedGateIdentity(conn, dbPath, {
-                statBefore: { dev: realStat.dev, ino: realStat.ino + 1, size: realStat.size, mtimeMs: realStat.mtimeMs },
-                chainHeadHash: verifiedOk.report.chain.headHash,
-                chainEntryCount: verifiedOk.report.chain.entryCount,
-                conservation: {
-                  raw: verifiedOk.report.conservation.raw,
-                  clean: verifiedOk.report.conservation.clean,
-                  quarantined: verifiedOk.report.conservation.quarantined,
-                },
+                ...baseExpected,
+                statBefore: { ...baseExpected.statBefore, ino: realStat.ino + 1 },
               }),
             (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
           );
@@ -1230,14 +1235,8 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           await assert.rejects(
             () =>
               verifyOpenedGateIdentity(conn, dbPath, {
-                statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
+                ...baseExpected,
                 chainHeadHash: "f".repeat(64),
-                chainEntryCount: verifiedOk.report.chain.entryCount,
-                conservation: {
-                  raw: verifiedOk.report.conservation.raw,
-                  clean: verifiedOk.report.conservation.clean,
-                  quarantined: verifiedOk.report.conservation.quarantined,
-                },
               }),
             (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
           );
@@ -1246,13 +1245,20 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           await assert.rejects(
             () =>
               verifyOpenedGateIdentity(conn, dbPath, {
-                statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
-                chainHeadHash: verifiedOk.report.chain.headHash,
+                ...baseExpected,
                 chainEntryCount: verifiedOk.report.chain.entryCount + 1,
-                conservation: {
-                  raw: verifiedOk.report.conservation.raw,
-                  clean: verifiedOk.report.conservation.clean,
-                  quarantined: verifiedOk.report.conservation.quarantined,
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          );
+
+          // Forged content hash mismatch fails closed even when _gate_metadata and chain_head_hash match
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(conn, dbPath, {
+                ...baseExpected,
+                contentHashes: {
+                  ...baseExpected.contentHashes,
+                  clean_verified_view: "e".repeat(64),
                 },
               }),
             (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
@@ -1260,6 +1266,52 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         } finally {
           conn.closeSync();
           inst.closeSync();
+        }
+
+        // Swapped DuckDB content with untouched _gate_metadata/chain_head_hash fails live content-hash check
+        const forgedDbPath = path.join(txDir, "forged_content_gate.duckdb");
+        fs.copyFileSync(dbPath, forgedDbPath);
+        {
+          const wInst = await DuckDBInstance.create(forgedDbPath);
+          const wConn = await wInst.connect();
+          try {
+            await wConn.run("UPDATE _repaired_stage_table SET \"标签\" = 'FORGED' WHERE id = '1';");
+            await wConn.run("CHECKPOINT;");
+          } finally {
+            wConn.closeSync();
+            wInst.closeSync();
+          }
+        }
+        const forgedStat = fs.statSync(forgedDbPath);
+        const fInst = await DuckDBInstance.create(forgedDbPath, { access_mode: "READ_ONLY" });
+        const fConn = await fInst.connect();
+        try {
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(fConn, forgedDbPath, {
+                ...baseExpected,
+                statBefore: { dev: forgedStat.dev, ino: forgedStat.ino, size: forgedStat.size, mtimeMs: forgedStat.mtimeMs },
+                canonicalDbPath: fs.realpathSync(forgedDbPath),
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+            "live content hash check must reject tampered clean_verified_view even if metadata and chain_head_hash match",
+          );
+        } finally {
+          fConn.closeSync();
+          fInst.closeSync();
+          fs.rmSync(forgedDbPath, { force: true });
+        }
+
+        // Symlinked DuckDB path rejected at GateReadOnlyEngine.open
+        const dbSymlink = path.join(txDir, "symlink_gate.duckdb");
+        fs.symlinkSync(dbPath, dbSymlink);
+        try {
+          await assert.rejects(
+            () => GateReadOnlyEngine.open({ duckdbPath: dbSymlink, receiptPath }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          );
+        } finally {
+          fs.rmSync(dbSymlink, { force: true });
         }
       }
 
@@ -1294,6 +1346,238 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       );
     } finally {
       await ws.close();
+    }
+  });
+
+  it("R2 hardening: rare unseen '无' protection (B1), 2-char ASCII PII 'Li' redaction (B2), symlink-safe metering ledger (M7), and trimmed MapDictionaryValue parity (M9)", async () => {
+    const { GateMeteringLedger } = await import("../src/mcp/metering.js");
+    const { ContractError } = await import("../src/contracts/envelope.js");
+
+    // 1. B1: Rare unseen '无' outside bounded topValues & sampleRows MUST NOT be normalized by auto-approved sentinel_to_null
+    const rareCsv = path.join(testRoot, "r2-rare-wu.csv");
+    const rareRows = ["id,备注,联系人姓名,状态"];
+    // First 8 rows have frequent unambiguous '未知' (fills finding.sampleRows & profile.sampleRows)
+    for (let i = 1; i <= 8; i += 1) {
+      rareRows.push(`${i},未知,Li,正常`);
+    }
+    // Next 20 rows fill topValues(10) and the 1-Han-char patternSketch bucket ('甲','乙','丙','丁') before row 29
+    const singleHanFillers = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+    for (let i = 0; i < 10; i += 1) {
+      const rA = 9 + i * 2;
+      const rB = rA + 1;
+      rareRows.push(`${rA},${singleHanFillers[i]},Yu, A `);
+      rareRows.push(`${rB},${singleHanFillers[i]},Yu, A `);
+    }
+    // Row 29 has rare ambiguous '无' (count=1, outside topValues, profile.sampleRows, finding.sampleRows, AND patternSketch)
+    rareRows.push(`29,无,Lu,A`);
+    fs.writeFileSync(rareCsv, rareRows.join("\n") + "\n", "utf8");
+
+    const wsRare = await createWorkspace({
+      sourcePath: rareCsv,
+      cacheDir: path.join(testRoot, "cache-r2-rare"),
+    });
+    try {
+      const noteCol = wsRare.profile.columns.find((c) => c.name === "备注");
+      assert.ok(noteCol);
+      assert.equal(
+        noteCol.topValues.some((tv) => tv.value === "无"),
+        false,
+        "test fixture requires rare '无' to fall outside topValues",
+      );
+      assert.equal(
+        wsRare.profile.sampleRows.some((r) => r["备注"] === "无"),
+        false,
+        "test fixture requires rare '无' to fall outside sampleRows",
+      );
+
+      const probes = await runDeterministicProbes(wsRare);
+      const cases = buildGateCaseFiles(wsRare.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const sentCase = cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(sentCase);
+      assert.equal(sentCase.status, "approved_auto");
+      assert.equal(sentCase.approvedOps[0]?.op, "NormalizeColumnFormat");
+      if (sentCase.approvedOps[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(
+          sentCase.approvedOps[0].excludeSentinels?.sort(),
+          ["-", "--", "/", "无"].sort(),
+          "auto-approved sentinel_to_null must always exclude all un-included AMBIGUOUS_SENTINEL_TOKENS",
+        );
+      }
+
+      // B1 (all-sentinel with unobserved distinct values): must hold for human rather than auto-drop
+      const unseenAllSentinelProfile = {
+        ...wsRare.profile,
+        columns: [
+          ...wsRare.profile.columns,
+          {
+            name: "稀疏占位列",
+            inferredType: "text" as const,
+            nullCount: 0,
+            emptyCount: 0,
+            distinctCount: 5,
+            uniqueRatio: 0.2,
+            topValues: [{ value: "暂无信息", count: 15 }, { value: "N/A", count: 7 }],
+            patternSketch: [],
+          },
+        ],
+      };
+      const fakeAllSentinelFinding = {
+        id: "nonai-all-sentinel-empty-col",
+        kind: "schema_slice" as const,
+        tier: "deterministic" as const,
+        severity: "low" as const,
+        columns: ["稀疏占位列"],
+        title: "全伪空占位列",
+        selector: { type: "sql" as const, query: "SELECT id FROM dataset" },
+        rootCause: "all sentinel",
+        suggestion: "drop",
+        affectedCount: 25,
+        affectedRatio: 1,
+        matchedIds: ["1"],
+        sampleRows: [{ id: "1", 稀疏占位列: "暂无信息" }],
+      };
+      const allSentCases = buildGateCaseFiles(unseenAllSentinelProfile, [fakeAllSentinelFinding], {
+        autoApproveDeterministic: true,
+      });
+      assert.equal(
+        allSentCases[0]?.routingGate,
+        "hold_for_human",
+        "nonai-all-sentinel-empty-col with observed.size < distinctCount must hold for human",
+      );
+      assert.equal(allSentCases[0]?.status, "pending_review");
+
+      // M9: MapDictionaryValue conflicting trimmed keys rejected; whitespace-bearing key {' A ': 'Alpha'} normalizes both ' A ' and 'A'
+      const conflictCheck = validateRepairOpSchema(wsRare.profile, {
+        op: "MapDictionaryValue",
+        findingId: "f-conflict-map",
+        column: "状态",
+        mapping: { A: "Alpha", " A ": "Beta" },
+        reason: "conflict check",
+      });
+      assert.equal(conflictCheck.ok, false, "conflicting trimmed MapDictionaryValue keys must be rejected");
+
+      const mapCases = [
+        ...cases,
+        {
+          caseId: "case-r2-map-li",
+          findingId: "manual-map-r2",
+          sourceSha256: wsRare.profile.sourceHash,
+          kind: "format_type" as const,
+          severity: "low" as const,
+          routingGate: "hold_for_human" as const,
+          status: "approved_human" as const,
+          title: "规范化状态列并测试Li脱敏",
+          columns: ["状态"],
+          affectedCount: 21,
+          options: [],
+          selectedOptionKey: "A",
+          approvedOps: [
+            {
+              op: "MapDictionaryValue" as const,
+              findingId: "manual-map-r2",
+              column: "状态",
+              mapping: { " A ": "Alpha" },
+              whereSql: "\"联系人姓名\" <> 'Li'",
+              reason: "Contact Li and Link confirmed A -> Alpha",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          caseId: "case-r2-q-yu",
+          findingId: "manual-q-r2",
+          sourceSha256: wsRare.profile.sourceHash,
+          kind: "entity_topology" as const,
+          severity: "high" as const,
+          routingGate: "hold_for_human" as const,
+          status: "quarantined" as const,
+          title: "隔离Yu异常记录",
+          columns: ["状态"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "Q",
+          approvedOps: [
+            {
+              op: "QuarantineRows" as const,
+              findingId: "manual-q-r2",
+              conflictKind: "entity_topology" as const,
+              selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE id = '9' AND \"联系人姓名\" = 'Yu'" },
+              reason: "Review owner Yu record",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+
+      const r2Dir = path.join(testRoot, "r2-rare-gate");
+      const r2Db = path.join(r2Dir, "verified_gate.duckdb");
+      const r2Receipt = path.join(r2Dir, "gate_receipt.json");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: wsRare.sqlitePath,
+        profile: wsRare.profile,
+        healthIndex: computeDataHealthIndex(wsRare.profile, probes.findings),
+        cases: mapCases,
+        findings: probes.findings,
+        privacyMode: "offline",
+        duckdbPath: r2Db,
+        receiptPath: r2Receipt,
+      });
+
+      // B2: 2-char ASCII PII 'Li' and 'Yu' scrubbed everywhere while unrelated word 'Link' stays intact
+      const opPreviewsText = JSON.stringify(compiled.dryRun.opPreviews);
+      assert.equal(/\bLi\b/.test(opPreviewsText), false, "2-char ASCII PII 'Li' must be redacted in dryRun.opPreviews");
+      assert.equal(/\bYu\b/.test(opPreviewsText), false, "2-char ASCII PII 'Yu' must be redacted in dryRun.opPreviews");
+      assert.equal(opPreviewsText.includes("Link"), true, "word-boundary ASCII matching must not corrupt 'Link'");
+
+      const engine = await GateReadOnlyEngine.open({ duckdbPath: r2Db, receiptPath: r2Receipt });
+      try {
+        // B1 verified in compiled DuckDB: frequent '未知' -> NULL, rare unseen '无' at row 29 preserved!
+        const r1 = await engine.queryVerifiedSql("SELECT id, \"备注\", \"状态\" FROM clean_verified_view WHERE id IN ('1', '28', '29') ORDER BY CAST(id AS INT)");
+        assert.equal(r1.rows.find((r) => String(r.id) === "1")?.["备注"], null, "unambiguous '未知' must normalize to NULL");
+        assert.equal(r1.rows.find((r) => String(r.id) === "29")?.["备注"], "无", "rare unseen '无' outside topValues/sampleRows must survive untouched");
+        // M9 verified in compiled DuckDB: whitespace-bearing mapping key {' A ': 'Alpha'} mapped BOTH ' A ' (row 28) and 'A' (row 29)!
+        assert.equal(r1.rows.find((r) => String(r.id) === "28")?.["状态"], "Alpha");
+        assert.equal(r1.rows.find((r) => String(r.id) === "29")?.["状态"], "Alpha");
+
+        // B2 verified in audit_lineage_log & quarantine_summary_view
+        const auditText = JSON.stringify((await engine.queryVerifiedSql("SELECT * FROM audit_lineage_log")).rows);
+        assert.equal(/\bLi\b/.test(auditText), false, "2-char ASCII PII 'Li' must never leak into audit_lineage_log");
+        assert.equal(/\bYu\b/.test(auditText), false, "2-char ASCII PII 'Yu' must never leak into audit_lineage_log");
+        assert.equal(auditText.includes("Link"), true);
+        const qText = JSON.stringify((await engine.queryVerifiedSql("SELECT * FROM quarantine_summary_view")).rows);
+        assert.equal(/\bYu\b/.test(qText), false, "2-char ASCII PII 'Yu' must never leak into quarantine_summary_view");
+      } finally {
+        await engine.close();
+      }
+
+      // M7: Symlinked gate_metering.sqlite is rejected both directly and via GateReadOnlyEngine.open
+      const decoyTarget = path.join(r2Dir, "decoy_target.txt");
+      fs.writeFileSync(decoyTarget, "DO_NOT_TOUCH", "utf8");
+      const meterSymlink = path.join(r2Dir, "symlink_metering.sqlite");
+      fs.symlinkSync(decoyTarget, meterSymlink);
+      try {
+        assert.throws(
+          () => new GateMeteringLedger(meterSymlink),
+          (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+          "GateMeteringLedger must refuse symlinked sqlite path",
+        );
+        await assert.rejects(
+          () => GateReadOnlyEngine.open({ duckdbPath: r2Db, receiptPath: r2Receipt, meteringPath: meterSymlink }),
+          (err: unknown) => err instanceof ContractError && err.code === "SCHEMA_INVALID",
+          "GateReadOnlyEngine.open must refuse symlinked meteringPath",
+        );
+        assert.equal(fs.readFileSync(decoyTarget, "utf8"), "DO_NOT_TOUCH", "symlink target must remain untouched");
+      } finally {
+        fs.rmSync(meterSymlink, { force: true });
+        fs.rmSync(decoyTarget, { force: true });
+      }
+    } finally {
+      await wsRare.close();
     }
   });
 });

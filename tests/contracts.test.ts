@@ -307,5 +307,30 @@ test('concurrent DataClinicEngine instances lock and tail-reload engine_audit.js
   } finally {
    fs.rmSync(lockPath,{force:true});
   }
+
+  // R2 B5: dead-PID audit lock recovery serialized via `.recovery` mutex
+  const recPath=`${lockPath}.recovery`;
+  fs.writeFileSync(lockPath,JSON.stringify({pid:9999999,lockToken:'dead-owner',createdAt:oldTime.toISOString()}));
+  fs.writeFileSync(recPath,JSON.stringify({pid:process.pid,lockToken:'active-recovery',createdAt:new Date().toISOString()}));
+  try {
+   await assert.rejects(
+    ()=>raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+    /Audit log busy/i,
+   );
+   assert.equal(fs.existsSync(lockPath),true,'dead audit lock must not be unlinked while another live recovery mutex is held');
+  } finally {
+   fs.rmSync(recPath,{force:true});
+  }
+  // Concurrent recovery contention on a dead-PID audit lock succeeds cleanly without breaking chain or leaving lock files
+  const [recResA,recResB]=await Promise.all([
+   raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+   raceB.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+  ]);
+  assert.equal(recResA.ok,true);
+  assert.equal(recResB.ok,true);
+  assert.equal(fs.existsSync(lockPath),false);
+  assert.equal(fs.existsSync(recPath),false);
+  const postRecEngine=new DataClinicEngine({auditPath,authority:new CapabilityAuthority(secret)});
+  assert.ok(postRecEngine.auditEntries.length>=8);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

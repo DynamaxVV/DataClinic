@@ -670,6 +670,25 @@ describe("independent verification and offline export (S6)", () => {
       "utf8",
     );
     assert.throws(() => verifyExportFile(commentCharRefPath), CHAIN_BROKEN);
+
+    // R2 M13: HTML5 numeric character references WITHOUT trailing semicolons (e.g. `&#45`)
+    const noSemiValidPath = path.join(TEST_ROOT, "replay-html5-nosemi-valid.html");
+    fs.writeFileSync(
+      noSemiValidPath,
+      `<html><body><script id="dataclinic&#45replay&#45data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    const noSemiRes = verifyExportFile(noSemiValidPath);
+    assert.equal(noSemiRes.entryCount, entryCount);
+    assert.equal(noSemiRes.chainHeadHash, headHash);
+
+    const noSemiDupPath = path.join(TEST_ROOT, "replay-html5-nosemi-dup.html");
+    fs.writeFileSync(
+      noSemiDupPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script><script id="dataclinic&#45replay&#45data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(noSemiDupPath), CHAIN_BROKEN);
   });
 
   it("runs the full golden evaluation (GC-001..GC-008 + adversarial query gate)", () => {

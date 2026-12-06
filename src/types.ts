@@ -330,6 +330,7 @@ export interface GateCaseFile {
   title: string;
   columns: string[];
   affectedCount: number;
+  findingFingerprint?: string;
   options: CaseCandidateOption[];
   selectedOptionKey: string | null;
   approvedOps: RepairOp[];

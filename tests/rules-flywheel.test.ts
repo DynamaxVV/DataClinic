@@ -2385,6 +2385,121 @@ describe("Rule flywheel hardening: self-contradiction skip, store tamper/conflic
       } finally {
         fs.rmSync(lockFile, { force: true });
       }
+
+      // 5. R2 B3: approved decision carrying preservedTokens (e.g. Option A on mixed-sentinel) MUST contradict includeTokens
+      const approvedPreserveEntry = sheetStore.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-opt-a-approved",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "approved",
+        choiceKey: "A",
+        rationale: "仅归一化明确伪空值，保留'无'",
+        preservedTokens: ["无"],
+      });
+      const btApprovedPreserve = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [approvedPreserveEntry],
+      });
+      assert.equal(
+        btApprovedPreserve.summary.contradictions,
+        1,
+        "preservedTokens on decision='approved' (Option A) must still contradict includeTokens",
+      );
+
+      // 6. R2 B4: strict sheet isolation in BOTH directions (sheet datasetKey ignores untagged; omitted datasetKey ignores :sheet: entries)
+      const btSheet1IgnoresUntagged = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [approvedPreserveEntry],
+        datasetKey: "workbook.xlsx:sheet:Sheet1",
+      });
+      assert.equal(
+        btSheet1IgnoresUntagged.summary.contradictions,
+        0,
+        "sheet-scoped backtest must not match untagged regression entries via shared sourceSha256",
+      );
+      const btUnkeyedIgnoresSheet = await backtestRule({
+        ws,
+        draftRule: sheet2Rule,
+        regressionEntries: [sheet1Entry],
+      });
+      assert.equal(
+        btUnkeyedIgnoresSheet.summary.contradictions,
+        0,
+        "un-keyed backtest (omitted datasetKey) must exclude :sheet:-scoped entries sharing sourceSha256",
+      );
+
+      // 7. R2 B5: dead-lock recovery serialized via `.recovery` mutex — live `.recovery` blocks unlinking lockFile; dead lock recovers cleanly once `.recovery` is free
+      const recMutexFile = `${lockFile}.recovery`;
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: 9999999, lockToken: "dead-holder", createdAt: oldIso }));
+      fs.writeFileSync(recMutexFile, JSON.stringify({ pid: process.pid, lockToken: "active-rec", createdAt: new Date().toISOString() }));
+      try {
+        assert.throws(
+          () => store.setEnabled(disjointRoute.id, false),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "active .recovery mutex must block racing recovery from unlinking lockFile",
+        );
+        assert.equal(fs.existsSync(lockFile), true, "lockFile must remain untouched while another holder owns .recovery");
+      } finally {
+        fs.rmSync(recMutexFile, { force: true });
+      }
+      // Now recovery succeeds cleanly and leaves neither .lock nor .recovery behind
+      store.setEnabled(disjointRoute.id, false);
+      assert.equal(fs.existsSync(lockFile), false);
+      assert.equal(fs.existsSync(recMutexFile), false);
+
+      // 8. R2 M10: expectedAnchor binding rejects stale mid-backtest ledger appends on both transitionStage('backtested') and recordBacktestSummary
+      const anchorRule = createRuleDraft({
+        id: "r2-anchor-bind",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "锚定并发测试",
+      });
+      sheetStore.addDraft(anchorRule);
+      const preAnchor = sheetStore.getRegressionAnchor();
+      // Simulate concurrent regression append while async backtestRule() is running
+      sheetStore.appendRegression({
+        sourceSha256: ws.profile.sourceHash,
+        caseId: "case-concurrent-mid-bt",
+        findingId: "nonai-sentinel-合作类型",
+        kind: "field_pollution",
+        columns: ["合作类型"],
+        decision: "skipped",
+        rationale: "并发追加",
+      });
+      assert.throws(
+        () =>
+          sheetStore.transitionStage(anchorRule.id, "backtested", {
+            backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+            expectedAnchor: preAnchor,
+          }),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "transitionStage('backtested') must reject stale expectedAnchor after concurrent ledger append",
+      );
+      assert.throws(
+        () =>
+          sheetStore.recordBacktestSummary(
+            anchorRule.id,
+            { passed: 1, failed: 0, contradictions: 0 },
+            { expectedAnchor: preAnchor },
+          ),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "recordBacktestSummary must reject stale expectedAnchor after concurrent ledger append",
+      );
+      const freshAnchor = sheetStore.getRegressionAnchor();
+      sheetStore.transitionStage(anchorRule.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+        expectedAnchor: freshAnchor,
+      });
+      sheetStore.recordBacktestSummary(
+        anchorRule.id,
+        { passed: 2, failed: 0, contradictions: 0 },
+        { expectedAnchor: freshAnchor },
+      );
     } finally {
       await ws.close();
     }

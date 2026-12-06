@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type {
   CaseCandidateOption,
@@ -15,7 +16,7 @@ import {
   UNAMBIGUOUS_SENTINEL_TOKENS,
   validateRepairOpSchema,
 } from "./dsl.js";
-import type { Case } from "./contracts/case.js";
+import { canonicalJson, type Case } from "./contracts/case.js";
 import { ContractError } from "./contracts/envelope.js";
 import type { ClinicRule } from "./contracts/rule.js";
 import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
@@ -35,7 +36,9 @@ interface ColumnSentinelAnalysis {
   includeTokens: string[];
   excludeTokens: string[];
   unresolvedAmbiguousTokens: string[];
+  allUnincludedAmbiguousTokens: string[];
   hasUnresolvedAmbiguous: boolean;
+  hasUnobservedDistinct: boolean;
   hasUnambiguousOrIncluded: boolean;
   isAmbiguousOnly: boolean;
 }
@@ -100,6 +103,10 @@ function analyzeColumnSentinels(
     if (typeof val === "string" && val.trim() !== "") observed.add(val.trim());
   }
 
+  // If column statistics are missing or bounded topValues/samples did not observe every distinct value,
+  // a rare ambiguous token ('无', '-', '--', '/') could exist outside the observed sample.
+  const hasUnobservedDistinct = !colStats || observed.size < colStats.distinctCount;
+
   const unresolvedAmbiguousMap = new Map<string, string>();
   let hasUnambiguous = false;
   let hasExplicitInclude = false;
@@ -121,6 +128,9 @@ function analyzeColumnSentinels(
   }
 
   const unresolvedAmbiguousTokens = [...unresolvedAmbiguousMap.values()];
+  const allUnincludedAmbiguousTokens = AMBIGUOUS_SENTINEL_TOKENS.filter(
+    (t) => !includedMap.has(t.trim().toLowerCase()),
+  );
   const hasUnresolvedAmbiguous = unresolvedAmbiguousTokens.length > 0;
   const hasUnambiguousOrIncluded = hasUnambiguous || hasExplicitInclude;
 
@@ -128,10 +138,28 @@ function analyzeColumnSentinels(
     includeTokens: [...includedMap.values()],
     excludeTokens: [...excludedMap.values()],
     unresolvedAmbiguousTokens,
+    allUnincludedAmbiguousTokens,
     hasUnresolvedAmbiguous,
+    hasUnobservedDistinct,
     hasUnambiguousOrIncluded,
     isAmbiguousOnly: hasUnresolvedAmbiguous && !hasUnambiguousOrIncluded,
   };
+}
+
+function computeFindingFingerprint(f: VerifiedFinding): string {
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        id: f.id,
+        kind: f.kind,
+        columns: f.columns,
+        affectedCount: f.affectedCount,
+        matchedIds: [...(f.matchedIds ?? [])].map(String).sort(),
+        rootCause: f.rootCause,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 16);
 }
 
 function extractCaseNote(c: Case): string | undefined {
@@ -256,7 +284,15 @@ export function buildGateCaseFiles(
       if (droppable.length > 0) {
         const allSentinelHasAmbiguous =
           f.id === "nonai-all-sentinel-empty-col" &&
-          droppable.some((c) => analyzeColumnSentinels(profile, f, c, options?.rules).hasUnresolvedAmbiguous);
+          droppable.some((c) => {
+            const info = analyzeColumnSentinels(profile, f, c, options?.rules);
+            // Hold for human if an ambiguous token is observed OR if bounded profiling did not
+            // observe every distinct value in the column (rare unseen '无'/'-'/'--'/'/' cannot be ruled out).
+            return (
+              info.hasUnresolvedAmbiguous ||
+              (info.hasUnobservedDistinct && info.allUnincludedAmbiguousTokens.length > 0)
+            );
+          });
         routingGate = allSentinelHasAmbiguous ? "hold_for_human" : "auto_recommend";
         candidateOptions.push({
           key: "A",
@@ -309,14 +345,16 @@ export function buildGateCaseFiles(
     ) {
       const colName = f.columns[0];
       const sentinelInfo = analyzeColumnSentinels(profile, f, colName, options?.rules);
+      const excludeWithAllAmbiguous = dedupeNonEmpty([
+        ...sentinelInfo.excludeTokens,
+        ...sentinelInfo.allUnincludedAmbiguousTokens,
+      ]);
       if (sentinelInfo.hasUnresolvedAmbiguous && sentinelInfo.hasUnambiguousOrIncluded) {
         // Mixed unambiguous + unresolved ambiguous sentinels (e.g. "未知" + "无"):
-        // Never auto-approve converting ambiguous tokens; hold for human with Option A (unambiguous only) vs Option B (all).
+        // Never auto-approve converting ambiguous tokens; hold for human with Option A (unambiguous only,
+        // excluding ALL un-included AMBIGUOUS_SENTINEL_TOKENS so even rare unseen tokens stay untouched)
+        // vs Option B (all sentinels, explicitly approved by human).
         routingGate = "hold_for_human";
-        const excludeWithAmbiguous = dedupeNonEmpty([
-          ...sentinelInfo.excludeTokens,
-          ...sentinelInfo.unresolvedAmbiguousTokens,
-        ]);
         candidateOptions.push({
           key: "A",
           label: `仅将列「${colName}」中的无歧义伪空值归一为 NULL（保留 ${sentinelInfo.unresolvedAmbiguousTokens.map((t) => `'${t}'`).join("/")} 原值）`,
@@ -327,7 +365,7 @@ export function buildGateCaseFiles(
               column: colName,
               rule: "sentinel_to_null",
               ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
-              excludeSentinels: excludeWithAmbiguous,
+              ...(excludeWithAllAmbiguous.length > 0 ? { excludeSentinels: excludeWithAllAmbiguous } : {}),
               reason: f.title,
             },
           ],
@@ -347,8 +385,17 @@ export function buildGateCaseFiles(
             },
           ],
         });
-      } else {
-        routingGate = sentinelInfo.hasUnresolvedAmbiguous ? "hold_for_human" : "auto_recommend";
+      } else if (sentinelInfo.isAmbiguousOnly) {
+        // Ambiguous-only column (e.g. ONLY '无' observed): strictly hold_for_human so explicit human approval
+        // converts the observed ambiguous token(s), while still excluding any OTHER unobserved ambiguous tokens.
+        routingGate = "hold_for_human";
+        const observedAmbLower = new Set(sentinelInfo.unresolvedAmbiguousTokens.map((t) => t.trim().toLowerCase()));
+        const excludeUnobservedAmbiguous = dedupeNonEmpty([
+          ...sentinelInfo.excludeTokens,
+          ...sentinelInfo.allUnincludedAmbiguousTokens.filter(
+            (t) => !observedAmbLower.has(t.trim().toLowerCase()),
+          ),
+        ]);
         candidateOptions.push({
           key: "A",
           label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
@@ -359,7 +406,26 @@ export function buildGateCaseFiles(
               column: colName,
               rule: "sentinel_to_null",
               ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
-              ...(sentinelInfo.excludeTokens.length > 0 ? { excludeSentinels: sentinelInfo.excludeTokens } : {}),
+              ...(excludeUnobservedAmbiguous.length > 0 ? { excludeSentinels: excludeUnobservedAmbiguous } : {}),
+              reason: f.title,
+            },
+          ],
+        });
+      } else {
+        // Auto-recommend unambiguous-only normalization: ALWAYS exclude all un-included AMBIGUOUS_SENTINEL_TOKENS
+        // so rare unseen '无'/'-'/'--'/'/' outside topValues/sampleRows can never be silently converted to NULL.
+        routingGate = "auto_recommend";
+        candidateOptions.push({
+          key: "A",
+          label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
+          ops: [
+            {
+              op: "NormalizeColumnFormat",
+              findingId: f.id,
+              column: colName,
+              rule: "sentinel_to_null",
+              ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
+              ...(excludeWithAllAmbiguous.length > 0 ? { excludeSentinels: excludeWithAllAmbiguous } : {}),
               reason: f.title,
             },
           ],
@@ -508,6 +574,7 @@ export function buildGateCaseFiles(
       title: f.title,
       columns: f.columns,
       affectedCount: f.affectedCount,
+      findingFingerprint: computeFindingFingerprint(f),
       options: candidateOptions,
       selectedOptionKey,
       approvedOps,
@@ -581,66 +648,204 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
   });
 }
 
+function extractCaseColumns(c: Case): Set<string> {
+  const cols = new Set<string>();
+  const rawCols = c.uiHints?.columns;
+  if (Array.isArray(rawCols)) {
+    for (const item of rawCols) {
+      if (typeof item === "string" && item.trim()) cols.add(item.trim());
+    }
+  }
+  const singleCol = c.uiHints?.column;
+  if (typeof singleCol === "string" && singleCol.trim()) {
+    cols.add(singleCol.trim());
+  }
+  return cols;
+}
+
+/**
+ * Determine whether an active rule in `rules` specifically matches and explains why a
+ * previously recorded case's finding is no longer emitted in `baseline`.
+ * Unrelated active rules never authorize dropping missing APPROVED/QUARANTINED/COMPILED cases.
+ */
+export function isFindingSuppressedByActiveRules(
+  c: Case,
+  rules: readonly ClinicRule[],
+): boolean {
+  const findingId = c.findingId?.trim() ?? "";
+  if (!findingId) return false;
+  const caseCols = extractCaseColumns(c);
+
+  for (const rule of rules) {
+    if (rule.enabled === false) continue;
+    if (rule.stage !== "canary" && rule.stage !== "enforced") continue;
+
+    switch (rule.type) {
+      case "conflict_routing_policy": {
+        const pat = rule.findingPattern.trim();
+        if (pat && rule.route === "skip" && (findingId === pat || findingId.startsWith(pat))) {
+          return true;
+        }
+        break;
+      }
+      case "sentinel_override": {
+        const col = rule.column.trim();
+        if (!col) break;
+        if (
+          findingId === `nonai-sentinel-${col}` ||
+          findingId === `nonai-zero-sentinel-${col}` ||
+          (findingId === "nonai-all-sentinel-empty-col" && caseCols.has(col))
+        ) {
+          return true;
+        }
+        break;
+      }
+      case "numeric_guard": {
+        const col = rule.column.trim();
+        if (!col) break;
+        if (
+          findingId === `nonai-zero-sentinel-${col}` ||
+          findingId === `nonai-sci-notation-${col}` ||
+          findingId === `rule-numeric-guard-${col}` ||
+          (caseCols.has(col) &&
+            (findingId.startsWith("nonai-zero-sentinel-") ||
+              findingId.startsWith("nonai-sci-notation-") ||
+              findingId.startsWith("rule-numeric-guard-")))
+        ) {
+          return true;
+        }
+        break;
+      }
+      case "metric_mix_guard": {
+        const valCol = rule.valueColumn.trim();
+        if (!valCol) break;
+        if (
+          findingId === `nonai-metric-mix-${valCol}` ||
+          findingId === `rule-metric-mix-${valCol}` ||
+          (caseCols.has(valCol) &&
+            (findingId.startsWith("nonai-metric-mix-") || findingId.startsWith("rule-metric-mix-")))
+        ) {
+          return true;
+        }
+        break;
+      }
+      case "column_privacy_policy": {
+        const col = rule.column.trim();
+        if (!col) break;
+        if (
+          (findingId.includes("privacy") || findingId.includes("pii")) &&
+          (caseCols.has(col) || findingId.endsWith(`-${col}`))
+        ) {
+          return true;
+        }
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 export function reconcileStudioCases(
   cases: readonly Case[],
   baseline: readonly GateCaseFile[],
   options?: { activeRules?: readonly ClinicRule[]; allowRuleSuppressed?: boolean },
-): {cases: GateCaseFile[]; newCases: GateCaseFile[]} {
+): { cases: GateCaseFile[]; newCases: GateCaseFile[]; reconciledStudioCases: Case[] } {
   const baselineById = new Map(baseline.map((c) => [c.findingId, c]));
   const suppressed = cases.filter((c) => !c.findingId || !baselineById.has(c.findingId));
-  const allowRuleSuppressed =
-    options?.allowRuleSuppressed === true || Boolean(options?.activeRules && options.activeRules.length > 0);
-  const safeSuppressedStatuses = allowRuleSuppressed
-    ? ['ARCHIVED', 'REJECTED', 'RULE_DRAFTED', 'AUTO_APPROVED', 'AWAITING_HUMAN', 'QUARANTINED', 'APPROVED', 'COMPILED']
-    : ['ARCHIVED', 'REJECTED', 'RULE_DRAFTED', 'AUTO_APPROVED', 'AWAITING_HUMAN'];
-  const unsafe = suppressed.find((c) => !safeSuppressedStatuses.includes(c.status));
+  const alwaysSafeSuppressedStatuses = [
+    "ARCHIVED",
+    "REJECTED",
+    "RULE_DRAFTED",
+    "AUTO_APPROVED",
+    "AWAITING_HUMAN",
+  ];
+  const ruleSuppressibleStatuses = ["QUARANTINED", "APPROVED", "COMPILED"];
+
+  const unsafe = suppressed.find((c) => {
+    if (alwaysSafeSuppressedStatuses.includes(c.status)) return false;
+    if (ruleSuppressibleStatuses.includes(c.status)) {
+      if (options?.allowRuleSuppressed === true) return false;
+      if (options?.activeRules && isFindingSuppressedByActiveRules(c, options.activeRules)) {
+        return false;
+      }
+    }
+    return true;
+  });
   if (unsafe) {
     throw new ContractError(
-      'ILLEGAL_TRANSITION',
+      "ILLEGAL_TRANSITION",
       `Case ${unsafe.caseId} no longer has a matching finding; review it before recompilation`,
     );
+  }
+
+  // Track findingIds that already have a non-ARCHIVED active case so a superseded older ARCHIVED
+  // entry for the same finding is cleanly dropped rather than retained or reopened a second time.
+  const activeNonArchivedFindings = new Set<string>();
+  for (const c of cases) {
+    if (c.findingId && baselineById.has(c.findingId) && c.status !== "ARCHIVED") {
+      activeNonArchivedFindings.add(c.findingId);
+    }
   }
 
   const existingCaseIds = new Set(cases.map((c) => c.caseId));
   const retained: Case[] = [];
   const reopened: GateCaseFile[] = [];
   const represented = new Set<string>();
+  const reopenedFindings = new Set<string>();
+
   for (const c of cases) {
     if (!c.findingId) continue;
     const base = baselineById.get(c.findingId);
     if (!base) continue;
-    represented.add(c.findingId);
-    if (
-      c.status === 'ARCHIVED' &&
-      typeof c.uiHints?.affectedCount === 'number' &&
-      c.uiHints.affectedCount !== base.affectedCount
-    ) {
-      let reopenedId = base.caseId;
-      if (existingCaseIds.has(reopenedId)) {
-        reopenedId = `${base.caseId}-reopened-${base.affectedCount}`;
-        let suffix = 2;
-        while (existingCaseIds.has(reopenedId)) {
-          reopenedId = `${base.caseId}-reopened-${base.affectedCount}-${suffix}`;
-          suffix += 1;
-        }
+
+    if (c.status === "ARCHIVED") {
+      if (activeNonArchivedFindings.has(c.findingId)) {
+        // Superseded by a newer non-ARCHIVED case for the same finding; omit stale ARCHIVED record.
+        continue;
       }
-      existingCaseIds.add(reopenedId);
-      reopened.push({
-        ...base,
-        caseId: reopenedId,
-        status: 'pending_review',
-        actor: 'unassigned',
-        selectedOptionKey: null,
-        approvedOps: [],
-      });
-      continue;
+      const countChanged =
+        typeof c.uiHints?.affectedCount === "number" &&
+        c.uiHints.affectedCount !== base.affectedCount;
+      const fingerprintChanged =
+        typeof c.uiHints?.findingFingerprint === "string" &&
+        typeof base.findingFingerprint === "string" &&
+        c.uiHints.findingFingerprint !== base.findingFingerprint;
+      if (countChanged || fingerprintChanged) {
+        represented.add(c.findingId);
+        if (!reopenedFindings.has(c.findingId)) {
+          reopenedFindings.add(c.findingId);
+          let reopenedId = base.caseId;
+          if (existingCaseIds.has(reopenedId)) {
+            reopenedId = `${base.caseId}-reopened-${base.affectedCount}`;
+            let suffix = 2;
+            while (existingCaseIds.has(reopenedId)) {
+              reopenedId = `${base.caseId}-reopened-${base.affectedCount}-${suffix}`;
+              suffix += 1;
+            }
+          }
+          existingCaseIds.add(reopenedId);
+          reopened.push({
+            ...base,
+            caseId: reopenedId,
+            status: "pending_review",
+            actor: "unassigned",
+            selectedOptionKey: null,
+            approvedOps: [],
+          });
+        }
+        // Explicitly do NOT push stale ARCHIVED case `c` into `retained`
+        continue;
+      }
     }
+
+    represented.add(c.findingId);
     retained.push(c);
   }
 
   const brandNew = baseline.filter((c) => !represented.has(c.findingId));
   const newCases = [...reopened, ...brandNew];
-  return {cases: [...studioCasesToGate(retained, baseline), ...newCases], newCases};
+  const reconciledStudioCases = [...retained, ...toStudioCases(newCases)];
+  return { cases: [...studioCasesToGate(retained, baseline), ...newCases], newCases, reconciledStudioCases };
 }
 
 /**

@@ -10,6 +10,12 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { DEFAULT_MAX_MCP_ROWS } from "../gate/duckdb-compiler.js";
+import {
+  GATE_CHAIN_GENESIS,
+  computeGateEntryHash,
+  createTableContentHasher,
+} from "../gate/hash-chain.js";
+import { quoteIdent } from "../csv-loader.js";
 import type { DataGateMeta, MeteringReceipt } from "../types.js";
 import { verifyGateSafe } from "../verify/verifier.js";
 import { GateMeteringLedger } from "./metering.js";
@@ -39,16 +45,93 @@ export interface OpenGateEngineOptions {
 
 export interface ExpectedOpenedGateIdentity {
   statBefore: { dev: number; ino: number; size: number; mtimeMs: number };
+  canonicalDbPath: string;
   chainHeadHash: string;
   chainEntryCount: number;
   conservation: { raw: number; clean: number; quarantined: number };
+  contentHashes: {
+    raw_immutable_snapshot: string;
+    clean_verified_view: string;
+    quarantine_conflicts: string;
+  };
+}
+
+function statRegularFileNoFollow(filePath: string): fs.Stats {
+  let ls: fs.Stats;
+  try {
+    ls = fs.lstatSync(filePath);
+  } catch {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `DuckDB gate file disappeared or is inaccessible: ${filePath}`,
+    );
+  }
+  if (ls.isSymbolicLink() || !ls.isFile()) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `DuckDB gate path must be a regular file (symlinks rejected): ${filePath}`,
+    );
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new ContractError(
+        "CHAIN_BROKEN",
+        `Refusing to follow symlinked DuckDB gate file: ${filePath}`,
+      );
+    }
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Failed to open DuckDB gate file for identity verification: ${filePath}`,
+    );
+  }
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile() || fstat.dev !== ls.dev || fstat.ino !== ls.ino) {
+      throw new ContractError(
+        "CHAIN_BROKEN",
+        "DuckDB gate file identity changed during symlink-safe stat check",
+      );
+    }
+    return fstat;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function computeLiveTableContentHash(
+  conn: DuckDBConnection,
+  tableName: string,
+): Promise<{ hash: string; rowCount: number }> {
+  const result = await conn.stream(
+    `SELECT * FROM ${quoteIdent(tableName)} ORDER BY _row_id ASC;`,
+  );
+  const hasher = createTableContentHasher(tableName);
+  let rowCount = 0;
+  try {
+    for await (const batch of result.yieldRowObjectJson()) {
+      for (const row of batch) {
+        hasher.update(row as Record<string, unknown>);
+        rowCount += 1;
+      }
+    }
+  } finally {
+    result.closeSync();
+  }
+  return { hash: hasher.digest(), rowCount };
 }
 
 /**
- * Re-verify file identity (dev/ino/size/mtimeMs) and live database cryptographic anchors
- * (`_gate_metadata.chain_head_hash`, conservation counts, and `audit_lineage_log` entry count +
- * head `entry_hash`) on the already-opened read-only DuckDB connection to close the TOCTOU window
- * between `verifyGateSafe` and `DuckDBInstance.create`.
+ * Re-verify file identity (`O_RDONLY | O_NOFOLLOW` + `lstat`/`fstat`), `PRAGMA database_list`
+ * canonical path, `_gate_metadata`, full `audit_lineage_log` hash chain recomputation, AND
+ * full streaming content hashes of `raw_immutable_snapshot`, `clean_verified_view`, and
+ * `quarantine_conflicts` directly on the live opened read-only DuckDB connection to eliminate
+ * any TOCTOU swap between `verifyGateSafe` and `DuckDBInstance.create`.
  */
 export async function verifyOpenedGateIdentity(
   conn: DuckDBConnection,
@@ -59,15 +142,7 @@ export async function verifyOpenedGateIdentity(
   cleanViewDdl: string;
   estimatedRawCsvTokens: number;
 }> {
-  let statAfter: fs.Stats;
-  try {
-    statAfter = fs.statSync(absDb);
-  } catch {
-    throw new ContractError(
-      "CHAIN_BROKEN",
-      "DuckDB gate file disappeared between verification and open",
-    );
-  }
+  const statAfter = statRegularFileNoFollow(absDb);
   if (
     statAfter.dev !== expected.statBefore.dev ||
     statAfter.ino !== expected.statBefore.ino ||
@@ -77,6 +152,26 @@ export async function verifyOpenedGateIdentity(
     throw new ContractError(
       "CHAIN_BROKEN",
       "DuckDB gate file changed between verification and open (file identity mismatch)",
+    );
+  }
+
+  // Verify the DuckDB connection's attached file matches the verified canonical path
+  const dbListReader = await conn.runAndReadAll("PRAGMA database_list;");
+  const dbListRows = dbListReader.getRowObjectsJson() as Array<{ file?: unknown }>;
+  const attachedFiles = dbListRows
+    .map((r) => (typeof r.file === "string" ? r.file.trim() : ""))
+    .filter((f) => f.length > 0);
+  const canonicalMatches = attachedFiles.some((f) => {
+    try {
+      return fs.realpathSync(f) === expected.canonicalDbPath;
+    } catch {
+      return false;
+    }
+  });
+  if (!canonicalMatches) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB connection PRAGMA database_list path does not match verified gate file",
     );
   }
 
@@ -112,18 +207,100 @@ export async function verifyOpenedGateIdentity(
       "Opened DuckDB gate conservation metadata changed between verification and open",
     );
   }
-  const headReader = await conn.runAndReadAll(
-    "SELECT COUNT(*)::BIGINT AS cnt, (SELECT entry_hash FROM audit_lineage_log ORDER BY seq DESC LIMIT 1) AS head_hash FROM audit_lineage_log;",
+
+  // Walk and recompute the entire audit_lineage_log hash chain directly on the opened connection
+  const chainReader = await conn.runAndReadAll(
+    "SELECT seq, occurred_at_iso, stage, actor, source_sha256, action_op, affected_rows, detail_json, prev_hash, entry_hash, rules_sha256 FROM audit_lineage_log ORDER BY seq ASC;",
   );
-  const headRow = headReader.getRowObjectsJson()[0] as
-    | { cnt?: string | number; head_hash?: string }
-    | undefined;
-  const liveCount = Number(headRow?.cnt ?? -1);
-  const liveHead = String(headRow?.head_hash ?? "");
-  if (liveCount !== expected.chainEntryCount || liveHead !== expected.chainHeadHash) {
+  const chainRows = chainReader.getRowObjectsJson() as Array<{
+    seq?: unknown;
+    occurred_at_iso?: unknown;
+    stage?: unknown;
+    actor?: unknown;
+    source_sha256?: unknown;
+    action_op?: unknown;
+    affected_rows?: unknown;
+    detail_json?: unknown;
+    prev_hash?: unknown;
+    entry_hash?: unknown;
+    rules_sha256?: unknown;
+  }>;
+  if (chainRows.length !== expected.chainEntryCount || chainRows.length === 0) {
     throw new ContractError(
       "CHAIN_BROKEN",
-      `Opened DuckDB gate audit_lineage_log mismatch (expected ${expected.chainEntryCount}/${expected.chainHeadHash}, got ${liveCount}/${liveHead})`,
+      `Opened DuckDB gate audit_lineage_log entry count mismatch (expected ${expected.chainEntryCount}, got ${chainRows.length})`,
+    );
+  }
+  let expectedPrev = GATE_CHAIN_GENESIS;
+  for (let i = 0; i < chainRows.length; i += 1) {
+    const entry = chainRows[i];
+    const seq = Number(entry.seq);
+    const affectedRows = Number(entry.affected_rows);
+    const prevHash = String(entry.prev_hash ?? "");
+    const entryHash = String(entry.entry_hash ?? "");
+    if (seq !== i + 1 || prevHash !== expectedPrev) {
+      throw new ContractError(
+        "CHAIN_BROKEN",
+        `Opened DuckDB gate audit_lineage_log continuity broken at seq ${i + 1}`,
+      );
+    }
+    const recomputed = computeGateEntryHash({
+      seq,
+      occurredAtIso: String(entry.occurred_at_iso ?? ""),
+      stage: String(entry.stage ?? ""),
+      actor: String(entry.actor ?? ""),
+      sourceSha256: String(entry.source_sha256 ?? ""),
+      actionOp: String(entry.action_op ?? ""),
+      affectedRows,
+      detailJson: String(entry.detail_json ?? ""),
+      prevHash,
+      rulesSha256: String(entry.rules_sha256 ?? ""),
+    });
+    if (recomputed !== entryHash) {
+      throw new ContractError(
+        "CHAIN_BROKEN",
+        `Opened DuckDB gate audit_lineage_log hash tamper detected at seq ${seq}`,
+      );
+    }
+    expectedPrev = entryHash;
+  }
+  if (expectedPrev !== expected.chainHeadHash) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Opened DuckDB gate recomputed chain head mismatch (expected ${expected.chainHeadHash}, got ${expectedPrev})`,
+    );
+  }
+
+  // Recompute streaming content hashes of all 3 core relations sequentially on the opened connection
+  // (a single DuckDB connection permits one active stream result at a time).
+  const rawContent = await computeLiveTableContentHash(conn, "raw_immutable_snapshot");
+  const cleanContent = await computeLiveTableContentHash(conn, "clean_verified_view");
+  const quarantineContent = await computeLiveTableContentHash(conn, "quarantine_conflicts");
+  if (
+    rawContent.hash !== expected.contentHashes.raw_immutable_snapshot ||
+    rawContent.rowCount !== expected.conservation.raw
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate raw_immutable_snapshot content hash or row count mismatch",
+    );
+  }
+  if (
+    cleanContent.hash !== expected.contentHashes.clean_verified_view ||
+    cleanContent.rowCount !== expected.conservation.clean
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate clean_verified_view content hash or row count mismatch",
+    );
+  }
+  if (
+    quarantineContent.hash !== expected.contentHashes.quarantine_conflicts ||
+    quarantineContent.rowCount !== expected.conservation.quarantined
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate quarantine_conflicts content hash or row count mismatch",
     );
   }
 
@@ -182,7 +359,8 @@ export class GateReadOnlyEngine {
     }
     let expectedIdentity: ExpectedOpenedGateIdentity | undefined;
     if (options.skipVerify !== true) {
-      const statBefore = fs.statSync(absDb);
+      const statBefore = statRegularFileNoFollow(absDb);
+      const canonicalDbPath = fs.realpathSync(absDb);
       const siblingReceipt = path.join(path.dirname(absDb), "gate_receipt.json");
       const receiptPath =
         options.receiptPath ??
@@ -203,6 +381,7 @@ export class GateReadOnlyEngine {
           size: statBefore.size,
           mtimeMs: statBefore.mtimeMs,
         },
+        canonicalDbPath,
         chainHeadHash: verified.report.chain.headHash,
         chainEntryCount: verified.report.chain.entryCount,
         conservation: {
@@ -210,6 +389,7 @@ export class GateReadOnlyEngine {
           clean: verified.report.conservation.clean,
           quarantined: verified.report.conservation.quarantined,
         },
+        contentHashes: verified.report.contentHashes,
       };
     }
     const maxRows = rowCap(options.maxRows ?? DEFAULT_MAX_MCP_ROWS);

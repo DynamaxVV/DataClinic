@@ -114,6 +114,8 @@ export interface ClinicRuleFile {
 
 export interface RuleStageTransitionOptions {
   backtestSummary?: { passed: number; failed: number; contradictions: number };
+  /** Optional regression ledger anchor captured before async backtestRule() started; verified under file lock. */
+  expectedAnchor?: RuleBacktestAnchor;
   force?: boolean;
   actor?: "human-operator" | "system";
   confirmed?: boolean;
@@ -154,34 +156,79 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function tryRecoverStaleLock(lockPath: string): boolean {
+function inspectLockOwner(lockPath: string): { exists: boolean; livePid: boolean; stale: boolean } {
   try {
     const stat = fs.statSync(lockPath);
     const now = Date.now();
-    let hasValidPid = false;
-    let isStale = false;
+    let parsedPid: number | undefined;
     try {
       const raw = fs.readFileSync(lockPath, "utf8");
-      const parsed = JSON.parse(raw) as { pid?: unknown; lockToken?: unknown; createdAt?: unknown };
+      const parsed = JSON.parse(raw) as { pid?: unknown };
       if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-        hasValidPid = true;
-        if (isPidAlive(parsed.pid)) {
-          // Never steal a lock owned by a live process regardless of age
-          return false;
-        }
-        isStale = true;
+        parsedPid = parsed.pid;
       }
     } catch {
-      // Malformed or partial lock file: recover only once age exceeds STALE_LOCK_AGE_MS
+      // Malformed or partial lock file
     }
-    if (!hasValidPid && now - stat.mtimeMs > STALE_LOCK_AGE_MS) {
-      isStale = true;
+    if (parsedPid !== undefined) {
+      if (isPidAlive(parsedPid)) return { exists: true, livePid: true, stale: false };
+      return { exists: true, livePid: false, stale: true };
     }
-    if (!isStale) return false;
+    return { exists: true, livePid: false, stale: now - stat.mtimeMs > STALE_LOCK_AGE_MS };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { exists: false, livePid: false, stale: false };
+    }
+    return { exists: true, livePid: false, stale: false };
+  }
+}
+
+function tryRecoverStaleLock(lockPath: string): boolean {
+  const pre = inspectLockOwner(lockPath);
+  if (!pre.exists) return true;
+  if (pre.livePid || !pre.stale) return false;
+
+  // Serialize stale-lock re-inspection + unlink via an exclusive `.recovery` mutex so
+  // concurrent processes cannot unlink a newly created live lock after a racing recovery.
+  const recoveryPath = `${lockPath}.recovery`;
+  const recoveryToken = randomUUID();
+  let recFd: number | undefined;
+  try {
+    recFd = fs.openSync(recoveryPath, "wx", 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    const recState = inspectLockOwner(recoveryPath);
+    if (recState.livePid || !recState.stale) return false;
+    unlinkQuiet(recoveryPath);
+    try {
+      recFd = fs.openSync(recoveryPath, "wx", 0o600);
+    } catch {
+      return false;
+    }
+  }
+  try {
+    fs.writeFileSync(
+      recFd,
+      JSON.stringify({ pid: process.pid, lockToken: recoveryToken, createdAt: new Date().toISOString() }),
+    );
+    fs.fsyncSync(recFd);
+    fs.closeSync(recFd);
+    recFd = undefined;
+
+    const post = inspectLockOwner(lockPath);
+    if (!post.exists) return true;
+    if (post.livePid || !post.stale) return false;
     unlinkQuiet(lockPath);
     return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  } finally {
+    if (recFd !== undefined) {
+      try {
+        fs.closeSync(recFd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    unlinkOwnedLock(recoveryPath, recoveryToken);
   }
 }
 
@@ -349,6 +396,19 @@ function writeJsonAtomic(file: string, payload: ClinicRuleFile): void {
   }
 }
 
+function isValidBacktestAnchor(a: unknown): a is RuleBacktestAnchor {
+  if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+  const obj = a as Record<string, unknown>;
+  return (
+    typeof obj.regressionCount === "number" &&
+    Number.isInteger(obj.regressionCount) &&
+    obj.regressionCount >= 0 &&
+    typeof obj.regressionHead === "string" &&
+    /^[0-9a-f]{64}$/.test(obj.regressionHead) &&
+    typeof obj.recordedAt === "string"
+  );
+}
+
 function isValidBacktestSummary(
   s: unknown,
 ): s is { passed: number; failed: number; contradictions: number } {
@@ -480,6 +540,15 @@ export class RuleStore {
     };
   }
 
+  /**
+   * Read the current golden_regression.jsonl head anchor so callers can capture it BEFORE
+   * running an asynchronous `backtestRule()` and pass it as `expectedAnchor` when recording
+   * the backtest summary or transitioning to `backtested`.
+   */
+  getRegressionAnchor(): RuleBacktestAnchor {
+    return this.currentRegressionAnchorUnlocked();
+  }
+
   read(): ClinicRuleFile {
     return this.readUnlocked();
   }
@@ -550,9 +619,13 @@ export class RuleStore {
   recordBacktestSummary(
     ruleId: string,
     backtestSummary: { passed: number; failed: number; contradictions: number },
+    options?: { expectedAnchor?: RuleBacktestAnchor },
   ): { rule: ClinicRule; file: ClinicRuleFile } {
     if (!isValidBacktestSummary(backtestSummary)) {
       throw new ContractError("SCHEMA_INVALID", "Invalid backtestSummary");
+    }
+    if (options?.expectedAnchor !== undefined && !isValidBacktestAnchor(options.expectedAnchor)) {
+      throw new ContractError("SCHEMA_INVALID", "Invalid expectedAnchor");
     }
     return withFileLock(this.rulesPath, () => {
       const current = this.readUnlocked();
@@ -568,6 +641,16 @@ export class RuleStore {
         );
       }
       const anchor = this.currentRegressionAnchorUnlocked();
+      if (
+        options?.expectedAnchor &&
+        (options.expectedAnchor.regressionCount !== anchor.regressionCount ||
+          options.expectedAnchor.regressionHead !== anchor.regressionHead)
+      ) {
+        throw new ContractError(
+          "STALE_CASE_VERSION",
+          `Golden regression ledger changed during backtest for rule '${ruleId}' (expected ${options.expectedAnchor.regressionCount} entries / head ${options.expectedAnchor.regressionHead.slice(0, 12)}, found ${anchor.regressionCount} entries / head ${anchor.regressionHead.slice(0, 12)}); re-run backtest`,
+        );
+      }
       const updatedRule = validateClinicRule({
         ...existing,
         backtestSummary: { ...backtestSummary },
@@ -642,9 +725,23 @@ export class RuleStore {
             "backtestSummary is required to transition rule to 'backtested'",
           );
         }
+        if (options?.expectedAnchor !== undefined && !isValidBacktestAnchor(options.expectedAnchor)) {
+          throw new ContractError("SCHEMA_INVALID", "Invalid expectedAnchor");
+        }
+        const currentAnchor = this.currentRegressionAnchorUnlocked();
+        if (
+          options?.expectedAnchor &&
+          (options.expectedAnchor.regressionCount !== currentAnchor.regressionCount ||
+            options.expectedAnchor.regressionHead !== currentAnchor.regressionHead)
+        ) {
+          throw new ContractError(
+            "STALE_CASE_VERSION",
+            `Golden regression ledger changed during backtest for rule '${ruleId}' (expected ${options.expectedAnchor.regressionCount} entries / head ${options.expectedAnchor.regressionHead.slice(0, 12)}, found ${currentAnchor.regressionCount} entries / head ${currentAnchor.regressionHead.slice(0, 12)}); re-run backtest`,
+          );
+        }
         nextAnchors = {
           ...(nextAnchors ?? {}),
-          [ruleId]: this.currentRegressionAnchorUnlocked(),
+          [ruleId]: currentAnchor,
         };
       }
 

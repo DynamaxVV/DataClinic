@@ -80,44 +80,88 @@ function mergeUnionSpans(
   return merged;
 }
 
-const MAX_SHORT_PII_VALUES = 50_000;
+interface ShortPiiMatcher {
+  readonly asciiWords: ReadonlySet<string>;
+  readonly prefix2: ReadonlyMap<string, readonly string[]>;
+  readonly size: number;
+}
 
 function addShortPiiValue(target: Set<string>, raw: string): void {
-  if (target.size >= MAX_SHORT_PII_VALUES) return;
   const trimmed = raw.trim();
   if (trimmed.length < 2 || trimmed.length > 128) return;
   if (isPrivacySentinel(trimmed)) return;
-  // Purely numeric short tokens (< 4 digits) or 2-char pure ASCII risk excessive false positives;
-  // CJK names like "张三" (>= 2 chars) and longer tokens are always tracked.
-  if (/^[A-Za-z0-9]+$/.test(trimmed) && trimmed.length < 3) return;
+  // Skip 1–3 digit purely numeric tokens (e.g. "12", "100") to avoid masking counts;
+  // 2-char alphabetic PII names like "Li", "Yu", "Lu" and 2-char CJK names like "张三"
+  // ARE tracked without any artificial row-count cap.
   if (/^\d{1,3}$/.test(trimmed)) return;
   target.add(trimmed);
 }
 
-function findShortPiiSpans(
-  text: string,
-  shortPiiValues?: readonly string[],
-): { start: number; end: number }[] {
-  if (!text || !shortPiiValues || shortPiiValues.length === 0) return [];
-  const spans: { start: number; end: number }[] = [];
-  for (const tok of shortPiiValues) {
-    if (!tok || tok.length < 2 || tok.length > text.length) continue;
-    const isAsciiWord = /^[A-Za-z0-9]+$/.test(tok);
-    let from = 0;
-    while (from <= text.length - tok.length) {
-      const idx = text.indexOf(tok, from);
-      if (idx === -1) break;
-      const end = idx + tok.length;
-      if (isAsciiWord) {
-        const beforeOk = idx === 0 || !/[A-Za-z0-9_]/.test(text[idx - 1]);
-        const afterOk = end === text.length || !/[A-Za-z0-9_]/.test(text[end]);
-        if (beforeOk && afterOk) spans.push({ start: idx, end });
-      } else {
-        spans.push({ start: idx, end });
-      }
-      from = end;
+function createShortPiiMatcher(values: ReadonlySet<string>): ShortPiiMatcher {
+  const asciiWords = new Set<string>();
+  const prefixBuckets = new Map<string, string[]>();
+  for (const tok of values) {
+    if (!tok || tok.length < 2) continue;
+    if (/^[A-Za-z0-9]+$/.test(tok)) {
+      asciiWords.add(tok);
+    } else {
+      const key = tok.slice(0, 2);
+      const list = prefixBuckets.get(key);
+      if (list) list.push(tok);
+      else prefixBuckets.set(key, [tok]);
     }
   }
+  for (const list of prefixBuckets.values()) {
+    list.sort((a, b) => b.length - a.length);
+  }
+  return { asciiWords, prefix2: prefixBuckets, size: values.size };
+}
+
+function findShortPiiSpans(
+  text: string,
+  shortPiiValues?: ShortPiiMatcher | readonly string[],
+): { start: number; end: number }[] {
+  if (!text || !shortPiiValues || text.length < 2) return [];
+  const matcher: ShortPiiMatcher = Array.isArray(shortPiiValues)
+    ? createShortPiiMatcher(new Set(shortPiiValues))
+    : (shortPiiValues as ShortPiiMatcher);
+  if (matcher.size === 0) return [];
+  const spans: { start: number; end: number }[] = [];
+
+  // O(text.length) word-boundary lookup for ASCII alphanumeric PII (e.g. "Li", "Yu", "Lu", "Alice")
+  if (matcher.asciiWords.size > 0) {
+    let i = 0;
+    while (i < text.length) {
+      if (/[A-Za-z0-9]/.test(text[i])) {
+        const start = i;
+        while (i < text.length && /[A-Za-z0-9]/.test(text[i])) i += 1;
+        const end = i;
+        if (end - start >= 2) {
+          const beforeOk = start === 0 || text[start - 1] !== "_";
+          const afterOk = end === text.length || text[end] !== "_";
+          if (beforeOk && afterOk && matcher.asciiWords.has(text.slice(start, end))) {
+            spans.push({ start, end });
+          }
+        }
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  // O(text.length) 2-char prefix-indexed lookup for CJK / multi-word / symbol PII (e.g. "张三", "Li Wei")
+  if (matcher.prefix2.size > 0) {
+    for (let i = 0; i <= text.length - 2; i += 1) {
+      const bucket = matcher.prefix2.get(text.slice(i, i + 2));
+      if (!bucket) continue;
+      for (const tok of bucket) {
+        if (i + tok.length <= text.length && text.startsWith(tok, i)) {
+          spans.push({ start: i, end: i + tok.length });
+        }
+      }
+    }
+  }
+
   return spans;
 }
 
@@ -175,7 +219,7 @@ export function redactAuditText(
   value: string,
   column = "",
   known?: KnownValues,
-  shortPiiValues?: readonly string[],
+  shortPiiValues?: ShortPiiMatcher | readonly string[],
 ): string {
   if (!value) return value;
   const hits = mergeUnionSpans([
@@ -202,7 +246,7 @@ export function redactAuditCellValue(
   column: string,
   excludedSensitiveColumns: ReadonlySet<string>,
   known?: KnownValues,
-  shortPiiValues?: readonly string[],
+  shortPiiValues?: ShortPiiMatcher | readonly string[],
 ): string | null {
   if (value === null) return null;
   if (excludedSensitiveColumns.has(column)) return "[REDACTED]";
@@ -216,7 +260,7 @@ export function sanitizeAuditOpAndDiffs(
   excludedSensitiveColumns: ReadonlySet<string>,
   primaryKey: string,
   known?: KnownValues,
-  shortPiiValues?: readonly string[],
+  shortPiiValues?: ShortPiiMatcher | readonly string[],
 ): { op: RepairOp; sampleDiffs: CellDiffSample[] } {
   const safeReason = redactAuditText(op.reason, "", known, shortPiiValues);
   let safeOp: RepairOp;
@@ -786,8 +830,8 @@ export async function compileVerifiedDuckDbGate(
       }
     }
 
-    // Sort longest-first so longer sensitive values match ahead of substrings
-    const shortPiiValues = [...shortPiiSet].sort((a, b) => b.length - a.length);
+    // Build indexed short-PII matcher once across all tracked sensitive values (no row cap)
+    const shortPiiValues = createShortPiiMatcher(shortPiiSet);
 
     // Finalize physical column exclusions after full-table deterministic value scan completes
     const excludedSensitiveCols = colNames.filter((name) => detectedSensitive.has(name));

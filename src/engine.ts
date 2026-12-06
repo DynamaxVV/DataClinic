@@ -28,7 +28,7 @@ function unlinkQuiet(file:string):void {
  try {fs.unlinkSync(file);}
  catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT') throw e;}
 }
-function tryRecoverStaleAuditLock(lockPath:string):boolean {
+function inspectLockOwner(lockPath:string):{exists:boolean;livePid:boolean;stale:boolean} {
  try {
   const st=fs.statSync(lockPath);
   const now=Date.now();
@@ -39,20 +39,65 @@ function tryRecoverStaleAuditLock(lockPath:string):boolean {
     parsedPid=parsed.pid;
    }
   } catch { /* corrupt or half-written lock file */ }
-  // Never steal a lock owned by a live process regardless of lock age.
   if(parsedPid!==undefined) {
-   if(isPidAlive(parsedPid)) return false;
-   unlinkQuiet(lockPath);
-   return true;
+   if(isPidAlive(parsedPid)) return {exists:true,livePid:true,stale:false};
+   return {exists:true,livePid:false,stale:true};
   }
-  // Unreadable/corrupt lock file with no valid PID: recover only after grace timeout.
-  if(now-st.mtimeMs>STALE_AUDIT_LOCK_MS) {
-   unlinkQuiet(lockPath);
-   return true;
-  }
-  return false;
+  return {exists:true,livePid:false,stale:now-st.mtimeMs>STALE_AUDIT_LOCK_MS};
  } catch(e) {
-  return (e as NodeJS.ErrnoException).code==='ENOENT';
+  if((e as NodeJS.ErrnoException).code==='ENOENT') return {exists:false,livePid:false,stale:false};
+  return {exists:true,livePid:false,stale:false};
+ }
+}
+function unlinkOwnedLockFile(lockPath:string,expectedToken:string):void {
+ try {
+  const raw=fs.readFileSync(lockPath,'utf8');
+  const parsed=JSON.parse(raw) as {lockToken?:unknown};
+  if(parsed.lockToken===expectedToken) unlinkQuiet(lockPath);
+ } catch {
+  // Lock already cleaned up or replaced by another owner
+ }
+}
+function tryRecoverStaleAuditLock(lockPath:string):boolean {
+ // Fast pre-check before touching the recovery mutex
+ const pre=inspectLockOwner(lockPath);
+ if(!pre.exists) return true;
+ if(pre.livePid || !pre.stale) return false;
+
+ // Serialize stale-lock inspection + unlink via a short-lived exclusive `.recovery` mutex
+ // so two concurrent processes can never both inspect a dead lock and unlink a racing winner's new live lock.
+ const recoveryPath=`${lockPath}.recovery`;
+ const recoveryToken=randomUUID();
+ let recFd:number|undefined;
+ try {
+  recFd=fs.openSync(recoveryPath,'wx',0o600);
+ } catch(e) {
+  if((e as NodeJS.ErrnoException).code!=='EEXIST') return false;
+  const recState=inspectLockOwner(recoveryPath);
+  if(recState.livePid || !recState.stale) return false;
+  unlinkQuiet(recoveryPath);
+  try {
+   recFd=fs.openSync(recoveryPath,'wx',0o600);
+  } catch {
+   return false;
+  }
+ }
+ try {
+  fs.writeFileSync(recFd,JSON.stringify({pid:process.pid,lockToken:recoveryToken,createdAt:new Date().toISOString()}));
+  fs.fsyncSync(recFd);
+  fs.closeSync(recFd);
+  recFd=undefined;
+  // Re-inspect lockPath under the recovery mutex before unlinking
+  const post=inspectLockOwner(lockPath);
+  if(!post.exists) return true;
+  if(post.livePid || !post.stale) return false;
+  unlinkQuiet(lockPath);
+  return true;
+ } finally {
+  if(recFd!==undefined) {
+   try {fs.closeSync(recFd);} catch { /* ignore */ }
+  }
+  unlinkOwnedLockFile(recoveryPath,recoveryToken);
  }
 }
 function withAuditFileLock<T>(auditPath:string,fn:()=>T):T {

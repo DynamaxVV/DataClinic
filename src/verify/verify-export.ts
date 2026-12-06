@@ -107,14 +107,16 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
 };
 
 /**
- * Decode HTML5 character references (numeric decimal `&#...;`, hexadecimal `&#x...;`,
- * and common named entities) inside attribute values so obfuscated attributes like
- * `id="dataclinic&#45;replay&#45;data"` or `id="dataclinic&#x2d;replay&#x2d;data"`
- * are canonicalized before matching and duplicate detection.
+ * Decode HTML5 character references (numeric decimal `&#...` with or without `;`,
+ * hexadecimal `&#x...` with or without `;`, and common named entities) inside attribute values
+ * so obfuscated attributes like `id="dataclinic&#45replay&#45data"` or
+ * `id="dataclinic&#x2d;replay&#x2d;data"` are canonicalized before matching and duplicate detection.
  */
 function decodeHtmlCharRefs(raw: string): string {
   if (!raw.includes("&")) return raw;
-  return raw.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/g, (full, dec, hex, named) => {
+  return raw.replace(
+    /&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]*);)/g,
+    (full, dec, hex, named) => {
     if (dec !== undefined || hex !== undefined) {
       const codePoint = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
       if (
