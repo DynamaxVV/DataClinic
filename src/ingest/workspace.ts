@@ -11,11 +11,12 @@ import {
   resolveCacheRoot,
 } from "../cache.js";
 import {
-  buildSqliteSnapshot,
+  buildSqliteSnapshotAsync,
   parseCsvLineFields,
   quoteIdent,
   stripNullBytes,
 } from "./csv-loader.js";
+import { readRegularFile } from "./formats.js";
 import {
   compactRowsForPrompt,
   detectSensitiveColumns,
@@ -261,16 +262,19 @@ export interface CreateWorkspaceOptions {
 export async function createWorkspace(options: CreateWorkspaceOptions): Promise<Workspace> {
   const absSource = path.resolve(options.sourcePath);
   const cacheRoot = resolveCacheRoot(options.cacheDir);
-  const pluginSalt = options.preferredPk ?? "auto";
+  const sourceHash = createHash("sha256").update(readRegularFile(absSource)).digest("hex");
+  const selector = options.sheet === undefined ? null : [typeof options.sheet, String(options.sheet)];
+  const pluginSalt = JSON.stringify([options.preferredPk ?? null, selector, sourceHash, "formats-v1"]);
   const cachePaths = getSnapshotCachePaths(cacheRoot, absSource, pluginSalt);
 
   let profile = readCachedSnapshot(cachePaths);
-  if (!profile) {
-    profile = buildSqliteSnapshot({
+  if (!profile || profile.sourceHash !== sourceHash) {
+    profile = await buildSqliteSnapshotAsync({
       sourcePath: absSource,
       sqlitePath: cachePaths.sqlitePath,
       profilePath: cachePaths.profilePath,
       preferredPk: options.preferredPk,
+      sheet: options.sheet,
     });
   }
 

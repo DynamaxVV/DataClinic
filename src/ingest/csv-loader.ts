@@ -1,14 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ColumnStats, PatternBucket, TableProfile } from "../types.js";
+import type { ColumnStats, PatternBucket, TableProfile, TableFormat } from "../types.js";
+import { sanitizeHeaders, validateTableSource, readRegularFile, readXlsx, readParquet, type ParsedTable } from "./formats.js";
+export { assertTextTableBuffer, sanitizeHeaders } from "./formats.js";
 
 export interface LoadOptions {
   sourcePath: string;
   sqlitePath: string;
   profilePath: string;
   preferredPk?: string;
+  sheet?: string | number;
 }
 
 const MAX_MULTILINE_RECORD_LINES = 20;
@@ -20,47 +23,6 @@ export function quoteIdent(name: string): string {
 
 export function stripNullBytes(text: string): string {
   return text.includes("\0") ? text.replaceAll("\0", "") : text;
-}
-
-const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
-
-function startsWithBytes(buf: Buffer, sig: number[]): boolean {
-  if (buf.length < sig.length) return false;
-  return sig.every((b, idx) => buf[idx] === b);
-}
-
-/**
- * Reject binary archives or HTML error pages masquerading as CSV/JSONL.
- */
-export function assertTextTableBuffer(rawBuffer: Buffer, sourcePath: string): void {
-  const fileName = path.basename(sourcePath);
-  if (startsWithBytes(rawBuffer, OLE2_MAGIC)) {
-    throw new Error(
-      `Disguised binary format: '${fileName}' is an OLE2 (.xls) binary file masquerading as a text table; convert to UTF-8 CSV or load its JSON export instead.`,
-    );
-  }
-  if (startsWithBytes(rawBuffer, ZIP_MAGIC)) {
-    throw new Error(
-      `Disguised binary format: '${fileName}' is a ZIP/XLSX binary archive masquerading as a text table; export as UTF-8 CSV first.`,
-    );
-  }
-  if (rawBuffer.subarray(0, 5).toString("ascii") === "%PDF-") {
-    throw new Error(
-      `Disguised binary format: '${fileName}' is a PDF file, not a CSV/JSONL table.`,
-    );
-  }
-  const headAscii = rawBuffer
-    .subarray(0, 512)
-    .toString("utf8")
-    .replace(/^\uFEFF/, "")
-    .trimStart()
-    .toLowerCase();
-  if (headAscii.startsWith("<!doctype html") || headAscii.startsWith("<html")) {
-    throw new Error(
-      `Disguised HTML response: '${fileName}' contains an HTML page instead of CSV/JSONL data.`,
-    );
-  }
 }
 
 /**
@@ -98,7 +60,7 @@ export function decodeTextBuffer(rawBuffer: Buffer): { text: string; encoding: s
   }
 }
 
-export function parseCsvLineFields(record: string): { fields: string[]; unclosedQuote: boolean } {
+export function parseCsvLineFields(record: string, delimiter = ","): { fields: string[]; unclosedQuote: boolean } {
   const fields: string[] = [];
   let current = "";
   let inQuotes = false;
@@ -123,7 +85,7 @@ export function parseCsvLineFields(record: string): { fields: string[]; unclosed
     if (ch === '"' && atFieldStart) {
       inQuotes = true;
       atFieldStart = false;
-    } else if (ch === ",") {
+    } else if (ch === delimiter) {
       fields.push(current);
       current = "";
       atFieldStart = true;
@@ -134,18 +96,6 @@ export function parseCsvLineFields(record: string): { fields: string[]; unclosed
   }
   fields.push(current);
   return { fields, unclosedQuote: inQuotes };
-}
-
-function sanitizeHeaders(rawHeaders: string[]): string[] {
-  const seen = new Map<string, number>();
-  return rawHeaders.map((raw, idx) => {
-    const cleaned = stripNullBytes(raw).trim();
-    let base = cleaned === "" ? `Unnamed_${idx + 1}` : cleaned;
-    if (base === "_row_id") base = "_row_id_orig";
-    const count = seen.get(base) ?? 0;
-    seen.set(base, count + 1);
-    return count === 0 ? base : `${base}_dup_${count + 1}`;
-  });
 }
 
 function splitPhysicalLines(rawText: string): string[] {
@@ -345,12 +295,12 @@ function parseJsonlRecords(
 }
 
 function parseCsvRecords(
-  lines: string[],
+  lines: string[], delimiter = ",",
 ): { headers: string[]; rows: string[][]; malformed: { lineNo: number; rawLine: string; error: string }[] } {
   if (lines.length === 0) {
     throw new Error("Input CSV is empty");
   }
-  const headerParsed = parseCsvLineFields(lines[0]);
+  const headerParsed = parseCsvLineFields(lines[0], delimiter);
   if (headerParsed.unclosedQuote) {
     throw new Error("CSV header contains an unclosed quote");
   }
@@ -368,7 +318,7 @@ function parseCsvRecords(
       continue;
     }
 
-    let parsed = parseCsvLineFields(combined);
+    let parsed = parseCsvLineFields(combined, delimiter);
     let spannedLines = 1;
     while (
       parsed.unclosedQuote &&
@@ -379,7 +329,7 @@ function parseCsvRecords(
       i += 1;
       spannedLines += 1;
       combined += `\n${lines[i]}`;
-      parsed = parseCsvLineFields(combined);
+      parsed = parseCsvLineFields(combined, delimiter);
     }
 
     if (parsed.unclosedQuote) {
@@ -450,22 +400,39 @@ function createHelpfulIndexes(
   });
 }
 
+function parseSynchronous(rawBuffer: Buffer, format: TableFormat, sheet?: string | number): ParsedTable & { detectedEncoding?: string } {
+  if (format === "xlsx") return readXlsx(rawBuffer, sheet);
+  if (format === "parquet") throw new Error("Parquet ingestion requires buildSqliteSnapshotAsync");
+  const { text, encoding } = decodeTextBuffer(rawBuffer);
+  const lines = splitPhysicalLines(text);
+  const table = format === "jsonl" ? parseJsonlRecords(lines) : parseCsvRecords(lines, format === "tsv" ? "\t" : ",");
+  return { ...table, detectedEncoding: encoding };
+}
+
 export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
   const absSource = path.resolve(options.sourcePath);
-  const rawBuffer = fs.readFileSync(absSource);
-  assertTextTableBuffer(rawBuffer, absSource);
+  const raw = readRegularFile(absSource);
+  const format = validateTableSource(raw, absSource);
+  const table = parseSynchronous(raw, format, options.sheet);
+  return writeSnapshot(options, absSource, raw, format, table);
+}
+
+export async function buildSqliteSnapshotAsync(options: LoadOptions): Promise<TableProfile> {
+  const absSource = path.resolve(options.sourcePath);
+  const raw = readRegularFile(absSource);
+  const format = validateTableSource(raw, absSource);
+  if (format !== "parquet") return writeSnapshot(options, absSource, raw, format, parseSynchronous(raw, format, options.sheet));
+  const table = await readParquet(raw);
+  return writeSnapshot(options, absSource, raw, format, table);
+}
+
+function writeSnapshot(options: LoadOptions, absSource: string, rawBuffer: Buffer, format: TableFormat, table: ParsedTable & { detectedEncoding?: string }): TableProfile {
   const sourceHash = createHash("sha256").update(rawBuffer).digest("hex");
-  const { text: decodedText, encoding: detectedEncoding } = decodeTextBuffer(rawBuffer);
-  const lines = splitPhysicalLines(decodedText);
-
-  const ext = path.extname(absSource).toLowerCase();
-  const isJsonl = ext === ".jsonl" || ext === ".ndjson";
-  const { headers, rows, malformed } = isJsonl
-    ? parseJsonlRecords(lines)
-    : parseCsvRecords(lines);
-
-  const tmpSqlite = `${options.sqlitePath}.${process.pid}.${Date.now()}.tmp`;
-  const tmpProfile = `${options.profilePath}.${process.pid}.${Date.now()}.tmp`;
+  const { headers, rows, malformed, detectedEncoding, sheetName, availableSheets } = table;
+  if (!headers.length) throw new Error("Input table has no columns");
+  const nonce = randomUUID();
+  const tmpSqlite = `${options.sqlitePath}.${nonce}.tmp`;
+  const tmpProfile = `${options.profilePath}.${nonce}.tmp`;
 
   try {
     if (fs.existsSync(tmpSqlite)) fs.rmSync(tmpSqlite, { force: true });
@@ -516,7 +483,9 @@ export function buildSqliteSnapshot(options: LoadOptions): TableProfile {
         tableName: "dataset",
         sourcePath: absSource,
         sourceHash,
-        detectedEncoding,
+        sourceFormat: format,
+        ...(detectedEncoding ? { detectedEncoding } : {}),
+        ...(sheetName !== undefined ? { sheetName, availableSheets } : {}),
         rowCount: rows.length,
         malformedRowCount: malformed.length,
         primaryKey,
