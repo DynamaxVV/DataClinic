@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Value } from 'typebox/value';
-import { CaseSchema, caseVersion } from '../src/contracts/case.js';
+import { CaseSchema, caseVersion, type Case } from '../src/contracts/case.js';
 import { GateReadOnlyEngine } from '../src/mcp/read-only-server.js';
+import { isDeterministicProbeFinding, runAgentScan } from '../src/inspect/agent-scan.js';
+import { writeReportArtifacts } from '../src/reporter.js';
 import { RuleStore } from '../src/rules/store.js';
 import { startStudioServer } from '../src/surfaces/studio/index.js';
 import { verifyExportFile, verifyGateSafe } from '../src/verify/index.js';
@@ -217,5 +219,217 @@ test('Studio decisions serialize with compile, canary privacy stays closed and r
     await studio?.close();
     await ws?.close();
     fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('single-agent findings survive gate --report and Studio recompile with mandatory human review', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-single-gate-e2e-'));
+  const source = path.join(dir, 'tech.csv');
+  const scanDir = path.join(dir, 'scan');
+  const gateDir = path.join(dir, 'gate');
+  fs.writeFileSync(
+    source,
+    [
+      'id,专利数,有效发明专利数,有效发明专利占比,备注',
+      '1,10,5,50,常规',
+      '2,20,0,15,暂无信息',
+      '3,15,0,25,常规',
+      '4,8,4,50,常规',
+      '5,12,6,50,常规',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  let ws: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+  let studioWs: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+  let studio: Awaited<ReturnType<typeof startStudioServer>> | undefined;
+  let gate: Awaited<ReturnType<typeof GateReadOnlyEngine.open>> | undefined;
+
+  try {
+    ws = await createWorkspace({ sourcePath: source, cacheDir: path.join(dir, 'cache-scan') });
+    const scanResult = await runAgentScan(
+      { ws, tools: [], pluginTools: [], budget: { maxTurnsPerAgent: 2 } },
+      {
+        modelId: 'deepseek-chat',
+        endpoint: 'https://api.deepseek.com/v1',
+        outboundPayloadPath: path.join(scanDir, 'outbound_payload.json'),
+        agentRunner: async (opts) => {
+          const submit = opts.tools.find((t) => t.name === 'submit_finding')!;
+          await submit.execute('tc-ratio', {
+            id: 'agent-zero-num-nonzero-ratio',
+            kind: 'constraint_ref',
+            tier: 'deterministic' as unknown as 'hypothesis',
+            severity: 'high',
+            columns: ['有效发明专利数', '有效发明专利占比'],
+            title: '有效发明专利数为0但占比为正',
+            sql: 'SELECT id FROM dataset WHERE CAST("有效发明专利数" AS REAL) = 0 AND CAST("有效发明专利占比" AS REAL) > 0',
+            rootCause: '分子为0但占比字段大于0',
+            suggestion: '人工核实并隔离异常行',
+          });
+          await submit.execute('tc-spoof', {
+            id: 'nonai-empty-or-unnamed-cols',
+            kind: 'schema_slice',
+            tier: 'hypothesis',
+            severity: 'medium',
+            columns: ['专利数'],
+            title: '伪造空列探针ID',
+            sql: "SELECT id FROM dataset WHERE id = '4'",
+            rootCause: '测试伪造探针ID不得自动删列',
+            suggestion: '交人工复核',
+          });
+          return {
+            finalText: 'done',
+            turnsUsed: 1,
+            metrics: {
+              model: opts.modelId,
+              llmCalls: 1,
+              inputTokens: 80,
+              outputTokens: 30,
+              costUsd: 0,
+              toolCalls: 2,
+              wallTimeMs: 12,
+            },
+          };
+        },
+      },
+    );
+
+    const caseA = scanResult.findings.find((f) => f.id === 'agent-zero-num-nonzero-ratio');
+    const caseB = scanResult.findings.find((f) => f.id === 'nonai-empty-or-unnamed-cols');
+    assert.ok(caseA && caseB);
+    assert.equal(caseA.tier, 'hypothesis');
+    assert.equal(caseA.affectedCount, 2);
+    assert.ok(caseA.sourceRoles?.some((r) => r.startsWith('single:')));
+    assert.equal(isDeterministicProbeFinding(caseA), false);
+    assert.equal(isDeterministicProbeFinding(caseB), false);
+
+    // Also include a legacy-format agent finding (`tier: "deterministic"` + `single:*`) to verify backward compatibility.
+    const legacyAgentFinding = await ws.verifyDraft({
+      id: 'agent-legacy-self-labeled',
+      kind: 'entity_topology',
+      tier: 'deterministic',
+      severity: 'low',
+      columns: ['备注'],
+      title: '旧版自标 deterministic 的单 Agent 发现',
+      selector: { type: 'sql', query: "SELECT id FROM dataset WHERE id = '5'" },
+      rootCause: '模拟历史 report.json',
+      suggestion: '人工核对',
+    });
+    legacyAgentFinding.sourceRoles = ['single:legacy-model'];
+
+    const { report, jsonPath } = await writeReportArtifacts(scanDir, {
+      ws,
+      strategyId: 'single:deepseek-chat',
+      metrics: scanResult.metrics,
+      findings: [...scanResult.findings, legacyAgentFinding],
+    });
+    report.privacyMode = 'redacted';
+    report.outboundPayloadHash = scanResult.outboundAudit.payloadSha256;
+    fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), 'utf8');
+    await ws.close();
+    ws = undefined;
+
+    cli('gate', source, '--mode', 'redacted', '--report', jsonPath, '--out', gateDir);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(gateDir, 'cases_manifest.json'), 'utf8')) as Case[];
+    for (const id of ['agent-zero-num-nonzero-ratio', 'nonai-empty-or-unnamed-cols', 'agent-legacy-self-labeled']) {
+      const c = manifest.find((item) => item.findingId === id);
+      assert.ok(c, `missing agent case ${id}`);
+      assert.equal(c.status, 'AWAITING_HUMAN', `agent case ${id} must require human review`);
+    }
+    const spoofCase = manifest.find((item) => item.findingId === 'nonai-empty-or-unnamed-cols')!;
+    const spoofOps = ((spoofCase.uiHints?.options ?? []) as Array<{ ops?: Array<{ op?: string }> }>).flatMap(
+      (opt) => (opt.ops ?? []).map((op) => op.op),
+    );
+    assert.equal(spoofOps.includes('DropRedundantColumns'), false);
+
+    const initialReceipt = JSON.parse(fs.readFileSync(path.join(gateDir, 'gate_receipt.json'), 'utf8'));
+    assert.deepEqual(initialReceipt.row_conservation, {
+      raw: 5,
+      clean: 5,
+      quarantined: 0,
+      deduplicated: 0,
+      balanced: true,
+    });
+    assert.equal(initialReceipt.dropped_redundant_columns.includes('专利数'), false);
+    assert.equal(initialReceipt.outbound_payload_sha256, scanResult.outboundAudit.payloadSha256);
+
+    const gateReport = JSON.parse(fs.readFileSync(path.join(gateDir, 'report.json'), 'utf8')) as DiagnosticReport;
+    studioWs = await createWorkspace({ sourcePath: source, cacheDir: path.join(dir, 'cache-studio') });
+    studio = await startStudioServer({
+      manifestPath: path.join(gateDir, 'cases_manifest.json'),
+      rulesDirOrPath: gateDir,
+      sourcePath: source,
+      outDir: gateDir,
+      ws: studioWs,
+      findings: gateReport.findings,
+      privacyMode: 'redacted',
+      outboundPayloadHash: gateReport.outboundPayloadHash,
+    });
+
+    const headers = { 'X-Studio-Token': studio.sessionToken, 'Content-Type': 'application/json' };
+    const ratioCase = studio.caseStore.read().find((c) => c.findingId === 'agent-zero-num-nonzero-ratio')!;
+    const decideRes = await fetch(
+      `${studio.url}/api/cases/${encodeURIComponent(ratioCase.caseId)}/decide`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          to: 'QUARANTINED',
+          sourceSha256: ratioCase.sourceSha256,
+          caseVersion: caseVersion(ratioCase),
+        }),
+      },
+    );
+    assert.equal(decideRes.status, 200, await decideRes.text());
+
+    const compileRes = await fetch(`${studio.url}/api/compile`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    const compiledJson = (await compileRes.json()) as {
+      conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
+    };
+    assert.equal(compileRes.status, 200, JSON.stringify(compiledJson));
+    assert.deepEqual(compiledJson.conservation, {
+      raw: 5,
+      clean: 3,
+      quarantined: 2,
+      deduplicated: 0,
+    });
+
+    const afterCases = studio.caseStore.read();
+    for (const id of ['agent-zero-num-nonzero-ratio', 'nonai-empty-or-unnamed-cols', 'agent-legacy-self-labeled']) {
+      assert.ok(afterCases.some((c) => c.findingId === id), `Studio recompile dropped ${id}`);
+    }
+
+    const receiptAfter = JSON.parse(fs.readFileSync(path.join(gateDir, 'gate_receipt.json'), 'utf8'));
+    assert.equal(receiptAfter.outbound_payload_sha256, scanResult.outboundAudit.payloadSha256);
+    assert.equal(
+      (
+        await verifyGateSafe({
+          duckdbPath: path.join(gateDir, 'verified_gate.duckdb'),
+          receiptPath: path.join(gateDir, 'gate_receipt.json'),
+        })
+      ).ok,
+      true,
+    );
+
+    gate = await GateReadOnlyEngine.open({
+      duckdbPath: path.join(gateDir, 'verified_gate.duckdb'),
+      meteringPath: path.join(dir, 'meter.sqlite'),
+    });
+    const cleanRows = await gate.queryVerifiedSql('SELECT id FROM clean_verified_view ORDER BY CAST(id AS INT) ASC');
+    assert.deepEqual(
+      cleanRows.rows.map((r) => String(r.id)),
+      ['1', '4', '5'],
+    );
+  } finally {
+    gate?.close();
+    await studio?.close();
+    await studioWs?.close();
+    await ws?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

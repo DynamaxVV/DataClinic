@@ -2,7 +2,7 @@
 
 > 文档定位：[DESIGN.md](./DESIGN.md)（v0.3 主架构）的补充工程参考与加固方案  
 > 参考来源：`yetone/magpie` 隐私脱敏源码（`internal/redact` / `internal/pii` / `internal/gateway`）、2026 数据治理调研报告（Shield for Data、Yearning v4、LeDQeR、DuckDB MCP 沙箱评测、Tessera、ODCS v3.2、国内外竞品格局）  
-> 适用范围：与现有代码库（`/Users/vv/Code/DataClinic`）逐文件对齐，区分 **72 小时赛期落地项** 与 **赛后演进项**  
+> 适用范围：与当前代码库（`DataClinic/`）逐文件对齐，区分 **72 小时赛期落地项** 与 **赛后演进项**  
 > 更新（2026-12-04）：不再按赛期取舍。本地 NER（AstrLink Guard）已纳入目标骨架，DataRanger、AWS DuckDB 数据 Agent 样例和 RevGuard 的借鉴见 [GOLDEN_SKELETON.md](./GOLDEN_SKELETON.md) 第 9 节；本文下面的分期表仅作历史记录。
 
 ---

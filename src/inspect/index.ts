@@ -16,6 +16,7 @@ export {
   createAgentScanStrategy,
   createSelectorOnlyAgentTools,
   defaultOutboundGate,
+  isDeterministicProbeFinding,
   runAgentScan,
   type AgentRunnerOptions,
   type AgentScanOptions,

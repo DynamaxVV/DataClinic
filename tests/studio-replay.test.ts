@@ -23,7 +23,8 @@ import {
   renderReplayHtml,
   verifyAuditChain,
 } from "../src/replay/index.js";
-import { startStudioServer } from "../src/surfaces/studio/index.js";
+import { createNonAiStrategy } from "../src/strategies/non-ai.js";
+import { renderStudioHtml, startStudioServer } from "../src/surfaces/studio/index.js";
 import { verifyExportFile } from "../src/verify/index.js";
 import { createWorkspace } from "../src/workspace.js";
 
@@ -2422,5 +2423,99 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("does not misclassify decimal coordinate columns with zero/0.0 sentinels as integer float-drift", async () => {
+    const dir = makeTempDir("dc-coord-sentinel-");
+    const csvPath = path.join(dir, "coords.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "编号,泊位数,高德经度坐标",
+        "P01,10,0",
+        "P02,10,0",
+        "P03,10,0",
+        "P04,10,0",
+        "P05,10,0",
+        "P06,10,0",
+        "P07,20.0,0.0",
+        "P08,20.0,0.0",
+        "P09,20.0,120.196860",
+        "P10,20.0,120.178768",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      preferredPk: "编号",
+      cacheDir: path.join(dir, "cache"),
+    });
+    try {
+      const probeRes = await runDeterministicProbes(ws);
+      assert.equal(
+        probeRes.findings.some((f) => f.id === "nonai-float-drift-高德经度坐标"),
+        false,
+        "coordinate column with genuine decimals must not trigger float-drift auto_recommend",
+      );
+      const coordZero = probeRes.findings.find((f) => f.id === "nonai-zero-sentinel-高德经度坐标");
+      assert.ok(coordZero, "expected nonai-zero-sentinel on 高德经度坐标");
+      assert.equal(coordZero.affectedCount, 8);
+      assert.equal(coordZero.routingGate, "hold_for_human");
+
+      const berthsDrift = probeRes.findings.find((f) => f.id === "nonai-float-drift-泊位数");
+      assert.ok(berthsDrift, "integer column with .0 suffix and zero real decimals must still trigger float-drift");
+      assert.equal(berthsDrift.affectedCount, 4);
+      assert.equal(berthsDrift.routingGate, "auto_recommend");
+
+      const nonAiRes = await createNonAiStrategy().run({
+        ws,
+        tools: [],
+        pluginTools: [],
+        budget: { maxTurnsPerAgent: 1 },
+      });
+      assert.equal(
+        nonAiRes.findings.some((f) => f.id === "nonai-float-drift-高德经度坐标"),
+        false,
+      );
+      const nonAiCoordZero = nonAiRes.findings.find((f) => f.id === "nonai-zero-sentinel-高德经度坐标");
+      assert.ok(nonAiCoordZero);
+      assert.equal(nonAiCoordZero.affectedCount, 8);
+    } finally {
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prioritizes _row_id, lead identifier, and focus finding columns in Studio conflictSamples", () => {
+    const html = renderStudioHtml({ sessionToken: "tok" });
+    const match = html.match(/function selectConflictSampleColumns\([\s\S]*?\n  \}/);
+    assert.ok(match, "selectConflictSampleColumns helper must exist in Studio script");
+    const sandbox: Record<string, unknown> = { Array, Set, Object };
+    vm.runInNewContext(`${match[0]}\nthis.selectConflictSampleColumns = selectConflictSampleColumns;`, sandbox);
+    const selectFn = sandbox.selectConflictSampleColumns as (
+      sampleRow: Record<string, unknown>,
+      focusColumns?: readonly string[],
+      maxCols?: number,
+    ) => string[];
+
+    const sampleRow = {
+      _row_id: 106,
+      唯一主键: "219214",
+      建筑类型: "暂无",
+      配建类型: "暂无",
+      停车场名称: "K1地块",
+      开放时间: "00:00-24:00",
+      所属区域: "拱墅区",
+      高德经度坐标: "0.0",
+    };
+    const selected = selectFn(sampleRow, ["高德经度坐标"], 6);
+    assert.deepEqual(Array.from(selected), [
+      "_row_id",
+      "唯一主键",
+      "高德经度坐标",
+      "建筑类型",
+      "配建类型",
+      "停车场名称",
+    ]);
   });
 });

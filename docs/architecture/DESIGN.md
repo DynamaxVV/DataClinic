@@ -2,7 +2,7 @@
 
 > 状态：设计定稿（待执行）  
 > 模块划分与契约已由 [GOLDEN_SKELETON.md](./GOLDEN_SKELETON.md) 接管；本文的规则原语、哈希链字段和 Studio 接口细节仍然有效，两者冲突时以黄金骨架为准。  
-> 适用仓库：`https://github.com/DynamaxVV/DataClinic.git`（本地路径 `/Users/vv/Code/DataClinic`）  
+> 适用仓库：`https://github.com/DynamaxVV/DataClinic.git`（当前主仓目录 `DataClinic/`）  
 > 目标：在保留既有可靠底座的前提下，剥离低收益多 Agent 诊断与双前端包袱，落地「本地只读数据编译闸门 + 受限规则回测飞轮 + 哈希链防篡改凭证 + 伴生本地审查台」。
 
 ---
@@ -140,10 +140,10 @@ DataClinic/
 
 | 本地目录 | 角色 | 操作约束 |
 |---|---|---|
-| `/Users/vv/Code/DataClinic` | 唯一主开发仓（推送 `DynamaxVV/DataClinic.git`） | 核心开发与测试 |
-| `/Users/vv/Code/第五元素创新赛` | 赛事资料与 31 套真实 CSV 样本（`data_poster/`、`data_extra/`） | **绝对只读**，严禁改写源表 |
-| `/Users/vv/Code/Yamibo数据清理` | 参考资产（复用 `src/ui/server.ts` HTTP+SSE 架构模式） | 只读参考，不产生跨仓代码依赖 |
-| `/Users/vv/Code/Yamibo` | 原始历史目录 | 不涉及、不修改 |
+| `./`（`DataClinic/`） | 唯一主开发仓（推送 `DynamaxVV/DataClinic.git`） | 核心开发与测试 |
+| `../第五元素创新赛` | 赛事资料与 31 套真实 CSV 样本（`data_poster/`、`data_extra/`） | **绝对只读**，严禁改写源表 |
+| `../Yamibo数据清理` | 参考资产（复用 `src/ui/server.ts` HTTP+SSE 架构模式） | 只读参考，不产生跨仓代码依赖 |
+| `../Yamibo` | 原始历史目录 | 不涉及、不修改 |
 
 ---
 
@@ -173,12 +173,12 @@ runs/<run-id>/（单次运行级，严格绑定源文件的 source_sha256）
 
 ### 5.1 L1 只读接入层（`src/ingest/`）
 
-- 保留并复用 [csv-loader.ts](file:///Users/vv/Code/DataClinic/src/csv-loader.ts) 的魔数拦截（识别伪装 `.csv` 的 OLE2 `.xls` / ZIP / PDF / HTML）、UTF-8 严格解码与 `gb18030` 自动回退、`_malformed_rows` 旁路隔离及 SQLite 流式快照。
+- 保留并复用 [csv-loader.ts](../../src/csv-loader.ts) 的魔数拦截（识别伪装 `.csv` 的 OLE2 `.xls` / ZIP / PDF / HTML）、UTF-8 严格解码与 `gb18030` 自动回退、`_malformed_rows` 旁路隔离及 SQLite 流式快照。
 - 新增 `src/ingest/api-fetcher.ts` 薄接口：定义 `fetchApiToSnapshot(url, headers, outPath)` 占位契约，开赛拿到官方封装 API 文档后直接填入拉取逻辑，将 JSON/分页结果落地为只读本地 JSONL/CSV 快照，再进入完全相同的 L1→L4 管线。
 
 ### 5.2 L2 确定性体检与隐私脱敏层（`src/inspect/`）
 
-#### 探针修复与增强（升级自 [non-ai.ts](file:///Users/vv/Code/DataClinic/src/strategies/non-ai.ts)）
+#### 探针修复与增强（升级自 [non-ai.ts](../../src/strategies/non-ai.ts)）
 
 1. **修复 100% 伪空值列误留视图 Bug**：
    - 原逻辑未检查 `sentinel_count === non_null_count`，导致停车场表 5 个全为“暂无…”的列转 `NULL` 后仍以全空列形态留在 `clean_verified_view`。
@@ -347,14 +347,14 @@ export type ClinicRule =
 
 ### 5.5 只读计量 MCP 服务（`src/mcp/`）
 
-保留已通过测试的 [read-only-server.ts](file:///Users/vv/Code/DataClinic/src/mcp/read-only-server.ts) 与 [metering.ts](file:///Users/vv/Code/DataClinic/src/mcp/metering.ts)，做两处轻增强：
+保留已通过测试的 [read-only-server.ts](../../src/mcp/read-only-server.ts) 与 [metering.ts](../../src/mcp/metering.ts)，做两处轻增强：
 
 1. 在 `data_gate_meta` 中透出 `chain_head_hash`、`rules_sha256`、`active_rules_count`；
 2. 若 `_gate_metadata` 中存在 `metric_mix_guard` 规则，当下游 Agent 对受保护数值列执行 `SUM/AVG` 且查询未包含对应 `dimensionColumn` 的 `WHERE`/`GROUP BY` 过滤时，直接拒绝执行或附带结构化警告并提示合法分组列，防止静默算错跨单位汇总。
 
 ### 5.6 Local Studio 本地交互台与前后端契约（`src/studio/`）
 
-复用 [Yamibo数据清理/src/ui/server.ts](file:///Users/vv/Code/Yamibo数据清理/src/ui/server.ts) 的零依赖 `node:http` + JSON + SSE 骨架，保证前后端彻底解耦——前端队友可直接消费以下稳定接口，无需修改引擎内核：
+复用 `../Yamibo数据清理/src/ui/server.ts` 的零依赖 `node:http` + JSON + SSE 骨架，保证前后端彻底解耦——前端队友可直接消费以下稳定接口，无需修改引擎内核：
 
 | 方法与路径 | 请求体 / 参数 | 核心返回 |
 |---|---|---|

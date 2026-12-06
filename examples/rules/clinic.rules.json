@@ -1,0 +1,93 @@
+{
+  "schemaVersion": "1.0",
+  "version": 5,
+  "updatedAt": "2026-12-05T00:00:00.000Z",
+  "rules_sha256": "e3d16956d934100f46daaa2dcc06e8a23ce3eb3ffec27b129398f5ccbf447336",
+  "rules": [
+    {
+      "id": "rule-example-sentinel-override",
+      "type": "sentinel_override",
+      "enabled": true,
+      "createdAt": "2026-12-05T00:00:00.000Z",
+      "rationale": "限行说明列中的“无”表示不限行，属于有效业务值，不按伪空值转 NULL。",
+      "sourceCaseId": "example-case-001",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "限行说明",
+      "excludeTokens": [
+        "无"
+      ]
+    },
+    {
+      "id": "rule-example-numeric-guard",
+      "type": "numeric_guard",
+      "enabled": true,
+      "createdAt": "2026-12-05T00:00:00.000Z",
+      "rationale": "泊位数必须为非负整数且不允许科学计数法截断。",
+      "sourceCaseId": "example-case-002",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "泊位数",
+      "min": 0,
+      "disallowSciNotation": true,
+      "action": "quarantine"
+    },
+    {
+      "id": "rule-example-privacy-exclude-note",
+      "type": "column_privacy_policy",
+      "enabled": true,
+      "createdAt": "2026-12-05T00:00:00.000Z",
+      "rationale": "自由文本备注列可能混入内部联系方式或姓名，强制物理剥离。",
+      "sourceCaseId": "example-case-003",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "column": "备注",
+      "decision": "force_exclude"
+    },
+    {
+      "id": "rule-example-conflict-quarantine",
+      "type": "conflict_routing_policy",
+      "enabled": true,
+      "createdAt": "2026-12-05T00:00:00.000Z",
+      "rationale": "同一主键在多行中出现属性矛盾时严禁猜值覆盖，统一路由至物理隔离表。",
+      "sourceCaseId": "example-case-004",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "findingPattern": "nonai-pk-conflict-*",
+      "route": "quarantine"
+    },
+    {
+      "id": "rule-example-metric-mix-guard",
+      "type": "metric_mix_guard",
+      "enabled": true,
+      "createdAt": "2026-12-05T00:00:00.000Z",
+      "rationale": "指标值列混排营收(万元)与增长率(%)，下游聚合前必须按指标名称分组或过滤。",
+      "sourceCaseId": "example-case-005",
+      "stage": "enforced",
+      "backtestSummary": {
+        "passed": 1,
+        "failed": 0,
+        "contradictions": 0
+      },
+      "valueColumn": "指标值",
+      "dimensionColumn": "指标名称",
+      "requireFilterOnAggregate": true
+    }
+  ]
+}

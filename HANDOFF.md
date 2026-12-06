@@ -5,14 +5,14 @@
 
 ## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路接线 + AstrLink ONNX 真机推理 + Magpie 实表 Demo + Studio 演播室升级全部收官）
 
-- **时间点**：2026-12-05 04:28（EST）
+- **时间点**：2026-12-05 20:15（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI 及多轮 Terra Max 视觉验收均已过审合入，Worktree 清零，未动 `zj-opendata-hub`）
+- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI、赛前安全与经纬度探针加固及全仓文档/截图口径收口均已落地，Worktree 清零，未动 `zj-opendata-hub`）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
   - **`typecheck`**：0 错误（含 3 份 `demos/*/run.ts` 严格检查 0 错误）
-  - **`npm test`**：**124 / 124 通过**（12 套件，0 跳过，含 `tests/cli-e2e.test.ts`、`tests/ner-runtime.test.ts` 与 `tests/studio-replay.test.ts` 全套演播室/脱敏/直方图/纯 JS SHA-256 回归）
+  - **`npm test`**：**131 / 131 通过**（13 套件，0 跳过，含单 Agent 防伪造、审计 Diff 脱敏、全表流式结构化 PII 早停、经纬度零占位/浮点漂移区分与 Studio 冲突样本列优先排序回归）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
   - **路径清洁度**：`src/`、`scripts/`、`tests/`、`demos/`、`examples/` 个人绝对路径扫描清零。
   - **AstrLink Guard ONNX 真机 CPU 推理**：模型已验证落盘至 `/Volumes/E/cache/dataclinic/models/astrlink-guard`（单次 `O_NOFOLLOW` 内存字节加载零 TOCTOU）；《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。

@@ -16,6 +16,8 @@ import {
   createGateMcpServer,
   GateReadOnlyEngine,
 } from "../src/mcp/read-only-server.js";
+import { runDeterministicProbes } from "../src/inspect/probes.js";
+import { verifyGateSafe } from "../src/verify/index.js";
 import {
   appendHumanGoldenRegression,
   applyHumanDecisions,
@@ -398,6 +400,145 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         await mcpServer.close();
         engine.close();
       }
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("redacts excluded sensitive column diffs in audit_lineage_log and converts '无' sentinels to NULL", async () => {
+    const csvLines = ["id,银行卡号,备注"];
+    for (let i = 1; i <= 20; i++) {
+      const card = i <= 15 ? `411111111111111${i % 10}` : `411111111111111${i % 10}.0`;
+      const note = i % 3 === 0 ? "无" : `正常记录${i}`;
+      csvLines.push(`${i},${card},${note}`);
+    }
+    const csvPath = path.join(testRoot, "audit_redact_and_wu.csv");
+    fs.writeFileSync(csvPath, `${csvLines.join("\n")}\n`, "utf8");
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "cache-redact-wu"),
+    });
+    try {
+      const scanRes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, scanRes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const healthIndex = computeDataHealthIndex(ws.profile, scanRes.findings);
+      const duckdbPath = path.join(testRoot, "redact_wu.duckdb");
+      const receiptPath = path.join(testRoot, "redact_wu.receipt.json");
+
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex,
+        cases,
+        findings: scanRes.findings,
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+
+      assert.ok(compiled.meta.excluded_sensitive_columns.includes("银行卡号"));
+      assert.ok(compiled.meta.applied_repair_ops >= 2);
+
+      const gate = await GateReadOnlyEngine.open({
+        duckdbPath,
+        meteringPath: path.join(testRoot, "redact_wu_meter.sqlite"),
+      });
+      try {
+        const auditRes = await gate.queryVerifiedSql(
+          "SELECT action_op, detail_json FROM audit_lineage_log WHERE stage = 'HITL_DECISION' ORDER BY seq_id ASC",
+        );
+        const cardAudit = auditRes.rows.find((r) => String(r.detail_json).includes("银行卡号"));
+        assert.ok(cardAudit, "expected HITL audit row for 银行卡号");
+        const detailText = String(cardAudit.detail_json);
+        assert.equal(detailText.includes("411111111111111"), false, "audit detail_json must not leak excluded card numbers");
+        assert.equal(detailText.includes("[REDACTED]"), true);
+
+        const cleanRes = await gate.queryVerifiedSql(
+          'SELECT id, "备注" FROM clean_verified_view WHERE CAST(id AS INT) = 3',
+        );
+        assert.equal(cleanRes.rows[0]?.["备注"], null, "sentinel '无' must be normalized to NULL");
+      } finally {
+        gate.close();
+      }
+
+      const verified = await verifyGateSafe({ duckdbPath, receiptPath });
+      assert.equal(verified.ok, true);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("catches unsampled row structured PII in neutral columns via streaming scan while respecting non-PII columns and enforced allow_expose", async () => {
+    const csvLines = ["id,订单号,备注,白名单备注"];
+    for (let i = 1; i <= 150; i++) {
+      const orderNo = `1380013${String(8000 + i).slice(-4)}`;
+      const note = i === 137 ? "补充说明：请联系 13912345678 核验" : `常规记录_${i}`;
+      const allowedNote = i === 140 ? "公开服务热线 13912345679" : `公开说明_${i}`;
+      csvLines.push(`${i},${orderNo},${note},${allowedNote}`);
+    }
+    const csvPath = path.join(testRoot, "unsampled_row_pii.csv");
+    fs.writeFileSync(csvPath, `${csvLines.join("\n")}\n`, "utf8");
+
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(testRoot, "cache-unsampled-pii"),
+    });
+    try {
+      const scanRes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, scanRes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const healthIndex = computeDataHealthIndex(ws.profile, scanRes.findings);
+      const duckdbPath = path.join(testRoot, "unsampled_pii.duckdb");
+      const receiptPath = path.join(testRoot, "unsampled_pii.receipt.json");
+
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex,
+        cases,
+        findings: scanRes.findings,
+        policyOverlays: {
+          ...scanRes.policyOverlays,
+          columnPrivacy: {
+            ...scanRes.policyOverlays.columnPrivacy,
+            白名单备注: {
+              decision: "allow_expose",
+              stage: "enforced",
+              ruleId: "rule-allow-public-note",
+              rationale: "公开服务热线经审批允许对外展示",
+            },
+          },
+        },
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+
+      assert.equal(compiled.meta.excluded_sensitive_columns.includes("备注"), true);
+      assert.equal(compiled.meta.excluded_sensitive_columns.includes("订单号"), false);
+      assert.equal(compiled.meta.excluded_sensitive_columns.includes("白名单备注"), false);
+
+      const gate = await GateReadOnlyEngine.open({
+        duckdbPath,
+        meteringPath: path.join(testRoot, "unsampled_pii_meter.sqlite"),
+      });
+      try {
+        const res = await gate.queryVerifiedSql("SELECT * FROM clean_verified_view LIMIT 1");
+        assert.equal(res.columns.includes("备注"), false);
+        assert.equal(res.columns.includes("订单号"), true);
+        assert.equal(res.columns.includes("白名单备注"), true);
+      } finally {
+        gate.close();
+      }
+
+      const verified = await verifyGateSafe({ duckdbPath, receiptPath });
+      assert.equal(verified.ok, true);
     } finally {
       await ws.close();
     }

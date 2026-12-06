@@ -7,6 +7,7 @@ import { CaseSchema } from '../contracts/case.js';
 import { writeManifest } from '../cases/store.js';
 import { RuleStore } from '../rules/store.js';
 import { computeRulesetSha256 } from '../rules/schema.js';
+import { isDeterministicProbeFinding } from '../inspect/agent-scan.js';
 import { runDeterministicProbes, type ProbePolicyOverlays } from '../inspect/probes.js';
 import type { AgentScanResult } from '../inspect/agent-scan.js';
 import fs from "node:fs";
@@ -14,7 +15,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { runBenchmark } from "../bench.js";
-import { compileVerifiedDuckDbGate } from "../gate/duckdb-compiler.js";
+import { compileVerifiedDuckDbGate, sanitizeAuditOpAndDiffs } from "../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../health-index.js";
 import { runStdioGateMcpServer } from "../mcp/read-only-server.js";
 import { mergeFindings } from "../merger.js";
@@ -201,8 +202,10 @@ function activeRules(file: string | undefined, includeCanary: boolean) {
 function mergeScanFindings(findings: VerifiedFinding[]): VerifiedFinding[] {
   // Different deterministic probes can select the same rows but require different
   // repairs (for example, an empty column and an exact duplicate). Do not merge them.
-  return [...findings.filter((f) => f.tier === 'deterministic'),
-    ...mergeFindings(findings.filter((f) => f.tier !== 'deterministic'))];
+  return [
+    ...findings.filter((f) => isDeterministicProbeFinding(f)),
+    ...mergeFindings(findings.filter((f) => !isDeterministicProbeFinding(f))),
+  ];
 }
 
 function renderGateSummaryMarkdown(params: {
@@ -253,14 +256,21 @@ function renderGateSummaryMarkdown(params: {
     );
   }
 
+  const excludedSensitiveSet = new Set(meta.excluded_sensitive_columns);
   const diffOps = dryRun.opPreviews.filter((p) => p.cellDiffSamples.length > 0);
   if (diffOps.length > 0) {
     lines.push("");
     lines.push("## SAVEPOINT 沙盒试算样本 Diff");
     lines.push("");
     for (const p of diffOps) {
+      const { sampleDiffs } = sanitizeAuditOpAndDiffs(
+        p.op,
+        p.cellDiffSamples,
+        excludedSensitiveSet,
+        meta.primary_key,
+      );
       lines.push(`- **${p.op.op}** (\`${p.op.findingId}\`, 实际变更 ${p.affectedRows.toLocaleString()} 行):`);
-      for (const s of p.cellDiffSamples.slice(0, 3)) {
+      for (const s of sampleDiffs.slice(0, 3)) {
         lines.push(
           `  - 主键 \`${s.primaryKeyValue}\` 列 \`${s.column}\`: \`${JSON.stringify(s.before)}\` → \`${JSON.stringify(s.after)}\``,
         );
@@ -434,7 +444,11 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
         if (auditPath !== target) fs.copyFileSync(auditPath, target);
       }
       const probes = await runDeterministicProbes(ws, {plugin, rules, includeCanary: values['include-canary']});
-      findings = [...probes.findings, ...existingReport.findings.filter((f) => f.tier !== 'deterministic')];
+      const probeIds = new Set(probes.findings.map((f) => f.id));
+      findings = [
+        ...probes.findings,
+        ...existingReport.findings.filter((f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id)),
+      ];
       policyOverlays = probes.policyOverlays;
     } else {
       const pluginTools = setupRes.tools ?? [];

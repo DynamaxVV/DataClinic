@@ -17,6 +17,7 @@ export const DEFAULT_SENTINEL_TOKENS = [
   "未知",
   "不详",
   "佚名",
+  "无",
   "null",
   "none",
   "nil",

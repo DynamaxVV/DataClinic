@@ -689,3 +689,41 @@ test('M7: GC-006 parses input.csv and verifies every expected.json contract fiel
     assert.equal(outboundObj[negCol], row[negCol], `negative column ${negCol} mutated`);
   }
 });
+
+test('high-frequency government PII column names match without enterprise/metadata false positives', () => {
+  assert.equal(columnKind('证件号'), 'ID_CARD');
+  assert.equal(columnKind('证件号码'), 'ID_CARD');
+  assert.equal(columnKind('护照号'), 'ACCOUNT');
+  assert.equal(columnKind('护照编号'), 'ACCOUNT');
+  assert.equal(columnKind('法人代表'), 'NAME');
+  assert.equal(columnKind('经办人'), 'NAME');
+  assert.equal(columnKind('监护人'), 'NAME');
+  assert.equal(columnKind('住所'), 'ADDRESS');
+  assert.equal(columnKind('家庭住所'), 'ADDRESS');
+  assert.equal(columnKind('个人住所'), 'ADDRESS');
+  assert.equal(columnKind('户籍住所'), 'ADDRESS');
+  assert.equal(columnKind('居住地址'), 'ADDRESS');
+  assert.equal(columnKind('户籍地址'), 'ADDRESS');
+
+  // Negative controls: public enterprise registry addresses & metadata suffixes must stay unflagged.
+  for (const safeCol of [
+    '企业住所',
+    '公司住所',
+    '经营住所',
+    '注册住所',
+    '证件类型',
+    '护照类型',
+    '护照状态',
+    '经办人数量',
+    '监护人人数',
+    '专利号',
+    '发明名称',
+    '申请号',
+  ]) {
+    assert.equal(columnKind(safeCol), undefined, `unexpected PII classification for ${safeCol}`);
+  }
+
+  assert.equal(columnRules('11010519491231002X', '证件号码')[0]?.kind, 'ID_CARD');
+  assert.equal(columnRules('E12345678', '护照号')[0]?.kind, 'ACCOUNT');
+  assert.equal(columnRules('李明', '经办人')[0]?.kind, 'NAME');
+});

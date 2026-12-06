@@ -8,7 +8,7 @@ import {
 } from "../inspect/agent-scan.js";
 import { PROBE_SENTINEL_TOKENS } from "../inspect/probes.js";
 import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../llm.js";
-import { redactProfileForPrompt, scrubInlinePii } from "../redaction.js";
+import { redactProfileForPrompt, scrubInlinePii, truncatePromptText } from "../redaction.js";
 import type { TableProfile, VerifiedFinding } from "../types.js";
 import { createRuleDraft, RULE_TYPES, validateClinicRule } from "./schema.js";
 
@@ -402,9 +402,47 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
 }
 
 function stripJsonCodeFences(raw: string): string {
-  const trimmed = raw.trim();
-  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  return match ? match[1].trim() : trimmed;
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>\s*/gi, "").trim();
+  const match = withoutThink.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : withoutThink;
+}
+
+function buildCompactDistillSchema(
+  profile: TableProfile,
+  redactedColumns: ReturnType<typeof redactProfileForPrompt>["columns"],
+  rationale: string,
+  finding?: VerifiedFinding,
+): Record<string, unknown>[] {
+  const isWide = redactedColumns.length > 25;
+  const focusCols = new Set<string>([
+    ...findMentionedColumns(profile, rationale),
+    ...(finding?.columns ?? []),
+  ]);
+  return redactedColumns.map((c) => {
+    const detailed = !isWide || focusCols.has(c.name);
+    if (!detailed) {
+      return {
+        name: c.name,
+        type: c.type,
+        nulls: c.nulls,
+        empties: c.empties,
+        distinct: c.distinct,
+        redacted: c.redacted,
+      };
+    }
+    return {
+      name: c.name,
+      type: c.type,
+      nulls: c.nulls,
+      empties: c.empties,
+      distinct: c.distinct,
+      redacted: c.redacted,
+      topValues: c.topValues.slice(0, 3).map((tv) => ({
+        value: truncatePromptText(tv.value, 48),
+        count: tv.count,
+      })),
+    };
+  });
 }
 
 /**
@@ -434,9 +472,15 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
   assertCompliantLlmConfig(endpoint, modelId);
 
   const redacted = redactProfileForPrompt(input.profile);
-  // Zero raw rows: only redacted column metadata + target finding metadata + human rationale
+  const compactSchema = buildCompactDistillSchema(
+    input.profile,
+    redacted.columns,
+    rationale,
+    input.finding,
+  );
+  // Zero raw rows: only compact redacted column metadata + target finding metadata + human rationale
   const requestPayload = {
-    table_schema_summary: redacted.columns,
+    table_schema_summary: compactSchema,
     target_finding: input.finding
       ? {
           id: input.finding.id,
@@ -480,6 +524,7 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
     '2. numeric_guard: { "type": "numeric_guard", "column": "<colName>", "min"?: <number>, "max"?: <number>, "disallowZero"?: <bool>, "disallowSciNotation"?: <bool>, "action": "quarantine" | "hold_for_human", "rationale": "<string>" }',
     '3. column_privacy_policy: { "type": "column_privacy_policy", "column": "<colName>", "decision": "force_exclude" | "pseudonymize" | "allow_expose", "rationale": "<string>" }',
     "   - force_exclude: always strip/mask column; pseudonymize: deterministic HMAC pseudonym; allow_expose: exempt non-PII column.",
+    "   - IMPORTANT: Whenever rationale says a column is NOT PII / NOT a phone or ID card / should be exempted from redaction or exposed (e.g. 豁免脱敏 / 允许暴露 / 不要隐藏 / 不是电话 / 不是身份证), ALWAYS output `column_privacy_policy` with `decision: \"allow_expose\"` — NEVER `sentinel_override` or `conflict_routing_policy`.",
     '4. conflict_routing_policy: { "type": "conflict_routing_policy", "findingPattern": "<findingIdOrPrefix>", "route": "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip", "rationale": "<string>" }',
     '5. metric_mix_guard: { "type": "metric_mix_guard", "valueColumn": "<colName>", "dimensionColumn": "<colName>", "requireFilterOnAggregate": <bool>, "rationale": "<string>" }',
     "Rules:",

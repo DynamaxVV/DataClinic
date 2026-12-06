@@ -9,11 +9,13 @@ import {
   compileRepairedColumnProjections,
   previewRepairOpsWithSavepoint,
   sqlStringLiteral,
+  type CellDiffSample,
   type RepairDryRunResult,
 } from "../dsl.js";
 import { columnKind, columnRules } from "../privacy/detectors/column-rules.js";
 import { valueRules } from "../privacy/detectors/value-rules.js";
 import { KnownValues } from "../privacy/detectors/known-values.js";
+import { mergeSpans } from "../privacy/merge.js";
 import type { ProbePolicyOverlays } from "../inspect/probes.js";
 import { loadSemanticConfig } from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
@@ -23,6 +25,7 @@ import type {
   DataHealthIndex,
   GateCaseFile,
   PrivacyMode,
+  RepairOp,
   TableProfile,
   VerifiedFinding,
 } from "../types.js";
@@ -58,6 +61,61 @@ export interface CompileDuckDbGateParams {
   checkerName?: string;
   policyOverlays?: ProbePolicyOverlays;
   findings?: readonly VerifiedFinding[];
+}
+
+/** Scrub excluded sensitive columns and inline PII spans before persisting audit details. */
+export function redactAuditCellValue(
+  value: string | null,
+  column: string,
+  excludedSensitiveColumns: ReadonlySet<string>,
+): string | null {
+  if (value === null) return null;
+  if (excludedSensitiveColumns.has(column)) return "[REDACTED]";
+  const hits = mergeSpans([...columnRules(value, column), ...valueRules(value, column)]);
+  if (hits.length === 0) return value;
+  let out = "";
+  let cursor = 0;
+  for (const hit of hits) {
+    if (hit.start > cursor) out += value.slice(cursor, hit.start);
+    out += "[REDACTED]";
+    cursor = Math.max(cursor, hit.end);
+  }
+  if (cursor < value.length) out += value.slice(cursor);
+  return out;
+}
+
+/** Sanitize RepairOp payloads and diff samples so audit logs never leak excluded PII. */
+export function sanitizeAuditOpAndDiffs(
+  op: RepairOp,
+  cellDiffSamples: readonly CellDiffSample[],
+  excludedSensitiveColumns: ReadonlySet<string>,
+  primaryKey: string,
+): { op: RepairOp; sampleDiffs: CellDiffSample[] } {
+  const safeOp: RepairOp =
+    op.op === "MapDictionaryValue" && excludedSensitiveColumns.has(op.column)
+      ? {
+          ...op,
+          mapping: Object.fromEntries(
+            Object.entries(op.mapping).map(([, v], idx) => [
+              `[REDACTED_${idx + 1}]`,
+              v === null ? null : "[REDACTED]",
+            ]),
+          ),
+          ...(op.whereSql ? { whereSql: "[REDACTED]" } : {}),
+        }
+      : op;
+
+  const sampleDiffs = cellDiffSamples.map((diff) => ({
+    ...diff,
+    primaryKeyValue: excludedSensitiveColumns.has(primaryKey)
+      ? "[REDACTED]"
+      : (redactAuditCellValue(diff.primaryKeyValue, primaryKey, excludedSensitiveColumns) ??
+        diff.primaryKeyValue),
+    before: redactAuditCellValue(diff.before, diff.column, excludedSensitiveColumns),
+    after: redactAuditCellValue(diff.after, diff.column, excludedSensitiveColumns),
+  }));
+
+  return { op: safeOp, sampleDiffs };
 }
 
 function sensitiveColumns(profile: TableProfile, overlays?: ProbePolicyOverlays): Set<string> {
@@ -237,27 +295,24 @@ export async function compileVerifiedDuckDbGate(
     );
   }
 
-  // Step 2: Compute physical column exclusions (sensitive PII columns + dropped redundant columns)
+  // Step 2: Seed sensitive columns from schema, sampled values, policy overlays, and explicit CLI overrides.
+  // Non-sensitive columns without an enforced `allow_expose` policy are further checked via a single-pass
+  // deterministic `valueRules` early-exit scan while streaming `raw_immutable_snapshot`.
   const detectedSensitive = sensitiveColumns(profile, params.policyOverlays);
   for (const col of extraSensitiveColumns) {
     if (col !== "_row_id") {
       detectedSensitive.add(col);
     }
   }
-  const excludedSensitiveCols = profile.columns
-    .map((c) => c.name)
-    .filter((name) => detectedSensitive.has(name));
-
-  const droppedRedundantCols = profile.columns
-    .map((c) => c.name)
-    .filter(
-      (name) =>
-        dryRun.droppedColumns.includes(name) &&
-        name !== profile.primaryKey &&
-        !excludedSensitiveCols.includes(name),
-    );
-
-  const allExcludedColumns = ["_source_sha256", ...excludedSensitiveCols, ...droppedRedundantCols];
+  const scanRemainingCols = new Set<string>(
+    profile.columns
+      .map((c) => c.name)
+      .filter((name) => {
+        if (name === "_row_id" || detectedSensitive.has(name)) return false;
+        const policy = params.policyOverlays?.columnPrivacy[name];
+        return !(policy?.decision === "allow_expose" && policy.stage === "enforced");
+      }),
+  );
 
   // Estimate raw CSV token footprint so MCP metering can compute token savings per query
   let estimatedRawBytes = 0;
@@ -331,6 +386,19 @@ export async function compileVerifiedDuckDbGate(
     for (const rawRow of sqliteStmt.iterate()) {
       const rec = rawRow as Record<string, unknown>;
       const rowId = Number(rec._row_id);
+      if (scanRemainingCols.size > 0) {
+        for (const col of scanRemainingCols) {
+          const val = rec[col];
+          if (val === null || val === undefined) continue;
+          const text = String(val);
+          if (text.length >= 6 && (text.includes("@") || /\d/.test(text))) {
+            if (valueRules(text, col).length > 0) {
+              detectedSensitive.add(col);
+              scanRemainingCols.delete(col);
+            }
+          }
+        }
+      }
       const cells = [
         String(rowId),
         sqlStringLiteral(profile.sourceHash),
@@ -342,6 +410,16 @@ export async function compileVerifiedDuckDbGate(
       }
     }
     await flushRawBatch();
+
+    // Finalize physical column exclusions after full-table deterministic value scan completes
+    const excludedSensitiveCols = colNames.filter((name) => detectedSensitive.has(name));
+    const droppedRedundantCols = colNames.filter(
+      (name) =>
+        dryRun.droppedColumns.includes(name) &&
+        name !== profile.primaryKey &&
+        !excludedSensitiveCols.includes(name),
+    );
+    const allExcludedColumns = ["_source_sha256", ...excludedSensitiveCols, ...droppedRedundantCols];
 
     // 2. Create & populate `quarantine_conflicts` + PII-safe `quarantine_summary_view`
     await conn.run(`
@@ -555,8 +633,15 @@ export async function compileVerifiedDuckDbGate(
       },
     ];
 
+    const excludedSensitiveSet = new Set(excludedSensitiveCols);
     dryRun.opPreviews.forEach((preview) => {
       const parentCase = cases.find((c) => c.findingId === preview.op.findingId);
+      const sanitized = sanitizeAuditOpAndDiffs(
+        preview.op,
+        preview.cellDiffSamples,
+        excludedSensitiveSet,
+        profile.primaryKey,
+      );
       logs.push({
         occurredAt: parentCase?.updatedAt ?? verifiedAt,
         stage: preview.op.op === "QuarantineRows" ? "QUARANTINE" : "HITL_DECISION",
@@ -567,8 +652,8 @@ export async function compileVerifiedDuckDbGate(
           caseId: parentCase?.caseId ?? null,
           findingId: preview.op.findingId,
           selectedOption: parentCase?.selectedOptionKey ?? null,
-          op: preview.op,
-          sampleDiffs: preview.cellDiffSamples,
+          op: sanitized.op,
+          sampleDiffs: sanitized.sampleDiffs,
         },
       });
     });

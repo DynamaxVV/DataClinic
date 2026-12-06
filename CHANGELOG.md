@@ -1,5 +1,14 @@
 # 变更日志
 
+## 待定版本
+
+- **Fix**：修复入口单 Agent（[agent-scan.ts](src/inspect/agent-scan.ts)）与出域闸门之间的衔接漏洞：新增基于 `sourceRoles` 的 `isDeterministicProbeFinding` 判定，并将 `submit_finding` 的 `tier` 约束及运行时钳制为 `reference_backed` / `hypothesis`，防止模型自标 `deterministic` 导致 `gate --report`（[cli.ts](src/surfaces/cli.ts)）与 Studio `/api/compile`（[server.ts](src/surfaces/studio/server.ts)）静默丢单；同步收紧 [state-machine.ts](src/state-machine.ts) 的 `buildGateCaseFiles`，强制所有单 Agent 提单及伪造 `nonai-*` 编号路由至人工复核（`AWAITING_HUMAN`），禁止绕过审核自动推荐清洗或自动隔离，并在 [cli-e2e.test.ts](tests/cli-e2e.test.ts) 补齐端到端回归测试。
+- **Fix**：在 [duckdb-compiler.ts](src/gate/duckdb-compiler.ts) 与 [cli.ts](src/surfaces/cli.ts) 中对 `audit_lineage_log.detail_json` 及 `gate_summary.md` 的 `sampleDiffs`、敏感列字典映射和行内 PII 进行 `[REDACTED]` 脱敏，防止下游经 `SAFE_VIEWS` 查询审计表反查已剥离敏感列明文，并在 [duckdb-mcp-gate.test.ts](tests/duckdb-mcp-gate.test.ts) 新增回归断言。
+- **Fix**：将 `"无"` 纳入 [dsl.ts](src/dsl.ts) 的 `DEFAULT_SENTINEL_TOKENS` 并统一由 [probes.ts](src/inspect/probes.ts) 复用，消除探针检出伪空值 `"无"` 但 `sentinel_to_null` 修复算子修改 0 行的不一致问题（保留 `sentinel_override` 豁免机制）。
+- **Improvement**：在 [column-rules.ts](src/privacy/detectors/column-rules.ts) 的 `columnKind()` 补齐高频政务中文列名（`证件号`/`证件号码`、`护照`、`法人代表`、`经办人`、`监护人`、`居住地址`/`户籍地址`/`家庭|个人|户籍住所`/`^住所$`）并避免误杀“企业住所”等公开字段；在 [duckdb-compiler.ts](src/gate/duckdb-compiler.ts) 流式写入 `raw_immutable_snapshot` 的单趟扫描中新增确定性 `valueRules` 早停检查，拦截未落入抽样行的中性列名结构化 PII（同时尊重 `nonPiiColumn` 与 `enforced allow_expose` 策略）。
+- **Fix**：修复 [probes.ts](src/inspect/probes.ts) 与 [non-ai.ts](src/strategies/non-ai.ts) 中浮点列 `.0` 漂移探针未排除真实小数导致经纬度列（如 `高德经度坐标`）误判为 `nonai-float-drift` 自动批准并吞掉 `nonai-zero-sentinel` 的缺陷，同步将 `'0'` / `'0.0'` / `'0.00'` 纳入 `zero-sentinel` 统计；在 [template.ts](src/surfaces/studio/template.ts) 新增 `selectConflictSampleColumns` 使冲突样本对照表优先展示 `_row_id`、主标识列与病灶关联列，在 [studio-replay.test.ts](tests/studio-replay.test.ts) 补齐回归测试并重拍 4 张 Studio 实拍图。
+- **Docs / Examples**：补齐 [examples/sample-data/](examples/sample-data/)（22 行最小脱敏合成 CSV）与 [examples/rules/](examples/rules/)（含校验 `rules_sha256` 的 5 类封闭规则模板），修正 [README.md](README.md) 与 [examples/README.md](examples/README.md) 的 stdio MCP 客户端文案，清理全仓跟踪文档中的个人本机路径引用；统一全仓 5 类封闭规则名（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`）、单测基线（131/131）与《上市企业科技投入信息》SQL 真值口径，并完成 [submission-brief.md](docs/showcase/submission-brief.md)（含官方 7 项数据合规说明与 OPC 演进路径）、[demo-script.md](docs/showcase/demo-script.md)、[public-data-proposal.md](docs/showcase/public-data-proposal.md) 与 [READINESS_AUDIT.md](docs/showcase/READINESS_AUDIT.md)。
+
 ## v0.3.0（可信数据闸门演播室、AstrLink 本地 NER 与实表闭环）
 
 - **Feature**：新增 TypeBox 唯一事实源契约层 [src/contracts/](src/contracts/) 与统一执行门面 [src/engine.ts](src/engine.ts)，统一 11 个错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链，并新增 `npm run contracts:gen` / `npm run contracts:check` 文档漂移校验；CLI 与 MCP 共享契约校验与错误码信封，`ingest` 模块迁入 [src/ingest/](src/ingest/)。

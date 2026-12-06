@@ -8,6 +8,7 @@ import { quoteIdent } from "../../csv-loader.js";
 import { buildMapDictionarySqlExpr, buildNormalizeSqlExpr } from "../../dsl.js";
 import { compileVerifiedDuckDbGate } from "../../gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../../health-index.js";
+import { isDeterministicProbeFinding } from "../../inspect/agent-scan.js";
 import { PROBE_SENTINEL_TOKENS, runDeterministicProbes } from "../../inspect/probes.js";
 import { GateReadOnlyEngine } from "../../mcp/read-only-server.js";
 import { detectSensitiveColumns, scrubInlinePii } from "../../redaction.js";
@@ -1921,7 +1922,11 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           const ruleFile = ruleStore.read();
           const rules = ruleStore.getActiveRules({includeCanary: options.includeCanary});
           const probes = await runDeterministicProbes(options.ws, {plugin: options.plugin, rules, includeCanary: options.includeCanary});
-          const findings = [...probes.findings, ...(options.findings ?? []).filter((f) => f.tier !== 'deterministic')];
+          const probeIds = new Set(probes.findings.map((f) => f.id));
+          const findings = [
+            ...probes.findings,
+            ...(options.findings ?? []).filter((f) => !isDeterministicProbeFinding(f) && !probeIds.has(f.id)),
+          ];
           const baseline = buildGateCaseFiles(profile, findings, {rules});
           const {cases, newCases} = reconcileStudioCases(currentCases, baseline);
           const healthIndex = computeDataHealthIndex(profile, findings);

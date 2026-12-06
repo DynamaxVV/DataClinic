@@ -803,6 +803,23 @@ const STUDIO_APP_SCRIPT = `(() => {
   let lastVerify = null;
   const evidenceCache = new Map();
 
+  function selectConflictSampleColumns(sampleRow, focusColumns, maxCols) {
+    const limit = typeof maxCols === "number" && maxCols > 0 ? maxCols : 6;
+    const allKeys = sampleRow && typeof sampleRow === "object" ? Object.keys(sampleRow) : [];
+    const focusCols = new Set(Array.isArray(focusColumns) ? focusColumns.filter(Boolean) : []);
+    const cols = [];
+    const pushCol = (name) => {
+      if (name && allKeys.includes(name) && !cols.includes(name) && cols.length < limit) {
+        cols.push(name);
+      }
+    };
+    pushCol("_row_id");
+    pushCol(allKeys.find((k) => k !== "_row_id" && !focusCols.has(k)));
+    for (const fc of focusCols) pushCol(fc);
+    for (const k of allKeys) pushCol(k);
+    return cols;
+  }
+
   function el(tag, attrs, children) {
     const node = document.createElement(tag);
     if (attrs) {
@@ -1417,7 +1434,10 @@ const STUDIO_APP_SCRIPT = `(() => {
     }
 
     if (Array.isArray(c.conflictSamples) && c.conflictSamples.length) {
-      const cols = Object.keys(c.conflictSamples[0]).slice(0, 6);
+      const focusList = [];
+      if (Array.isArray(c.columns)) focusList.push(...c.columns);
+      if (c.columnSummary && c.columnSummary.column) focusList.push(c.columnSummary.column);
+      const cols = selectConflictSampleColumns(c.conflictSamples[0], focusList, 6);
       const thead = el("thead", {}, [el("tr", {}, cols.map((k) => el("th", { textContent: k })))]);
       const tbody = el("tbody", {}, c.conflictSamples.slice(0, 6).map((row) =>
         el("tr", {}, cols.map((k) => el("td", { textContent: row[k] === null || row[k] === undefined ? "NULL" : String(row[k]) })))

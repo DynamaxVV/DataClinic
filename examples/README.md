@@ -4,6 +4,6 @@
 
 | 目录 | 状态与用途 |
 |---|---|
-| `mcp-configs/` | **已就绪**：Cursor、Cherry Studio、Claude Desktop、Dify 等客户端跨工作目录接入 DataClinic 只读计量 MCP 的配置模板 |
-| `sample-data/` | 预留：极简脱敏合成 CSV 样例（编码回退、全行重复、跨行冲突、混指标、伪空值与 11 位订单号防误杀） |
-| `rules/` | 预留：5 类封闭规则模板（`clinic.rules.json` 样例与对应回测说明） |
+| `mcp-configs/` | **已就绪**：Cursor、Cherry Studio、Claude Desktop 跨工作目录接入 DataClinic 只读计量 stdio MCP 的配置模板 |
+| `sample-data/` | **已就绪**：22 行极简脱敏合成 CSV 样例（`clinic_minimal_demo.csv`，覆盖全行重复、跨行冲突、`.0` 漂移、伪空值与豁免、单列混指标、PII 剥离与 11 位订单号防误杀） |
+| `rules/` | **已就绪**：5 类封闭规则模板（`clinic.rules.json`，附真实 `rules_sha256` 校验摘要与配套运行说明） |

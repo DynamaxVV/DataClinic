@@ -41,12 +41,12 @@
 | **S0 统一契约与引擎**：TypeBox 唯一事实源、`src/engine.ts`、11 错误码、3 类出口 `principal` 权限、一次性 `DC1.<payload>.<hmac>` 能力令牌与拒绝审计哈希链（`ADR-0007`） | `Shield for Data` 自由文本未授权数字硬熔断（结构化计数字段已由 SQL 确定性回算） |
 | **L1 只读接入**：魔数拦截（OLE2 `.xls` / ZIP / PDF / HTML）、UTF-8 严格解码与 `GB18030` 自动回退、`_malformed_rows` 隔离与大表笛卡尔自连接拦截（`ADR-0001`） | `plugins/export-adapters/` 合规与业务文书导出插件（如三证协同预检单、入表凭单等） |
 | **S1+S8 AST 查询闸门与语义层**：DuckDB 原生 `extractStatements` + `json_serialize_sql` AST 五道关、`enable_external_access=false` / `lock_configuration=true`、`clinic.semantic.yaml` 混指标护栏（含单位括号/百分比文本列自动生成）与模板化查询、`provenance` 分档计量（`ADR-0008`） | 赛事在线 REST API 自动拉取适配器（当前面向本地只读文件/目录接入） |
-| **S2+S3 状态机与证明闸门**：案卷迁移白名单、`caseVersion` 乐观锁、源哈希漂移检测、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算、独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 手册检索（`ADR-0009`） | `examples/sample-data/` 与 `examples/rules/` 最小合成样例与规则模板补充 |
+| **S2+S3 状态机与证明闸门**：案卷迁移白名单、`caseVersion` 乐观锁、源哈希漂移检测、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算、独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 手册检索（`ADR-0009`） | |
 | **S4+S7 分层隐私与 AstrLink 本地 NER**：列级校验位（身份证 Mod-11 / 银行卡 Luhn / 手机号段）、值级规则与 Unicode 等长索引防护、`<8B` 已知值追踪、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理（Rust `tokenizers` + `O_NOFOLLOW` 零 TOCTOU 加载）、HMAC Base32 假名与 Fail-Closed 出域闸门 `outbound_payload.json`（`ADR-0010`） | |
-| **S5 探针升级与规则飞轮**：全空/伪空/未命名列修复、全行重复与主键冲突拆分、科学计数法/时间倒挂/混指标探针、单 Agent 安全加固、5 类封闭规则（`distill -> backtest -> canary -> enforced`）与哈希链回归账本 `golden_regression.jsonl`（`ADR-0011`） | |
+| **S5 探针升级与规则飞轮**：全空/伪空/未命名列修复、全行重复与主键冲突拆分、科学计数法/时间倒挂/混指标探针、单 Agent 安全加固、5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`，`distill -> backtest -> canary -> enforced`）与哈希链回归账本 `golden_regression.jsonl`（`ADR-0011`） | |
 | **S6 哈希链、独立验真与黄金总测**：DuckDB 流式三表内容哈希链与 `gate_receipt.json`、物理隔离的 `src/verify/`（`verify` / `verify:export`）、9 项一键黄金总测 `npm run eval`（`ADR-0012`） | |
 | **S6 演播室 Local Studio 与离线 `replay.html`**：零依赖 HTTP+SSE 审查台（防 DNS rebinding、单键 `A`/`Q`/`R`、Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图、投屏/暗色/移动适配）与零外链 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底）（`ADR-0013`） | |
-| **实表 Demo 与客户端配置**：3 套实表端到端可复现脚本（[demos/](demos/README.md)）及跨工作目录客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
+| **实表 Demo、最小样例与客户端配置**：3 套实表端到端可复现脚本（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及跨工作目录客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
 
 > 表格统计与隐私判断不走 RAG，也不允许生成式模型直接重写原表或绕过确定性闸门执行任意 SQL。
 
@@ -89,10 +89,12 @@ DataClinic/
 │   ├── strategies/               # non-ai 与 single-agent 诊断策略
 │   └── dsl.ts / state-machine.ts / health-index.ts / llm.ts / redaction.ts / bench.ts / reporter.ts
 ├── golden/                       # 黄金场景评测（GC-001..GC-008 + 54 条对抗 SQL，npm run eval）
-├── tests/                        # 12 个测试文件、124 项单测与端到端协议/真机 NER 测试
+├── tests/                        # 12 个测试文件、131 项单测与端到端协议/真机 NER 测试
 ├── demos/                        # 3 套实表可复现 Demo（ai-failure-vs-mcp / rule-flywheel / tamper-verify）
 ├── examples/
-│   └── mcp-configs/              # Cursor / Cherry Studio / Claude Desktop / Dify 只读 MCP 接入配置
+│   ├── mcp-configs/              # Cursor / Cherry Studio / Claude Desktop 只读 stdio MCP 接入配置
+│   ├── sample-data/              # 22 行最小脱敏合成 CSV 样例（可离线一键跑通 gate & verify）
+│   └── rules/                    # 5 类封闭规则模板（clinic.rules.json，含校验摘要）
 ├── plugins/
 │   ├── yamibo/                   # yamibo 领域诊断插件与 100 题黄金评测集
 │   └── export-adapters/          # [预留] 合规与业务文书导出插件
@@ -173,13 +175,13 @@ npm run bench -- /path/to/manga-forum30-full.csv \
 
 ### v0.3.0 自动化回归与实表验收基线（2026-12-05）
 
-- **工程与安全门禁**：`npm run contracts:check` 通过，`npm run typecheck` + 3 套 `demos/*/run.ts` 严格检查 0 错误，`npm test` **124/124 通过**（0 跳过），`npm run eval` **9/9 通过**（`GC-001`..`GC-008` 与 54 条对抗 SQL）。
+- **工程与安全门禁**：`npm run contracts:check` 通过，`npm run typecheck` + 3 套 `demos/*/run.ts` 严格检查 0 错误，`npm test` **131/131 通过**（13 套件，0 跳过），`npm run eval` **9/9 通过**（`GC-001`..`GC-008` 与 54 条对抗 SQL）。
 - **AstrLink Guard 本地 ONNX CPU 推理**：基于 `QuantumNous/astrlink-guard` v0.1.3 int8 ONNX 实机验证——《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
 - **赛方 `hzdata` 真实原表端到端只读验证**：
   - `镇海区全域旅游系统城市公厕信息.csv`：`npm run diagnose` 以统一审计信封拦截 OLE2 `.xls` 伪装文件（`SCHEMA_INVALID`）并记入哈希链。
   - `江山市城市公厕信息.csv`：自动回退 `GB18030` 解码并编译 `56 = 56 + 0` 闸门，`npm run verify -- --receipt` 6 项独立验真全绿。
   - `浙江省中外合作办学项目信息表.csv`（175 行）：自动物理剥离敏感列 `法定代表人` 与全空/未命名列 `更新时间`、`Unnamed_26`，`npm run verify -- --receipt` 6 项全绿；导出单文件 `replay.html` 经 `npm run verify:export` 独立重算通过。
-  - `拱墅区城管局停车场基本信息.csv`（2,479 行 × 30 列）：`data_health_index = 82.8`（B 级），自动剔除 5 个全伪空列与 24 条精确重复行（`2,479 = 2,455 + 0 + 24`），在 Local Studio 直观暴露 `高德经度坐标` 2,041 条零坐标尖峰并拦截直查原表 SQL。
+  - `拱墅区城管局停车场基本信息.csv`（2,479 行 × 30 列）：`data_health_index = 92.5`（A 级），自动剔除 5 个全伪空列与 24 条精确重复行（`2,479 = 2,455 + 0 + 24`），将 6 个经纬度坐标列的零值占位（如 `高德经度坐标` 2,041 条 `0` / `0.0`）路由至人工待裁（`AWAITING_HUMAN`）并在 Local Studio 样本对照表优先展示病灶列与清洗前后直方图对比，同时在 Step-3 拦截直查原表 SQL。
   - `临平区知识产权专利公共开放信息-01.csv`（50,000 行，抽样 2,000 行阴性对照）：四层隐私检测实测手机号 / 身份证 / 银行卡 / 其他 PII 命中均为 **0（零误杀）**。
 - **视觉验收闸口**：Local Studio（1280×900 浅色直方图、Step-3 红盾拦截、投屏暗色模式与 390×844 移动端上/中/下全屏）与离线 `replay.html` 均 0 横向溢出，经 `codex / gpt-6.1-terra (max)` 视觉复核 **PASS**。
 

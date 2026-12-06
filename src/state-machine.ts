@@ -12,6 +12,7 @@ import type {
 import { validateRepairOpSchema } from "./dsl.js";
 import type { Case } from "./contracts/case.js";
 import type { ClinicRule } from "./contracts/rule.js";
+import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
 import { RuleStore } from "./rules/store.js";
 
 function nowIso(): string {
@@ -74,9 +75,11 @@ export function buildGateCaseFiles(
 
     const isUnverifiedCritic =
       f.criticAction === "UNVERIFIED" || f.criticAction === "DOWNGRADE";
+    const isDeterministicProbe = isDeterministicProbeFinding(f);
 
     // Tier 1A: Empty / Unnamed redundant columns or exposed CDC columns
     if (
+      isDeterministicProbe &&
       !isUnverifiedCritic &&
       (f.id === "nonai-empty-or-unnamed-cols" || f.id === "nonai-all-sentinel-empty-col" || f.id === "nonai-exposed-cdc-cols") &&
       f.columns.length > 0
@@ -104,6 +107,7 @@ export function buildGateCaseFiles(
     // Tier 1B: Deterministic `.0` floatification drift on integer-dominant column
     if (
       candidateOptions.length === 0 &&
+      isDeterministicProbe &&
       !isUnverifiedCritic &&
       f.id.startsWith("nonai-float-drift-") &&
       f.columns.length === 1 &&
@@ -128,6 +132,7 @@ export function buildGateCaseFiles(
     // Tier 1C: Deterministic sentinel / pseudo-null text -> canonical NULL
     if (
       candidateOptions.length === 0 &&
+      isDeterministicProbe &&
       !isUnverifiedCritic &&
       f.id.startsWith("nonai-sentinel-") &&
       f.columns.length === 1 &&
@@ -150,7 +155,7 @@ export function buildGateCaseFiles(
       });
     }
 
-    if (f.id === "nonai-exact-dup-rows" && !isUnverifiedCritic) {
+    if (isDeterministicProbe && f.id === "nonai-exact-dup-rows" && !isUnverifiedCritic) {
       routingGate = "auto_recommend";
       candidateOptions.push({ key: "A", label: "精确去重，保留每组最早记录", ops: [{op: "DeduplicateExactRows", findingId: f.id, columns: profile.columns.map((c) => c.name).filter((c) => c !== "_row_id"), reason: f.title}] });
     }
@@ -223,6 +228,7 @@ export function buildGateCaseFiles(
       actor = "deterministic-auto";
     } else if (
       autoQuarantine &&
+      isDeterministicProbe &&
       (f.sourceRoles?.includes("route:quarantine") || f.kind === "entity_topology" ||
         f.kind === "constraint_ref" ||
         f.id.startsWith("nonai-dup-pk-")) &&

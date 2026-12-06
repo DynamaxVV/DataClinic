@@ -60,12 +60,13 @@ export function validBankCard(s: string): boolean {
 export function columnKind(column: string): PiiKind | undefined {
   const c = column.trim();
   if (!c || nonPiiSuffix.test(c)) return;
-  if (/身份证|id_?card/i.test(c)) return 'ID_CARD';
+  if (/身份证|证件号码?|id_?card/i.test(c)) return 'ID_CARD';
   if (/银行卡|银行账号|bank_?(?:card|acct|account)/i.test(c)) return 'BANK_CARD';
   if (/电话|手机|固话|座机|phone|mobile|(?<![a-z])tel(?:ephone|_?no|_?num)?(?![a-z])/i.test(c)) return 'PHONE';
   if (/邮箱|e-?mail/i.test(c)) return 'EMAIL';
-  if (/姓名|联系人|负责人|法定代表人|^(?:user_?|contact_?|full_?)?name$/i.test(c)) return 'NAME';
-  if (/住址|联系地址|详细地址|address/i.test(c)) return 'ADDRESS';
+  if (/姓名|联系人|负责人|法定代表人|法人代表|经办人|监护人|^(?:user_?|contact_?|full_?)?name$/i.test(c)) return 'NAME';
+  if (/住址|联系地址|详细地址|居住地址|户籍地址|(?:家庭|个人|户籍)住所|^住所$|address/i.test(c)) return 'ADDRESS';
+  if (/护照|passport/i.test(c)) return 'ACCOUNT';
   if (nonPiiColumn.test(c)) return;
   if (/(?<![a-z])bank(?![a-z])/i.test(c)) return 'BANK_CARD';
   if (/账号|account/i.test(c)) return 'ACCOUNT';

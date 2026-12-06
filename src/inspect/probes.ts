@@ -15,13 +15,10 @@ import type {
 
 /**
  * Default pseudo-null / sentinel tokens recognized by deterministic probes.
- * Includes `"无"` alongside DEFAULT_SENTINEL_TOKENS so domain `sentinel_override` rules
- * can selectively exempt legitimate `"无"` meanings (e.g. "不适用") per column.
+ * Re-exported from DEFAULT_SENTINEL_TOKENS so probe detection and `sentinel_to_null`
+ * execution stay aligned; domain `sentinel_override` rules can selectively exempt `"无"`.
  */
-export const PROBE_SENTINEL_TOKENS: readonly string[] = [
-  ...DEFAULT_SENTINEL_TOKENS,
-  "无",
-];
+export const PROBE_SENTINEL_TOKENS: readonly string[] = [...DEFAULT_SENTINEL_TOKENS];
 
 export type ConflictRoute = "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
 
@@ -634,11 +631,14 @@ export async function runDeterministicProbes(
     // 7b. Integer `.0` floatification drift vs zero sentinel
     if (col.inferredType === "float" && intBucket && floatBucket) {
       const dotZeroWhere = `${colId} IS NOT NULL AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00')`;
-      const dotZeroCnt = Number(
-        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)).rows[0]
-          ?.cnt ?? 0,
-      );
-      if (dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
+      const realFractionWhere = `(${buildPlainDecimalWhere(colId)}) AND TRIM(${colId}) GLOB '*[0-9].*[1-9]*'`;
+      const [dotZeroCnt, realFractionCnt] = await Promise.all([
+        ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)
+          .then((r) => Number(r.rows[0]?.cnt ?? 0)),
+        ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${realFractionWhere})`, 1)
+          .then((r) => Number(r.rows[0]?.cnt ?? 0)),
+      ]);
+      if (realFractionCnt === 0 && dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
         const sliceNote = await findSliceConcentration(ws, dotZeroWhere, [col.name]);
         const draft: FindingDraft = {
           id: `nonai-float-drift-${col.name}`,
@@ -655,14 +655,16 @@ export async function runDeterministicProbes(
         verified.routingGate = "auto_recommend";
         findings.push(verified);
       } else {
-        const zeroEntry = col.topValues.find((v) => v.value === "0");
+        const zeroWhere = `TRIM(${colId}) IN ('0', '0.0', '0.00')`;
+        const zeroCnt = Number(
+          (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${zeroWhere})`, 1)).rows[0]
+            ?.cnt ?? 0,
+        );
         if (
-          zeroEntry &&
-          zeroEntry.count >= minZeroCnt &&
-          zeroEntry.count / profile.rowCount >= 0.1 &&
-          floatBucket.ratio >= 0.1
+          zeroCnt >= minZeroCnt &&
+          zeroCnt / profile.rowCount >= 0.1 &&
+          (realFractionCnt > 0 || floatBucket.ratio >= 0.1)
         ) {
-          const zeroWhere = `TRIM(${colId}) = '0'`;
           const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
           const draft: FindingDraft = {
             id: `nonai-zero-sentinel-${col.name}`,
@@ -672,7 +674,7 @@ export async function runDeterministicProbes(
             columns: [col.name],
             title: `连续数值/坐标列「${col.name}」大量填充字面量 '0' 作为缺失占位`,
             selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${zeroWhere}` },
-            rootCause: `真实小数列中出现 ${zeroEntry.count} 行字面量 '0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+            rootCause: `真实小数列中出现 ${zeroCnt} 行字面量 '0' / '0.0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
             suggestion: "确认 '0' 是否代表缺失，在数值聚合或地图展示前转为 NULL。",
           };
           const verified = await ws.verifyDraft(draft);

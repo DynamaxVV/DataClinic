@@ -186,11 +186,14 @@ export async function runDeterministicChecks(
     if (col.inferredType === "float" && intBucket && floatBucket) {
       // Distinguish ".0" integer-floatification drift from genuine decimal columns polluted by "0" placeholders
       const dotZeroWhere = `${colId} IS NOT NULL AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00')`;
-      const dotZeroCnt = Number(
-        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)).rows[0]
-          ?.cnt ?? 0,
-      );
-      if (dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
+      const realFractionWhere = `${colId} IS NOT NULL AND TRIM(${colId}) GLOB '*[0-9].*[1-9]*' AND TRIM(${colId}) NOT GLOB '*[^0-9.+-]*' AND TRIM(${colId}) NOT GLOB '*.*.*'`;
+      const [dotZeroCnt, realFractionCnt] = await Promise.all([
+        ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)
+          .then((r) => Number(r.rows[0]?.cnt ?? 0)),
+        ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${realFractionWhere})`, 1)
+          .then((r) => Number(r.rows[0]?.cnt ?? 0)),
+      ]);
+      if (realFractionCnt === 0 && dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
         const sliceNote = await findSliceConcentration(ws, dotZeroWhere, [col.name]);
         const draft: FindingDraft = {
           id: `nonai-float-drift-${col.name}`,
@@ -205,9 +208,12 @@ export async function runDeterministicChecks(
         };
         findings.push(await ws.verifyDraft(draft));
       } else {
-        const zeroEntry = col.topValues.find((v) => v.value === "0");
-        if (zeroEntry && zeroEntry.count >= minZeroCnt && zeroEntry.count / profile.rowCount >= 0.1 && floatBucket.ratio >= 0.1) {
-          const zeroWhere = `TRIM(${colId}) = '0'`;
+        const zeroWhere = `TRIM(${colId}) IN ('0', '0.0', '0.00')`;
+        const zeroCnt = Number(
+          (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${zeroWhere})`, 1)).rows[0]
+            ?.cnt ?? 0,
+        );
+        if (zeroCnt >= minZeroCnt && zeroCnt / profile.rowCount >= 0.1 && (realFractionCnt > 0 || floatBucket.ratio >= 0.1)) {
           const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
           const draft: FindingDraft = {
             id: `nonai-zero-sentinel-${col.name}`,
@@ -217,7 +223,7 @@ export async function runDeterministicChecks(
             columns: [col.name],
             title: `连续数值/坐标列「${col.name}」大量填充字面量 '0' 作为缺失占位`,
             selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${zeroWhere}` },
-            rootCause: `真实小数列中出现 ${zeroEntry.count} 行字面量 '0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+            rootCause: `真实小数列中出现 ${zeroCnt} 行字面量 '0' / '0.0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
             suggestion: "确认 '0' 是否代表缺失，在数值聚合或地图展示前转为 NULL。",
           };
           findings.push(await ws.verifyDraft(draft));

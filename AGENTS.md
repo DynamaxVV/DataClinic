@@ -1,12 +1,18 @@
 # DataClinic 项目说明（供协作 LLM 读取）
 
-本文档供接入本仓库或参与讨论的 LLM 快速对齐项目目标、架构分工、代码现状与工程边界。跨项目分工见 [PROJECTS.md](PROJECTS.md)，全局编码约定见 `/Users/vv/Code/AGENTS.md`。
+本文档供接入本仓库或参与讨论的 LLM 快速对齐项目目标、架构分工、代码现状与工程边界。跨项目分工见 [PROJECTS.md](PROJECTS.md)，全局编码约定见上级目录 `../AGENTS.md`。
 
-## 0. 工作目录、Git 仓库与关键文档索引（按需读取）
+## 0. 多目录全景、Git 仓库与关键文档索引（按需读取）
 
-- **主工作文件夹**：`/Users/vv/Code/DataClinic`（所有代码开发、测试、文档沉淀与工程演示均在此目录下推进）
-- **Git 远端仓库**：`https://github.com/DynamaxVV/DataClinic.git`（推送前先确认分支与版本号策略；严禁提交原始 PII 数据、`runs/`、`archive/`、`archive/v0.2-legacy` 分支及缓存文件）
-- **关联只读目录**：`/Users/vv/Code/第五元素创新赛`（赛事原表与历史档案，**绝对只读**）；`/Users/vv/Code/Yamibo数据清理`（历史专项参考，不跨仓依赖）
+**本项目不只是 `DataClinic/` 单个目录**，而是由 `/Users/vv/Code/` 下多个围绕数据治理、真实业务清洗与“第五元素”赛事协同推进的目录共同构成。不同目录职责、Git 状态与读写边界如下，动手前先确认目标文件所在目录：
+
+| 目录（均位于 `/Users/vv/Code/` 下） | 角色与核心内容 | 与 `DataClinic` 的关系及操作边界 |
+|---|---|---|
+| `DataClinic/`（**本仓库**） | **主工程仓库**：DataClinic v0.3.0 可信数据闸门核心实现（`src/`、`tests/`、`golden/`、`plugins/`、`demos/`、`examples/`、`docs/`），含 CLI、Engine、DuckDB 编译、AST 只读 MCP、Local Studio 与离线回放 | 所有通用治数内核开发、测试、文档沉淀与工程演示均在此推进；Git 远端为 `https://github.com/DynamaxVV/DataClinic.git`（严禁提交原始 PII、`runs/`、`archive/`、`archive/v0.2-legacy` 及缓存文件） |
+| `../第五元素创新赛/` | **赛事工作区、原始开放数据集与赛场 MCP Hub**：包含 6 批原始公共数据（`data_hzdata/`、`data_poster/`、`data_extra/`、`data/`、`data_b_to_a/`、`data_incremental/`）、全省目录汇总表（`数据集全景视图-主表.csv` / `次级表.csv`）、零依赖浙江开放数据全景只读 MCP 服务（`mcp_server/` + `scripts/build_catalog_views.py`）及战略/审计/最新同步文档（含 `DataClinic_v0.3_2026-12-05_现状与赛制同步.md`、`notion-export/`） | 既给 `DataClinic` 提供 `--catalog` 对账、测试/演示原表与赛事口径基线，也独立承载赛场公共数据全景检索 `mcp_server/`；**所有 `data*` 原表绝对只读，严禁修改或拷入 `DataClinic` Git** |
+| `../Yamibo数据清理/` | **历史真实业务清洗案例与工程前身（`yamibo-cleaner`）**：完成 Yamibo 漫画区（`forum_id = 30`）三轮线上收口（系列归属 / 标题解析 / 尾部收口），含独立 `src/core/`（SQLite WAL 账本、`SAVEPOINT` 试算）、`src/remote/`、`src/ui/`（Hall-A 控制台）、`handoff*` 交付物与 `work/` 账本 | 是 `DataClinic` 试算、账本与插件化架构的真实业务前身，只读复用 `DataClinic/plugins/yamibo/data/bangumi_manga.sqlite`；两者的插件接口、账本结构与执行流程各自独立、不跨仓混用（当前目录未纳入 Git） |
+| `../Yamibo/` | **上游业务源系统（「百合会归档助手」`v1.6.10`）**：Python FastMCP + FastAPI + React WebUI 的论坛本地归档与内容管理系统 | `../Yamibo数据清理/` 所清洗数据的上游源系统，也是 `DataClinic/plugins/yamibo/` 评测基准的业务源头；与 `DataClinic` 无直接代码耦合，排查历史字段或业务背景时按需只读查看 |
+| `../guomu/` | **备赛中途孵化的独立设计原型（「过目（guomu）」）**：2026-12-01 至 12-02 围绕“AI 数据修改复核台（过目不忘）”沉淀的讨论与竞品调研（`docs/design.md`、`docs/report.md`、`docs/research/landscape.md`，尚无实现代码） | 其中“提案编译为逐行变更 Diff → 副本试算 → 驳回记忆防复发 → 哈希链凭证”的核心理念已回流并与 `DataClinic` v0.3 的封闭算子、案卷状态机及规则飞轮合流；仅作设计脉络参考，不代表当前可运行代码 |
 
 以下文档**按任务需要选择性读取**，无需每轮全量加载：
 
@@ -21,9 +27,11 @@
 | [docs/adr/README.md](docs/adr/README.md) | 只收已进代码的架构决策（ADR-0001..0013） | 引用“已实现”能力前核对；落地新能力后补 ADR |
 | [docs/architecture/DESIGN.md](docs/architecture/DESIGN.md) | v0.3 重构主设计（L1–L4 四层内核、5 类封闭规则、回测飞轮、哈希链、Local Studio API） | 开发核心模块、调整目录或对齐接口契约时 |
 | [docs/architecture/REFERENCE_AND_ENHANCEMENTS.md](docs/architecture/REFERENCE_AND_ENHANCEMENTS.md) | 外部借鉴与安全加固方案（Magpie 脱敏/消歧/HMAC 假名/Fail-Closed、DuckDB MCP 双重锁、灰度规则、竞品定位） | 实现隐私脱敏、MCP 沙箱加固或准备答辩时 |
-| [docs/competition/KEY_TAKEAWAYS.md](docs/competition/KEY_TAKEAWAYS.md) | 开营赛制硬节点、60/40 评分结构、导师课安排与胡雷分享的公共数据/合规核心事实 | 对齐截止时间、校准合规口径、准备路演内容时 |
-| `docs/competition/transcripts/` | 开营与胡雷分享原始录音转写完整备份（两份 `.md`） | 仅在需要核对原话表述或具体细节时检索 |
+| [docs/competition/README.md](docs/competition/README.md) | **赛事说明总览**：五天赛程、四大赛道、60/40 计分公式、提交要求、官方数据接口与五场导师分享索引 | 对齐比赛规则、截止时间、评审维度或检索导师分享时 |
+| [docs/competition/KEY_TAKEAWAYS.md](docs/competition/KEY_TAKEAWAYS.md) | 开营赛制硬节点、评分权重与胡雷分享的公共数据/合规核心事实拆解 | 校准路演口径与公共数据合规红线时 |
+| `docs/competition/` & `transcripts/` | 官方 [第五元素赛制与流程.pdf](docs/competition/第五元素赛制与流程.pdf) 及开营、胡雷、赵新华、侯振宇 4 份完整转写备份 | 仅在需要核对原始宣讲文件或导师原话细节时检索 |
 | [docs/showcase/README.md](docs/showcase/README.md) | 路演 PPT、演示脚本、公共数据改进建议与提交文案预留位 | 制作路演交付物与提交材料时 |
+| [docs/showcase/NARRATIVE_AND_OPC_STRATEGY.md](docs/showcase/NARRATIVE_AND_OPC_STRATEGY.md) | **路演叙事重构、红队审校与 OPC 商业路径定稿**（信源红线、两轮证伪清单、开源底板 → 国内迷你 FDE → 出海桌面买断先后路径、五评委对位与 5 分钟单线骨架） | 重写提交说明书/讲稿、做 PPT、校准 OPC 商业口径或准备评委 Q&A 前**必读** |
 | [demos/README.md](demos/README.md) | 工程演示预留区（`ai-failure-vs-mcp` / `rule-flywheel` / `tamper-verify` / `clinic-cases`） | 编写可复现对比演示脚本或整理现场数据门诊案例时 |
 | [examples/README.md](examples/README.md) | 最小脱敏样例、规则模板与 MCP 接入配置片段预留区 | 编写开箱即用示例与客户端配置文档时 |
 | [PROJECTS.md](PROJECTS.md) | DataClinic、Yamibo 数据清理与第五元素创新赛三项目分工与历史基线 | 需要核对跨项目边界或历史产物位置时 |
@@ -53,7 +61,7 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
 4. **案卷状态机、证明闸门与规则飞轮（`src/cases/`、`src/prove/`、`src/rules/`）**
    - `src/cases/` 强制状态迁移白名单、`caseVersion` 乐观锁、服务端/客户端源哈希分离（`SOURCE_HASH_DRIFT` 标记全部非终态为 `STALE`）与原子持久化。
    - `src/prove/` 与 `src/dsl.ts` 仅允许 5 类封闭算子：`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`DeduplicateExactRows`、`QuarantineRows`；全部先在内存 SQLite `SAVEPOINT` 试算并过独立残差核验，严守 `raw == clean + quarantined + deduplicated`；跨行实体冲突与打平候选（`ambiguous_tie`）禁止猜值覆盖，强制隔离或升级人工；支持只收紧 `clinic.playbook.yaml` 与离线只读 BM25 手册检索。
-   - `src/rules/` 支持 5 类封闭规则（`sentinel_override` / `composite_pk` / `conflict_routing` / `pii_exemption` / `metric_group`），打通人工驳回理由提炼 → 真实快照与哈希链回归账本 `golden_regression.jsonl` 回测（零隐性历史矛盾）→ `draft -> backtested -> canary -> enforced` 生命周期。
+   - `src/rules/` 支持 5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`），打通人工驳回理由提炼 → 真实快照与哈希链回归账本 `golden_regression.jsonl` 回测（零隐性历史矛盾）→ `draft -> backtested -> canary -> enforced` 生命周期。
 5. **哈希链编译、AST 只读 MCP、独立验真与本地审查/回放（`src/audit/`、`src/gate/`、`src/query-gate/`、`src/mcp/`、`src/verify/`、`src/surfaces/studio/`、`src/replay/`）**
    - `src/gate/duckdb-compiler.ts` 编译单文件 `verified_gate.duckdb`，通过流式读取将三表内容 SHA-256、视图定义与守恒四元组锚定进 `audit_lineage_log` 哈希链并签发 `gate_receipt.json`。
    - `src/query-gate/` 以 DuckDB 原生 `extractStatements` + `json_serialize_sql` AST 五道关白名单与引擎硬锁（`enable_external_access=false`、`lock_configuration=true`）替代旧词法扫描，并配合 `clinic.semantic.yaml` 拦截混指标聚合与提供参数化已审核模板；`src/mcp/` 暴露只读计量 MCP 并记录 `provenance` 分档计量。
@@ -101,7 +109,7 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
 
 协作修改前请严格区分现状与计划，勿将未实现项当作现成功能引用：
 
-- **已实现并通过全量验证（`contracts:check`、`typecheck`、124 项单测、9 项黄金总测与视觉验收）**：
+- **已实现并通过全量验证（`contracts:check`、`typecheck`、131 项单测、9 项黄金总测与视觉验收）**：
   - S0 TypeBox 统一契约、`src/engine.ts`、3 类 `principal` 鉴权、一次性 `DC1.*` 能力令牌与拒绝审计哈希链（`src/contracts/`、`scripts/gen-contracts.ts`）；
   - L1 只读接入、魔数拦截、`gb18030` 回退、`_malformed_rows` 隔离、大表笛卡尔自连接拦截（`src/ingest/`）；
   - S1+S8 DuckDB 原生 AST 五道关查询闸门、引擎硬锁、`clinic.semantic.yaml` 混指标护栏（含单位括号/百分比文本列自动生成）与模板化查询、`provenance` 分档计量、54 条对抗 SQL 评测集（`src/query-gate/`、`src/mcp/`）；
@@ -109,11 +117,10 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
   - S4+S7 四层隐私检测链、Unicode 等长索引防护、`<8B` 已知值追踪、确定性 HMAC 假名、Fail-Closed 出域闸门与 `outbound_payload.json` 留档、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理运行时、模型拉取/校验脚本与无明文哈希缓存（`src/privacy/`、`scripts/pull-ner-model.ts`）；
   - S5+Inspect 确定性探针升级、加固单 Agent 诊断、5 类封闭规则飞轮（`distill` / `backtest` / `store` / 灰度生命周期）与 `golden_regression.jsonl` 哈希链回归账本（`src/inspect/`、`src/rules/`）；
   - S6 流式表内容哈希链编译、`gate_receipt.json`、物理隔离只读验真（`src/verify/`）、一键黄金总测（`golden/run.ts`）、零依赖 Local Studio HTTP+SSE 演播室审查台（Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图叠加、投屏/暗色/移动适配，`src/surfaces/studio/`）与零外链单文件离线 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底，`src/replay/`）；
-  - 实表端到端演示与客户端配置：3 套实表可复现 Demo（`demos/ai-failure-vs-mcp/`、`demos/rule-flywheel/`、`demos/tamper-verify/`）及跨工作目录即插即用客户端 MCP 配置模板（`examples/mcp-configs/`）。
+  - 实表端到端演示、最小样例与客户端配置：3 套实表可复现 Demo（`demos/ai-failure-vs-mcp/`、`demos/rule-flywheel/`、`demos/tamper-verify/`）、最小合成样例与 5 类封闭规则模板（`examples/sample-data/`、`examples/rules/`），以及跨工作目录即插即用 stdio MCP 客户端配置模板（`examples/mcp-configs/`）。
 - **尚未实现（后续按需开发）**：
   - `Shield for Data` 自由文本未授权数字硬熔断（结构化计数字段已由 SQL 确定性回算，模型自由文本 `rootCause` 尚未做数字白名单拦截）；
-  - `plugins/export-adapters/` 下的合规文书导出插件与赛事在线 REST API 拉取脚本；
-  - `examples/sample-data/` 与 `examples/rules/` 下的最小合成样例与规则模板文件填充。
+  - `plugins/export-adapters/` 下的合规文书导出插件与赛事在线 REST API 拉取脚本。
 
 ## 7. 关键命令与工程约束
 
@@ -147,4 +154,5 @@ npm run mcp -- --db runs/demo-gate/verified_gate.duckdb
 1. **原始数据只读**：严禁修改 `../第五元素创新赛/data*` 或任何输入源 CSV/JSONL 文件。
 2. **合规口径**：严禁在代码、报告或界面中使用 `gb_48562_score` 或宣称“官方国标测评打分 / 保过审”；统一使用 `data_health_index` 并保留非持牌前置核查说明。
 3. **模型与隐私边界**：禁止默认引入 `openrouter`、`gpt-*`、`claude-*`、`gemini-*` 等海外端点或模型名；`--mode offline` 下不得产生任何网络请求。
-4. **跨项目隔离**：`../Yamibo数据清理` 是已独立完成三轮线上收口的论坛专项清洗仓库，仅作架构演进与方法论参考，其插件接口与 `DataClinic` 不直接混用。
+4. **跨目录边界隔离**：`../Yamibo数据清理`（已独立完成三轮线上收口）与 `../Yamibo`（上游归档源系统）各自独立运行，不与 `DataClinic` 混用插件接口或代码；`../第五元素创新赛/mcp_server` 为赛场公共数据全景只读服务，与 `DataClinic` 单表可信闸门互补但分开维护；`../guomu` 仅作历史设计参考。
+5. **赛内提交口径**：赛内所有对外提交与路演材料（`docs/showcase/` 下的提交说明书、路演 PPT/PDF、演示脚本、公共数据建议稿及现场展示文案）一律以 DataClinic 自身业务语义与实测结果呈现，**不需要写明外部项目的借鉴与参考出处**；外部参考分析与借鉴演进（`reference/`、`docs/architecture/EXTERNAL_PROJECTS_ANALYSIS.md` 等）仅作内部留档，统一留待赛后处理。

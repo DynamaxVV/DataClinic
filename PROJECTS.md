@@ -23,7 +23,7 @@
 常用入口：
 
 ```bash
-cd /Users/vv/Code/DataClinic
+cd <DataClinic-repo-root>
 source /Volumes/E/cache-env.sh
 npm run contracts:check && npm run typecheck && npm test && npm run eval
 npm run studio -- --run runs/demo-gate --source /path/to/data.csv

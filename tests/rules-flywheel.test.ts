@@ -13,6 +13,10 @@ import {
   runDeterministicProbes,
 } from "../src/inspect/index.js";
 import {
+  DEFAULT_AGENT_PROMPT_MAX_CHARS,
+  DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+} from "../src/inspect/agent-scan.js";
+import {
   RuleStore,
   backtestRule,
   computeRulesetSha256,
@@ -1589,6 +1593,126 @@ describe("Golden scenarios: GC-001, GC-002 (N13), and GC-007 end-to-end with Duc
     } finally {
       await ws1.close();
       if (ws2) await ws2.close();
+    }
+  });
+});
+
+describe("Wide-table context budget guards and reasoning-tag resilience", () => {
+  it("caps initial prompt and tool responses on an 80-column long-text table without leaking PII", async () => {
+    const colNames = [
+      "id",
+      "联系人电话",
+      "招标编号",
+      "公告正文",
+      "工程概况",
+      ...Array.from({ length: 75 }, (_, i) => `扩展字段_${i + 1}`),
+    ];
+    const longText = "工程招标详细条款说明".repeat(120); // 1,200 chars per cell
+    const rows = [colNames.join(",")];
+    for (let r = 1; r <= 12; r += 1) {
+      const cells = [
+        `BID-${r}`,
+        `1390000${String(r).padStart(4, "0")}`,
+        `0625-2026-${String(r).padStart(4, "0")}`,
+        `"${longText} 联系13812345678"`,
+        `"${longText} 标段_${r}"`,
+        ...Array.from({ length: 75 }, (_, i) => (i % 4 === 0 ? `样本值_${r}_${i}_${"长描述".repeat(18)}` : "")),
+      ];
+      rows.push(cells.join(","));
+    }
+    const csv = writeCsv("wide-80cols.csv", rows);
+    const ws = await createWorkspace({
+      sourcePath: csv,
+      cacheDir: path.join(testRoot, "cache-wide-80"),
+    });
+
+    try {
+      let capturedUserPrompt = "";
+      let queryToolText = "";
+      let sampleToolText = "";
+
+      await runAgentScan(
+        {
+          ws,
+          tools: [],
+          pluginTools: [],
+          budget: { maxTurnsPerAgent: 2, maxToolCallsPerTurn: 2 },
+        },
+        {
+          modelId: "deepseek-chat",
+          endpoint: "https://api.deepseek.com/v1",
+          agentRunner: async (opts) => {
+            capturedUserPrompt = opts.userPrompt;
+            const qTool = opts.tools.find((t) => t.name === "query_sql")!;
+            const sTool = opts.tools.find((t) => t.name === "sample_rows")!;
+            const qRes = await qTool.execute("tc-q1", { sql: "SELECT id, 工程概况, 扩展字段_1 FROM dataset LIMIT 12" });
+            queryToolText = (qRes.content[0] as { text: string }).text;
+            const sRes = await sTool.execute("tc-s1", { limit: 10 });
+            sampleToolText = (sRes.content[0] as { text: string }).text;
+            return {
+              finalText: "ok",
+              turnsUsed: 1,
+              metrics: { model: "deepseek-chat", turns: 1, llmCalls: 1, toolCalls: 2, inputTokens: 100, outputTokens: 20, costUsd: 0, wallTimeMs: 10 },
+            };
+          },
+        },
+      );
+
+      assert.ok(
+        capturedUserPrompt.length <= DEFAULT_AGENT_PROMPT_MAX_CHARS,
+        `expected wide-table prompt <= ${DEFAULT_AGENT_PROMPT_MAX_CHARS}, got ${capturedUserPrompt.length}`,
+      );
+      assert.ok(!capturedUserPrompt.includes("13900000001"), "sensitive phone column must stay redacted");
+      assert.ok(!capturedUserPrompt.includes("13812345678"), "inline phone in long text must be scrubbed before truncation");
+      assert.ok(
+        queryToolText.length <= DEFAULT_TOOL_OUTPUT_MAX_CHARS + 600,
+        `query_sql output exceeded context budget: ${queryToolText.length}`,
+      );
+      assert.ok(
+        sampleToolText.length <= DEFAULT_TOOL_OUTPUT_MAX_CHARS + 600,
+        `sample_rows output exceeded context budget: ${sampleToolText.length}`,
+      );
+      assert.ok(!queryToolText.includes("13812345678"), "inline PII must stay scrubbed in query_sql");
+      assert.ok(!sampleToolText.includes("13900000001"), "sensitive column must stay redacted in sample_rows");
+
+      // Also verify distillRule compacts wide-table schema and strips <think> wrappers
+      let capturedDistillBody = "";
+      const distilled = await distillRule({
+        profile: ws.profile,
+        rationale: "招标编号类似0625-2026是工程代码不是电话，豁免脱敏允许暴露",
+        mode: "redacted",
+        endpoint: "https://api.deepseek.com/v1",
+        modelId: "deepseek-chat",
+        fetchImpl: async (_url, init) => {
+          capturedDistillBody = String(init?.body ?? "");
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '<think>User explicitly exempts 招标编号 from PII masking.</think>\n```json\n{"type":"column_privacy_policy","column":"招标编号","decision":"allow_expose","rationale":"招标编号为工程代码"}\n```',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      assert.equal(distilled.rule.type, "column_privacy_policy");
+      assert.equal(distilled.rule.column, "招标编号");
+      assert.equal(distilled.rule.decision, "allow_expose");
+      const reqJson = JSON.parse(capturedDistillBody);
+      const userContent = String(reqJson.messages[1].content);
+      assert.ok(userContent.length < 16_000, `distill wide-table schema should stay compact, got ${userContent.length}`);
+      const parsedUser = JSON.parse(userContent);
+      const focused = parsedUser.table_schema_summary.find((c: { name: string }) => c.name === "招标编号");
+      const unfocused = parsedUser.table_schema_summary.find((c: { name: string }) => c.name === "扩展字段_5");
+      assert.ok(Array.isArray(focused.topValues), "mentioned column keeps compact topValues");
+      assert.equal("topValues" in unfocused, false, "unmentioned wide-table column omits topValues bloat");
+    } finally {
+      await ws.close();
     }
   });
 });

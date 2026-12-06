@@ -76,6 +76,95 @@ export function detectSensitiveColumns(
 }
 
 /**
+ * Safely truncate text for LLM prompts without splitting surrogate pairs.
+ */
+export function truncatePromptText(text: string, maxChars: number): string {
+  if (maxChars <= 0 || text.length <= maxChars) return text;
+  let cut = maxChars;
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    cut -= 1;
+  }
+  const omitted = text.length - cut;
+  return `${text.slice(0, cut)}…[+${omitted}c]`;
+}
+
+export interface CompactRowsOptions {
+  maxCellChars?: number;
+  maxTotalChars?: number;
+  omitEmptyWhenWide?: boolean;
+  wideThreshold?: number;
+}
+
+/**
+ * Compact already-redacted rows for LLM prompts and tool outputs so wide tables or multi-KB text
+ * cells cannot overflow model context windows. Always call AFTER `redactRows`.
+ */
+export function compactRowsForPrompt(
+  rows: Record<string, unknown>[],
+  options: CompactRowsOptions = {},
+): {
+  rows: Record<string, unknown>[];
+  truncatedByBudget: boolean;
+  omittedEmptyFields: boolean;
+} {
+  const maxCellChars = options.maxCellChars ?? 120;
+  const maxTotalChars = options.maxTotalChars ?? 4_500;
+  const wideThreshold = options.wideThreshold ?? 25;
+  const omitEmptyWhenWide = options.omitEmptyWhenWide ?? true;
+
+  const out: Record<string, unknown>[] = [];
+  let usedChars = 2; // "[]"
+  let truncatedByBudget = false;
+  let omittedEmptyFields = false;
+
+  for (const row of rows) {
+    const entries = Object.entries(row);
+    const isWide = omitEmptyWhenWide && entries.length >= wideThreshold;
+    const compact: Record<string, unknown> = {};
+    for (const [k, v] of entries) {
+      if (isWide && (v === "" || v === null || v === undefined)) {
+        omittedEmptyFields = true;
+        continue;
+      }
+      compact[k] = typeof v === "string" ? truncatePromptText(v, maxCellChars) : v;
+    }
+
+    let serialized = JSON.stringify(compact);
+    // If even the very first row alone exceeds maxTotalChars (e.g. 100+ dense columns),
+    // progressively shrink its cells and trim trailing fields so the first row still fits.
+    if (out.length === 0 && serialized.length + 2 > maxTotalChars) {
+      const tighter: Record<string, unknown> = {};
+      let rowBudget = Math.max(256, maxTotalChars - 64);
+      let cur = 2;
+      for (const [k, v] of Object.entries(compact)) {
+        const val = typeof v === "string" ? truncatePromptText(v, Math.min(40, maxCellChars)) : v;
+        const piece = `${JSON.stringify(k)}:${JSON.stringify(val)},`;
+        if (cur + piece.length > rowBudget) {
+          truncatedByBudget = true;
+          break;
+        }
+        tighter[k] = val;
+        cur += piece.length;
+      }
+      out.push(tighter);
+      usedChars += JSON.stringify(tighter).length;
+      if (rows.length > 1) truncatedByBudget = true;
+      break;
+    }
+
+    if (usedChars + serialized.length + 1 > maxTotalChars) {
+      truncatedByBudget = true;
+      break;
+    }
+    out.push(compact);
+    usedChars += serialized.length + 1;
+  }
+
+  return { rows: out, truncatedByBudget, omittedEmptyFields };
+}
+
+/**
  * Redact sensitive columns and inline PII tokens from row objects before sending to an LLM.
  */
 export function redactRows(
