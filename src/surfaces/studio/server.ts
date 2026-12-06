@@ -2713,6 +2713,12 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           const session = params.getSession();
           const actualSourceSha256 = computeActualSourceSha256(session, cmd.sourceSha256);
           const current = session.caseStore.read().find((item) => item.caseId === cmd.caseId);
+          if (!current && actualSourceSha256 !== cmd.sourceSha256) {
+            throw new ContractError(
+              "SOURCE_HASH_DRIFT",
+              "Submitted sourceSha256 does not match active Studio session; reload and retry",
+            );
+          }
           if (current && cmd.to === "QUARANTINED") {
             const choices = current.uiHints?.options;
             const affected = current.uiHints?.affectedCount;
@@ -4517,6 +4523,15 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const env = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          if (typeof sourceSha256 === "string" && sourceSha256.length > 0) {
+            const existsInSession = session.caseStore.read().some((item) => item.caseId === caseId);
+            if (!existsInSession && computeActualSourceSha256(session, sourceSha256) !== sourceSha256) {
+              throw new ContractError(
+                "SOURCE_HASH_DRIFT",
+                "Submitted sourceSha256 does not match active Studio session; reload and retry",
+              );
+            }
+          }
           return (await session.engine.execute(command, "human-operator")) as Envelope<{
             caseVersion: string;
             status: CaseStatus;
@@ -4579,6 +4594,15 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
 
         const distillResp = await withSessionLock(async () => {
           const session = assertSessionEpoch(expectedEpoch, expectedSessionId);
+          if (suppliedSourceSha.length > 0) {
+            const existsInSession = session.caseStore.read().some((item) => item.caseId === caseId);
+            if (!existsInSession && computeActualSourceSha256(session, suppliedSourceSha) !== suppliedSourceSha) {
+              throw new ContractError(
+                "SOURCE_HASH_DRIFT",
+                "Submitted sourceSha256 does not match active Studio session; reload and retry",
+              );
+            }
+          }
           const autoBacktest =
             explicitAutoBacktest === undefined ? Boolean(session.ws) : explicitAutoBacktest === true;
 

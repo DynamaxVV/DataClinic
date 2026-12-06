@@ -6,6 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import vm from "node:vm";
+import { deflateRawSync } from "node:zlib";
+import { DuckDBInstance } from "@duckdb/node-api";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Value } from "typebox/value";
 import { writeManifest } from "../src/cases/store.js";
 import {
@@ -3273,5 +3277,326 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
     assert.equal(st.sourceMode, null);
     assert.equal(st.runId, null);
     assert.equal(resolveMode(st), null);
+  });
+
+  it("A+B integration: multi-sheet XLSX upload/switch/restore, TSV/Parquet, disguised PDF reject+cleanup, and cross-CWD ready MCP spawn", async () => {
+    const dir = makeTempDir("dc-ab-integration-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    // Minimal ZIP builder for real multi-sheet XLSX fixture
+    const crc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (const b of buf) {
+        crc ^= b;
+        for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+    const buildZip = (entries: Array<{ name: string; data: string }>): Buffer => {
+      const locals: Buffer[] = [];
+      const centrals: Buffer[] = [];
+      let offset = 0;
+      for (const e of entries) {
+        const nameBuf = Buffer.from(e.name, "utf8");
+        const rawBuf = Buffer.from(e.data, "utf8");
+        const comp = deflateRawSync(rawBuf);
+        const crc = crc32(rawBuf);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0x0800, 6);
+        local.writeUInt16LE(8, 8);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(comp.length, 18);
+        local.writeUInt32LE(rawBuf.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(0x0800, 8);
+        cd.writeUInt16LE(8, 10);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(comp.length, 20);
+        cd.writeUInt32LE(rawBuf.length, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt32LE(offset, 42);
+        locals.push(local, nameBuf, comp);
+        centrals.push(cd, nameBuf);
+        offset += local.length + nameBuf.length + comp.length;
+      }
+      const cdBuf = Buffer.concat(centrals);
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(entries.length, 8);
+      end.writeUInt16LE(entries.length, 10);
+      end.writeUInt32LE(cdBuf.length, 12);
+      end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, cdBuf, end]);
+    };
+
+    const xlsxBuf = buildZip([
+      {
+        name: "[Content_Types].xml",
+        data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+      },
+      {
+        name: "_rels/.rels",
+        data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+      },
+      {
+        name: "xl/workbook.xml",
+        data: `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Orders" sheetId="1" r:id="rId1"/><sheet name="Summary" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+      },
+      {
+        name: "xl/_rels/workbook.xml.rels",
+        data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+      },
+      {
+        name: "xl/worksheets/sheet1.xml",
+        data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+          <row r="1"><c r="A1" t="inlineStr"><is><t>批次号</t></is></c><c r="B1" t="inlineStr"><is><t>备注</t></is></c><c r="C1" t="inlineStr"><is><t>金额</t></is></c></row>
+          <row r="2"><c r="A2" t="inlineStr"><is><t>1.23E+10</t></is></c><c r="B2" t="inlineStr"><is><t>暂无</t></is></c><c r="C2"><v>100</v></c></row>
+          <row r="3"><c r="A3" t="inlineStr"><is><t>1.24E+10</t></is></c><c r="B3" t="inlineStr"><is><t>暂无</t></is></c><c r="C3"><v>200</v></c></row>
+          <row r="4"><c r="A4" t="inlineStr"><is><t>100003</t></is></c><c r="B4" t="inlineStr"><is><t>正常</t></is></c><c r="C4"><v>300</v></c></row>
+        </sheetData></worksheet>`,
+      },
+      {
+        name: "xl/worksheets/sheet2.xml",
+        data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+          <row r="1"><c r="A1" t="inlineStr"><is><t>区域</t></is></c><c r="B1" t="inlineStr"><is><t>泊位数</t></is></c></row>
+          <row r="2"><c r="A2" t="inlineStr"><is><t>拱墅</t></is></c><c r="B2"><v>120</v></c></row>
+          <row r="3"><c r="A3" t="inlineStr"><is><t>西湖</t></is></c><c r="B3"><v>80</v></c></row>
+        </sheetData></worksheet>`,
+      },
+    ]);
+
+    const parquetPath = path.join(dir, "metrics.parquet");
+    const duckInst = await DuckDBInstance.create(":memory:");
+    const duckConn = await duckInst.connect();
+    try {
+      const escapedPq = parquetPath.replaceAll("'", "''");
+      await duckConn.run(
+        `COPY (SELECT 'A1' AS code, 10 AS total UNION ALL SELECT 'A2' AS code, 25 AS total) TO '${escapedPq}' (FORMAT PARQUET)`,
+      );
+    } finally {
+      duckConn.closeSync();
+      duckInst.closeSync();
+    }
+
+    const studio = await startStudioServer({ runsDir, host: "127.0.0.1", port: 0 });
+    const headers = {
+      "X-Studio-Token": studio.sessionToken,
+      "Content-Type": "application/json",
+      Origin: studio.url,
+    };
+
+    try {
+      // 1. Disguised PDF uploaded as .csv must be rejected with 400 and leave zero temp dir behind
+      const beforeRuns = fs.readdirSync(runsDir);
+      const badPdfRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("fake.csv"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: Buffer.from("%PDF-1.7\n%disguised\n", "utf8"),
+      });
+      assert.equal(badPdfRes.status, 400, "disguised PDF uploaded as .csv must be rejected");
+      assert.deepEqual(fs.readdirSync(runsDir), beforeRuns, "rejected upload must leave no stray run directory");
+
+      // 2. Upload real 2-sheet XLSX -> discovers both sheets
+      const upXlsxRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("workbook.xlsx"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: new Uint8Array(xlsxBuf),
+      });
+      assert.equal(upXlsxRes.status, 200);
+      const upXlsx = (await upXlsxRes.json()) as {
+        ok: boolean;
+        data: { runId: string; format: string; sheets: string[]; defaultSheet: string };
+      };
+      assert.equal(upXlsx.ok, true);
+      assert.equal(upXlsx.data.format, "xlsx");
+      assert.deepEqual(upXlsx.data.sheets, ["Orders", "Summary"]);
+      assert.equal(upXlsx.data.defaultSheet, "Orders");
+
+      // 3. Open Sheet 1 ("Orders") and make a human decision on one case
+      const openS1Res = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upXlsx.data.runId, sheet: "Orders" }),
+      });
+      assert.equal(openS1Res.status, 200);
+      const s1State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        runId: string;
+        sourceFormat: string;
+        sheetName: string;
+        availableSheets: string[];
+        sourceSha256: string;
+        cases: Array<{ caseId: string; status: string; caseVersion: string; allowedTransitions: string[] }>;
+      };
+      assert.equal(s1State.sourceFormat, "xlsx");
+      assert.equal(s1State.sheetName, "Orders");
+      assert.deepEqual(s1State.availableSheets, ["Orders", "Summary"]);
+      const sheet1RunId = s1State.runId;
+      const targetCase =
+        s1State.cases.find((c) => c.allowedTransitions.includes("QUARANTINED")) ??
+        s1State.cases.find((c) => c.allowedTransitions.includes("APPROVED")) ??
+        s1State.cases.find((c) => c.allowedTransitions.includes("REJECTED")) ??
+        s1State.cases[0];
+      assert.ok(targetCase, "Sheet 1 must produce at least one case");
+      const targetTo = targetCase.allowedTransitions.includes("QUARANTINED")
+        ? "QUARANTINED"
+        : targetCase.allowedTransitions.includes("APPROVED")
+          ? "APPROVED"
+          : "REJECTED";
+      const decS1 = await fetch(`${studio.url}/api/cases/${encodeURIComponent(targetCase.caseId)}/decide`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          to: targetTo,
+          reason: targetTo === "REJECTED" ? "集成测试保留原值" : undefined,
+          sourceSha256: s1State.sourceSha256,
+          caseVersion: targetCase.caseVersion,
+        }),
+      });
+      const decS1Text = await decS1.text();
+      assert.equal(decS1.status, 200, `decide failed (${decS1.status}): ${decS1Text}`);
+
+      // 4. Switch to Sheet 2 ("Summary") -> isolated runId, verified gate, then switch back to Sheet 1 -> decision preserved!
+      const swS2Res = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sheet: "Summary" }),
+      });
+      assert.equal(swS2Res.status, 200);
+      const s2State = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        runId: string;
+        sheetName: string;
+        conservation: { raw: number; clean: number };
+      };
+      assert.equal(s2State.sheetName, "Summary");
+      assert.notEqual(s2State.runId, sheet1RunId, "Sheet 2 must live in an isolated run directory");
+      assert.equal(s2State.conservation.raw, 2);
+
+      const verifyS2 = (await (await fetch(`${studio.url}/api/verify`, { headers })).json()) as {
+        ok: boolean;
+        valid: boolean;
+        gate: { available: boolean; ok: boolean; allChecksPassed: boolean; checks: Array<{ passed: boolean }> };
+      };
+      assert.equal(verifyS2.ok, true);
+      assert.equal(verifyS2.valid, true);
+      assert.equal(verifyS2.gate.available, true);
+      assert.equal(verifyS2.gate.ok, true);
+      assert.equal(verifyS2.gate.allChecksPassed, true);
+      assert.ok(verifyS2.gate.checks.length >= 6 && verifyS2.gate.checks.every((c) => c.passed));
+
+      // Switch back to Sheet 1 -> restores original runId AND preserved human decision
+      const swBackRes = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sheet: "Orders" }),
+      });
+      assert.equal(swBackRes.status, 200);
+      const restoredS1 = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        runId: string;
+        sheetName: string;
+        cases: Array<{ caseId: string; status: string }>;
+      };
+      assert.equal(restoredS1.runId, sheet1RunId);
+      assert.equal(restoredS1.sheetName, "Orders");
+      const restoredCase = restoredS1.cases.find((c) => c.caseId === targetCase.caseId);
+      assert.equal(restoredCase?.status, targetTo, "switching back to Sheet 1 must preserve earlier human decision");
+
+      // 5. Upload real TSV and verify columns are split cleanly (not collapsed into one tab column)
+      const upTsvRes = await fetch(`${studio.url}/api/sources/upload`, {
+        method: "POST",
+        headers: {
+          "X-Studio-Token": studio.sessionToken,
+          "X-Filename": encodeURIComponent("sample.tsv"),
+          "Content-Type": "application/octet-stream",
+          Origin: studio.url,
+        },
+        body: Buffer.from("id\tvalue\n1\talpha\n2\tbeta\n", "utf8"),
+      });
+      assert.equal(upTsvRes.status, 200);
+      const upTsv = (await upTsvRes.json()) as { data: { runId: string; format: string } };
+      assert.equal(upTsv.data.format, "tsv");
+      const openTsvRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "upload", runId: upTsv.data.runId }),
+      });
+      assert.equal(openTsvRes.status, 200);
+      const tsvProbe = (await (
+        await fetch(`${studio.url}/api/probe-query`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sql: 'SELECT "id", "value" FROM clean_verified_view ORDER BY "id"' }),
+        })
+      ).json()) as { ok: boolean; rows: Array<Record<string, unknown>> };
+      assert.equal(tsvProbe.ok, true);
+      assert.equal(tsvProbe.rows.length, 2);
+      assert.equal(tsvProbe.rows[0]?.value, "alpha");
+
+      // 6. Open real Parquet via path mode and verify ready-to-paste MCP config spawns cleanly from os.tmpdir()!
+      const openPqRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: parquetPath }),
+      });
+      assert.equal(openPqRes.status, 200);
+      const pqState = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sourceFormat: string;
+        conservation: { raw: number; clean: number };
+      };
+      assert.equal(pqState.sourceFormat, "parquet");
+      assert.equal(pqState.conservation.raw, 2);
+
+      const mcpCfgRes = await fetch(`${studio.url}/api/mcp-config?format=ready`, { headers });
+      assert.equal(mcpCfgRes.status, 200);
+      const mcpCfg = (await mcpCfgRes.json()) as {
+        ok: boolean;
+        data: { snippet: { mcpServers: Record<string, { command: string; args: string[] }> } };
+      };
+      const entry = Object.values(mcpCfg.data.snippet.mcpServers)[0];
+      assert.ok(entry && entry.command.endsWith(path.join("node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx")));
+
+      // Spawn the exact ready-to-paste MCP command from os.tmpdir() (different CWD!) and query clean_verified_view
+      const transport = new StdioClientTransport({
+        command: entry.command,
+        args: entry.args,
+        cwd: os.tmpdir(),
+        stderr: "pipe",
+      });
+      const mcpClient = new Client({ name: "dc-cross-cwd-test", version: "0.3.0" });
+      try {
+        await mcpClient.connect(transport);
+        const toolRes = await mcpClient.callTool({
+          name: "query_verified_sql",
+          arguments: { sql: 'SELECT COUNT(*) AS cnt FROM clean_verified_view' },
+        });
+        const text = (toolRes.content as Array<{ type: string; text?: string }>)
+          .map((c) => c.text ?? "")
+          .join("\n");
+        const parsed = JSON.parse(text) as { ok?: boolean; data?: { rows?: Array<{ cnt: number | string }> }; rows?: Array<{ cnt: number | string }> };
+        const rows = parsed.data?.rows ?? parsed.rows ?? [];
+        assert.equal(Number(rows[0]?.cnt), 2, "ready-to-paste MCP spawned from os.tmpdir() must return exact Parquet row count");
+      } finally {
+        await mcpClient.close();
+      }
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
