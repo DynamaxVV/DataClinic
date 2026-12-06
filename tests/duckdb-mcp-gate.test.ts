@@ -2302,39 +2302,78 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           approvedOps: {},
         },
       };
-      assert.throws(
-        () => studioCasesToGate([nonDriftedMalformedCompiled], [multiOptionBaseline]),
-        /no recorded disposition/,
-        "studioCasesToGate must fail closed on non-drifted COMPILED case with malformed non-array approvedOps",
-      );
-      const nonDriftedMalformedElem: import("../src/contracts/case.js").Case = {
-        ...nonDriftedMalformedCompiled,
-        caseId: "case-r7-nondrifted-malformed-elem",
-        uiHints: {
-          ...nonDriftedMalformedCompiled.uiHints,
-          approvedOps: [{}],
+      const nonDriftedMalformedCases: Array<{
+        label: string;
+        item: import("../src/contracts/case.js").Case;
+      }> = [
+        {
+          label: "no evidence + approvedOps: {}",
+          item: nonDriftedMalformedCompiled,
         },
-      };
-      assert.throws(
-        () => studioCasesToGate([nonDriftedMalformedElem], [multiOptionBaseline]),
-        /no recorded disposition/,
-        "studioCasesToGate must fail closed on non-drifted COMPILED case with malformed approvedOps element",
-      );
-      const resNonDriftedMalformed = reconcileStudioCases(
-        [nonDriftedMalformedCompiled],
-        [multiOptionBaseline],
-      );
-      assert.equal(resNonDriftedMalformed.cases.length, 1);
-      assert.equal(
-        resNonDriftedMalformed.cases[0].status,
-        "pending_review",
-        "reconcileStudioCases must reopen non-drifted COMPILED case with malformed approvedOps instead of falling back to Option A approved_human",
-      );
-      assert.equal(resNonDriftedMalformed.cases[0].selectedOptionKey, null);
-      assert.equal(resNonDriftedMalformed.cases[0].approvedOps.length, 0);
-      assert.equal(resNonDriftedMalformed.newCases.length, 1);
-      assert.equal(resNonDriftedMalformed.reconciledStudioCases.length, 1);
-      assert.equal(resNonDriftedMalformed.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+        {
+          label: "no evidence + approvedOps: [{}]",
+          item: {
+            ...nonDriftedMalformedCompiled,
+            caseId: "case-r7-nondrifted-malformed-elem",
+            uiHints: {
+              ...nonDriftedMalformedCompiled.uiHints,
+              approvedOps: [{}],
+            },
+          },
+        },
+        {
+          label: "COMPILED evidence (from: APPROVED) + approvedOps: {}",
+          item: {
+            ...nonDriftedMalformedCompiled,
+            caseId: "case-r8-ev-malformed-obj",
+            evidence: [{ transition: "COMPILED", from: "APPROVED" }],
+          },
+        },
+        {
+          label: "COMPILED evidence (from: APPROVED) + approvedOps: [{}]",
+          item: {
+            ...nonDriftedMalformedCompiled,
+            caseId: "case-r8-ev-malformed-elem",
+            evidence: [{ transition: "COMPILED", from: "APPROVED" }],
+            uiHints: {
+              ...nonDriftedMalformedCompiled.uiHints,
+              approvedOps: [{}],
+            },
+          },
+        },
+        {
+          label: "deterministic-auto + approvedOps: {}",
+          item: {
+            ...nonDriftedMalformedCompiled,
+            caseId: "case-r8-auto-malformed-obj",
+            uiHints: {
+              ...nonDriftedMalformedCompiled.uiHints,
+              actor: "deterministic-auto",
+              selectedOptionKey: "A",
+              approvedOps: {},
+            },
+          },
+        },
+      ];
+      for (const { label, item } of nonDriftedMalformedCases) {
+        assert.throws(
+          () => studioCasesToGate([item], [multiOptionBaseline]),
+          /no recorded disposition/,
+          `studioCasesToGate must fail closed (${label})`,
+        );
+        const resMalformed = reconcileStudioCases([item], [multiOptionBaseline]);
+        assert.equal(resMalformed.cases.length, 1, `reconcileStudioCases count (${label})`);
+        assert.equal(
+          resMalformed.cases[0].status,
+          "pending_review",
+          `reconcileStudioCases must reopen as pending_review instead of Option A approved_human (${label})`,
+        );
+        assert.equal(resMalformed.cases[0].selectedOptionKey, null);
+        assert.equal(resMalformed.cases[0].approvedOps.length, 0);
+        assert.equal(resMalformed.newCases.length, 1);
+        assert.equal(resMalformed.reconciledStudioCases.length, 1);
+        assert.equal(resMalformed.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+      }
     }
 
     // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view

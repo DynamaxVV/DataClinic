@@ -599,6 +599,19 @@ export function toStudioCases(cases: readonly GateCaseFile[]): Case[] {
 function resolveCompiledPriorStatus(
   c: Case,
 ): "AUTO_APPROVED" | "APPROVED" | "QUARANTINED" | null {
+  const approvedOps = c.uiHints?.approvedOps;
+  if (
+    approvedOps !== undefined &&
+    (!Array.isArray(approvedOps) ||
+      approvedOps.some(
+        (op) =>
+          !op ||
+          typeof op !== "object" ||
+          typeof (op as { op?: unknown }).op !== "string",
+      ))
+  ) {
+    return null;
+  }
   const transition = [...(c.evidence ?? [])]
     .reverse()
     .find(
@@ -620,24 +633,10 @@ function resolveCompiledPriorStatus(
     return "AUTO_APPROVED";
   }
   if (prior === "human-operator" && typeof selected === "string") {
-    const approvedOps = c.uiHints?.approvedOps;
-    if (approvedOps !== undefined) {
-      if (
-        !Array.isArray(approvedOps) ||
-        approvedOps.some(
-          (op) =>
-            !op ||
-            typeof op !== "object" ||
-            typeof (op as { op?: unknown }).op !== "string",
-        )
-      ) {
-        return null;
-      }
-      return approvedOps.some((op) => (op as { op?: unknown }).op === "QuarantineRows")
-        ? "QUARANTINED"
-        : "APPROVED";
-    }
-    return "APPROVED";
+    return Array.isArray(approvedOps) &&
+      approvedOps.some((op) => (op as { op?: unknown }).op === "QuarantineRows")
+      ? "QUARANTINED"
+      : "APPROVED";
   }
   return null;
 }
