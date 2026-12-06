@@ -349,7 +349,7 @@ interface SparseXlsxRow {
 }
 
 const UNMERGED_BANNER_TEXT_RE =
-  /(?:表|清单|明细|统计|汇总|台账|台帐|报告|说明|一览|目录|报表|report|summary|table|statement|list)\s*$|20\d{2}|[：:—–-]|\s+\S/i;
+  /(?:表|清单|明细|统计|汇总|台账|台帐|报告|说明|一览|目录|报表)\s*$|\S+\s+(?:report|summary|statement|ledger|register|inventory|schedule)\s*$|(?:19|20)\d{2}\s*(?:年|[-/.])|[：:—–]/i;
 
 function looksLikeTitleBannerText(text: string): boolean {
   const t = text.trim();

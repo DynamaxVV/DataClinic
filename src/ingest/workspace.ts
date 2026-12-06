@@ -520,7 +520,7 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
           const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
           const trimmedWhere = params.whereSql?.trim() ?? "";
           if (trimmedWhere) {
-            assertSafeWherePredicate(trimmedWhere);
+            assertSafeWherePredicate(trimmedWhere, shouldRedact ? sensitiveCols : undefined);
           }
           const whereClause = trimmedWhere ? `WHERE (${trimmedWhere})` : "";
           const res = await ws.query(`SELECT * FROM dataset ${whereClause} LIMIT ${limit}`, limit);

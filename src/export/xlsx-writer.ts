@@ -10,10 +10,16 @@ export interface XlsxSheetInput {
   escapeFormulas?: boolean;
 }
 
+export const EXCEL_MAX_ROWS = 1_048_576;
+export const EXCEL_MAX_COLS = 16_384;
+
 export interface WriteXlsxOptions {
   /** Escape leading formula triggers (=, +, -, @, \t, \r) in string cells (default true). */
   escapeFormulas?: boolean;
+  /** Maximum data rows per worksheet before auto-splitting across continuation sheets (clamped to [1, EXCEL_MAX_ROWS - 1]). */
+  maxDataRowsPerSheet?: number;
 }
+export type XlsxWriteOptions = WriteXlsxOptions;
 
 const FORMULA_TRIGGER_RE = /^[\s\u00A0]*[=+\-@\t\r]/;
 const XML_INVALID_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
@@ -170,7 +176,41 @@ export function buildXlsxBuffer(
     throw new Error("XLSX workbook requires at least one sheet");
   }
   const defaultEscape = options.escapeFormulas !== false;
-  const sheetNames = sanitizeSheetNames(sheets);
+  const maxDataRows =
+    options.maxDataRowsPerSheet !== undefined
+      ? Math.max(1, Math.min(EXCEL_MAX_ROWS - 1, Math.floor(options.maxDataRowsPerSheet)))
+      : EXCEL_MAX_ROWS - 1;
+
+  // Enforce Excel column cap and auto-split sheets exceeding maxDataRows so row numbers never exceed EXCEL_MAX_ROWS.
+  const expandedSheets: XlsxSheetInput[] = [];
+  for (const sheet of sheets) {
+    if (sheet.headers.length > EXCEL_MAX_COLS) {
+      throw new Error(
+        `XLSX sheet '${sheet.name}' has ${sheet.headers.length} columns, exceeding Excel limit (${EXCEL_MAX_COLS})`,
+      );
+    }
+    if (sheet.rows.length <= maxDataRows) {
+      expandedSheets.push(sheet);
+      continue;
+    }
+    let part = 1;
+    for (let offset = 0; offset < sheet.rows.length; offset += maxDataRows) {
+      const chunk = sheet.rows.slice(offset, offset + maxDataRows);
+      const partName =
+        part === 1
+          ? sheet.name
+          : `${sheet.name.slice(0, Math.max(1, 31 - (`_${part}`).length))}_${part}`;
+      expandedSheets.push({
+        name: partName,
+        headers: sheet.headers,
+        rows: chunk,
+        escapeFormulas: sheet.escapeFormulas,
+      });
+      part += 1;
+    }
+  }
+
+  const sheetNames = sanitizeSheetNames(expandedSheets);
 
   const sharedStrings: string[] = [];
   const sharedIndex = new Map<string, number>();
@@ -188,8 +228,8 @@ export function buildXlsxBuffer(
 
   const sheetXmls: string[] = [];
 
-  for (let sIdx = 0; sIdx < sheets.length; sIdx += 1) {
-    const sheet = sheets[sIdx];
+  for (let sIdx = 0; sIdx < expandedSheets.length; sIdx += 1) {
+    const sheet = expandedSheets[sIdx];
     const escapeFormulas = sheet.escapeFormulas ?? defaultEscape;
     let colCount = Math.max(sheet.headers.length, 1);
     for (const r of sheet.rows) {

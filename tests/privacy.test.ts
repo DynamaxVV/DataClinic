@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
-import { assertSafeAgentQuerySql } from '../src/inspect/agent-scan.js';
+import { assertSafeAgentQuerySql, assertSafeWherePredicate } from '../src/inspect/agent-scan.js';
 import { DetectionSchema, PlaceholderSchema } from '../src/contracts/privacy.js';
 import { ContractError } from '../src/contracts/envelope.js';
 import {
@@ -1044,6 +1044,50 @@ test('W1-B privacy bypass closures: overlap union, free-text nonPiiColumn, colum
   const acElapsed = performance.now() - acStart;
   assert.equal(acHits, 3000);
   assert.ok(acElapsed < 500, `KnownValues AC trie took ${acElapsed.toFixed(1)}ms for 3000x3000`);
+
+  // 11. Round 3 cross-family review regressions:
+  // (a) WHERE & sample_rows.whereSql sensitive-column boolean oracle guard
+  assert.throws(
+    () =>
+      assertSafeAgentQuerySql(
+        `SELECT _row_id FROM dataset WHERE unicode(substr("姓名",1,1))=24352`,
+        sensitiveSet,
+      ),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE "姓名" = '张三丰'`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.throws(
+    () => assertSafeWherePredicate(`unicode(substr("姓名",1,1))=24352`, sensitiveSet),
+    /Redaction guard/,
+  );
+  assert.doesNotThrow(() =>
+    assertSafeAgentQuerySql(`SELECT _row_id FROM dataset WHERE age > 10 AND "姓名" IS NOT NULL`, sensitiveSet),
+  );
+  assert.doesNotThrow(() => assertSafeWherePredicate(`"姓名" IS NOT NULL`, sensitiveSet));
+
+  // (b) Expanded freeTextColumn covers reason, rationale, 理由, feedback, opinion in outbound NER
+  const outReasonDir = await temp();
+  const outReasonRes = await buildRedactedOutboundPayload(
+    { reason: '审核陈志明', rationale: '陈志明提交', 理由: '由陈志明经手', feedback: '陈志明反馈', opinion: '陈志明意见' },
+    { key, outDir: outReasonDir, chain: new PrivacyChain(nerBackend) },
+  );
+  assert.ok(!outReasonRes.json.includes('陈志明'), 'outbound NER must cover reason/rationale/理由/feedback/opinion');
+
+  // (c) PrivacyChain.seed O(M) performance: 2,000 unique PII values in outbound payload completes < 1,500ms
+  const perfDir = await temp();
+  const perfRows = Array.from({ length: 2000 }, (_, i) => {
+    const nm = `王测试_${String(i).padStart(4, '0')}`;
+    return { 姓名: nm, 备注: `跟进${nm}进度` };
+  });
+  const seedStart = performance.now();
+  const perfOut = await buildRedactedOutboundPayload(perfRows, { key, outDir: perfDir });
+  const seedElapsed = performance.now() - seedStart;
+  assert.ok(seedElapsed < 1500, `buildRedactedOutboundPayload(2000 unique PII) took ${seedElapsed.toFixed(0)}ms`);
+  assert.equal(perfOut.json.includes('王测试_0000'), false);
+  assert.equal(perfOut.json.includes('王测试_1999'), false);
 });
 
 test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {

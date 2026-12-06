@@ -17,6 +17,7 @@ import {
   detectSensitiveColumns,
   extractSelectProjections,
   findProjectedSensitiveColumns,
+  isPureNullityCondition,
   redactProfileForPrompt,
   redactRows,
   scrubInlinePii,
@@ -127,6 +128,7 @@ function lexSqlForGuard(sql: string): LexedSql {
       continue;
     }
     if (ch === "'") {
+      const litStart = i + 1;
       i += 1;
       let closed = false;
       while (i < sql.length) {
@@ -141,7 +143,8 @@ function lexSqlForGuard(sql: string): LexedSql {
         }
       }
       if (!closed) hasUnclosedToken = true;
-      codeOnly += " '' ";
+      const isEmptyLit = closed && i - 1 === litStart;
+      codeOnly += isEmptyLit ? " '' " : " 'X' ";
       continue;
     }
     if (ch === '"' || ch === "`" || ch === "[") {
@@ -201,11 +204,113 @@ const BARE_STAR_PROJECTION_RE =
 const NESTED_WILDCARD_RE =
   /(?:^|[\s,(])(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\.\s*)?\*(?:$|[\s,)])/i;
 
+const WHERE_COL_IDENT_PART =
+  `(?:"(?:""|[^"])+"|` + "`(?:``|[^`])+`" + `|\\[[^\\]]+\\]|[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff]*)`;
+const WHERE_COL_REF = `${WHERE_COL_IDENT_PART}(?:\\.${WHERE_COL_IDENT_PART})?`;
+const PURE_EMPTY_CHECK_RE = new RegExp(
+  `^(?:(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)|${WHERE_COL_REF})\\s*(?:=|<>|!=)\\s*''|''\\s*(?:=|<>|!=)\\s*(?:TRIM\\s*\\(\\s*${WHERE_COL_REF}\\s*\\)|${WHERE_COL_REF}))$`,
+  "i",
+);
+
+function stripOuterBalancedParens(expr: string): string {
+  let cur = expr.trim();
+  while (cur.startsWith("(") && cur.endsWith(")")) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < cur.length; i += 1) {
+      const ch = cur[i];
+      if (ch === '"' || ch === "`" || ch === "[") {
+        i = skipQuotedIdent(cur, i) - 1;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < cur.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll) break;
+    cur = cur.slice(1, -1).trim();
+  }
+  return cur;
+}
+
+function splitTopLevelBoolTerms(expr: string): string[] {
+  let cur = stripOuterBalancedParens(expr);
+  while (/^NOT\b/i.test(cur)) {
+    cur = stripOuterBalancedParens(cur.slice(3));
+  }
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let i = 0;
+  while (i < cur.length) {
+    const ch = cur[i];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      i = skipQuotedIdent(cur, i);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0) {
+      const prev = i > 0 ? cur[i - 1] : "";
+      if (!prev || !/[\w\u4e00-\u9fff]/.test(prev)) {
+        const opMatch = /^(?:AND|OR)\b/i.exec(cur.slice(i));
+        if (opMatch) {
+          parts.push(cur.slice(start, i).trim());
+          i += opMatch[0].length;
+          start = i;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  if (parts.length > 0) {
+    parts.push(cur.slice(start).trim());
+    return parts.flatMap((p) => (p ? splitTopLevelBoolTerms(p) : []));
+  }
+  return cur ? [cur] : [];
+}
+
+function assertSafeWhereSensitivePredicates(
+  whereCodeOnly: string,
+  sensitiveCols: ReadonlySet<string>,
+): void {
+  if (sensitiveCols.size === 0 || !whereCodeOnly.trim()) return;
+  const terms = splitTopLevelBoolTerms(whereCodeOnly);
+  for (const term of terms) {
+    for (const col of sensitiveCols) {
+      if (!sqlMentionsColumnInsensitive(term, col)) continue;
+      if (!isPureNullityCondition(term) && !PURE_EMPTY_CHECK_RE.test(term)) {
+        throw new Error(
+          `Redaction guard: sensitive PII column '${col}' in WHERE predicate may only appear in IS [NOT] NULL or empty-string checks.`,
+        );
+      }
+    }
+  }
+}
+
 /**
  * Strictly validate a `sample_rows` WHERE predicate so callers cannot escape the enclosing
- * `WHERE (...)` clause via unbalanced parentheses, comments, semicolons, or compound SELECT/UNION.
+ * `WHERE (...)` clause via unbalanced parentheses, comments, semicolons, compound SELECT/UNION,
+ * or boolean-oracle predicates against sensitive PII columns.
  */
-export function assertSafeWherePredicate(whereSql: string): void {
+export function assertSafeWherePredicate(
+  whereSql: string,
+  sensitiveCols?: ReadonlySet<string>,
+): void {
   const lex = lexSqlForGuard(whereSql);
   if (lex.hasUnclosedToken) {
     throw new Error("Redaction guard: unclosed string literal, identifier, or comment in whereSql.");
@@ -223,6 +328,9 @@ export function assertSafeWherePredicate(whereSql: string): void {
     throw new Error(
       "Redaction guard: only a single predicate expression is allowed in whereSql (UNION/INTERSECT/EXCEPT/SELECT/subqueries are forbidden).",
     );
+  }
+  if (sensitiveCols && sensitiveCols.size > 0) {
+    assertSafeWhereSensitivePredicates(lex.codeOnly, sensitiveCols);
   }
 }
 
@@ -249,27 +357,30 @@ function skipQuotedIdent(sql: string, i: number): number {
 }
 
 /**
- * Extract top-level and subquery clause bodies (FROM, GROUP BY, HAVING, ORDER BY) from comment/literal-stripped SQL
- * so sensitive columns cannot be exfiltrated via table-valued functions, JOINs, comma-joins, or sort/group side channels.
+ * Extract top-level and subquery clause bodies (FROM, WHERE, GROUP BY, HAVING, ORDER BY) from comment/literal-stripped SQL
+ * so sensitive columns cannot be exfiltrated via table-valued functions, JOINs, WHERE oracles, or sort/group side channels.
  */
 function extractNonSelectClauses(codeOnly: string): {
   fromClauses: string[];
+  whereClauses: string[];
   groupByClauses: string[];
   havingClauses: string[];
   orderByClauses: string[];
 } {
   const fromClauses: string[] = [];
+  const whereClauses: string[] = [];
   const groupByClauses: string[] = [];
   const havingClauses: string[] = [];
   const orderByClauses: string[] = [];
 
-  type ClauseKind = "FROM" | "GROUP BY" | "HAVING" | "ORDER BY";
+  type ClauseKind = "FROM" | "WHERE" | "GROUP BY" | "HAVING" | "ORDER BY";
   const stack: Array<{ kind: ClauseKind; start: number; depth: number }> = [];
 
   const pushClause = (kind: ClauseKind, text: string): void => {
     const trimmed = text.trim();
     if (!trimmed) return;
     if (kind === "FROM") fromClauses.push(trimmed);
+    else if (kind === "WHERE") whereClauses.push(trimmed);
     else if (kind === "GROUP BY") groupByClauses.push(trimmed);
     else if (kind === "HAVING") havingClauses.push(trimmed);
     else orderByClauses.push(trimmed);
@@ -311,6 +422,13 @@ function extractNonSelectClauses(codeOnly: string): {
         i += fromMatch[0].length;
         continue;
       }
+      const whereMatch = /^WHERE\b/i.exec(rest);
+      if (whereMatch) {
+        closeAtDepth(depth, i);
+        stack.push({ kind: "WHERE", start: i + whereMatch[0].length, depth });
+        i += whereMatch[0].length;
+        continue;
+      }
       const groupMatch = /^GROUP\s+BY\b/i.exec(rest);
       if (groupMatch) {
         closeAtDepth(depth, i);
@@ -346,7 +464,7 @@ function extractNonSelectClauses(codeOnly: string): {
     pushClause(top.kind, codeOnly.slice(top.start));
   }
 
-  return { fromClauses, groupByClauses, havingClauses, orderByClauses };
+  return { fromClauses, whereClauses, groupByClauses, havingClauses, orderByClauses };
 }
 
 /** Check whether a FROM/JOIN clause contains a table-valued function call `fn(...)` at depth 0 (outside subqueries/ON). */
@@ -454,8 +572,11 @@ export function assertSafeAgentQuerySql(sql: string, sensitiveCols: ReadonlySet<
     );
   }
 
-  // Inspect FROM/JOIN, GROUP BY, HAVING, and ORDER BY clauses so sensitive columns cannot leak outside SELECT
-  const { fromClauses, groupByClauses, havingClauses, orderByClauses } = extractNonSelectClauses(lex.codeOnly);
+  // Inspect FROM/JOIN, WHERE, GROUP BY, HAVING, and ORDER BY clauses so sensitive columns cannot leak outside SELECT
+  const { fromClauses, whereClauses, groupByClauses, havingClauses, orderByClauses } = extractNonSelectClauses(lex.codeOnly);
+  for (const whereClause of whereClauses) {
+    assertSafeWhereSensitivePredicates(whereClause, sensitiveCols);
+  }
   for (const fromClause of fromClauses) {
     if (fromClauseHasTableValuedFunction(fromClause)) {
       throw new Error(
@@ -1160,7 +1281,7 @@ export function createSelectorOnlyAgentTools(
       const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
       const trimmedWhere = params.whereSql?.trim() ?? "";
       if (trimmedWhere) {
-        assertSafeWherePredicate(trimmedWhere);
+        assertSafeWherePredicate(trimmedWhere, sensitiveCols);
       }
       const whereClause = trimmedWhere ? `WHERE (${trimmedWhere})` : "";
       const res = await ws.query(`SELECT * FROM dataset ${whereClause} LIMIT ${limit}`, limit);

@@ -4,9 +4,13 @@ import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { HEALTH_INDEX_COMPLIANCE_NOTICE, computeDataHealthIndex } from "../health-index.js";
 import {
+  PLACEHOLDER_EXACT_RE,
   PrivacyChain,
   columnKind,
   columnRules,
+  isMaskedValue,
+  isNonPiiScalarValue,
+  isPrivacySentinel,
   valueRules,
   type LocalNerBackend,
 } from "../privacy/index.js";
@@ -59,7 +63,7 @@ interface GateMetaRecord extends DataGateMeta {
   deduplicated_rows?: number;
 }
 
-function atomicWriteBuffer(targetPath: string, data: Buffer | string): void {
+function atomicWriteBuffer(targetPath: string, data: Buffer | string, overwrite: boolean): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const tmp = `${targetPath}.${randomUUID()}.tmp`;
   try {
@@ -68,7 +72,26 @@ function atomicWriteBuffer(targetPath: string, data: Buffer | string): void {
     } else {
       fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
     }
-    fs.renameSync(tmp, targetPath);
+    if (overwrite) {
+      fs.renameSync(tmp, targetPath);
+    } else {
+      try {
+        fs.linkSync(tmp, targetPath);
+        fs.unlinkSync(tmp);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EEXIST") {
+          throw new Error(
+            `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
+          );
+        }
+        if (code === "EXDEV" && !fs.existsSync(targetPath)) {
+          fs.renameSync(tmp, targetPath);
+        } else {
+          throw err;
+        }
+      }
+    }
   } finally {
     if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
   }
@@ -130,23 +153,22 @@ function resolveCanonicalTarget(filePath: string): string {
   return abs;
 }
 
-function loadRemediatedFindingIds(runDir: string): { hasManifest: boolean; remediatedIds: Set<string> } {
+interface ManifestCaseSummary {
+  status: string;
+  approvedOps: Array<{ op?: string }>;
+}
+
+function loadManifestCases(runDir: string): {
+  hasManifest: boolean;
+  casesByFinding: Map<string, ManifestCaseSummary>;
+} {
   const manifestPath = path.join(runDir, "cases_manifest.json");
-  const remediatedIds = new Set<string>();
+  const casesByFinding = new Map<string, ManifestCaseSummary>();
   if (!fs.existsSync(manifestPath)) {
-    return { hasManifest: false, remediatedIds };
+    return { hasManifest: false, casesByFinding };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
-    const remediatedStatuses = new Set([
-      "AUTO_APPROVED",
-      "APPROVED",
-      "QUARANTINED",
-      "COMPILED",
-      "approved_auto",
-      "approved_human",
-      "quarantined",
-    ]);
     const list = Array.isArray(raw)
       ? raw
       : raw && typeof raw === "object" && Array.isArray((raw as { cases?: unknown }).cases)
@@ -154,49 +176,97 @@ function loadRemediatedFindingIds(runDir: string): { hasManifest: boolean; remed
         : [];
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
-      const rec = item as { findingId?: unknown; status?: unknown };
-      if (
-        typeof rec.findingId === "string" &&
-        typeof rec.status === "string" &&
-        remediatedStatuses.has(rec.status)
-      ) {
-        remediatedIds.add(rec.findingId);
-      }
+      const rec = item as {
+        findingId?: unknown;
+        status?: unknown;
+        approvedOps?: unknown;
+        uiHints?: { approvedOps?: unknown };
+      };
+      if (typeof rec.findingId !== "string" || typeof rec.status !== "string") continue;
+      const rawOps = Array.isArray(rec.approvedOps)
+        ? rec.approvedOps
+        : Array.isArray(rec.uiHints?.approvedOps)
+          ? rec.uiHints.approvedOps
+          : [];
+      const approvedOps = rawOps.filter(
+        (o): o is { op?: string } => Boolean(o) && typeof o === "object",
+      );
+      casesByFinding.set(rec.findingId, { status: rec.status, approvedOps });
     }
-    return { hasManifest: true, remediatedIds };
+    return { hasManifest: true, casesByFinding };
   } catch {
-    return { hasManifest: false, remediatedIds };
+    return { hasManifest: false, casesByFinding };
   }
+}
+
+function clampHealthScore(value: number): number {
+  return Math.max(0, Math.min(100, Number(value.toFixed(1))));
+}
+
+function healthGradeFromScore(score: number): "A" | "B" | "C" | "D" {
+  if (score >= 90) return "A";
+  if (score >= 75) return "B";
+  if (score >= 60) return "C";
+  return "D";
 }
 
 function resolveAfterHealth(
   runDir: string,
   meta: GateMetaRecord,
   report?: DiagnosticReport,
-  quarantinedFindings?: ReadonlySet<string>,
+  quarantinedCountByFinding?: ReadonlyMap<string, number>,
 ): { score: number; grade: string } {
   if (!report) {
     return { score: meta.data_health_index, grade: meta.health_grade };
   }
   const droppedCols = new Set(meta.dropped_redundant_columns ?? []);
-  const { hasManifest, remediatedIds } = loadRemediatedFindingIds(runDir);
-  if (quarantinedFindings) {
-    for (const id of quarantinedFindings) remediatedIds.add(id);
-  }
+  const { hasManifest, casesByFinding } = loadManifestCases(runDir);
+  const hasAnyQuarantine = Boolean(quarantinedCountByFinding && quarantinedCountByFinding.size > 0);
 
   // Without a manifest or any concrete structural/quarantine/dedup remediation evidence,
   // keep the conservative audited pre-governance score instead of inflating heuristically.
   const hasConcreteRemediation =
     hasManifest ||
-    remediatedIds.size > 0 ||
+    hasAnyQuarantine ||
     droppedCols.size > 0 ||
     (meta.deduplicated_rows ?? 0) > 0;
   if (!hasConcreteRemediation) {
     return { score: meta.data_health_index, grade: meta.health_grade };
   }
 
+  const remediatedStatuses = new Set([
+    "AUTO_APPROVED",
+    "APPROVED",
+    "QUARANTINED",
+    "COMPILED",
+    "approved_auto",
+    "approved_human",
+    "quarantined",
+  ]);
+
   const remainingFindings = report.findings.filter((f) => {
-    if (remediatedIds.has(f.id)) return false;
+    const quarantinedForFinding = quarantinedCountByFinding?.get(f.id) ?? 0;
+    const mc = casesByFinding.get(f.id);
+    const isMetricMix = f.id.startsWith("nonai-metric-mix-") || f.id.startsWith("rule-metric-mix-");
+
+    if (mc && remediatedStatuses.has(mc.status)) {
+      const ops = mc.approvedOps;
+      const isQuarantineOnly =
+        mc.status === "QUARANTINED" ||
+        mc.status === "quarantined" ||
+        (ops.length > 0 && ops.every((o) => o.op === "QuarantineRows"));
+      if (isQuarantineOnly) {
+        // Never mark a partial quarantine as 100% resolved.
+        if (quarantinedForFinding >= f.affectedCount && f.affectedCount > 0) return false;
+        return true;
+      }
+      if (ops.length > 0) return false;
+      if (isMetricMix && (mc.status === "APPROVED" || mc.status === "approved_human")) return false;
+    }
+
+    if (quarantinedForFinding > 0 && quarantinedForFinding >= f.affectedCount && f.affectedCount > 0) {
+      return false;
+    }
     if (f.id === "nonai-exact-dup-rows" && (meta.deduplicated_rows ?? 0) > 0) return false;
     if (
       (f.id === "nonai-empty-or-unnamed-cols" ||
@@ -219,6 +289,32 @@ function resolveAfterHealth(
     columns: report.profile.columns.filter((c) => !droppedCols.has(c.name)),
   };
   const postHealth = computeDataHealthIndex(postProfile, remainingFindings);
+
+  // Preserve original catalog metadata penalties when report.healthIndex was computed with --catalog.
+  if (report.healthIndex?.metadata_check?.catalog_matched) {
+    const baseWithoutCatalog = computeDataHealthIndex(report.profile, report.findings);
+    const catalogDelta = Math.max(
+      0,
+      baseWithoutCatalog.sub_metrics.metadata_alignment -
+        report.healthIndex.sub_metrics.metadata_alignment,
+    );
+    if (catalogDelta > 0) {
+      const adjustedMeta = clampHealthScore(
+        postHealth.sub_metrics.metadata_alignment - catalogDelta,
+      );
+      const composite = clampHealthScore(
+        adjustedMeta * 0.2 +
+          postHealth.sub_metrics.schema_completeness * 0.25 +
+          postHealth.sub_metrics.format_consistency * 0.25 +
+          postHealth.sub_metrics.topology_integrity * 0.3,
+      );
+      return {
+        score: composite,
+        grade: healthGradeFromScore(composite),
+      };
+    }
+  }
+
   return {
     score: postHealth.data_health_index,
     grade: postHealth.grade,
@@ -406,7 +502,7 @@ export async function exportDeliveryPack(
     protectedCanonical.add(resolveCanonicalTarget(meta.source_file));
   }
 
-  const assertSafeDeliveryTarget = (targetPath: string, isExplicitFile: boolean): void => {
+  const assertSafeDeliveryTarget = (targetPath: string): void => {
     const canonical = resolveCanonicalTarget(targetPath);
     if (protectedCanonical.has(canonical)) {
       throw new Error(`Refusing to overwrite protected source or gate artifact: ${targetPath}`);
@@ -422,7 +518,7 @@ export async function exportDeliveryPack(
           throw new Error(`Refusing to overwrite source dataset file: ${targetPath}`);
         }
       }
-      if (isExplicitFile && !options.overwrite) {
+      if (!options.overwrite) {
         throw new Error(
           `Refusing to overwrite existing file '${targetPath}'. Pass --force (or overwrite: true) to allow overwriting.`,
         );
@@ -440,8 +536,8 @@ export async function exportDeliveryPack(
     }
   }
 
-  if (plannedXlsxPath) assertSafeDeliveryTarget(plannedXlsxPath, Boolean(explicitXlsxPath));
-  if (plannedCsvPath) assertSafeDeliveryTarget(plannedCsvPath, Boolean(explicitCsvPath));
+  if (plannedXlsxPath) assertSafeDeliveryTarget(plannedXlsxPath);
+  if (plannedCsvPath) assertSafeDeliveryTarget(plannedCsvPath);
 
   const excludedSensitiveCols = [...(meta.excluded_sensitive_columns ?? [])];
   const excludedLower = new Set(excludedSensitiveCols.map((c) => c.toLowerCase()));
@@ -450,7 +546,7 @@ export async function exportDeliveryPack(
 
   // Parse raw quarantine records BEFORE dropping excludedSensitiveCols so the shared PrivacyChain
   // learns all known PII values (names, phones, IDs, etc.) across Sheet 1 and Sheet 2.
-  const quarantinedFindingIds = new Set<string>();
+  const quarantinedCountByFinding = new Map<string, number>();
   const rawUnfilteredQuarantineRecords: Record<string, unknown>[] = [];
   const quarantineParsedRecords: Record<string, unknown>[] = [];
   const quarantineMetaRows: Array<{
@@ -464,7 +560,9 @@ export async function exportDeliveryPack(
 
   for (const q of rawQuarantineRows) {
     const findingId = String(q.finding_id ?? "");
-    if (findingId) quarantinedFindingIds.add(findingId);
+    if (findingId) {
+      quarantinedCountByFinding.set(findingId, (quarantinedCountByFinding.get(findingId) ?? 0) + 1);
+    }
     let rawRec: Record<string, unknown> = {};
     const parsedRec: Record<string, unknown> = {};
     try {
@@ -524,6 +622,21 @@ export async function exportDeliveryPack(
     }
     for (const s of valueRules(text, col)) {
       sharedChain.known.add(text.slice(s.start, s.end), s.kind);
+    }
+    // For explicitly excluded sensitive columns (e.g. `--sensitive-cols patient_alias`),
+    // seed non-sentinel values directly so they are also caught when repeated in free-text columns.
+    if (excludedLower.has(col.toLowerCase())) {
+      const trimmed = text.trim();
+      const inferredKind = columnKind(col);
+      if (
+        trimmed.length >= 2 &&
+        !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+        !isPrivacySentinel(trimmed) &&
+        !isMaskedValue(trimmed) &&
+        (Boolean(inferredKind) || !isNonPiiScalarValue(trimmed))
+      ) {
+        sharedChain.known.add(trimmed, inferredKind ?? "NAME");
+      }
     }
   };
   const seedRow = (row: Record<string, unknown>): void => {
@@ -634,7 +747,7 @@ export async function exportDeliveryPack(
     meta.raw_row_count ===
     meta.clean_row_count + meta.quarantined_conflict_rows + deduplicatedRowCount;
   const activeRulesCount = countActiveRules(runDir, summary?.rulesPath, Boolean(summary?.includeCanary));
-  const afterHealth = resolveAfterHealth(runDir, meta, report, quarantinedFindingIds);
+  const afterHealth = resolveAfterHealth(runDir, meta, report, quarantinedCountByFinding);
   const chainHeadHash = meta.chain_head_hash ?? "";
 
   const receiptHeaders = ["核验项目", "验收结果", "说明"];
@@ -704,13 +817,13 @@ export async function exportDeliveryPack(
     ];
     const buf = buildXlsxBuffer(sheets, { escapeFormulas });
     xlsxPath = plannedXlsxPath;
-    atomicWriteBuffer(xlsxPath, buf);
+    atomicWriteBuffer(xlsxPath, buf, Boolean(options.overwrite));
   }
 
   if (plannedCsvPath) {
     const csvBuf = buildUtf8BomCsv(visibleCleanHeaders, cleanMatrix, escapeFormulas);
     csvPath = plannedCsvPath;
-    atomicWriteBuffer(csvPath, csvBuf);
+    atomicWriteBuffer(csvPath, csvBuf, Boolean(options.overwrite));
   }
 
   return {

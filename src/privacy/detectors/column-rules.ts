@@ -3,7 +3,7 @@ import type { Detection, PiiKind } from '../../contracts/privacy.js';
 export const nonPiiColumn = /订单|证书|编号|流水|金额|数量|哈希|hash|order|amount|certificate/i;
 
 export const freeTextColumn =
-  /备注|说明|详情|描述|办理记录|标题|正文|摘要|附言|留言|内容|note|comment|desc|detail|title|body|summary|content|text|msg|message|memo|remark/i;
+  /备注|说明|详情|描述|办理记录|标题|正文|摘要|附言|留言|内容|理由|原因|意见|反馈|note|comment|desc|detail|title|body|summary|content|text|msg|message|memo|remark|reason|rationale|feedback|opinion/i;
 
 const nonPiiScalarShapeRe = /^[A-Za-z0-9_.:/+-]+$/;
 

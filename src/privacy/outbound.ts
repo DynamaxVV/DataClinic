@@ -12,6 +12,7 @@ import { mergeSpans } from './merge.js';
 export type PrivacyAudit = Pick<Detection, 'kind' | 'by'> & { placeholder: string; len: number };
 export interface OutboundDetector {
   detect(text: string, column?: string, freeText?: boolean, registerKnown?: boolean): Promise<RuntimeDetection[]>;
+  seed?(text: string, column?: string, freeText?: boolean): Promise<void>;
 }
 
 type JsonPrimitive = null | boolean | number | string;
@@ -177,8 +178,19 @@ export async function buildRedactedOutboundPayload(
       if (v === null || typeof v === 'boolean') return v;
       if (typeof v === 'string' || typeof v === 'number') {
         const text = String(v);
+        if (!transform) {
+          if (typeof chain.seed === 'function') {
+            await chain.seed(
+              text,
+              column,
+              Boolean(options.freeTextColumns?.has(column)) || freeTextColumn.test(column),
+            );
+          } else {
+            await scan(text, column);
+          }
+          return v;
+        }
         const spans = mergeSpans(await scan(text, column));
-        if (!transform) return v;
         let out = text;
         for (const s of [...spans].reverse()) {
           if (s.end > text.length) throw new Error('Invalid detector offset');

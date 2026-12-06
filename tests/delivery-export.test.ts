@@ -5,7 +5,13 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { Value } from "typebox/value";
 import { ClinicRuleSchema } from "../src/contracts/rule.js";
-import { buildUtf8BomCsv, buildXlsxBuffer, escapeFormulaCell, exportDeliveryPack } from "../src/export/index.js";
+import {
+  EXCEL_MAX_COLS,
+  buildUtf8BomCsv,
+  buildXlsxBuffer,
+  escapeFormulaCell,
+  exportDeliveryPack,
+} from "../src/export/index.js";
 import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../src/health-index.js";
 import { readXlsx } from "../src/ingest/formats.js";
@@ -348,6 +354,202 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
       assert.ok(csvText.includes("constructor"));
       assert.ok(csvText.includes("p_2000"));
       assert.ok(csvText.includes("c_2000"));
+
+      // Directory overwrite protection: second export to same directory must fail without overwrite:true
+      await assert.rejects(
+        () => exportDeliveryPack({ runDir, format: "both", out: outDir }),
+        /Refusing to overwrite existing file/,
+      );
+      const overwritten = await exportDeliveryPack({ runDir, format: "both", out: outDir, overwrite: true });
+      assert.ok(overwritten.xlsxPath && overwritten.csvPath);
+    } finally {
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R3 regressions: seeds --sensitive-cols, quarantines active CDC soft-deletes, splits oversized XLSX sheets, and preserves catalog & partial-quarantine afterHealth", async () => {
+    // 1. XLSX sheet auto-splitting (maxDataRowsPerSheet: 3 on 7 rows -> 3 sheets) & EXCEL_MAX_COLS guard
+    const splitRows = Array.from({ length: 7 }, (_, i) => [i + 1, `row_${i + 1}`]);
+    const splitBuf = buildXlsxBuffer(
+      [{ name: "Data", headers: ["id", "label"], rows: splitRows }],
+      { maxDataRowsPerSheet: 3 },
+    );
+    const part1 = readXlsx(splitBuf, "Data");
+    const part2 = readXlsx(splitBuf, "Data_2");
+    const part3 = readXlsx(splitBuf, "Data_3");
+    assert.deepEqual(part1.availableSheets, ["Data", "Data_2", "Data_3"]);
+    assert.equal(part1.rows.length, 3);
+    assert.equal(part2.rows.length, 3);
+    assert.equal(part3.rows.length, 1);
+    assert.deepEqual(part3.headers, ["id", "label"]);
+    assert.throws(
+      () =>
+        buildXlsxBuffer([
+          { name: "TooWide", headers: Array.from({ length: EXCEL_MAX_COLS + 1 }, (_, i) => `c${i}`), rows: [] },
+        ]),
+      /exceeding Excel limit/,
+    );
+
+    // 2. Explicit --sensitive-cols (patient_alias) seeding + active CDC soft-delete isolation
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-r3-delivery-"));
+    const source = path.join(dir, "clinical-cdc.csv");
+    const runDir = path.join(dir, "gate-run");
+    const outDir = path.join(dir, "delivery");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      source,
+      [
+        "id,patient_alias,is_deleted,备注",
+        "1,张三丰,0,请联系张三丰复查",
+        "2,李四光,1,已软删除记录",
+        "3,王五明,0,常规随访",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: source, cacheDir: path.join(dir, "cache") });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      assert.ok(probes.findings.some((f) => f.id === "nonai-exposed-cdc-cols"));
+      assert.ok(probes.findings.some((f) => f.id === "nonai-cdc-active-soft-delete"));
+
+      const healthIndex = computeDataHealthIndex(ws.profile, probes.findings);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const cdcColCase = cases.find((c) => c.findingId === "nonai-exposed-cdc-cols")!;
+      const softDelCase = cases.find((c) => c.findingId === "nonai-cdc-active-soft-delete")!;
+      assert.equal(cdcColCase.status, "pending_review");
+      assert.equal(softDelCase.status, "quarantined");
+
+      await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex,
+        cases,
+        privacyMode: "offline",
+        duckdbPath: path.join(runDir, "verified_gate.duckdb"),
+        extraSensitiveColumns: ["patient_alias"],
+        findings: probes.findings,
+        policyOverlays: probes.policyOverlays,
+      });
+
+      const delivered = await exportDeliveryPack({ runDir, format: "both", out: outDir });
+      assert.equal(delivered.cleanRowCount, 2);
+      assert.equal(delivered.quarantinedRowCount, 1);
+
+      const csvText = fs.readFileSync(delivered.csvPath!).subarray(3).toString("utf8");
+      const xlsxClean = readXlsx(fs.readFileSync(delivered.xlsxPath!), "洁净数据_已脱敏");
+      assert.equal(xlsxClean.rows.length, 2);
+      assert.equal(csvText.includes("张三丰"), false, "explicit --sensitive-cols value must not leak into free-text CSV");
+      assert.equal(JSON.stringify(xlsxClean.rows).includes("张三丰"), false, "explicit --sensitive-cols value must not leak into XLSX");
+      assert.equal(csvText.includes("已软删除记录"), false, "is_deleted=1 row must be quarantined out of clean delivery");
+
+      // 3. Honest afterHealth: partial quarantine must NOT resolve finding, and catalog penalty must be preserved
+      const partialRunDir = path.join(dir, "partial-health");
+      fs.mkdirSync(partialRunDir, { recursive: true });
+      fs.copyFileSync(path.join(runDir, "verified_gate.duckdb"), path.join(partialRunDir, "verified_gate.duckdb"));
+      // Simulate a finding claiming affectedCount=3 while only 1 row was quarantined, plus a catalog metadata penalty
+      const baseHealth = computeDataHealthIndex(ws.profile, probes.findings);
+      const catalogPenalizedHealth = {
+        ...baseHealth,
+        sub_metrics: {
+          ...baseHealth.sub_metrics,
+          metadata_alignment: Math.max(0, baseHealth.sub_metrics.metadata_alignment - 30),
+        },
+        metadata_check: {
+          catalog_matched: true,
+          actual_row_count: ws.profile.rowCount,
+          header_mismatches: ["缺失字典字段: 'foo'"],
+        },
+      };
+      const partialFindings = probes.findings.map((f) =>
+        f.id === "nonai-cdc-active-soft-delete" ? { ...f, affectedCount: 3 } : f,
+      );
+      fs.writeFileSync(
+        path.join(partialRunDir, "report.json"),
+        JSON.stringify({
+          generatedAt: new Date().toISOString(),
+          strategyId: "non-ai",
+          sourcePath: source,
+          sourceHash: ws.profile.sourceHash,
+          profile: ws.profile,
+          metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+          findings: partialFindings,
+          healthIndex: catalogPenalizedHealth,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(partialRunDir, "cases_manifest.json"),
+        JSON.stringify([
+          {
+            caseId: softDelCase.caseId,
+            findingId: "nonai-cdc-active-soft-delete",
+            sourceSha256: ws.profile.sourceHash,
+            status: "QUARANTINED",
+            updatedAt: new Date().toISOString(),
+            uiHints: { approvedOps: softDelCase.approvedOps },
+          },
+        ]),
+        "utf8",
+      );
+      const partialDelivered = await exportDeliveryPack({
+        runDir: partialRunDir,
+        format: "csv",
+        out: path.join(dir, "partial-out"),
+      });
+      // Because only 1 of 3 affected rows was quarantined, finding stays unresolved -> score must NOT jump
+      assert.equal(partialDelivered.afterHealthScore, partialDelivered.beforeHealthScore);
+
+      // Now test full quarantine (affectedCount=1 matches 1 quarantined row) WITH catalog penalty preserved:
+      const fullCatalogRunDir = path.join(dir, "full-catalog-health");
+      fs.mkdirSync(fullCatalogRunDir, { recursive: true });
+      fs.copyFileSync(path.join(runDir, "verified_gate.duckdb"), path.join(fullCatalogRunDir, "verified_gate.duckdb"));
+      fs.writeFileSync(
+        path.join(fullCatalogRunDir, "report.json"),
+        JSON.stringify({
+          generatedAt: new Date().toISOString(),
+          strategyId: "non-ai",
+          sourcePath: source,
+          sourceHash: ws.profile.sourceHash,
+          profile: ws.profile,
+          metrics: { llmCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, wallTimeMs: 1, toolCalls: 0 },
+          findings: probes.findings,
+          healthIndex: catalogPenalizedHealth,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(fullCatalogRunDir, "cases_manifest.json"),
+        JSON.stringify([
+          {
+            caseId: softDelCase.caseId,
+            findingId: "nonai-cdc-active-soft-delete",
+            sourceSha256: ws.profile.sourceHash,
+            status: "QUARANTINED",
+            updatedAt: new Date().toISOString(),
+            uiHints: { approvedOps: softDelCase.approvedOps },
+          },
+        ]),
+        "utf8",
+      );
+      const catalogDelivered = await exportDeliveryPack({
+        runDir: fullCatalogRunDir,
+        format: "csv",
+        out: path.join(dir, "catalog-out"),
+      });
+      const unpenalizedPost = computeDataHealthIndex(
+        ws.profile,
+        probes.findings.filter((f) => f.id !== "nonai-cdc-active-soft-delete"),
+      );
+      // Catalog penalty (-30 on metadata_alignment * 0.2 = -6 points) must be preserved
+      assert.ok(
+        catalogDelivered.afterHealthScore < unpenalizedPost.data_health_index,
+        `expected catalog penalty preserved (${catalogDelivered.afterHealthScore} < ${unpenalizedPost.data_health_index})`,
+      );
     } finally {
       await ws.close();
       fs.rmSync(dir, { recursive: true, force: true });

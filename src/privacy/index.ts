@@ -78,6 +78,19 @@ export class PrivacyChain {
 
   constructor(private readonly backend?: LocalNerBackend) {}
 
+  /**
+   * Seed KnownValues from deterministic detectors (columnRules + valueRules) WITHOUT triggering
+   * `known.detect()`, so batch Pass-1 seeding runs in O(M) and compiles the Aho-Corasick trie once.
+   */
+  async seed(text: string, column = '', _freeText = false): Promise<void> {
+    for (const s of columnRules(text, column)) {
+      this.known.add(text.slice(s.start, s.end), s.kind);
+    }
+    for (const s of valueRules(text, column)) {
+      this.known.add(text.slice(s.start, s.end), s.kind);
+    }
+  }
+
   async detect(text: string, column = '', freeText = false, registerKnown = true): Promise<RuntimeDetection[]> {
     const deterministic: RuntimeDetection[] = [
       ...columnRules(text, column),

@@ -548,7 +548,25 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
       { cwd: process.cwd(), encoding: 'utf8' },
     );
     assert.notEqual(failOnPending.status, 0);
+    assert.match(failOnPending.stderr + failOnPending.stdout, /ILLEGAL_TRANSITION/);
     assert.match(failOnPending.stderr + failOnPending.stdout, /PENDING_REVIEWS/);
+
+    // 4c. Studio Case[] passed to --decisions enforces assertCompileReadiness (rejects STALE/REJECTED)
+    const staleManifest = JSON.parse(fs.readFileSync(path.join(out, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(staleManifest.length > 0);
+    const stalePath = path.join(dir, 'stale-manifest.json');
+    fs.writeFileSync(
+      stalePath,
+      JSON.stringify(staleManifest.map((c, idx) => (idx === 0 ? { ...c, status: 'STALE' } : c))),
+      'utf8',
+    );
+    const staleRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', source, '--decisions', stalePath, '--out', path.join(dir, 'gate-stale')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(staleRun.status, 0);
+    assert.match(staleRun.stderr + staleRun.stdout, /ILLEGAL_TRANSITION|not ready for compilation/);
 
     // 5. Multi-sheet XLSX cross-sheet guard: Sheet A --report / --decisions MUST NOT apply to Sheet B
     const { buildXlsxBuffer } = await import('../src/export/xlsx-writer.js');
@@ -647,6 +665,24 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     );
     assert.notEqual(unlabelledDecRun.status, 0);
     assert.match(unlabelledDecRun.stderr + unlabelledDecRun.stdout, /SHEET_MISMATCH/);
+
+    // 5c. Mixed Studio Case[] on multi-sheet XLSX where one case is tagged and another is untagged MUST fail with SHEET_MISMATCH
+    const sheetAManifest = JSON.parse(fs.readFileSync(path.join(sheetAOut, 'cases_manifest.json'), 'utf8')) as Case[];
+    assert.ok(sheetAManifest.length > 0);
+    const untaggedClone: Case = {
+      ...sheetAManifest[0],
+      caseId: `${sheetAManifest[0].caseId}-untagged`,
+      uiHints: {},
+    };
+    const mixedDecPath = path.join(dir, 'mixed-decisions.json');
+    fs.writeFileSync(mixedDecPath, JSON.stringify([sheetAManifest[0], untaggedClone]), 'utf8');
+    const mixedDecRun = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', 'gate', multiXlsx, '--sheet', 'SheetA', '--decisions', mixedDecPath, '--out', path.join(dir, 'sheetA-mixed-d')],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.notEqual(mixedDecRun.status, 0);
+    assert.match(mixedDecRun.stderr + mixedDecRun.stdout, /SHEET_MISMATCH/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

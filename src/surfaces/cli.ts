@@ -2,9 +2,11 @@ import { execFile } from "node:child_process";
 import {createHash} from 'node:crypto';
 import {DataClinicEngine} from '../engine.js';
 import {caseVersion} from '../contracts/index.js';
+import { ContractError } from '../contracts/envelope.js';
 import type { Case } from '../contracts/case.js';
 import { Value } from 'typebox/value';
 import { CaseSchema } from '../contracts/case.js';
+import { assertCompileReadiness } from '../cases/state-machine.js';
 import { writeManifest } from '../cases/store.js';
 import { RuleStore } from '../rules/store.js';
 import { computeRulesetSha256 } from '../rules/schema.js';
@@ -231,6 +233,7 @@ function parseHumanDecisionsFile(filePath: string): {
   pinnedSha256?: string;
   datasetKey?: string;
   sheetName?: string;
+  hasUntaggedCase?: boolean;
   decisions: HumanCaseDecisionInput[];
   studioCases?: Case[];
 } {
@@ -257,10 +260,17 @@ function parseHumanDecisionsFile(filePath: string): {
           .filter(Boolean),
       );
       if (sheetNames.size > 1) throw new Error("Manifest contains multiple sheet names");
+      const hasUntaggedCase = cases.some((c) => {
+        const hints = c.uiHints as Record<string, unknown> | undefined;
+        const hasDk = typeof hints?.datasetKey === "string" && hints.datasetKey.trim() !== "";
+        const hasSn = typeof hints?.sheetName === "string" && hints.sheetName.trim() !== "";
+        return !hasDk && !hasSn;
+      });
       return {
         pinnedSha256: cases[0].sourceSha256,
         datasetKey: [...datasetKeys][0],
         sheetName: [...sheetNames][0],
+        hasUntaggedCase,
         decisions: [],
         studioCases: cases,
       };
@@ -670,10 +680,50 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions sheet '${parsedDec.sheetName}' does not match current sheet '${ws.profile.sheetName ?? ""}'.`,
         );
       }
-      if (ws.profile.sheetName && !parsedDec.datasetKey && !parsedDec.sheetName) {
+      if (ws.profile.sheetName && (parsedDec.hasUntaggedCase || (!parsedDec.datasetKey && !parsedDec.sheetName))) {
         throw new Error(
-          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions is missing datasetKey/sheetName metadata for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
+          `SOURCE_HASH_DRIFT: SHEET_MISMATCH: --decisions contains untagged or sheet-less entries for multi-sheet workbook sheet '${ws.profile.sheetName}'.`,
         );
+      }
+      if (parsedDec.studioCases) {
+        const readinessCases: Case[] = parsedDec.studioCases.map((c): Case => {
+          if (c.status !== "COMPILED") return c;
+          const transition = [...(c.evidence ?? [])]
+            .reverse()
+            .find(
+              (entry) =>
+                entry &&
+                typeof entry === "object" &&
+                (entry as { transition?: unknown }).transition === "COMPILED",
+            ) as { from?: unknown } | undefined;
+          const hints = c.uiHints as Record<string, unknown> | undefined;
+          const prior = hints?.actor;
+          const selected = hints?.selectedOptionKey;
+          if (
+            transition?.from === "AUTO_APPROVED" ||
+            transition?.from === "APPROVED" ||
+            transition?.from === "QUARANTINED"
+          ) {
+            return { ...c, status: transition.from };
+          }
+          if (prior === "deterministic-auto" && typeof selected === "string") {
+            return { ...c, status: "AUTO_APPROVED" as const };
+          }
+          if (prior === "human-operator" && typeof selected === "string") {
+            const ops = hints?.approvedOps as Array<{ op?: string }> | undefined;
+            return {
+              ...c,
+              status: ops?.some((op) => op.op === "QuarantineRows")
+                ? ("QUARANTINED" as const)
+                : ("APPROVED" as const),
+            };
+          }
+          return c;
+        });
+        assertCompileReadiness(readinessCases, {
+          allowPending: !values["fail-on-pending"],
+          actualSourceSha256: ws.profile.sourceHash,
+        });
       }
       cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
         ws.profile,
@@ -699,8 +749,10 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
     const pendingCaseCount = pendingCaseIds.length;
     const hasPendingReviews = pendingCaseCount > 0;
     if (values["fail-on-pending"] && hasPendingReviews) {
-      throw new Error(
+      throw new ContractError(
+        "ILLEGAL_TRANSITION",
         `PENDING_REVIEWS: ${pendingCaseCount} case(s) remain pending_review under --fail-on-pending: [${pendingCaseIds.join(", ")}].`,
+        { caseIds: pendingCaseIds },
       );
     }
 
@@ -1277,7 +1329,7 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
    command={type:'scan',sourcePath,args};
   } else {
    resolvedSourceSha256=createHash('sha256').update(fs.readFileSync(sourcePath!)).digest('hex');
-   command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256:resolvedSourceSha256,caseVersion:caseVersion({sourceSha256:resolvedSourceSha256})};
+   command={type:'compile',sourcePath,args,caseId:'legacy-run',sourceSha256:resolvedSourceSha256,caseVersion:caseVersion({sourceSha256:resolvedSourceSha256}),allowPending:!args.includes('--fail-on-pending')};
   }
   const result=await executeCliCommand(engine,command);
   if(cmd==='gate' && result.ok && sourcePath && resolvedSourceSha256) {

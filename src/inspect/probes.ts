@@ -555,6 +555,8 @@ export async function runDeterministicProbes(
     const activeSoftDeleteVals = new Set(["1", "y", "yes", "true", "t", "d", "del", "delete", "deleted", "是", "已删除", "删除"]);
     const activeOpDeleteVals = new Set(["d", "del", "delete", "deleted", "删除"]);
     const activeRiskCols: string[] = [];
+    const softDeleteActiveCols: string[] = [];
+    const softDeleteRowPredicates: string[] = [];
 
     for (const c of cdcCols) {
       const colId = quoteIdent(c.name);
@@ -566,12 +568,15 @@ export async function runDeterministicProbes(
       if (softDeleteColRe.test(c.name) || opTypeColRe.test(c.name)) {
         const checkSet = softDeleteColRe.test(c.name) ? activeSoftDeleteVals : activeOpDeleteVals;
         const inSql = [...checkSet].map(sqlLiteral).join(", ");
+        const pred = `(${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${inSql}))`;
         const hitRes = await ws.query(
-          `SELECT 1 AS hit FROM dataset WHERE ${colId} IS NOT NULL AND LOWER(TRIM(${colId})) IN (${inSql}) LIMIT 1`,
+          `SELECT 1 AS hit FROM dataset WHERE ${pred} LIMIT 1`,
           1,
         );
         if (hitRes.rows.length > 0) {
           activeRiskCols.push(c.name);
+          softDeleteActiveCols.push(c.name);
+          softDeleteRowPredicates.push(pred);
         }
       }
     }
@@ -598,6 +603,41 @@ export async function runDeterministicProbes(
       verified.sourceRoles = [...(verified.sourceRoles ?? []), "route:hold_for_human"];
     }
     findings.push(verified);
+
+    // Emit a dedicated row-level finding for active soft-delete rows so they are immediately quarantined
+    // out of clean_verified_view with full row conservation while nonai-exposed-cdc-cols stays pending_review.
+    if (softDeleteRowPredicates.length > 0) {
+      const softDelFindingId = "nonai-cdc-active-soft-delete";
+      const softDelRoute = resolveConflictRouting(softDelFindingId, activeRules);
+      if (softDelRoute) {
+        appliedRuleIds.add(softDelRoute.ruleId);
+        policyOverlays.conflictRouting[softDelFindingId] = softDelRoute;
+      }
+      if (softDelRoute?.route !== "skip") {
+        const softDelDraft: FindingDraft = {
+          id: softDelFindingId,
+          kind: "constraint_ref",
+          tier: "deterministic",
+          severity: "high",
+          columns: softDeleteActiveCols,
+          title: `检测到有效软删除标志记录 (${softDeleteActiveCols.join(", ")})，需隔离出洁净供数视图`,
+          selector: {
+            type: "sql",
+            query: `SELECT ${pkId} FROM dataset WHERE ${softDeleteRowPredicates.join(" OR ")}`,
+          },
+          rootCause: `CDC/软删除字段 (${softDeleteActiveCols.join(", ")}) 中存在显式删除标记记录，若不隔离将导致已删除业务行混入下游洁净表。`,
+          suggestion: "将命中软删除标志的记录物理隔离至 quarantine_conflicts，并保留原始行守恒。",
+        };
+        const verifiedSoftDel = await ws.verifyDraft(softDelDraft);
+        const holdByRule = softDelRoute?.route === "hold_for_human";
+        verifiedSoftDel.routingGate = holdByRule ? "hold_for_human" : "auto_recommend";
+        verifiedSoftDel.sourceRoles = [
+          ...(verifiedSoftDel.sourceRoles ?? []),
+          holdByRule ? "route:hold_for_human" : "route:quarantine",
+        ];
+        findings.push(verifiedSoftDel);
+      }
+    }
   }
 
   // 4. Exact full-row duplicates (separated from conflicting primary-key duplicates)

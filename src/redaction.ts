@@ -305,7 +305,7 @@ const CASE_NULLITY_FORBIDDEN_KW = new Set([
  * atoms joined only by `AND`/`OR` and balanced parentheses — rejecting any comparisons (`=`, `<>`,
  * `!=`, `<`, `>`, `IN`, `BETWEEN`, `LIKE`, `GLOB`), literals (`1 IS NOT NULL`), or function calls.
  */
-function isPureNullityCondition(cond: string): boolean {
+export function isPureNullityCondition(cond: string): boolean {
   type Tok =
     | { kind: "LPAREN" | "RPAREN" | "AND" | "OR" | "IS" | "NOT" | "NULL" }
     | { kind: "IDENT" };
