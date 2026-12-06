@@ -811,28 +811,41 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
         "reconciled manifest must persist removal of rule-covered stale case",
       );
 
-      // Also verify DETECTED case in manifest triggers 409 PENDING_CASES_BLOCK
+      // Major #2: DETECTED & TRIALED cases are non-overridable -> 400 ILLEGAL_TRANSITION (never 409 PENDING_CASES_BLOCK), even with allowPending: true
       const manifestPath = path.join(runsDir, openData.runId, "cases_manifest.json");
       const existingCases = studio.caseStore.read();
-      const detectedCase: Case = {
-        caseId: "case-detected-block",
-        sourceSha256: st1.sourceSha256,
-        status: "DETECTED",
-        findingId: sentCase.findingId,
-        updatedAt: new Date().toISOString(),
-      };
-      writeManifest(manifestPath, [...existingCases, detectedCase]);
-      const blockedDetected = await fetch(`${studio.url}/api/compile`, {
-        method: "POST",
-        headers: sessHeaders,
-        body: "{}",
-      });
-      assert.equal(blockedDetected.status, 409);
-      const blockedDetBody = (await blockedDetected.json()) as {
-        error: { code: string; pendingCaseIds: string[] };
-      };
-      assert.equal(blockedDetBody.error.code, "PENDING_CASES_BLOCK");
-      assert.ok(blockedDetBody.error.pendingCaseIds.includes("case-detected-block"));
+      for (const unreadyStatus of ["DETECTED", "TRIALED"] as const) {
+        const unreadyCase: Case = {
+          caseId: `case-${unreadyStatus.toLowerCase()}-block`,
+          sourceSha256: st1.sourceSha256,
+          status: unreadyStatus,
+          findingId: sentCase.findingId,
+          updatedAt: new Date().toISOString(),
+        };
+        writeManifest(manifestPath, [...existingCases, unreadyCase]);
+        const blockedDefault: Response = await fetch(`${studio.url}/api/compile`, {
+          method: "POST",
+          headers: sessHeaders,
+          body: "{}",
+        });
+        assert.equal(blockedDefault.status, 400);
+        const blockedDefBody = (await blockedDefault.json()) as {
+          error: { code: string };
+        };
+        assert.equal(blockedDefBody.error.code, "ILLEGAL_TRANSITION");
+
+        const blockedOverride: Response = await fetch(`${studio.url}/api/compile`, {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({ allowPending: true }),
+        });
+        assert.equal(blockedOverride.status, 400);
+        const blockedOvBody = (await blockedOverride.json()) as {
+          error: { code: string };
+        };
+        assert.equal(blockedOvBody.error.code, "ILLEGAL_TRANSITION");
+      }
+      writeManifest(manifestPath, existingCases);
     } finally {
       await studio?.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -1690,6 +1703,1120 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
     } finally {
       await studio?.close();
       await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blocker #1: canary backtest contradictions block canary->enforced without force, reject stale anchor, and allow explicit force override", async () => {
+    const dir = makeTempDir("dataclinic-r1-b1-canary-enforced-");
+    const runsDir = path.join(dir, "runs");
+    const csvPath = path.join(dir, "canary_contradiction.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,出境人数,备注",
+        "1,0,正常",
+        "2,0,正常",
+        "3,0,暂无信息",
+        "4,0,暂无信息",
+        "5,12.5,正常",
+        "6,25.25,正常",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let studio: StudioServerHandle | undefined;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0 });
+      const baseHeaders = {
+        "X-Studio-Token": studio.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const openRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ mode: "path", path: csvPath, strategy: "non-ai" }),
+      });
+      assert.equal(openRes.status, 200);
+      const openData = ((await openRes.json()) as { data: { sessionId: string } }).data;
+      const sessHeaders = { ...baseHeaders, "X-Studio-Session-Id": openData.sessionId };
+
+      const st0 = (await (await fetch(`${studio.url}/api/state`, { headers: sessHeaders })).json()) as {
+        sourceSha256: string;
+        cases: StudioCaseSummary[];
+      };
+      const zeroCase = st0.cases.find((c) => c.findingId === "nonai-zero-sentinel-出境人数");
+      assert.ok(zeroCase, "expected zero-sentinel case");
+
+      // 1) draft -> backtested (0 contradictions) -> canary
+      const distillRes = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({
+          caseId: zeroCase.caseId,
+          reason: "列 出境人数 中的 '0' 是合法零值，不是缺失值，保留",
+          rejectFirst: true,
+          autoBacktest: true,
+          sourceSha256: st0.sourceSha256,
+          caseVersion: zeroCase.caseVersion,
+        }),
+      });
+      assert.equal(distillRes.status, 200);
+      const distillData = ((await distillRes.json()) as {
+        data: { ruleId: string; caseVersion: string; backtestSummary: { contradictions: number } };
+      }).data;
+      assert.equal(distillData.backtestSummary.contradictions, 0);
+
+      // Verify backtested -> enforced with force: true STILL fails (must go through canary first)
+      const skipCanaryForce = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st0.sourceSha256,
+            caseVersion: distillData.caseVersion,
+            stage: "enforced",
+            force: true,
+            confirmCapability: true,
+          }),
+        },
+      );
+      assert.equal(skipCanaryForce.status, 400);
+      assert.equal(
+        ((await skipCanaryForce.json()) as { error: { code: string } }).error.code,
+        "ILLEGAL_TRANSITION",
+      );
+
+      // Promote backtested -> canary
+      const toCanary = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st0.sourceSha256,
+            caseVersion: distillData.caseVersion,
+            stage: "canary",
+          }),
+        },
+      );
+      assert.equal(toCanary.status, 200);
+      const canaryCaseVersion = ((await toCanary.json()) as { data: { caseVersion: string } }).data
+        .caseVersion;
+
+      // 2) Append a conflicting human decision (treating "0" as sentinel on 出境人数)
+      studio.ruleStore.appendRegression({
+        sourceSha256: st0.sourceSha256,
+        caseId: zeroCase.caseId,
+        findingId: zeroCase.findingId!,
+        kind: "field_pollution",
+        columns: ["出境人数"],
+        decision: "approved",
+        treatedAsSentinel: ["0"],
+        rationale: "人工决定将出境人数中的 0 视作缺失占位",
+      });
+
+      // Attempting canary -> enforced BEFORE re-backtest MUST fail with 409 STALE_CASE_VERSION (even with force: true)
+      const stalePromote = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st0.sourceSha256,
+            caseVersion: canaryCaseVersion,
+            stage: "enforced",
+            force: true,
+            confirmCapability: true,
+          }),
+        },
+      );
+      assert.equal(stalePromote.status, 409);
+      assert.equal(
+        ((await stalePromote.json()) as { error: { code: string } }).error.code,
+        "STALE_CASE_VERSION",
+      );
+
+      // 3) Re-backtest canary rule -> detects contradictions > 0
+      const reBacktest = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/backtest`,
+        { method: "POST", headers: sessHeaders, body: "{}" },
+      );
+      assert.equal(reBacktest.status, 200);
+      const reBtBody = (await reBacktest.json()) as {
+        data: { summary: { contradictions: number }; rule: ClinicRule };
+      };
+      assert.ok(reBtBody.data.summary.contradictions >= 1, "expected canary backtest contradiction >= 1");
+      assert.equal(reBtBody.data.rule.stage, "canary");
+
+      // 4) Promote canary -> enforced WITHOUT force MUST fail with 400 ILLEGAL_TRANSITION
+      const promoteNoForce = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st0.sourceSha256,
+            caseVersion: canaryCaseVersion,
+            stage: "enforced",
+            confirmCapability: true,
+          }),
+        },
+      );
+      assert.equal(promoteNoForce.status, 400);
+      assert.equal(
+        ((await promoteNoForce.json()) as { error: { code: string } }).error.code,
+        "ILLEGAL_TRANSITION",
+      );
+      assert.equal(studio.ruleStore.getRule(distillData.ruleId)?.stage, "canary");
+
+      // 5) Promote canary -> enforced WITH force: true & confirmCapability: true SUCCEEDS
+      const promoteWithForce = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(distillData.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st0.sourceSha256,
+            caseVersion: canaryCaseVersion,
+            stage: "enforced",
+            force: true,
+            confirmCapability: true,
+          }),
+        },
+      );
+      assert.equal(promoteWithForce.status, 200);
+      const promotedBody = (await promoteWithForce.json()) as { data: { stage: string; rule: ClinicRule } };
+      assert.equal(promotedBody.data.stage, "enforced");
+      assert.equal(promotedBody.data.rule.stage, "enforced");
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('R1 Blocker #2: preserves verbatim datasetKey with trailing space ("Sheet A ") and isolates contradictions from "Sheet A"', async () => {
+    const dir = makeTempDir("dataclinic-r1-b2-sheet-key-");
+    const runsDir = path.join(dir, "runs");
+    const xlsxPath = path.join(dir, "trailing_space_sheets.xlsx");
+    const sharedRulesDir = path.join(dir, "shared-rules");
+    fs.mkdirSync(sharedRulesDir, { recursive: true });
+    const sheetHeaders = ["id", "备注", "数值"];
+    const sheetRows = [
+      ["1", "无", "10"],
+      ["2", "无", "20"],
+      ["3", "正常", "30"],
+      ["4", "正常", "40"],
+    ];
+    const buf = buildXlsxBuffer([
+      { name: "Sheet A ", headers: sheetHeaders, rows: sheetRows },
+      { name: "Sheet A", headers: sheetHeaders, rows: sheetRows },
+    ]);
+    fs.writeFileSync(xlsxPath, buf);
+
+    let wsTrailing: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+    let wsPlain: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+    let studioA: StudioServerHandle | undefined;
+    let studioB: StudioServerHandle | undefined;
+    try {
+      wsTrailing = await createWorkspace({ sourcePath: xlsxPath, sheet: "Sheet A " });
+      wsPlain = await createWorkspace({ sourcePath: xlsxPath, sheet: "Sheet A" });
+      const probesTrailing = await runDeterministicProbes(wsTrailing);
+      const probesPlain = await runDeterministicProbes(wsPlain);
+      const casesTrailing = toStudioCases(
+        buildGateCaseFiles(wsTrailing.profile, probesTrailing.findings),
+      );
+      const casesPlain = toStudioCases(
+        buildGateCaseFiles(wsPlain.profile, probesPlain.findings),
+      );
+      const manifestA = path.join(dir, "manifest_a.json");
+      const manifestB = path.join(dir, "manifest_b.json");
+      writeManifest(manifestA, casesTrailing);
+      writeManifest(manifestB, casesPlain);
+
+      studioA = await startStudioServer({
+        manifestPath: manifestA,
+        rulesDirOrPath: sharedRulesDir,
+        runsDir,
+        sourcePath: xlsxPath,
+        ws: wsTrailing,
+        findings: probesTrailing.findings,
+        port: 0,
+      });
+      const headersA = {
+        "X-Studio-Token": studioA.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const stA = (await (await fetch(`${studioA.url}/api/state`, { headers: headersA })).json()) as {
+        sourceSha256: string;
+        datasetKey: string;
+        sheetName: string;
+        cases: StudioCaseSummary[];
+      };
+      assert.equal(stA.sheetName, "Sheet A ");
+      assert.equal(stA.datasetKey, `${stA.sourceSha256}:sheet:Sheet A `);
+
+      const sentCaseA = stA.cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(sentCaseA, "expected sentinel finding on Sheet A ");
+
+      // Reject on "Sheet A " -> regression ledger MUST persist untrimmed `:sheet:Sheet A `
+      const decideA = await fetch(
+        `${studioA.url}/api/cases/${encodeURIComponent(sentCaseA.caseId)}/decide`,
+        {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            to: "REJECTED",
+            sourceSha256: stA.sourceSha256,
+            caseVersion: sentCaseA.caseVersion,
+            reason: "列 备注 中的 '无' 在 Sheet A (trailing) 必须保留",
+          }),
+        },
+      );
+      assert.equal(decideA.status, 200);
+      const regs = studioA.ruleStore.readRegressions();
+      assert.equal(regs.length, 1);
+      assert.equal(
+        regs[0].datasetKey,
+        `${stA.sourceSha256}:sheet:Sheet A `,
+        "regression datasetKey must preserve trailing space verbatim",
+      );
+
+      // Add a conflicting sentinel_override draft that adds '无' as sentinel (contradicts preservedTokens:['无'])
+      const conflictRule = studioA.ruleStore.addDraft({
+        id: "rule-conflict-trailing-space",
+        type: "sentinel_override",
+        column: "备注",
+        includeTokens: ["无"],
+        enabled: true,
+        stage: "draft",
+        rationale: "尝试把无加回缺失值",
+        sourceCaseId: sentCaseA.caseId,
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }).rule;
+
+      // Backtest on "Sheet A " MUST detect the contradiction
+      const btA = await fetch(
+        `${studioA.url}/api/rules/${encodeURIComponent(conflictRule.id)}/backtest`,
+        { method: "POST", headers: headersA, body: "{}" },
+      );
+      assert.equal(btA.status, 200);
+      const btABody = (await btA.json()) as {
+        data: { summary: { contradictions: number } };
+      };
+      assert.ok(btABody.data.summary.contradictions >= 1, "Sheet A  backtest must fire contradiction");
+
+      // Backtest the SAME rule on "Sheet A" (no trailing space) sharing the same RuleStore MUST be isolated (0 contradictions)
+      studioB = await startStudioServer({
+        manifestPath: manifestB,
+        rulesDirOrPath: sharedRulesDir,
+        runsDir,
+        sourcePath: xlsxPath,
+        ws: wsPlain,
+        findings: probesPlain.findings,
+        port: 0,
+      });
+      const headersB = {
+        "X-Studio-Token": studioB.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const stB = (await (await fetch(`${studioB.url}/api/state`, { headers: headersB })).json()) as {
+        sourceSha256: string;
+        datasetKey: string;
+        sheetName: string;
+      };
+      assert.equal(stB.sheetName, "Sheet A");
+      assert.equal(stB.datasetKey, `${stB.sourceSha256}:sheet:Sheet A`);
+
+      const btB = await fetch(
+        `${studioB.url}/api/rules/${encodeURIComponent(conflictRule.id)}/backtest`,
+        { method: "POST", headers: headersB, body: "{}" },
+      );
+      assert.equal(btB.status, 200);
+      const btBBody = (await btB.json()) as {
+        data: { summary: { contradictions: number } };
+      };
+      assert.equal(
+        btBBody.data.summary.contradictions,
+        0,
+        "Sheet A (no trailing space) must NOT inherit contradictions from Sheet A ",
+      );
+    } finally {
+      await studioA?.close();
+      await studioB?.close();
+      await wsTrailing?.close();
+      await wsPlain?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blockers #3, #4, #6: delivery freshness/invalidation, session-epoch binding on download/ner-sandbox/demo-presets, and replay privacyWarnings + requireNerOnReplay", async () => {
+    const dir = makeTempDir("dataclinic-r1-b346-delivery-session-ner-");
+    const runsDir = path.join(dir, "runs");
+    const csvA = path.join(dir, "table_a.csv");
+    const csvB = path.join(dir, "table_b.csv");
+    fs.writeFileSync(
+      csvA,
+      [
+        "id,备注,金额",
+        "1,暂无信息,100",
+        "2,暂无信息,200",
+        "3,正常,300",
+        "4,正常,400",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      csvB,
+      [
+        "id,说明,数量",
+        "10,正常,1",
+        "11,正常,2",
+        "12,正常,3",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let studioFallback: StudioServerHandle | undefined;
+    let studioStrictNer: StudioServerHandle | undefined;
+    try {
+      // 1) Blocker #6 fail-closed when requireNerOnReplay=true and NER unavailable
+      studioStrictNer = await startStudioServer({
+        runsDir,
+        port: 0,
+        disableAutoNer: true,
+        requireNerOnReplay: true,
+      });
+      const strictHeaders = {
+        "X-Studio-Token": studioStrictNer.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const strictOpen = await fetch(`${studioStrictNer.url}/api/session/open`, {
+        method: "POST",
+        headers: strictHeaders,
+        body: JSON.stringify({ mode: "path", path: csvA, strategy: "non-ai" }),
+      });
+      assert.equal(strictOpen.status, 200);
+      const strictSessId = ((await strictOpen.json()) as { data: { sessionId: string } }).data.sessionId;
+      const strictExport = await fetch(`${studioStrictNer.url}/api/export-delivery`, {
+        method: "POST",
+        headers: { ...strictHeaders, "X-Studio-Session-Id": strictSessId },
+        body: JSON.stringify({ format: "all" }),
+      });
+      assert.equal(strictExport.status, 422);
+      assert.equal(
+        ((await strictExport.json()) as { error: { code: string } }).error.code,
+        "OUTBOUND_BLOCKED",
+      );
+      await studioStrictNer.close();
+      studioStrictNer = undefined;
+
+      // 2) Blocker #3 + #4 + #6 (disableAutoNer=true, requireNerOnReplay=false -> privacyWarnings surfaced!)
+      studioFallback = await startStudioServer({
+        runsDir,
+        port: 0,
+        disableAutoNer: true,
+        requireNerOnReplay: false,
+      });
+      const baseHeaders = {
+        "X-Studio-Token": studioFallback.sessionToken,
+        "Content-Type": "application/json",
+      };
+
+      // Launcher mode (no session): GET /api/demo-presets works cleanly with no session header
+      const launcherPresets = await fetch(`${studioFallback.url}/api/demo-presets`, {
+        headers: baseHeaders,
+      });
+      assert.equal(launcherPresets.status, 200);
+
+      // Open table A
+      const openA = await fetch(`${studioFallback.url}/api/session/open`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ mode: "path", path: csvA, strategy: "non-ai" }),
+      });
+      assert.equal(openA.status, 200);
+      const openAData = ((await openA.json()) as { data: { sessionId: string; runId: string } }).data;
+      const headersA = { ...baseHeaders, "X-Studio-Session-Id": openAData.sessionId };
+
+      // Fresh compiled export succeeds and surfaces non-empty privacyWarnings
+      const expFresh = await fetch(`${studioFallback.url}/api/export-delivery`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ format: "all" }),
+      });
+      assert.equal(expFresh.status, 200);
+      const expFreshData = ((await expFresh.json()) as { data: StudioDeliveryExportResult }).data;
+      assert.ok(
+        Array.isArray(expFreshData.privacyWarnings) && expFreshData.privacyWarnings.length > 0,
+        "export-delivery must surface replay/delivery privacyWarnings when NER is unavailable",
+      );
+      const replayFile = expFreshData.files.find((f) => f.kind === "replay")!;
+      assert.ok(replayFile);
+      const dlFresh = await fetch(`${studioFallback.url}${replayFile.downloadUrl}`, {
+        headers: headersA,
+      });
+      assert.equal(dlFresh.status, 200);
+
+      // Mutate a case via decide -> delivery-pack MUST be invalidated, download & export MUST return 409 STALE_CASE_VERSION
+      const stA = (await (await fetch(`${studioFallback.url}/api/state`, { headers: headersA })).json()) as {
+        sourceSha256: string;
+        cases: StudioCaseSummary[];
+      };
+      const sentCase = stA.cases.find((c) => c.findingId === "nonai-sentinel-备注")!;
+      const decideRes = await fetch(
+        `${studioFallback.url}/api/cases/${encodeURIComponent(sentCase.caseId)}/decide`,
+        {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            to: "REJECTED",
+            reason: "保留暂无信息以验证交付包失效",
+            sourceSha256: stA.sourceSha256,
+            caseVersion: sentCase.caseVersion,
+          }),
+        },
+      );
+      assert.equal(decideRes.status, 200);
+
+      const deliveryDir = path.join(runsDir, openAData.runId, "delivery-pack");
+      assert.equal(
+        fs.existsSync(deliveryDir) ? fs.readdirSync(deliveryDir).length : 0,
+        0,
+        "decide must clear stale files inside delivery-pack/",
+      );
+
+      const dlAfterDecide = await fetch(`${studioFallback.url}${replayFile.downloadUrl}`, {
+        headers: headersA,
+      });
+      assert.equal(dlAfterDecide.status, 409);
+      assert.equal(
+        ((await dlAfterDecide.json()) as { error: { code: string } }).error.code,
+        "STALE_CASE_VERSION",
+      );
+
+      const expStale = await fetch(`${studioFallback.url}/api/export-delivery`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ format: "all" }),
+      });
+      assert.equal(expStale.status, 409);
+      assert.equal(
+        ((await expStale.json()) as { error: { code: string } }).error.code,
+        "STALE_CASE_VERSION",
+      );
+
+      // Recompile -> export & download succeed again
+      const recompile = await fetch(`${studioFallback.url}/api/compile`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(recompile.status, 200);
+      const expAgain = await fetch(`${studioFallback.url}/api/export-delivery`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ format: "replay" }),
+      });
+      assert.equal(expAgain.status, 200);
+
+      // Settings change invalidates delivery pack too
+      const settingsRes = await fetch(`${studioFallback.url}/api/session/settings`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ distillMode: "offline" }),
+      });
+      assert.equal(settingsRes.status, 200);
+      const dlAfterSettings = await fetch(`${studioFallback.url}${replayFile.downloadUrl}`, {
+        headers: headersA,
+      });
+      assert.equal(dlAfterSettings.status, 409);
+      assert.equal(
+        ((await dlAfterSettings.json()) as { error: { code: string } }).error.code,
+        "STALE_CASE_VERSION",
+      );
+
+      // Modify source file -> export-delivery returns 409 SOURCE_HASH_DRIFT
+      fs.appendFileSync(csvA, "5,正常,500\n", "utf8");
+      const expDrift = await fetch(`${studioFallback.url}/api/export-delivery`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ format: "replay" }),
+      });
+      assert.equal(expDrift.status, 409);
+      assert.equal(
+        ((await expDrift.json()) as { error: { code: string } }).error.code,
+        "SOURCE_HASH_DRIFT",
+      );
+
+      // Blocker #4: Switch session to table B -> old sessionId rejected on download, ner-sandbox, demo-presets
+      const openB = await fetch(`${studioFallback.url}/api/session/open`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ mode: "path", path: csvB, strategy: "non-ai" }),
+      });
+      assert.equal(openB.status, 200);
+      const openBData = ((await openB.json()) as { data: { sessionId: string } }).data;
+      const headersB = { ...baseHeaders, "X-Studio-Session-Id": openBData.sessionId };
+      assert.notEqual(openBData.sessionId, openAData.sessionId);
+
+      const expB = await fetch(`${studioFallback.url}/api/export-delivery`, {
+        method: "POST",
+        headers: headersB,
+        body: JSON.stringify({ format: "replay" }),
+      });
+      assert.equal(expB.status, 200);
+
+      // Download with old sessionId -> 409; download with NO sessionId after switch -> 409
+      const dlOldSess = await fetch(`${studioFallback.url}/api/export-delivery/download?file=replay.html`, {
+        headers: headersA,
+      });
+      assert.equal(dlOldSess.status, 409);
+      assert.equal(((await dlOldSess.json()) as { error: { code: string } }).error.code, "STALE_CASE_VERSION");
+
+      const dlNoSess = await fetch(`${studioFallback.url}/api/export-delivery/download?file=replay.html`, {
+        headers: baseHeaders,
+      });
+      assert.equal(dlNoSess.status, 409);
+      assert.equal(((await dlNoSess.json()) as { error: { code: string } }).error.code, "STALE_CASE_VERSION");
+
+      // ner-sandbox with old sessionId -> 409; without sessionId after switch -> 409; with current sessionId -> 200
+      const nerOldSess = await fetch(`${studioFallback.url}/api/privacy/ner-sandbox`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ text: "电话13800138000" }),
+      });
+      assert.equal(nerOldSess.status, 409);
+      const nerNoSess = await fetch(`${studioFallback.url}/api/privacy/ner-sandbox`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ text: "电话13800138000" }),
+      });
+      assert.equal(nerNoSess.status, 409);
+      const nerCurrSess = await fetch(`${studioFallback.url}/api/privacy/ner-sandbox`, {
+        method: "POST",
+        headers: headersB,
+        body: JSON.stringify({ text: "电话13800138000" }),
+      });
+      assert.equal(nerCurrSess.status, 200);
+
+      // demo-presets with old sessionId -> 409; with current sessionId -> 200; with no session header -> 200
+      const presetsOldSess = await fetch(`${studioFallback.url}/api/demo-presets`, {
+        headers: headersA,
+      });
+      assert.equal(presetsOldSess.status, 409);
+      const presetsCurrSess = await fetch(`${studioFallback.url}/api/demo-presets`, {
+        headers: headersB,
+      });
+      assert.equal(presetsCurrSess.status, 200);
+      const presetsNoSess = await fetch(`${studioFallback.url}/api/demo-presets`, {
+        headers: baseHeaders,
+      });
+      assert.equal(presetsNoSess.status, 200);
+    } finally {
+      await studioStrictNer?.close();
+      await studioFallback?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blocker #5: ner-sandbox regex-fallback masks labeled Chinese contact names + phone and returns explicit warnings", async () => {
+    const dir = makeTempDir("dataclinic-r1-b5-ner-fallback-");
+    const runsDir = path.join(dir, "runs");
+    let studio: StudioServerHandle | undefined;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0, disableAutoNer: true });
+      const headers = {
+        "X-Studio-Token": studio.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const res = await fetch(`${studio.url}/api/privacy/ner-sandbox`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "联系人陈志强，电话13800138000，负责人王敏" }),
+      });
+      assert.equal(res.status, 200);
+      const data = ((await res.json()) as { data: StudioNerSandboxResult }).data;
+      assert.equal(data.engine, "regex-fallback");
+      assert.equal(data.nerLoaded, false);
+      assert.ok(Array.isArray(data.warnings) && data.warnings.length > 0, "regex-fallback must return explicit warnings");
+      assert.equal(data.maskedText.includes("陈志强"), false, "labeled Chinese name must be masked");
+      assert.equal(data.maskedText.includes("王敏"), false, "second labeled Chinese name must be masked");
+      assert.equal(data.maskedText.includes("13800138000"), false, "phone number must be masked");
+      assert.equal(data.maskedText.includes("联系人"), true, "label prefix should stay readable");
+      assert.equal(data.maskedText.includes("负责人"), true, "label prefix should stay readable");
+      const fallbackNames = data.entities.filter(
+        (e) => e.kind === "NAME" && e.detector === "regex-fallback" && e.suspected === true,
+      );
+      assert.equal(fallbackNames.length, 2);
+      assert.ok(data.entities.some((e) => e.kind === "PHONE"));
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blockers #7 & #9: masks numeric sensitive PK in trialDiffs.rowId and scrubs raw phone PK from BacktestReport & /api/state", async () => {
+    const dir = makeTempDir("dataclinic-r1-b79-pii-scrub-");
+    const csvCardPath = path.join(dir, "bank_pk.csv");
+    fs.writeFileSync(
+      csvCardPath,
+      [
+        "bank_card_id,金额",
+        "6222021234567890,100.0",
+        "6222021234567891,200",
+        "6222021234567892,300",
+        "6222021234567893,400",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const csvPhonePath = path.join(dir, "phone_pk.csv");
+    fs.writeFileSync(
+      csvPhonePath,
+      [
+        "phone_id,出境人数,备注",
+        "13800138001,0,正常",
+        "13800138002,0,正常",
+        "13800138003,0,暂无信息",
+        "13800138004,0,暂无信息",
+        "13800138005,12.5,正常",
+        "13800138006,25.25,正常",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let wsCard: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+    let wsPhone: Awaited<ReturnType<typeof createWorkspace>> | undefined;
+    let studioCard: StudioServerHandle | undefined;
+    let studioPhone: StudioServerHandle | undefined;
+    try {
+      // Blocker #7: numeric sensitive bank-card PK in uiHints.trialDiffs
+      wsCard = await createWorkspace({ sourcePath: csvCardPath });
+      assert.equal(wsCard.profile.primaryKey, "bank_card_id");
+      const manifestCard = path.join(dir, "manifest_card.json");
+      const rulesCardDir = path.join(dir, "rules_card");
+      fs.mkdirSync(rulesCardDir, { recursive: true });
+      writeManifest(manifestCard, [
+        {
+          caseId: "case-card-pk",
+          sourceSha256: wsCard.profile.sourceHash,
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-float-drift-金额",
+          updatedAt: new Date().toISOString(),
+          uiHints: {
+            title: "金额小数漂移",
+            column: "金额",
+            columns: ["金额"],
+            trialDiffs: [
+              { rowId: 6222021234567890, column: "金额", before: "100.0", after: "100" },
+              { rowId: "6222021234567891", column: "金额", before: "200.0", after: "200" },
+            ],
+          },
+        },
+      ]);
+      studioCard = await startStudioServer({
+        manifestPath: manifestCard,
+        rulesDirOrPath: rulesCardDir,
+        sourcePath: csvCardPath,
+        ws: wsCard,
+        port: 0,
+      });
+      const cardHeaders = { "X-Studio-Token": studioCard.sessionToken };
+      const cardCasesRaw = await (await fetch(`${studioCard.url}/api/cases`, { headers: cardHeaders })).text();
+      assert.equal(cardCasesRaw.includes("6222021234567890"), false, "numeric bank card PK must be masked");
+      assert.equal(cardCasesRaw.includes("6222021234567891"), false, "string bank card PK must be masked");
+      const cardCases = (JSON.parse(cardCasesRaw) as { cases: StudioCaseSummary[] }).cases;
+      assert.equal(cardCases[0].trialDiffs.length, 2);
+      assert.equal(cardCases[0].trialDiffs[0].rowId, "[REDACTED]");
+      assert.equal(cardCases[0].trialDiffs[1].rowId, "[REDACTED]");
+
+      // Blocker #9: phone-number PK table runs backtest -> zero raw phone in /api/rules/:id/backtest or /api/state
+      wsPhone = await createWorkspace({ sourcePath: csvPhonePath });
+      assert.equal(wsPhone.profile.primaryKey, "phone_id");
+      const probesPhone = await runDeterministicProbes(wsPhone);
+      const manifestPhone = path.join(dir, "manifest_phone.json");
+      const rulesPhoneDir = path.join(dir, "rules_phone");
+      fs.mkdirSync(rulesPhoneDir, { recursive: true });
+      const phoneCases = toStudioCases(buildGateCaseFiles(wsPhone.profile, probesPhone.findings));
+      writeManifest(manifestPhone, phoneCases);
+
+      studioPhone = await startStudioServer({
+        manifestPath: manifestPhone,
+        rulesDirOrPath: rulesPhoneDir,
+        sourcePath: csvPhonePath,
+        ws: wsPhone,
+        findings: probesPhone.findings,
+        port: 0,
+      });
+      const phoneHeaders = {
+        "X-Studio-Token": studioPhone.sessionToken,
+        "Content-Type": "application/json",
+      };
+      // Seed a regression with a phone number in rationale too, and a draft rule that produces sampleDiffs on phone-PK rows
+      studioPhone.ruleStore.appendRegression({
+        sourceSha256: wsPhone.profile.sourceHash,
+        caseId: "case-phone-reg",
+        findingId: "nonai-zero-sentinel-出境人数",
+        kind: "field_pollution",
+        columns: ["出境人数"],
+        decision: "approved",
+        treatedAsSentinel: ["0"],
+        rationale: "客户电话 13800138001 确认 0 为缺失",
+      });
+      const ruleDraft = studioPhone.ruleStore.addDraft({
+        id: "rule-phone-pk-zero",
+        type: "sentinel_override",
+        column: "出境人数",
+        excludeTokens: ["0"],
+        enabled: true,
+        stage: "draft",
+        rationale: "保留出境人数中的0",
+        sourceCaseId: "case-phone-zero",
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }).rule;
+
+      const btRes = await fetch(
+        `${studioPhone.url}/api/rules/${encodeURIComponent(ruleDraft.id)}/backtest`,
+        { method: "POST", headers: phoneHeaders, body: "{}" },
+      );
+      assert.equal(btRes.status, 200);
+      const btRaw = await btRes.text();
+      const stateRaw = await (await fetch(`${studioPhone.url}/api/state`, { headers: phoneHeaders })).text();
+      for (const rawPhone of [
+        "13800138001",
+        "13800138002",
+        "13800138003",
+        "13800138004",
+        "13800138005",
+        "13800138006",
+      ]) {
+        assert.equal(btRaw.includes(rawPhone), false, `backtest leaked raw phone ${rawPhone}`);
+        assert.equal(stateRaw.includes(rawPhone), false, `/api/state leaked raw phone ${rawPhone}`);
+      }
+      const btParsed = JSON.parse(btRaw) as {
+        data: { report: { currentTableImpact: { sampleDiffs: Array<{ rowId?: unknown }> } } };
+      };
+      assert.ok(btParsed.data.report.currentTableImpact.sampleDiffs.length > 0);
+      for (const diff of btParsed.data.report.currentTableImpact.sampleDiffs) {
+        if (diff.rowId !== undefined) {
+          assert.equal(diff.rowId, "[REDACTED]");
+        }
+      }
+    } finally {
+      await studioCard?.close();
+      await studioPhone?.close();
+      await wsCard?.close();
+      await wsPhone?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blocker #8: computeConservation uses memoized SAVEPOINT preview before compile (quarantine-before-dedup: 6 rows with 3 dup rows all quarantined -> 6/3/3/0)", async () => {
+    const dir = makeTempDir("dataclinic-r1-b8-conservation-savepoint-");
+    const csvPath = path.join(dir, "overlap_quarantine_dedup.csv");
+    const manifestPath = path.join(dir, "cases_manifest.json");
+    const rulesDir = path.join(dir, "rules");
+    fs.mkdirSync(rulesDir, { recursive: true });
+    // 6 rows: 3 unique rows + 3 identical duplicate rows ("X", 999)
+    fs.writeFileSync(
+      csvPath,
+      [
+        "name,val",
+        "A,1",
+        "B,2",
+        "C,3",
+        "X,999",
+        "X,999",
+        "X,999",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: csvPath });
+    let studio: StudioServerHandle | undefined;
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const dupFinding = probes.findings.find((f) => f.id === "nonai-exact-dup-rows");
+      assert.ok(dupFinding, "expected nonai-exact-dup-rows finding");
+      const baseCases = toStudioCases(buildGateCaseFiles(ws.profile, probes.findings));
+      const dupCase = baseCases.find((c) => c.findingId === "nonai-exact-dup-rows")!;
+      assert.equal(dupCase.status, "AUTO_APPROVED");
+
+      // Add a QUARANTINED case targeting all 3 rows where name = 'X' (overlapping all 3 duplicate rows!)
+      const quarantineCase: Case = {
+        caseId: "case-quarantine-x-rows",
+        sourceSha256: ws.profile.sourceHash,
+        status: "QUARANTINED",
+        findingId: "custom-quarantine-x",
+        updatedAt: new Date().toISOString(),
+        uiHints: {
+          title: "隔离异常 X 记录",
+          affectedCount: 3,
+          column: "name",
+          columns: ["name"],
+          options: [
+            {
+              key: "Q",
+              label: "隔离 X 记录",
+              ops: [
+                {
+                  op: "QuarantineRows",
+                  findingId: "custom-quarantine-x",
+                  conflictKind: "entity_conflict",
+                  selector: {
+                    type: "sql",
+                    query: "SELECT _row_id FROM dataset WHERE name = 'X'",
+                  },
+                  reason: "X 记录全部隔离",
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      writeManifest(manifestPath, [dupCase, quarantineCase]);
+      studio = await startStudioServer({
+        manifestPath,
+        rulesDirOrPath: rulesDir,
+        sourcePath: csvPath,
+        ws,
+        findings: probes.findings,
+        port: 0,
+      });
+      const headers = { "X-Studio-Token": studio.sessionToken };
+      const stBeforeCompile = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
+      };
+      // Quarantine runs BEFORE exact dedup -> all 3 X rows are quarantined, leaving 0 duplicates to deduplicate!
+      assert.deepEqual(stBeforeCompile.conservation, {
+        raw: 6,
+        clean: 3,
+        quarantined: 3,
+        deduplicated: 0,
+      });
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1 Blocker #10 + Majors #1, #3, #4: error envelope path scrubbing, rule-aligned decide regression ops, tamper-drill early stop, and audited rule archive", async () => {
+    const dir = makeTempDir("dataclinic-r1-b10-m134-");
+    const runsDir = path.join(dir, "runs");
+    const csvPath = path.join(dir, "m134.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,备注,金额",
+        "1,无,100",
+        "2,无,200",
+        "3,暂无信息,300",
+        "4,暂无信息,400",
+        "5,正常,500",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let studio: StudioServerHandle | undefined;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0 });
+      const baseHeaders = {
+        "X-Studio-Token": studio.sessionToken,
+        "Content-Type": "application/json",
+      };
+      const openRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ mode: "path", path: csvPath, strategy: "non-ai" }),
+      });
+      assert.equal(openRes.status, 200);
+      const openData = ((await openRes.json()) as { data: { sessionId: string; runId: string } }).data;
+      const sessHeaders = { ...baseHeaders, "X-Studio-Session-Id": openData.sessionId };
+
+      // --- Blocker #10: engine error envelopes scrub /Users/ and /Volumes/ paths from message & detail ---
+      const syntheticHomePath = ["", "Users", "demo-user", "private", "secret.csv"].join("/");
+      const syntheticVolPath = ["", "Volumes", "PrivateDisk", "dump.csv"].join("/");
+      const evPathErr = await fetch(
+        `${studio.url}/api/cases/${encodeURIComponent(syntheticHomePath)}/evidence`,
+        { headers: sessHeaders },
+      );
+      assert.equal(evPathErr.status, 400);
+      const evErrRaw = await evPathErr.text();
+      assert.equal(evErrRaw.includes(syntheticHomePath), false, "engine error message must scrub /Users/ path");
+      assert.equal(evErrRaw.includes("/Users/"), false, "no /Users/ prefix may leak in engine error");
+
+      const decideVolErr = await fetch(
+        `${studio.url}/api/cases/${encodeURIComponent(syntheticVolPath)}/decide`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            to: "APPROVED",
+            sourceSha256: "a".repeat(64),
+            caseVersion: `sha256:${"b".repeat(64)}`,
+          }),
+        },
+      );
+      const decideVolRaw = await decideVolErr.text();
+      assert.equal(decideVolRaw.includes(syntheticVolPath), false, "engine error must scrub /Volumes/ path");
+      assert.equal(decideVolRaw.includes("/Volumes/"), false, "no /Volumes/ prefix may leak in engine error");
+
+      // --- Major #1: decide regression ops align with current active rules (not stale uiHints.options) ---
+      const st0 = (await (await fetch(`${studio.url}/api/state`, { headers: sessHeaders })).json()) as {
+        sourceSha256: string;
+        cases: StudioCaseSummary[];
+      };
+      const sentCase = st0.cases.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(sentCase, "expected nonai-sentinel-备注 finding");
+
+      // Seed an enforced sentinel_override rule excluding "无" on 备注 (after manifest was already built without it!)
+      const activeSentRule = studio.ruleStore.addDraft({
+        id: "rule-m1-exclude-wu",
+        type: "sentinel_override",
+        column: "备注",
+        excludeTokens: ["无"],
+        enabled: true,
+        stage: "draft",
+        rationale: "保留备注中的无",
+        sourceCaseId: sentCase.caseId,
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }).rule;
+      studio.ruleStore.transitionStage(activeSentRule.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+      studio.ruleStore.transitionStage(activeSentRule.id, "canary", {
+        actor: "human-operator",
+        confirmed: true,
+      });
+      studio.ruleStore.transitionStage(activeSentRule.id, "enforced", {
+        actor: "human-operator",
+        confirmed: true,
+      });
+
+      const approveSent = await fetch(
+        `${studio.url}/api/cases/${encodeURIComponent(sentCase.caseId)}/decide`,
+        {
+          method: "POST",
+          headers: sessHeaders,
+          body: JSON.stringify({
+            to: "APPROVED",
+            sourceSha256: st0.sourceSha256,
+            caseVersion: sentCase.caseVersion,
+          }),
+        },
+      );
+      assert.equal(approveSent.status, 200);
+      const latestReg = studio.ruleStore.readRegressions().at(-1);
+      assert.ok(latestReg, "expected regression entry from decide");
+      assert.ok(
+        latestReg.preservedTokens?.includes("无"),
+        `expected active rule excludeTokens=['无'] reflected in decide regression preservedTokens, got ${JSON.stringify(latestReg)}`,
+      );
+
+      // --- Major #4: POST /api/rules/:id/archive records BOTH success and failure into persistent hash-chained audit log ---
+      const auditCountBefore = studio.engine.auditEntries.length;
+      const archiveOk = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(activeSentRule.id)}/archive`,
+        { method: "POST", headers: sessHeaders, body: "{}" },
+      );
+      assert.equal(archiveOk.status, 200);
+      const archiveOkBody = (await archiveOk.json()) as {
+        ok: true;
+        data: { rule: ClinicRule };
+        audit: { seq: number; entryHash: string };
+      };
+      assert.equal(archiveOkBody.data.rule.stage, "archived");
+      assert.equal(archiveOkBody.audit.seq, auditCountBefore + 1);
+      assert.equal(studio.engine.auditEntries.length, auditCountBefore + 1);
+      assert.equal(studio.engine.auditEntries.at(-1)?.command, "commit_rule");
+      assert.equal(studio.engine.auditEntries.at(-1)?.ok, true);
+
+      // Second archive on already-archived rule MUST fail (400 ILLEGAL_TRANSITION) AND append failed entry to audit chain
+      const archiveDup = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(activeSentRule.id)}/archive`,
+        { method: "POST", headers: sessHeaders, body: "{}" },
+      );
+      assert.equal(archiveDup.status, 400);
+      assert.equal(((await archiveDup.json()) as { error: { code: string } }).error.code, "ILLEGAL_TRANSITION");
+      assert.equal(studio.engine.auditEntries.length, auditCountBefore + 2);
+      assert.equal(studio.engine.auditEntries.at(-1)?.ok, false);
+      assert.equal(studio.engine.auditEntries.at(-1)?.errorCode, "ILLEGAL_TRANSITION");
+
+      // Unknown rule archive MUST fail (400 SCHEMA_INVALID) AND append failed entry to audit chain
+      const archiveUnknown = await fetch(
+        `${studio.url}/api/rules/nonexistent-rule-id/archive`,
+        { method: "POST", headers: sessHeaders, body: "{}" },
+      );
+      assert.equal(archiveUnknown.status, 400);
+      assert.equal(studio.engine.auditEntries.length, auditCountBefore + 3);
+      assert.equal(studio.engine.auditEntries.at(-1)?.ok, false);
+
+      // Verify persistent engine_audit.jsonl & exported replay.html both verify cleanly
+      const verifyAfterArchive = (await (
+        await fetch(`${studio.url}/api/verify`, { headers: sessHeaders })
+      ).json()) as { valid: boolean; entryCount: number };
+      assert.equal(verifyAfterArchive.valid, true);
+      assert.equal(verifyAfterArchive.entryCount, auditCountBefore + 3);
+
+      const replayRes = await fetch(`${studio.url}/api/export-replay`, { headers: sessHeaders });
+      assert.equal(replayRes.status, 200);
+      const replayHtmlPath = path.join(dir, "replay_after_archive.html");
+      fs.writeFileSync(replayHtmlPath, await replayRes.text(), "utf8");
+      const verifyExport = verifyExportFile(replayHtmlPath);
+      assert.equal(verifyExport.ok, true);
+
+      // --- Major #3: /api/tamper-drill honest dataTamperDetected + early stop on failed baseline ---
+      const compileFresh = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(compileFresh.status, 200);
+
+      const drillOk = await fetch(`${studio.url}/api/tamper-drill`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: "{}",
+      });
+      assert.equal(drillOk.status, 200);
+      const drillOkData = ((await drillOk.json()) as { data: StudioTamperDrillResult }).data;
+      assert.equal(drillOkData.intactBefore, true);
+      assert.equal(drillOkData.dataTamperDetected, true);
+      assert.equal(drillOkData.tamperedDetected, true);
+      assert.equal(drillOkData.steps[0].step, "clean_copy_verify");
+      assert.equal(drillOkData.steps[0].status, "pass");
+      assert.equal(drillOkData.steps[2].step, "verify_data_tamper");
+      assert.equal(drillOkData.steps[2].status, "blocked");
+
+      // Corrupt baseline receipt -> tamper-drill MUST stop immediately at Step 1 (no mutation, tamperedDetected: false)
+      const receiptPath = path.join(runsDir, openData.runId, "gate_receipt.json");
+      const origReceipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
+      const badReceipt = { ...origReceipt, chain_head_hash: "f".repeat(64) };
+      fs.writeFileSync(receiptPath, JSON.stringify(badReceipt, null, 2), "utf8");
+
+      const drillFailBaseline = await fetch(`${studio.url}/api/tamper-drill`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: "{}",
+      });
+      assert.equal(drillFailBaseline.status, 200);
+      const drillFailData = ((await drillFailBaseline.json()) as { data: StudioTamperDrillResult }).data;
+      assert.equal(drillFailData.intactBefore, false);
+      assert.equal(drillFailData.dataTamperDetected, false);
+      assert.equal(drillFailData.tamperedDetected, false);
+      assert.equal(drillFailData.steps.length, 1);
+      assert.equal(drillFailData.steps[0].step, "clean_copy_verify");
+      assert.equal(drillFailData.steps[0].status, "fail");
+    } finally {
+      await studio?.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
