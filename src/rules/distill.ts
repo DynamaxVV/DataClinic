@@ -504,7 +504,7 @@ function buildCompactDistillSchema(
 function isSensitivePrimaryKey(profile: TableProfile): boolean {
   const pkCol = profile.columns.find((c) => c.name === profile.primaryKey);
   if (!pkCol) return false;
-  if (columnKind(pkCol.name) !== null) return true;
+  if (columnKind(pkCol.name) !== undefined) return true;
   const samples: string[] = [];
   for (const tv of pkCol.topValues) samples.push(tv.value);
   for (const pb of pkCol.patternSketch) samples.push(...pb.examples);

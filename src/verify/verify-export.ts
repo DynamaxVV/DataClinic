@@ -83,7 +83,57 @@ interface ParsedScriptBlock {
   attributes: Map<string, string>;
 }
 
-const RAWTEXT_IGNORE_TAGS = new Set(["textarea", "title", "style", "noscript"]);
+const RAWTEXT_IGNORE_TAGS = new Set([
+  "textarea",
+  "title",
+  "style",
+  "noscript",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+]);
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00a0",
+  dash: "\u2010",
+  hyphen: "\u2010",
+  lowbar: "_",
+};
+
+/**
+ * Decode HTML5 character references (numeric decimal `&#...;`, hexadecimal `&#x...;`,
+ * and common named entities) inside attribute values so obfuscated attributes like
+ * `id="dataclinic&#45;replay&#45;data"` or `id="dataclinic&#x2d;replay&#x2d;data"`
+ * are canonicalized before matching and duplicate detection.
+ */
+function decodeHtmlCharRefs(raw: string): string {
+  if (!raw.includes("&")) return raw;
+  return raw.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/g, (full, dec, hex, named) => {
+    if (dec !== undefined || hex !== undefined) {
+      const codePoint = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+      if (
+        !Number.isInteger(codePoint) ||
+        codePoint <= 0 ||
+        codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        return "\ufffd";
+      }
+      return String.fromCodePoint(codePoint);
+    }
+    if (named !== undefined) {
+      const hit = NAMED_HTML_ENTITIES[String(named).toLowerCase()];
+      if (hit !== undefined) return hit;
+    }
+    return full;
+  });
+}
 
 function isAsciiWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
@@ -146,7 +196,7 @@ function scanStartTag(
       }
     }
     if (attrName && !attributes.has(attrName)) {
-      attributes.set(attrName, attrValue);
+      attributes.set(attrName, decodeHtmlCharRefs(attrValue));
     }
   }
   return null;

@@ -380,20 +380,61 @@ export async function runBoundedAgent(
         ),
     );
 
+  const wallController = new AbortController();
+  const makeWallTimeoutError = (): Error =>
+    new Error(
+      `[${opts.roleName}] LLM wall-clock timeout exceeded (${wallClockTimeoutMs}ms, model=${opts.modelId})`,
+    );
+
+  let rejectWallDeadline: ((err: Error) => void) | undefined;
+  const wallDeadlinePromise = new Promise<never>((_resolve, reject) => {
+    rejectWallDeadline = reject;
+  });
+  // Guard against unhandled rejection if the agent settles before wallTimer fires or fails earlier.
+  wallDeadlinePromise.catch(() => {});
+
   const sleep = (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-      setTimeout(resolve, ms);
+    new Promise((resolve, reject) => {
+      if (wallController.signal.aborted || terminatedByWallClock) {
+        reject(makeWallTimeoutError());
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(makeWallTimeoutError());
+      };
+      const timer = setTimeout(() => {
+        wallController.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      wallController.signal.addEventListener("abort", onAbort, { once: true });
     });
+
+  const raceWall = <T>(promise: Promise<T>): Promise<T> => {
+    if (terminatedByWallClock || wallController.signal.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(makeWallTimeoutError());
+    }
+    promise.catch(() => {});
+    return Promise.race([promise, wallDeadlinePromise]);
+  };
 
   const wallTimer = setTimeout(() => {
     terminatedByWallClock = true;
-    agent.abort();
+    wallController.abort();
+    try {
+      agent.abort();
+    } catch {
+      // Best-effort abort; Promise.race immediately unblocks awaiting callers
+    }
+    rejectWallDeadline?.(makeWallTimeoutError());
   }, wallClockTimeoutMs);
   wallTimer.unref?.();
 
   try {
-    await agent.prompt(opts.userPrompt);
-    await agent.waitForIdle();
+    await raceWall(agent.prompt(opts.userPrompt));
+    await raceWall(agent.waitForIdle());
 
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       if (terminatedByTurnLimit || terminatedByWallClock) break;
@@ -418,11 +459,11 @@ export async function runBoundedAgent(
       await sleep(3000 * 2 ** (attempt - 1));
       if (terminatedByWallClock) break;
       if (agent.state.messages.length === 0) {
-        await agent.prompt(opts.userPrompt);
+        await raceWall(agent.prompt(opts.userPrompt));
       } else {
-        await agent.continue();
+        await raceWall(agent.continue());
       }
-      await agent.waitForIdle();
+      await raceWall(agent.waitForIdle());
     }
   } finally {
     clearTimeout(wallTimer);
@@ -430,9 +471,7 @@ export async function runBoundedAgent(
   }
 
   if (terminatedByWallClock) {
-    throw new Error(
-      `[${opts.roleName}] LLM wall-clock timeout exceeded (${wallClockTimeoutMs}ms, model=${opts.modelId})`,
-    );
+    throw makeWallTimeoutError();
   }
 
   const finalErr = terminatedByTurnLimit ? errorMsg : (errorMsg ?? agent.state.errorMessage);

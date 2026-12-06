@@ -633,6 +633,43 @@ describe("independent verification and offline export (S6)", () => {
       "utf8",
     );
     assert.throws(() => verifyExportFile(commentDecoyPath), CHAIN_BROKEN);
+
+    // R1 M12: HTML5 character reference decoding on id & data-* attributes, duplicate detection across char refs, and full rawtext ignore set (<xmp>, <iframe>, <noembed>, <noframes>)
+    const charRefValidPath = path.join(TEST_ROOT, "replay-html5-charrefs-valid.html");
+    fs.writeFileSync(
+      charRefValidPath,
+      [
+        "<!doctype html><html><body>",
+        '<xmp><script id="dataclinic-replay-data">{"forged":1}</script></xmp>',
+        '<iframe><script id="dataclinic-replay-data">{"forged":1}</script></iframe>',
+        '<noembed><script id="dataclinic-replay-data">{"forged":1}</script></noembed>',
+        '<noframes><script id="dataclinic-replay-data">{"forged":1}</script></noframes>',
+        `<script id="dataclinic&#45;replay&#x2d;data" type="application/json" data-entry-count="&#${String(entryCount).charCodeAt(0)};" data-head-hash="${headHash}" data-payload-sha256="${payloadSha}">${JSON.stringify(replayObj)}</script>`,
+        "</body></html>",
+      ].join("\n"),
+      "utf8",
+    );
+    const charRefRes = verifyExportFile(charRefValidPath);
+    assert.equal(charRefRes.entryCount, entryCount);
+    assert.equal(charRefRes.chainHeadHash, headHash);
+
+    // Duplicate replay block where second block obfuscates id via HTML character references must be rejected
+    const dupCharRefPath = path.join(TEST_ROOT, "replay-html5-dup-charref.html");
+    fs.writeFileSync(
+      dupCharRefPath,
+      `<html><body><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script><script id="dataclinic&#45;replay&#45;data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(dupCharRefPath), CHAIN_BROKEN);
+
+    // Comment decoy with character-reference obfuscated id must also be rejected
+    const commentCharRefPath = path.join(TEST_ROOT, "replay-html5-comment-charref.html");
+    fs.writeFileSync(
+      commentCharRefPath,
+      `<html><body><!-- <script id="dataclinic&#x2d;replay&#x2d;data">{"forged":1}</script> --><script id="dataclinic-replay-data" type="application/json">${JSON.stringify(replayObj)}</script></body></html>`,
+      "utf8",
+    );
+    assert.throws(() => verifyExportFile(commentCharRefPath), CHAIN_BROKEN);
   });
 
   it("runs the full golden evaluation (GC-001..GC-008 + adversarial query gate)", () => {

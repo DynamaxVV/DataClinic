@@ -305,7 +305,7 @@ test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespac
  const pb=parsePlaybook('restrictions:\n  - never_autofix: { column: code }\n');
  assert.equal(selectAndDecide([candidate('q',qOnly)],pb).status,'AWAITING_HUMAN');
 
- // 6. controlTotals guards against JS Infinity/NaN and hex/octal/Infinity string coercion
+  // 6. controlTotals guards against JS Infinity/NaN and hex/octal/Infinity string coercion
  assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:Infinity}],'id',['val']),{code:'SCHEMA_INVALID'});
  assert.throws(()=>controlTotals([{_row_id:1,id:'a',val:NaN}],'id',['val']),{code:'SCHEMA_INVALID'});
  const hexTotals=controlTotals([{_row_id:1,id:'a',hex:'0x10',inf:'Infinity',bin:'0b10',dec:'12.5'}],'id',['hex','inf','bin','dec']);
@@ -313,4 +313,31 @@ test('Proof sandbox alignment: Drop-before-Dedup hoist, TEXT affinity, whitespac
  assert.equal(hexTotals.numericSums.inf,undefined,'Infinity string must not coerce to numeric sum');
  assert.equal(hexTotals.numericSums.bin,undefined,'binary string must not coerce to numeric sum');
  assert.equal(hexTotals.numericSums.dec,12.5);
+
+ // 7. R1 M4/M5: [NormalizeColumnFormat, DeduplicateExactRows] runs dedup on untouched raw rows so repairs cannot manufacture synthetic duplicates
+ const noSynthFile=path.join(dir,'no-synth-dup.sqlite');
+ {
+  const db=new DatabaseSync(noSynthFile);
+  db.exec("CREATE TABLE dataset (_row_id INTEGER PRIMARY KEY, id TEXT, value TEXT); INSERT INTO dataset VALUES (1,'a','120'),(2,'a','120.0')");
+  db.close();
+ }
+ const noSynth=trialCandidate(noSynthFile,[
+  {...base,op:'NormalizeColumnFormat',column:'value',rule:'strip_dot_zero'},
+  {...base,op:'DeduplicateExactRows',columns:['id','value']},
+ ],'id');
+ assert.equal(noSynth.residual,0);
+ assert.equal(noSynth.rows.length,2,'repairs must not manufacture fake duplicates before DeduplicateExactRows');
+ assert.deepEqual(noSynth.rows.map(r=>r.value),['120','120']);
+
+ // 8. R1 M6: QuarantineRows selector column extraction matches SQLite case-insensitively (uppercase "CODE" / CODE triggers never_autofix for lowercase code)
+ for (const sql of [
+  'SELECT _row_id FROM dataset WHERE "CODE" = \'007.0\'',
+  'SELECT _row_id FROM dataset WHERE CODE = \'007.0\'',
+ ]) {
+  const qUpper=trialCandidate(compoundFile,[
+   {...base,op:'QuarantineRows',conflictKind:'entity_topology',selector:{sql}},
+  ],'id');
+  assert.ok(qUpper.columns.includes('code'),`expected canonical lowercase 'code' in extracted columns for: ${sql}`);
+  assert.equal(selectAndDecide([candidate('q-ci',qUpper)],pb).status,'AWAITING_HUMAN');
+ }
 }));

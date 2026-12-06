@@ -95,7 +95,7 @@ export function resolveQuery(
   const values:Record<string,DuckDBValue>={};
   const where=m.dimensions.map((key,i)=>{values['d'+i]=filters[key];return quoteIdent(key)+' = $d'+i;}).join(' AND ');
   const colExpr=options?.varcharColumns?.has(m.column.toLowerCase())
-    ?'TRY_CAST('+quoteIdent(m.column)+' AS DOUBLE)'
+    ?'CAST(NULLIF(TRIM('+quoteIdent(m.column)+"), '') AS DOUBLE)"
     :quoteIdent(m.column);
   return {sql:'SELECT SUM('+colExpr+') AS value FROM clean_verified_view WHERE '+where,values,provenance:'metric'};
 }

@@ -298,14 +298,49 @@ test('hardening: quoted aggregate bypass, VARCHAR metric TRY_CAST, OOM limits, 5
     );
   } finally {db.close();}
 
-  // 5. Registered metric on compiled VARCHAR value column wraps in TRY_CAST(... AS DOUBLE) and passes AST allowlist
+  // 5. Registered metric on compiled VARCHAR value column uses strict CAST(NULLIF(TRIM(...),'') AS DOUBLE):
+  //    treats empty/whitespace/NULL safely as NULL, and fails closed (QUERY_REJECTED) on non-numeric garbage like '200辆' (M10)
   const vInst=await DuckDBInstance.create(':memory:');
   const vConn=await vInst.connect();
   try {
     await vConn.run('CREATE TABLE clean_verified_view(id VARCHAR, metric VARCHAR, value VARCHAR)');
-    await vConn.run("INSERT INTO clean_verified_view VALUES ('1','households','100'),('2','households','200.5'),('3','growth_percent','15%')");
+    await vConn.run("INSERT INTO clean_verified_view VALUES ('1','households','100'),('2','households','200.5'),('3','households','  '),('4','households',''),('5','households',NULL),('6','growth_percent','15%')");
     await lockQueryConnection(vConn);
     const metricRes=await runQueryGate(vConn,{metric:'households',filters:{}},{semantic});
     assert.equal(metricRes.rows[0]?.value,300.5);
   } finally {vConn.closeSync();vInst.closeSync();}
+
+  const dirtyInst=await DuckDBInstance.create(':memory:');
+  const dirtyConn=await dirtyInst.connect();
+  try {
+    await dirtyConn.run('CREATE TABLE clean_verified_view(id VARCHAR, metric VARCHAR, value VARCHAR)');
+    await dirtyConn.run("INSERT INTO clean_verified_view VALUES ('1','households','100'),('2','households','200辆')");
+    await lockQueryConnection(dirtyConn);
+    await assert.rejects(
+      ()=>runQueryGate(dirtyConn,{metric:'households',filters:{}},{semantic}),
+      rejected,
+      'non-numeric string in VARCHAR metric column must fail closed instead of silently dropping row via TRY_CAST',
+    );
+  } finally {dirtyConn.closeSync();dirtyInst.closeSync();}
+
+  // 6. Pre-locked DuckDB connections with loose memory_limit, threads > 2, or non-zero max_temp_directory_size are rejected (Minor #19)
+  for (const looseSetup of [
+    ["SET memory_limit = '1GB'", 'SET threads = 2', "SET max_temp_directory_size = '0B'"],
+    ["SET memory_limit = '512MB'", 'SET threads = 4', "SET max_temp_directory_size = '0B'"],
+    ["SET memory_limit = '512MB'", 'SET threads = 2', "SET max_temp_directory_size = '10MB'"],
+  ]) {
+    const lInst=await DuckDBInstance.create(':memory:');
+    const lConn=await lInst.connect();
+    try {
+      await lConn.run('CREATE TABLE clean_verified_view(id INTEGER, value DOUBLE)');
+      for (const stmt of looseSetup) await lConn.run(stmt);
+      await lConn.run('SET enable_external_access = false');
+      await lConn.run('SET lock_configuration = true');
+      await assert.rejects(
+        ()=>runQueryGate(lConn,'SELECT COUNT(*) FROM clean_verified_view'),
+        (e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage?:string})?.stage==='engine',
+        `expected pre-locked loose config to be rejected: ${looseSetup.join('; ')}`,
+      );
+    } finally {lConn.closeSync();lInst.closeSync();}
+  }
 });

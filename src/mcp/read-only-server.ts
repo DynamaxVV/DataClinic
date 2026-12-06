@@ -37,6 +37,103 @@ export interface OpenGateEngineOptions {
   skipVerify?: boolean;
 }
 
+export interface ExpectedOpenedGateIdentity {
+  statBefore: { dev: number; ino: number; size: number; mtimeMs: number };
+  chainHeadHash: string;
+  chainEntryCount: number;
+  conservation: { raw: number; clean: number; quarantined: number };
+}
+
+/**
+ * Re-verify file identity (dev/ino/size/mtimeMs) and live database cryptographic anchors
+ * (`_gate_metadata.chain_head_hash`, conservation counts, and `audit_lineage_log` entry count +
+ * head `entry_hash`) on the already-opened read-only DuckDB connection to close the TOCTOU window
+ * between `verifyGateSafe` and `DuckDBInstance.create`.
+ */
+export async function verifyOpenedGateIdentity(
+  conn: DuckDBConnection,
+  absDb: string,
+  expected: ExpectedOpenedGateIdentity,
+): Promise<{
+  meta: DataGateMeta;
+  cleanViewDdl: string;
+  estimatedRawCsvTokens: number;
+}> {
+  let statAfter: fs.Stats;
+  try {
+    statAfter = fs.statSync(absDb);
+  } catch {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "DuckDB gate file disappeared between verification and open",
+    );
+  }
+  if (
+    statAfter.dev !== expected.statBefore.dev ||
+    statAfter.ino !== expected.statBefore.ino ||
+    statAfter.size !== expected.statBefore.size ||
+    statAfter.mtimeMs !== expected.statBefore.mtimeMs
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "DuckDB gate file changed between verification and open (file identity mismatch)",
+    );
+  }
+
+  const metaReader = await conn.runAndReadAll(
+    "SELECT meta_json, clean_view_ddl, estimated_raw_csv_tokens, chain_head_hash FROM _gate_metadata LIMIT 1;",
+  );
+  const row = metaReader.getRowObjectsJson()[0] as
+    | {
+        meta_json?: string;
+        clean_view_ddl?: string;
+        estimated_raw_csv_tokens?: string | number;
+        chain_head_hash?: string;
+      }
+    | undefined;
+  if (!row?.meta_json) {
+    throw new ContractError("CHAIN_BROKEN", "Opened DuckDB gate is missing _gate_metadata row");
+  }
+  const parsedMeta = JSON.parse(String(row.meta_json)) as DataGateMeta;
+  const metaChainHead = String(row.chain_head_hash ?? "");
+  if (metaChainHead !== expected.chainHeadHash) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Opened DuckDB gate _gate_metadata.chain_head_hash mismatch (expected ${expected.chainHeadHash}, got ${metaChainHead})`,
+    );
+  }
+  if (
+    parsedMeta.raw_row_count !== expected.conservation.raw ||
+    parsedMeta.clean_row_count !== expected.conservation.clean ||
+    parsedMeta.quarantined_conflict_rows !== expected.conservation.quarantined
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      "Opened DuckDB gate conservation metadata changed between verification and open",
+    );
+  }
+  const headReader = await conn.runAndReadAll(
+    "SELECT COUNT(*)::BIGINT AS cnt, (SELECT entry_hash FROM audit_lineage_log ORDER BY seq DESC LIMIT 1) AS head_hash FROM audit_lineage_log;",
+  );
+  const headRow = headReader.getRowObjectsJson()[0] as
+    | { cnt?: string | number; head_hash?: string }
+    | undefined;
+  const liveCount = Number(headRow?.cnt ?? -1);
+  const liveHead = String(headRow?.head_hash ?? "");
+  if (liveCount !== expected.chainEntryCount || liveHead !== expected.chainHeadHash) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Opened DuckDB gate audit_lineage_log mismatch (expected ${expected.chainEntryCount}/${expected.chainHeadHash}, got ${liveCount}/${liveHead})`,
+    );
+  }
+
+  return {
+    meta: parsedMeta,
+    cleanViewDdl: String(row.clean_view_ddl ?? ""),
+    estimatedRawCsvTokens: Number(row.estimated_raw_csv_tokens ?? 1000),
+  };
+}
+
 /**
  * Core Read-Only DuckDB + Metering Data Gate engine.
  * Can be called directly in tests/UI or mounted over stdio via `createGateMcpServer`.
@@ -83,7 +180,9 @@ export class GateReadOnlyEngine {
     if (!fs.existsSync(absDb)) {
       throw new Error(`Verified DuckDB container not found: ${absDb}`);
     }
+    let expectedIdentity: ExpectedOpenedGateIdentity | undefined;
     if (options.skipVerify !== true) {
+      const statBefore = fs.statSync(absDb);
       const siblingReceipt = path.join(path.dirname(absDb), "gate_receipt.json");
       const receiptPath =
         options.receiptPath ??
@@ -97,6 +196,21 @@ export class GateReadOnlyEngine {
           `Gate verification failed before opening read-only MCP engine: ${verified.message}`,
         );
       }
+      expectedIdentity = {
+        statBefore: {
+          dev: statBefore.dev,
+          ino: statBefore.ino,
+          size: statBefore.size,
+          mtimeMs: statBefore.mtimeMs,
+        },
+        chainHeadHash: verified.report.chain.headHash,
+        chainEntryCount: verified.report.chain.entryCount,
+        conservation: {
+          raw: verified.report.conservation.raw,
+          clean: verified.report.conservation.clean,
+          quarantined: verified.report.conservation.quarantined,
+        },
+      };
     }
     const maxRows = rowCap(options.maxRows ?? DEFAULT_MAX_MCP_ROWS);
     const meteringPath =
@@ -110,20 +224,33 @@ export class GateReadOnlyEngine {
 
     try {
       await lockQueryConnection(conn);
-      const metaReader = await conn.runAndReadAll(
-        "SELECT meta_json, clean_view_ddl, estimated_raw_csv_tokens FROM _gate_metadata LIMIT 1;",
-      );
-      const row = metaReader.getRowObjectsJson()[0] as
-        | {
-            meta_json?: string;
-            clean_view_ddl?: string;
-            estimated_raw_csv_tokens?: string | number;
-          }
-        | undefined;
-      if (!row?.meta_json) {
-        throw new Error(`Invalid Verified DuckDB container: missing _gate_metadata row.`);
+      let parsedMeta: DataGateMeta;
+      let cleanViewDdl: string;
+      let estimatedRawCsvTokens: number;
+
+      if (expectedIdentity) {
+        const verifiedLive = await verifyOpenedGateIdentity(conn, absDb, expectedIdentity);
+        parsedMeta = verifiedLive.meta;
+        cleanViewDdl = verifiedLive.cleanViewDdl;
+        estimatedRawCsvTokens = verifiedLive.estimatedRawCsvTokens;
+      } else {
+        const metaReader = await conn.runAndReadAll(
+          "SELECT meta_json, clean_view_ddl, estimated_raw_csv_tokens FROM _gate_metadata LIMIT 1;",
+        );
+        const row = metaReader.getRowObjectsJson()[0] as
+          | {
+              meta_json?: string;
+              clean_view_ddl?: string;
+              estimated_raw_csv_tokens?: string | number;
+            }
+          | undefined;
+        if (!row?.meta_json) {
+          throw new Error(`Invalid Verified DuckDB container: missing _gate_metadata row.`);
+        }
+        parsedMeta = JSON.parse(String(row.meta_json)) as DataGateMeta;
+        cleanViewDdl = String(row.clean_view_ddl ?? "");
+        estimatedRawCsvTokens = Number(row.estimated_raw_csv_tokens ?? 1000);
       }
-      const parsedMeta = JSON.parse(String(row.meta_json)) as DataGateMeta;
       parsedMeta.read_only_enforced = true;
       parsedMeta.max_rows_cap = maxRows;
 
@@ -135,8 +262,8 @@ export class GateReadOnlyEngine {
         duckdbPath: absDb,
         maxRows,
         meta: parsedMeta,
-        cleanViewDdl: String(row.clean_view_ddl ?? ""),
-        estimatedRawCsvTokens: Number(row.estimated_raw_csv_tokens ?? 1000),
+        cleanViewDdl,
+        estimatedRawCsvTokens,
         metering,
         instance,
         conn,

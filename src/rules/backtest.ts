@@ -113,13 +113,22 @@ function filterRegressionEntriesByScope(
   if (scope === "all") {
     return { scoped: [...entries], skippedUnrelatedCount: 0 };
   }
+  const isMultiSheetDataset = Boolean(datasetKey && datasetKey.includes(":sheet:"));
   const scoped: GoldenRegressionEntry[] = [];
   let skippedUnrelatedCount = 0;
   for (const entry of entries) {
-    const matchesSource = entry.sourceSha256 === sourceSha256;
-    const matchesDataset =
-      scope === "dataset" && datasetKey !== undefined && entry.datasetKey === datasetKey;
-    if (matchesSource || matchesDataset) {
+    let included = false;
+    if (isMultiSheetDataset) {
+      // Multi-sheet workbooks share one raw file SHA-256 across sheets:
+      // isolate regression checks strictly by matching datasetKey (including :sheet:<name>).
+      included = entry.datasetKey === datasetKey;
+    } else {
+      const matchesSource = entry.sourceSha256 === sourceSha256;
+      const matchesDataset =
+        scope === "dataset" && datasetKey !== undefined && entry.datasetKey === datasetKey;
+      included = matchesSource || matchesDataset;
+    }
+    if (included) {
       scoped.push(entry);
     } else {
       skippedUnrelatedCount += 1;
@@ -136,10 +145,9 @@ function checkContradiction(
   rule: ClinicRule,
   entry: GoldenRegressionEntry,
 ): string | null {
-  // Never contradict the exact originating case from which this rule was distilled
-  if (rule.sourceCaseId && entry.caseId === rule.sourceCaseId) {
-    return null;
-  }
+  // Never blanket-skip same-origin cases: explicit semantic contradictions (e.g. includeTokens vs preservedTokens)
+  // must STILL fail; only skip generic disposition-only heuristics for the exact originating case.
+  const isSameOriginCase = Boolean(rule.sourceCaseId && entry.caseId === rule.sourceCaseId);
   switch (rule.type) {
     case "sentinel_override": {
       const targetsCol =
@@ -159,6 +167,7 @@ function checkContradiction(
           return `历史裁决已批准将列「${rule.column}」的占位词 '${overlap}' 转为 NULL，与新规则 excludeTokens 冲突`;
         }
         if (
+          !isSameOriginCase &&
           treated.length === 0 &&
           (entry.findingId === `nonai-sentinel-${rule.column}` ||
             entry.findingId === `nonai-zero-sentinel-${rule.column}` ||
@@ -208,6 +217,7 @@ function checkContradiction(
         return `历史裁决允许列「${rule.column}」上限高达 ${entry.numericVerdict.max}，与新规则 max=${rule.max} 冲突`;
       }
       if (
+        !isSameOriginCase &&
         (entry.decision === "rejected" || entry.decision === "skipped") &&
         ((rule.disallowZero && entry.findingId === `nonai-zero-sentinel-${rule.column}`) ||
           (rule.disallowSciNotation && entry.findingId === `nonai-sci-notation-${rule.column}`))
@@ -229,9 +239,15 @@ function checkContradiction(
       const pat = rule.findingPattern.trim();
       const matches = entry.findingId === pat || entry.findingId.startsWith(pat);
       if (!matches) return null;
-      const prevRoute = decisionToRoute(entry);
-      if (prevRoute && prevRoute !== rule.route) {
-        return `历史裁决对 '${entry.findingId}' 采用路由 '${prevRoute}'，与新规则 '${rule.route}' 冲突`;
+      const explicitRoute = entry.conflictRoute;
+      if (explicitRoute && explicitRoute !== rule.route) {
+        return `历史裁决对 '${entry.findingId}' 采用路由 '${explicitRoute}'，与新规则 '${rule.route}' 冲突`;
+      }
+      if (!explicitRoute && !isSameOriginCase) {
+        const inferredRoute = decisionToRoute(entry);
+        if (inferredRoute && inferredRoute !== rule.route) {
+          return `历史裁决对 '${entry.findingId}' 采用路由 '${inferredRoute}'，与新规则 '${rule.route}' 冲突`;
+        }
       }
       return null;
     }
@@ -247,6 +263,7 @@ function checkContradiction(
         return `历史裁决对指标列「${rule.valueColumn}」/维度列「${rule.dimensionColumn}」的过滤约束设定相反`;
       }
       if (
+        !isSameOriginCase &&
         rule.requireFilterOnAggregate &&
         (entry.decision === "rejected" || entry.decision === "skipped") &&
         entry.findingId === `nonai-metric-mix-${rule.valueColumn}`

@@ -269,5 +269,43 @@ test('concurrent DataClinicEngine instances lock and tail-reload engine_audit.js
   assert.equal(first.ok,true);
   const replay=await engineB.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:token},'human-operator');
   assert.equal(errorCode(replay),'CAPABILITY_REQUIRED');
+
+  // Blocker #4: concurrent cross-engine race with the SAME capabilityToken and async handler must allow strictly 1 execution
+  let handlerCalls=0;
+  const slowHandler=async()=>{
+   handlerCalls+=1;
+   await new Promise((r)=>setTimeout(r,60));
+   return {status:'APPROVED',caseVersion:binding.caseVersion};
+  };
+  const raceAuthA=new CapabilityAuthority(secret),raceAuthB=new CapabilityAuthority(secret);
+  const raceA=new DataClinicEngine({auditPath,authority:raceAuthA,handlers:{decide:slowHandler}});
+  const raceB=new DataClinicEngine({auditPath,authority:raceAuthB,handlers:{decide:slowHandler}});
+  const raceToken=raceAuthA.issue({purpose:'allow_expose',...binding,to:'APPROVED'},'human-operator');
+  const [resA,resB]=await Promise.all([
+   raceA.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:raceToken},'human-operator'),
+   raceB.execute({type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:raceToken},'human-operator'),
+  ]);
+  const winners=[resA,resB].filter((r)=>r.ok);
+  const losers=[resA,resB].filter((r)=>!r.ok);
+  assert.equal(winners.length,1,'exactly one concurrent caller may consume a one-time capability');
+  assert.equal(losers.length,1);
+  assert.equal(errorCode(losers[0]),'CAPABILITY_REQUIRED');
+  assert.equal(handlerCalls,1,'async handler must execute strictly once for a one-time capability');
+  assert.equal(fs.existsSync(`${auditPath}.jti-reserved.json`),false,'reservation sidecar must be cleaned after completion');
+
+  // M13: live-PID audit lock with old mtime must never be stolen
+  const lockPath=`${auditPath}.lock`;
+  const oldTime=new Date(Date.now()-120_000);
+  fs.writeFileSync(lockPath,JSON.stringify({pid:process.pid,lockToken:'live-owner',createdAt:oldTime.toISOString()}));
+  fs.utimesSync(lockPath,oldTime,oldTime);
+  try {
+   await assert.rejects(
+    ()=>raceA.execute({type:'decide',...binding,to:'APPROVED'},'human-operator'),
+    /Audit log busy/i,
+   );
+   assert.equal(fs.existsSync(lockPath),true,'live-PID audit lock must not be unlinked');
+  } finally {
+   fs.rmSync(lockPath,{force:true});
+  }
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

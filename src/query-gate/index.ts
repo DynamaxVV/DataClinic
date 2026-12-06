@@ -7,6 +7,38 @@ export * from './parse.js';
 export * from './allowlist.js';
 export * from './cost.js';
 export * from './semantic.js';
+const MAX_LOCKED_MEMORY_BYTES = 512 * 1024 * 1024;
+const MAX_LOCKED_THREADS = 2;
+const MAX_LOCKED_TEMP_BYTES = 0;
+
+function parseDuckDbByteSize(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
+  const text = String(raw ?? '').trim();
+  const m = /^(\d+(?:\.\d+)?)\s*([A-Za-z]+)?$/.exec(text);
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || value < 0) return null;
+  const unit = (m[2] ?? 'bytes').toLowerCase();
+  const multipliers: Record<string, number> = {
+    b: 1,
+    byte: 1,
+    bytes: 1,
+    kb: 1_000,
+    kib: 1024,
+    mb: 1_000 ** 2,
+    mib: 1024 ** 2,
+    gb: 1_000 ** 3,
+    gib: 1024 ** 3,
+    tb: 1_000 ** 4,
+    tib: 1024 ** 4,
+    pb: 1_000 ** 5,
+    pib: 1024 ** 5,
+  };
+  const mult = multipliers[unit];
+  if (mult === undefined) return null;
+  return value * mult;
+}
+
 export async function runQueryGate(
   conn:DuckDBConnection,
   request:QueryRequest,
@@ -21,10 +53,26 @@ export async function runQueryGate(
       : Math.min(MAX_RESPONSE_BYTES,Math.floor(options.maxResponseBytes)));
   return withTimeout(conn,async(check)=>{
     check();
-    const settings=await conn.runAndReadAll("SELECT current_setting('enable_external_access'), current_setting('lock_configuration')");
-    const [external,locked]=settings.getRowsJson()[0];
+    const settings=await conn.runAndReadAll(
+      "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), current_setting('memory_limit'), current_setting('threads'), current_setting('max_temp_directory_size')",
+    );
+    const [external,locked,memoryLimit,threads,maxTempDir]=settings.getRowsJson()[0];
     if(!locked) await lockQueryConnection(conn,check);
-    else if(external) reject('engine','Locked connection permits external access');
+    else {
+      if(external) reject('engine','Locked connection permits external access');
+      const memoryBytes=parseDuckDbByteSize(memoryLimit);
+      if(memoryBytes===null || memoryBytes>MAX_LOCKED_MEMORY_BYTES) {
+        reject('engine','Locked connection memory_limit exceeds 512 MiB cap',{memoryLimit});
+      }
+      const threadCount=Number(threads);
+      if(!Number.isInteger(threadCount) || threadCount<1 || threadCount>MAX_LOCKED_THREADS) {
+        reject('engine','Locked connection threads exceeds 2-thread cap',{threads});
+      }
+      const tempBytes=parseDuckDbByteSize(maxTempDir);
+      if(tempBytes===null || tempBytes>MAX_LOCKED_TEMP_BYTES) {
+        reject('engine','Locked connection max_temp_directory_size must be 0B',{maxTempDir});
+      }
+    }
     if(typeof request==='object' && 'metric' in request && options.semantic) {
       const metricCfg=Object.hasOwn(options.semantic.metrics,request.metric)?options.semantic.metrics[request.metric]:undefined;
       if(metricCfg) {

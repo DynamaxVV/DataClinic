@@ -13,7 +13,7 @@ const nodes=new Set(['SELECT_NODE','SET_OPERATION_NODE','RECURSIVE_CTE_NODE','CT
 const functions=new Set(['count','count_star','sum','avg','total','min','max','median','stddev','stddev_pop','stddev_samp',
   'variance','var_pop','var_samp','first','last','any_value','string_agg','list','array_agg',
   'round','floor','ceil','ceiling','abs','sqrt','pow','power','length','lower','upper','trim','ltrim','rtrim',
-  'substring','substr','concat','concat_ws','replace','regexp_matches','regexp_replace',
+  'substring','substr','concat','concat_ws','replace','regexp_matches','regexp_replace','nullif',
   'date_part','date_trunc','strftime','strptime','try_strptime','typeof','isfinite',
   '+','-','*','/','//','%','~~','!~~','~~*','!~~*','range','generate_series']);
 export function validateAst(ast:Ast):void {

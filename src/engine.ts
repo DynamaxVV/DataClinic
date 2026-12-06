@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {inspect} from 'node:util';
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {Value} from 'typebox/value';
 import {CommandSchema,CommandInputs,CommandDataSchemas,isJsonInput,CaseVersionSchema,AuditEntrySchema,ERROR_CODES,Principal,PRINCIPAL_ALLOWED_COMMANDS,ContractError,CapabilityAuthority,canonicalJson,type Command,type CommandName,type Envelope,type AuditEntry,type CapabilityBinding} from './contracts/index.js';
 export type CommandHandler=(command:Command,principal:Principal)=>unknown|Promise<unknown>;
@@ -32,18 +32,25 @@ function tryRecoverStaleAuditLock(lockPath:string):boolean {
  try {
   const st=fs.statSync(lockPath);
   const now=Date.now();
-  let stale=now-st.mtimeMs>STALE_AUDIT_LOCK_MS;
+  let parsedPid:number|undefined;
   try {
-   const parsed=JSON.parse(fs.readFileSync(lockPath,'utf8')) as {pid?:unknown;createdAt?:unknown};
-   if(typeof parsed.pid==='number' && !isPidAlive(parsed.pid)) stale=true;
-   if(typeof parsed.createdAt==='string') {
-    const ms=Date.parse(parsed.createdAt);
-    if(Number.isFinite(ms)&&now-ms>STALE_AUDIT_LOCK_MS) stale=true;
+   const parsed=JSON.parse(fs.readFileSync(lockPath,'utf8')) as {pid?:unknown};
+   if(typeof parsed.pid==='number' && Number.isInteger(parsed.pid) && parsed.pid>0) {
+    parsedPid=parsed.pid;
    }
-  } catch { /* wait for age fallback */ }
-  if(!stale) return false;
-  unlinkQuiet(lockPath);
-  return true;
+  } catch { /* corrupt or half-written lock file */ }
+  // Never steal a lock owned by a live process regardless of lock age.
+  if(parsedPid!==undefined) {
+   if(isPidAlive(parsedPid)) return false;
+   unlinkQuiet(lockPath);
+   return true;
+  }
+  // Unreadable/corrupt lock file with no valid PID: recover only after grace timeout.
+  if(now-st.mtimeMs>STALE_AUDIT_LOCK_MS) {
+   unlinkQuiet(lockPath);
+   return true;
+  }
+  return false;
  } catch(e) {
   return (e as NodeJS.ErrnoException).code==='ENOENT';
  }
@@ -51,6 +58,7 @@ function tryRecoverStaleAuditLock(lockPath:string):boolean {
 function withAuditFileLock<T>(auditPath:string,fn:()=>T):T {
  fs.mkdirSync(path.dirname(auditPath),{recursive:true});
  const lockPath=`${auditPath}.lock`;
+ const lockToken=randomUUID();
  const deadline=Date.now()+AUDIT_LOCK_WAIT_MS;
  let fd:number|undefined;
  while(fd===undefined) {
@@ -64,11 +72,64 @@ function withAuditFileLock<T>(auditPath:string,fn:()=>T):T {
   }
  }
  try {
-  fs.writeFileSync(fd,JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()}));
+  fs.writeFileSync(fd,JSON.stringify({pid:process.pid,lockToken,createdAt:new Date().toISOString()}));
   fs.fsyncSync(fd);
   return fn();
  } finally {
-  try {fs.closeSync(fd);} finally {unlinkQuiet(lockPath);}
+  try {fs.closeSync(fd);} finally {
+   try {
+    const raw=fs.readFileSync(lockPath,'utf8');
+    const parsed=JSON.parse(raw) as {lockToken?:unknown};
+    if(parsed.lockToken===lockToken) unlinkQuiet(lockPath);
+   } catch {
+    // Lock already cleaned up or replaced by another owner
+   }
+  }
+ }
+}
+function reservedJtiPathFor(auditPath:string):string {
+ return `${auditPath}.jti-reserved.json`;
+}
+function readReservedJtis(auditPath:string):Record<string,number> {
+ const file=reservedJtiPathFor(auditPath);
+ if(!fs.existsSync(file)) return {};
+ try {
+  const parsed=JSON.parse(fs.readFileSync(file,'utf8')) as unknown;
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) return {};
+  const out:Record<string,number>={};
+  for(const [k,v] of Object.entries(parsed as Record<string,unknown>)) {
+   if(typeof k==='string' && k.length>0 && typeof v==='number' && Number.isFinite(v)) {
+    out[k]=v;
+   }
+  }
+  return out;
+ } catch {
+  return {};
+ }
+}
+function writeReservedJtisAtomic(auditPath:string,map:Record<string,number>):void {
+ const file=reservedJtiPathFor(auditPath);
+ // CapabilityPayload.exp is Unix epoch seconds (see CapabilityAuthority in contracts/envelope.ts).
+ const nowSec=Math.floor(Date.now()/1000);
+ const pruned:Record<string,number>={};
+ for(const [jti,exp] of Object.entries(map)) {
+  if(exp>nowSec) pruned[jti]=exp;
+ }
+ if(Object.keys(pruned).length===0) {
+  unlinkQuiet(file);
+  return;
+ }
+ const tmp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+ let fd:number|undefined;
+ try {
+  fd=fs.openSync(tmp,'wx',0o600);
+  fs.writeFileSync(fd,JSON.stringify(pruned),'utf8');
+  fs.fsyncSync(fd);
+  fs.closeSync(fd);
+  fd=undefined;
+  fs.renameSync(tmp,file);
+ } finally {
+  try {if(fd!==undefined) fs.closeSync(fd);} finally {unlinkQuiet(tmp);}
  }
 }
 /** Hash arbitrary rejected input without serializing its raw contents into the audit file. */
@@ -95,7 +156,11 @@ export class DataClinicEngine {
   this.reloadAuditTail();
  }
  private reloadAuditTail():void {
-  if(!this.options.auditPath||!fs.existsSync(this.options.auditPath)) return;
+  if(!this.options.auditPath) return;
+  const reserved=readReservedJtis(this.options.auditPath);
+  const reservedKeys=Object.keys(reserved);
+  if(reservedKeys.length>0) this.authority.restoreConsumed(reservedKeys);
+  if(!fs.existsSync(this.options.auditPath)) return;
   const lines=fs.readFileSync(this.options.auditPath,'utf8').split(/\r?\n/).filter(Boolean);
   if(lines.length<this.entries.length) throw new ContractError('CHAIN_BROKEN','Engine audit log was truncated');
   for(let i=this.entries.length;i<lines.length;i+=1){
@@ -130,8 +195,22 @@ export class DataClinicEngine {
    const binding=this.capabilityBinding(command);
    if(binding){
     if(principal!=='human-operator'||!('capabilityToken' in command)||!command.capabilityToken) throw new ContractError('CAPABILITY_REQUIRED','One-time human capability required');
-    if(this.options.auditPath) this.reloadAuditTail();
-    jti=this.authority.consume(command.capabilityToken,binding).jti;
+    const token=command.capabilityToken;
+    if(this.options.auditPath) {
+     // Atomically reload committed+reserved JTIs, consume, and durably reserve jti under the file lock
+     // BEFORE releasing the lock / running async handlers so concurrent engines can never double-consume.
+     const auditPath=this.options.auditPath;
+     jti=withAuditFileLock(auditPath,()=>{
+      this.reloadAuditTail();
+      const consumed=this.authority.consume(token,binding);
+      const reserved=readReservedJtis(auditPath);
+      reserved[consumed.jti]=consumed.exp;
+      writeReservedJtisAtomic(auditPath,reserved);
+      return consumed.jti;
+     });
+    } else {
+     jti=this.authority.consume(token,binding).jti;
+    }
    }
    const handler=this.handlers[command.type];
    if(!handler) throw new ContractError('ILLEGAL_TRANSITION',`Command '${command.type}' has no installed handler`);
@@ -161,6 +240,11 @@ export class DataClinicEngine {
     const fd=fs.openSync(this.options.auditPath,'a',0o600);
     try {fs.writeSync(fd,`${needsNewline?'\n':''}${JSON.stringify(entry)}\n`,undefined,'utf8');fs.fsyncSync(fd);}
     finally {fs.closeSync(fd);}
+    if(jti) {
+     const reserved=readReservedJtis(this.options.auditPath);
+     delete reserved[jti];
+     writeReservedJtisAtomic(this.options.auditPath,reserved);
+    }
    }
    this.entries.push(entry);
    return entry;

@@ -97,12 +97,19 @@ export type GoldenRegressionInput = Omit<
   recordedAt?: string;
 };
 
+export interface RuleBacktestAnchor {
+  regressionCount: number;
+  regressionHead: string;
+  recordedAt: string;
+}
+
 export interface ClinicRuleFile {
   schemaVersion: "1.0";
   version: number;
   updatedAt: string;
   rules_sha256: string;
   rules: ClinicRule[];
+  backtestAnchors?: Record<string, RuleBacktestAnchor>;
 }
 
 export interface RuleStageTransitionOptions {
@@ -151,27 +158,44 @@ function tryRecoverStaleLock(lockPath: string): boolean {
   try {
     const stat = fs.statSync(lockPath);
     const now = Date.now();
-    let isStale = now - stat.mtimeMs > STALE_LOCK_AGE_MS;
+    let hasValidPid = false;
+    let isStale = false;
     try {
       const raw = fs.readFileSync(lockPath, "utf8");
-      const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown };
-      if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-        isStale = true;
-      }
-      if (typeof parsed.createdAt === "string") {
-        const createdMs = Date.parse(parsed.createdAt);
-        if (Number.isFinite(createdMs) && now - createdMs > STALE_LOCK_AGE_MS) {
-          isStale = true;
+      const parsed = JSON.parse(raw) as { pid?: unknown; lockToken?: unknown; createdAt?: unknown };
+      if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+        hasValidPid = true;
+        if (isPidAlive(parsed.pid)) {
+          // Never steal a lock owned by a live process regardless of age
+          return false;
         }
+        isStale = true;
       }
     } catch {
       // Malformed or partial lock file: recover only once age exceeds STALE_LOCK_AGE_MS
+    }
+    if (!hasValidPid && now - stat.mtimeMs > STALE_LOCK_AGE_MS) {
+      isStale = true;
     }
     if (!isStale) return false;
     unlinkQuiet(lockPath);
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+function unlinkOwnedLock(lockPath: string, expectedToken: string): void {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { lockToken?: unknown };
+    if (parsed.lockToken === expectedToken) {
+      unlinkQuiet(lockPath);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      // Lock was replaced or unreadable; do not unlink another holder's lock
+    }
   }
 }
 
@@ -199,10 +223,11 @@ function withFileLock<T>(file: string, fn: () => T): T {
       throw err;
     }
   }
+  const lockToken = randomUUID();
   try {
     fs.writeFileSync(
       fd,
-      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+      JSON.stringify({ pid: process.pid, lockToken, createdAt: new Date().toISOString() }),
     );
     fs.fsyncSync(fd);
     return fn();
@@ -210,7 +235,7 @@ function withFileLock<T>(file: string, fn: () => T): T {
     try {
       fs.closeSync(fd);
     } finally {
-      unlinkQuiet(lockPath);
+      unlinkOwnedLock(lockPath, lockToken);
     }
   }
 }
@@ -258,12 +283,12 @@ function findActiveRuleConflict(
         break;
       }
       case "conflict_routing_policy": {
-        if (
-          other.type === "conflict_routing_policy" &&
-          other.findingPattern.trim() === candidate.findingPattern.trim() &&
-          other.route !== candidate.route
-        ) {
-          return `Conflicting active conflict_routing_policy on pattern '${candidate.findingPattern}': '${candidate.route}' conflicts with active rule '${other.id}' ('${other.route}')`;
+        if (other.type === "conflict_routing_policy" && other.route !== candidate.route) {
+          const otherPat = other.findingPattern.trim();
+          const candPat = candidate.findingPattern.trim();
+          if (otherPat === candPat || otherPat.startsWith(candPat) || candPat.startsWith(otherPat)) {
+            return `Conflicting active conflict_routing_policy on overlapping pattern '${candidate.findingPattern}' / '${other.findingPattern}': '${candidate.route}' conflicts with active rule '${other.id}' ('${other.route}')`;
+          }
         }
         break;
       }
@@ -407,12 +432,51 @@ export class RuleStore {
       );
     }
 
+    let backtestAnchors: Record<string, RuleBacktestAnchor> | undefined;
+    if (obj.backtestAnchors !== undefined) {
+      if (!obj.backtestAnchors || typeof obj.backtestAnchors !== "object" || Array.isArray(obj.backtestAnchors)) {
+        throw new ContractError("SCHEMA_INVALID", "Invalid backtestAnchors in clinic.rules.json");
+      }
+      backtestAnchors = {};
+      for (const [k, rawAnchor] of Object.entries(obj.backtestAnchors as Record<string, unknown>)) {
+        if (!rawAnchor || typeof rawAnchor !== "object" || Array.isArray(rawAnchor)) {
+          throw new ContractError("SCHEMA_INVALID", `Invalid backtestAnchor entry for '${k}'`);
+        }
+        const a = rawAnchor as Record<string, unknown>;
+        if (
+          typeof a.regressionCount !== "number" ||
+          !Number.isInteger(a.regressionCount) ||
+          a.regressionCount < 0 ||
+          typeof a.regressionHead !== "string" ||
+          !/^[0-9a-f]{64}$/.test(a.regressionHead) ||
+          typeof a.recordedAt !== "string"
+        ) {
+          throw new ContractError("SCHEMA_INVALID", `Malformed backtestAnchor fields for '${k}'`);
+        }
+        backtestAnchors[k] = {
+          regressionCount: a.regressionCount,
+          regressionHead: a.regressionHead,
+          recordedAt: a.recordedAt,
+        };
+      }
+    }
+
     return {
       schemaVersion: "1.0",
       version: obj.version,
       updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : "",
       rules_sha256: expectedHash,
       rules,
+      ...(backtestAnchors ? { backtestAnchors } : {}),
+    };
+  }
+
+  private currentRegressionAnchorUnlocked(): RuleBacktestAnchor {
+    const entries = this.readRegressionsUnlocked();
+    return {
+      regressionCount: entries.length,
+      regressionHead: entries.at(-1)?.entryHash ?? ZERO_HASH,
+      recordedAt: new Date().toISOString(),
     };
   }
 
@@ -471,9 +535,59 @@ export class RuleStore {
         updatedAt: new Date().toISOString(),
         rules_sha256: computeRulesetSha256(nextRules),
         rules: nextRules,
+        ...(current.backtestAnchors ? { backtestAnchors: { ...current.backtestAnchors } } : {}),
       };
       writeJsonAtomic(this.rulesPath, nextFile);
       return { rule, file: nextFile };
+    });
+  }
+
+  /**
+   * Record a freshly computed backtest summary for a rule in `draft`, `backtested`, or `canary`
+   * stage, binding it to the current `golden_regression.jsonl` ledger head so subsequent promotions
+   * can detect stale backtests if new human decisions were appended in the meantime.
+   */
+  recordBacktestSummary(
+    ruleId: string,
+    backtestSummary: { passed: number; failed: number; contradictions: number },
+  ): { rule: ClinicRule; file: ClinicRuleFile } {
+    if (!isValidBacktestSummary(backtestSummary)) {
+      throw new ContractError("SCHEMA_INVALID", "Invalid backtestSummary");
+    }
+    return withFileLock(this.rulesPath, () => {
+      const current = this.readUnlocked();
+      const idx = current.rules.findIndex((r) => r.id === ruleId);
+      if (idx === -1) {
+        throw new ContractError("SCHEMA_INVALID", `Unknown rule id '${ruleId}'`);
+      }
+      const existing = current.rules[idx];
+      if (existing.stage === "enforced" || existing.stage === "archived") {
+        throw new ContractError(
+          "ILLEGAL_TRANSITION",
+          `Cannot re-record backtestSummary for rule '${ruleId}' in stage '${existing.stage}'`,
+        );
+      }
+      const anchor = this.currentRegressionAnchorUnlocked();
+      const updatedRule = validateClinicRule({
+        ...existing,
+        backtestSummary: { ...backtestSummary },
+      });
+      const nextRules = [...current.rules];
+      nextRules[idx] = updatedRule;
+      const nextAnchors: Record<string, RuleBacktestAnchor> = {
+        ...(current.backtestAnchors ?? {}),
+        [ruleId]: anchor,
+      };
+      const nextFile: ClinicRuleFile = {
+        schemaVersion: "1.0",
+        version: current.version + 1,
+        updatedAt: new Date().toISOString(),
+        rules_sha256: computeRulesetSha256(nextRules),
+        rules: nextRules,
+        backtestAnchors: nextAnchors,
+      };
+      writeJsonAtomic(this.rulesPath, nextFile);
+      return { rule: updatedRule, file: nextFile };
     });
   }
 
@@ -517,12 +631,36 @@ export class RuleStore {
         nextSummary = { ...options.backtestSummary };
       }
 
+      let nextAnchors: Record<string, RuleBacktestAnchor> | undefined = current.backtestAnchors
+        ? { ...current.backtestAnchors }
+        : undefined;
+
       if (toStage === "backtested") {
         if (!nextSummary) {
           throw new ContractError(
             "SCHEMA_INVALID",
             "backtestSummary is required to transition rule to 'backtested'",
           );
+        }
+        nextAnchors = {
+          ...(nextAnchors ?? {}),
+          [ruleId]: this.currentRegressionAnchorUnlocked(),
+        };
+      }
+
+      if (toStage === "canary" || toStage === "enforced") {
+        const recordedAnchor = nextAnchors?.[ruleId];
+        if (recordedAnchor) {
+          const currentAnchor = this.currentRegressionAnchorUnlocked();
+          if (
+            recordedAnchor.regressionCount !== currentAnchor.regressionCount ||
+            recordedAnchor.regressionHead !== currentAnchor.regressionHead
+          ) {
+            throw new ContractError(
+              "STALE_CASE_VERSION",
+              `Golden regression ledger changed since rule '${ruleId}' was backtested (expected ${recordedAnchor.regressionCount} entries / head ${recordedAnchor.regressionHead.slice(0, 12)}, found ${currentAnchor.regressionCount} entries / head ${currentAnchor.regressionHead.slice(0, 12)}); re-run backtest before promotion`,
+            );
+          }
         }
       }
 
@@ -618,6 +756,7 @@ export class RuleStore {
         updatedAt: new Date().toISOString(),
         rules_sha256: computeRulesetSha256(nextRules),
         rules: nextRules,
+        ...(nextAnchors ? { backtestAnchors: nextAnchors } : {}),
       };
       writeJsonAtomic(this.rulesPath, nextFile);
       return { rule: updatedRule, file: nextFile };
@@ -653,6 +792,7 @@ export class RuleStore {
         updatedAt: new Date().toISOString(),
         rules_sha256: computeRulesetSha256(nextRules),
         rules: nextRules,
+        ...(current.backtestAnchors ? { backtestAnchors: { ...current.backtestAnchors } } : {}),
       };
       writeJsonAtomic(this.rulesPath, nextFile);
       return { rule: updated, file: nextFile };

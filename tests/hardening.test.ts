@@ -525,6 +525,32 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       /wall-clock timeout/i,
     );
 
+    // R1 M15: Wall-clock hard deadline (Promise.race) terminates promptly even when a tool execution ignores abort and never resolves
+    const hangingTool = {
+      name: "query_sql",
+      label: "query_sql",
+      description: "never resolves",
+      parameters: Type.Object({ q: Type.String() }),
+      execute: () => new Promise<never>(() => {}),
+    };
+    const hangStart = Date.now();
+    await assert.rejects(
+      () =>
+        runBoundedAgent({
+          roleName: "test-hanging-tool",
+          systemPrompt: "test",
+          userPrompt: "call hanging tool",
+          modelId: "deepseek-chat",
+          tools: [hangingTool],
+          maxTurns: 2,
+          wallClockTimeoutMs: 120,
+          streamFn: makeToolCallStream(1),
+        }),
+      /wall-clock timeout/i,
+    );
+    const hangElapsed = Date.now() - hangStart;
+    assert.ok(hangElapsed < 2_000, `hard wall-clock deadline must unblock promptly (took ${hangElapsed}ms)`);
+
     // 3. Health-index calibration: 0-row / 100%-malformed = Grade D (<= 30), 82% zero-coords = C/D (not 92.5 A!), NaN-safe, catalog guard, and post-governance estimate
     const emptyProfile = {
       tableName: "dataset",

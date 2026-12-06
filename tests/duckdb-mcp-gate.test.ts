@@ -605,6 +605,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         "2,正常,未知,13900139000",
         "3,停用,--,13700137000",
         "4,正常,有效,13600136000",
+        "5,正常,未知,13500135000",
       ].join("\n") + "\n",
       "utf8",
     );
@@ -666,7 +667,10 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         db.close();
       }
 
-      // 3. sentinel_override wiring in buildGateCaseFiles preserves excluded '无' while normalizing '未知' to NULL
+      // 3. sentinel_override wiring in buildGateCaseFiles:
+      // Row 3 also has unresolved ambiguous '--', so excluding only '无' still holds for human review
+      // with Option A excluding both ['无', '--'] and Option B excluding only ['无'];
+      // excluding both '无' and '--' allows auto-approval of unambiguous '未知'.
       const keepWuRule = {
         ...createRuleDraft({
           id: "keep-wu",
@@ -685,15 +689,43 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       });
       const sentCase = cases.find((c) => c.findingId === "nonai-sentinel-备注");
       assert.ok(sentCase, "nonai-sentinel-备注 must remain active for non-excluded '未知'");
-      assert.equal(sentCase.status, "approved_auto");
-      assert.equal(sentCase.approvedOps[0]?.op, "NormalizeColumnFormat");
-      if (sentCase.approvedOps[0]?.op === "NormalizeColumnFormat") {
-        assert.deepEqual(sentCase.approvedOps[0].excludeSentinels, ["无"]);
+      assert.equal(sentCase.status, "pending_review", "unresolved ambiguous '--' alongside '未知' must hold for human review");
+      assert.equal(sentCase.options[0]?.key, "A");
+      if (sentCase.options[0]?.ops[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(sentCase.options[0].ops[0].excludeSentinels?.sort(), ["--", "无"].sort());
+      }
+      assert.equal(sentCase.options[1]?.key, "B");
+      if (sentCase.options[1]?.ops[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(sentCase.options[1].ops[0].excludeSentinels, ["无"]);
+      }
+
+      const keepWuAndDashRule = {
+        ...createRuleDraft({
+          id: "keep-wu-dash",
+          type: "sentinel_override",
+          column: "备注",
+          excludeTokens: ["无", "--"],
+          rationale: "保留'无'和'--'",
+        }),
+        stage: "enforced" as const,
+      };
+      const probesResolved = await runDeterministicProbes(ws, { rules: [keepWuAndDashRule] });
+      const casesResolved = buildGateCaseFiles(ws.profile, probesResolved.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+        rules: [keepWuAndDashRule],
+      });
+      const resolvedSentCase = casesResolved.find((c) => c.findingId === "nonai-sentinel-备注");
+      assert.ok(resolvedSentCase);
+      assert.equal(resolvedSentCase.status, "approved_auto");
+      assert.equal(resolvedSentCase.approvedOps[0]?.op, "NormalizeColumnFormat");
+      if (resolvedSentCase.approvedOps[0]?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(resolvedSentCase.approvedOps[0].excludeSentinels?.sort(), ["--", "无"].sort());
       }
 
       // Inject a MapDictionaryValue & QuarantineRows carrying raw PII in reason/whereSql/selector/mapping to verify full audit redaction
       const piiLeakCases = [
-        ...cases,
+        ...casesResolved,
         {
           caseId: "case-pii-map",
           findingId: "manual-map",
@@ -896,7 +928,7 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
         );
 
-        // reconcileStudioCases drops suppressed QUARANTINED/APPROVED/COMPILED cases and re-opens ARCHIVED when affectedCount changes
+        // reconcileStudioCases rejects missing COMPILED/APPROVED/QUARANTINED cases unless activeRules or allowRuleSuppressed is provided
         const suppressedCompiled = {
           caseId: "case-old-compiled",
           findingId: "nonai-eliminated-by-rule",
@@ -912,22 +944,40 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
           updatedAt: new Date().toISOString(),
           uiHints: { affectedCount: zeroCase.affectedCount + 5 },
         };
-        const reconciled = reconcileStudioCases([suppressedCompiled, archivedChangedCount], [zeroCase]);
+        assert.throws(
+          () => reconcileStudioCases([suppressedCompiled, archivedChangedCount], [zeroCase]),
+          (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+          "missing COMPILED case without activeRules/allowRuleSuppressed must fail closed",
+        );
+        const reconciled = reconcileStudioCases([suppressedCompiled, archivedChangedCount], [zeroCase], {
+          allowRuleSuppressed: true,
+        });
         assert.equal(reconciled.cases.length, 1);
         assert.equal(reconciled.cases[0].findingId, zeroCase.findingId);
         assert.equal(reconciled.cases[0].status, "pending_review", "ARCHIVED case with changed affectedCount must reopen");
+        assert.equal(reconciled.newCases.length, 1, "reopened ARCHIVED case must appear in newCases for caller persistence");
+        assert.equal(reconciled.newCases[0].findingId, zeroCase.findingId);
+        assert.notEqual(reconciled.newCases[0].caseId, archivedChangedCount.caseId, "reopened ARCHIVED case must receive collision-free caseId");
 
-        // appendHumanGoldenRegression populates semantic fields so backtestRule catches contradictions
+        // appendHumanGoldenRegression populates semantic fields, respects negations, and persists datasetKey
         const regPath = path.join(testRoot, "semantic_golden_reg.jsonl");
         const skippedZero = applyHumanDecisions(wsBig.profile, [zeroCase], [
           { findingId: zeroCase.findingId, choiceKey: "SKIP", note: "0元表示免费，允许为0，保留原值" },
         ]);
-        appendHumanGoldenRegression(regPath, skippedZero);
+        appendHumanGoldenRegression(regPath, skippedZero, { datasetKey: "big.xlsx:sheet:Sheet1" });
+        const negatedZero = applyHumanDecisions(wsBig.profile, [zeroCase], [
+          { findingId: zeroCase.findingId, choiceKey: "SKIP", note: "不允许为0，禁止科学计数法，不得放开手机号" },
+        ]);
+        appendHumanGoldenRegression(regPath, negatedZero, { datasetKey: "big.xlsx:sheet:Sheet1" });
         const regStore = new RuleStore(path.dirname(regPath), { regressionPath: regPath });
         const entries = regStore.readRegressions();
-        assert.equal(entries.length, 1);
+        assert.equal(entries.length, 2);
+        assert.equal(entries[0].datasetKey, "big.xlsx:sheet:Sheet1");
         assert.equal(entries[0].numericVerdict?.allowZero, true);
         assert.ok(entries[0].preservedTokens?.includes("0"));
+        assert.equal(entries[1].numericVerdict?.allowZero, false, "negated '不允许为0' must set allowZero=false");
+        assert.equal(entries[1].numericVerdict?.allowSciNotation, false, "negated '禁止科学计数法' must set allowSciNotation=false");
+        assert.equal(entries[1].privacyDecision, "force_exclude", "negated '不得放开' must set force_exclude, not allow_expose");
         const contradictingNumeric = createRuleDraft({
           id: "disallow-zero-conflict",
           type: "numeric_guard",
@@ -940,12 +990,308 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         const bt = await backtestRule({
           ws: wsBig,
           draftRule: contradictingNumeric,
-          regressionEntries: entries,
+          regressionEntries: [entries[0]],
         });
         assert.equal(bt.summary.contradictions, 1, "backtestRule must catch contradiction from populated numericVerdict");
       } finally {
         await wsBig.close();
       }
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("R1 hardening: mixed ambiguous sentinel/all-sentinel hold, short PII/whereSql scrubbing, transactional 3-file rollback, whereSql projection parity, ILIKE/TRY_CAST rejection, and MCP TOCTOU check", async () => {
+    const { verifyOpenedGateIdentity } = await import("../src/mcp/read-only-server.js");
+    const { ContractError } = await import("../src/contracts/envelope.js");
+
+    // 1. Blocker #1: mixed '无' + '未知' in BOTH all-sentinel-empty-col and sentinel-* must hold for human review
+    const mixedCsv = path.join(testRoot, "r1-mixed-sentinel.csv");
+    fs.writeFileSync(
+      mixedCsv,
+      [
+        "id,全哨兵列,混合列,数量,标签,姓名,状态",
+        "1,无,无,120.0,A,张三,正常",
+        "2,未知,未知,99.0,A,李四,正常",
+        "3,无,有效,120.0,B,王五,停用",
+        "4,未知,有效,88.0,B,赵六,正常",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: mixedCsv,
+      cacheDir: path.join(testRoot, "cache-r1-mixed"),
+    });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+
+      const allSentCase = cases.find((c) => c.findingId === "nonai-all-sentinel-empty-col");
+      assert.ok(allSentCase, "expected nonai-all-sentinel-empty-col finding");
+      assert.equal(allSentCase.routingGate, "hold_for_human", "all-sentinel col containing ambiguous '无' must not auto-drop");
+      assert.equal(allSentCase.status, "pending_review");
+
+      const mixedColCase = cases.find((c) => c.findingId === "nonai-sentinel-混合列");
+      assert.ok(mixedColCase, "expected nonai-sentinel-混合列 finding");
+      assert.equal(mixedColCase.routingGate, "hold_for_human", "mixed '无'+'未知' column must hold for human review");
+      assert.equal(mixedColCase.status, "pending_review");
+      assert.equal(mixedColCase.options.map((o) => o.key).join(","), "A,B,C,SKIP");
+      const optA = mixedColCase.options[0].ops[0];
+      assert.equal(optA?.op, "NormalizeColumnFormat");
+      if (optA?.op === "NormalizeColumnFormat") {
+        assert.deepEqual(optA.excludeSentinels, ["无"], "Option A must normalize only unambiguous tokens and preserve '无'");
+      }
+      const optB = mixedColCase.options[1].ops[0];
+      assert.equal(optB?.op, "NormalizeColumnFormat");
+      if (optB?.op === "NormalizeColumnFormat") {
+        assert.equal(optB.excludeSentinels, undefined, "Option B normalizes all sentinels including '无'");
+      }
+      assert.equal(mixedColCase.options[2].ops[0]?.op, "QuarantineRows");
+
+      // 2. Minor #18: whereSql rejects DuckDB-only ILIKE and TRY_CAST
+      for (const badWhere of [
+        "\"状态\" ILIKE '正常'",
+        "TRY_CAST(\"id\" AS INT) = 1",
+      ]) {
+        const check = validateRepairOpSchema(ws.profile, {
+          op: "MapDictionaryValue",
+          findingId: "f-dialect",
+          column: "状态",
+          mapping: { 正常: "ok" },
+          whereSql: badWhere,
+          reason: "dialect check",
+        });
+        assert.equal(check.ok, false, `whereSql must reject non-portable dialect token: ${badWhere}`);
+      }
+
+      // 3. M4/M5 + Blocker #2: sequential op projection parity (strip_dot_zero -> MapDictionaryValue whereSql on normalized col)
+      //    AND short PII ('张三') + SQL string literals redacted from audit_lineage_log, quarantine_summary_view, and dryRun.opPreviews
+      const chainedCases = [
+        {
+          caseId: "case-chain-1",
+          findingId: "nonai-float-drift-数量",
+          sourceSha256: ws.profile.sourceHash,
+          kind: "format_type" as const,
+          severity: "low" as const,
+          routingGate: "auto_recommend" as const,
+          status: "approved_human" as const,
+          title: "剥离数量列.0",
+          columns: ["数量"],
+          affectedCount: 4,
+          options: [],
+          selectedOptionKey: "A",
+          approvedOps: [
+            {
+              op: "NormalizeColumnFormat" as const,
+              findingId: "nonai-float-drift-数量",
+              column: "数量",
+              rule: "strip_dot_zero" as const,
+              reason: "strip .0",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          caseId: "case-chain-2",
+          findingId: "manual-map-label",
+          sourceSha256: ws.profile.sourceHash,
+          kind: "format_type" as const,
+          severity: "low" as const,
+          routingGate: "hold_for_human" as const,
+          status: "approved_human" as const,
+          title: "按归一化数量映射标签",
+          columns: ["标签"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "A",
+          approvedOps: [
+            {
+              op: "MapDictionaryValue" as const,
+              findingId: "manual-map-label",
+              column: "标签",
+              mapping: { A: "Alpha" },
+              whereSql: "\"数量\" = '120' AND \"姓名\" = '张三'",
+              reason: "仅更新张三对应数量=120的标签",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          caseId: "case-chain-3",
+          findingId: "manual-quarantine-name",
+          sourceSha256: ws.profile.sourceHash,
+          kind: "entity_topology" as const,
+          severity: "high" as const,
+          routingGate: "hold_for_human" as const,
+          status: "quarantined" as const,
+          title: "隔离王五异常行",
+          columns: ["状态"],
+          affectedCount: 1,
+          options: [],
+          selectedOptionKey: "Q",
+          approvedOps: [
+            {
+              op: "QuarantineRows" as const,
+              findingId: "manual-quarantine-name",
+              conflictKind: "entity_topology" as const,
+              selector: { type: "sql" as const, query: "SELECT id FROM dataset WHERE \"姓名\" = '王五'" },
+              reason: "核查王五记录",
+            },
+          ],
+          actor: "human-operator" as const,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+
+      const txDir = path.join(testRoot, "r1-tx-compile");
+      fs.mkdirSync(txDir, { recursive: true });
+      const dbPath = path.join(txDir, "verified_gate.duckdb");
+      const receiptPath = path.join(txDir, "gate_receipt.json");
+      const semanticPath = path.join(txDir, "clinic.semantic.yaml");
+
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+        cases: chainedCases,
+        findings: probes.findings,
+        privacyMode: "offline",
+        duckdbPath: dbPath,
+        receiptPath,
+      });
+
+      // Verify M4/M5 parity: preview and DuckDB clean_verified_view both see '120' (post-strip_dot_zero) in whereSql
+      assert.equal(compiled.dryRun.opPreviews[1]?.affectedRows, 1);
+      const previewJson = JSON.stringify(compiled.dryRun.opPreviews);
+      assert.equal(previewJson.includes("张三"), false, "short PII '张三' must be redacted from dryRun.opPreviews");
+      assert.equal(previewJson.includes("王五"), false, "short PII '王五' must be redacted from dryRun.opPreviews");
+
+      const engine = await GateReadOnlyEngine.open({ duckdbPath: dbPath, receiptPath });
+      try {
+        const cleanRows = await engine.queryVerifiedSql("SELECT id, \"数量\", \"标签\" FROM clean_verified_view ORDER BY id");
+        assert.deepEqual(cleanRows.rows, [
+          { id: "1", 数量: "120", 标签: "Alpha" },
+          { id: "2", 数量: "99", 标签: "A" },
+          { id: "4", 数量: "88", 标签: "B" },
+        ]);
+        const auditRows = await engine.queryVerifiedSql("SELECT * FROM audit_lineage_log");
+        const auditText = JSON.stringify(auditRows.rows);
+        assert.equal(auditText.includes("张三"), false, "short PII '张三' must never appear in audit_lineage_log");
+        assert.equal(auditText.includes("王五"), false, "short PII '王五' must never appear in audit_lineage_log");
+        const qSummary = await engine.queryVerifiedSql("SELECT * FROM quarantine_summary_view");
+        assert.equal(JSON.stringify(qSummary.rows).includes("王五"), false, "short PII '王五' must never appear in quarantine_summary_view");
+      } finally {
+        await engine.close();
+      }
+
+      // 4. M1: verifyOpenedGateIdentity rejects file stat swap, chain_head_hash mismatch, conservation mismatch, and audit head mismatch
+      const verifiedOk = await verifyGateSafe({ duckdbPath: dbPath, receiptPath });
+      assert.equal(verifiedOk.ok, true);
+      if (verifiedOk.ok) {
+        const realStat = fs.statSync(dbPath);
+        const inst = await DuckDBInstance.create(dbPath, { access_mode: "READ_ONLY" });
+        const conn = await inst.connect();
+        try {
+          // Exact match succeeds
+          const okId = await verifyOpenedGateIdentity(conn, dbPath, {
+            statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
+            chainHeadHash: verifiedOk.report.chain.headHash,
+            chainEntryCount: verifiedOk.report.chain.entryCount,
+            conservation: {
+              raw: verifiedOk.report.conservation.raw,
+              clean: verifiedOk.report.conservation.clean,
+              quarantined: verifiedOk.report.conservation.quarantined,
+            },
+          });
+          assert.equal(okId.meta.clean_row_count, 3);
+
+          // Inode/file identity mismatch fails closed with CHAIN_BROKEN
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(conn, dbPath, {
+                statBefore: { dev: realStat.dev, ino: realStat.ino + 1, size: realStat.size, mtimeMs: realStat.mtimeMs },
+                chainHeadHash: verifiedOk.report.chain.headHash,
+                chainEntryCount: verifiedOk.report.chain.entryCount,
+                conservation: {
+                  raw: verifiedOk.report.conservation.raw,
+                  clean: verifiedOk.report.conservation.clean,
+                  quarantined: verifiedOk.report.conservation.quarantined,
+                },
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          );
+
+          // Chain head hash mismatch fails closed with CHAIN_BROKEN
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(conn, dbPath, {
+                statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
+                chainHeadHash: "f".repeat(64),
+                chainEntryCount: verifiedOk.report.chain.entryCount,
+                conservation: {
+                  raw: verifiedOk.report.conservation.raw,
+                  clean: verifiedOk.report.conservation.clean,
+                  quarantined: verifiedOk.report.conservation.quarantined,
+                },
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          );
+
+          // Audit entry count mismatch fails closed with CHAIN_BROKEN
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(conn, dbPath, {
+                statBefore: { dev: realStat.dev, ino: realStat.ino, size: realStat.size, mtimeMs: realStat.mtimeMs },
+                chainHeadHash: verifiedOk.report.chain.headHash,
+                chainEntryCount: verifiedOk.report.chain.entryCount + 1,
+                conservation: {
+                  raw: verifiedOk.report.conservation.raw,
+                  clean: verifiedOk.report.conservation.clean,
+                  quarantined: verifiedOk.report.conservation.quarantined,
+                },
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+          );
+        } finally {
+          conn.closeSync();
+          inst.closeSync();
+        }
+      }
+
+      // 5. M2: Transactional 3-artifact rollback restores BOTH duckdb and clinic.semantic.yaml if receipt publish fails
+      fs.writeFileSync(
+        semanticPath,
+        JSON.stringify({ metrics: { keep_me: { column: "数量", dimensions: ["标签"] } }, templates: {} }, null, 2) + "\n",
+        "utf8",
+      );
+      const v1DbBytes = fs.readFileSync(dbPath);
+      const v1SemBytes = fs.readFileSync(semanticPath);
+      const blockingReceiptDir = path.join(txDir, "receipt-is-dir");
+      fs.mkdirSync(blockingReceiptDir, { recursive: true });
+      await assert.rejects(() =>
+        compileVerifiedDuckDbGate({
+          sqlitePath: ws.sqlitePath,
+          profile: ws.profile,
+          healthIndex: computeDataHealthIndex(ws.profile, probes.findings),
+          cases: [],
+          findings: probes.findings,
+          privacyMode: "offline",
+          duckdbPath: dbPath,
+          receiptPath: blockingReceiptDir,
+        }),
+      );
+      assert.deepEqual(fs.readFileSync(dbPath), v1DbBytes, "failed receipt publish must roll back verified_gate.duckdb");
+      assert.deepEqual(fs.readFileSync(semanticPath), v1SemBytes, "failed receipt publish must roll back clinic.semantic.yaml");
+      assert.equal(
+        fs.readdirSync(txDir).some((name) => name.includes(".bak.") || name.endsWith(".tmp")),
+        false,
+        "rollback must leave zero .bak/.tmp artifacts",
+      );
     } finally {
       await ws.close();
     }

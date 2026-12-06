@@ -12,7 +12,7 @@ import {
   type CellDiffSample,
   type RepairDryRunResult,
 } from "../dsl.js";
-import { columnKind, columnRules } from "../privacy/detectors/column-rules.js";
+import { columnKind, columnRules, isPrivacySentinel } from "../privacy/detectors/column-rules.js";
 import { valueRules } from "../privacy/detectors/value-rules.js";
 import { KnownValues } from "../privacy/detectors/known-values.js";
 import type { ProbePolicyOverlays } from "../inspect/probes.js";
@@ -37,7 +37,6 @@ import {
 import {
   buildGateReceipt,
   defaultReceiptPath,
-  writeGateReceipt,
   type GateReceipt,
 } from "./receipt.js";
 
@@ -81,17 +80,109 @@ function mergeUnionSpans(
   return merged;
 }
 
-/** Scrub inline PII spans (columnRules + valueRules + KnownValues) using 100% union span merging. */
+const MAX_SHORT_PII_VALUES = 50_000;
+
+function addShortPiiValue(target: Set<string>, raw: string): void {
+  if (target.size >= MAX_SHORT_PII_VALUES) return;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || trimmed.length > 128) return;
+  if (isPrivacySentinel(trimmed)) return;
+  // Purely numeric short tokens (< 4 digits) or 2-char pure ASCII risk excessive false positives;
+  // CJK names like "张三" (>= 2 chars) and longer tokens are always tracked.
+  if (/^[A-Za-z0-9]+$/.test(trimmed) && trimmed.length < 3) return;
+  if (/^\d{1,3}$/.test(trimmed)) return;
+  target.add(trimmed);
+}
+
+function findShortPiiSpans(
+  text: string,
+  shortPiiValues?: readonly string[],
+): { start: number; end: number }[] {
+  if (!text || !shortPiiValues || shortPiiValues.length === 0) return [];
+  const spans: { start: number; end: number }[] = [];
+  for (const tok of shortPiiValues) {
+    if (!tok || tok.length < 2 || tok.length > text.length) continue;
+    const isAsciiWord = /^[A-Za-z0-9]+$/.test(tok);
+    let from = 0;
+    while (from <= text.length - tok.length) {
+      const idx = text.indexOf(tok, from);
+      if (idx === -1) break;
+      const end = idx + tok.length;
+      if (isAsciiWord) {
+        const beforeOk = idx === 0 || !/[A-Za-z0-9_]/.test(text[idx - 1]);
+        const afterOk = end === text.length || !/[A-Za-z0-9_]/.test(text[end]);
+        if (beforeOk && afterOk) spans.push({ start: idx, end });
+      } else {
+        spans.push({ start: idx, end });
+      }
+      from = end;
+    }
+  }
+  return spans;
+}
+
+/**
+ * Fail-closed redaction of ALL single-quoted SQL string literals `'...'` -> `'[REDACTED]'`
+ * before persisting `whereSql` or SQL selector text into audit logs / `gate_summary.md` / `opPreviews`.
+ */
+function redactSqlStringLiteralsForAudit(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += "'[REDACTED]'";
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < sql.length) {
+        out += sql[i];
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            out += sql[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Scrub inline PII spans (columnRules + valueRules + KnownValues + short sensitive-column values) using 100% union span merging. */
 export function redactAuditText(
   value: string,
   column = "",
   known?: KnownValues,
+  shortPiiValues?: readonly string[],
 ): string {
   if (!value) return value;
   const hits = mergeUnionSpans([
     ...(column ? columnRules(value, column) : []),
     ...valueRules(value, column),
     ...(known ? known.detect(value, column) : []),
+    ...findShortPiiSpans(value, shortPiiValues),
   ]);
   if (hits.length === 0) return value;
   let out = "";
@@ -111,10 +202,11 @@ export function redactAuditCellValue(
   column: string,
   excludedSensitiveColumns: ReadonlySet<string>,
   known?: KnownValues,
+  shortPiiValues?: readonly string[],
 ): string | null {
   if (value === null) return null;
   if (excludedSensitiveColumns.has(column)) return "[REDACTED]";
-  return redactAuditText(value, column, known);
+  return redactAuditText(value, column, known, shortPiiValues);
 }
 
 /** Sanitize RepairOp payloads and diff samples so audit logs never leak excluded or inline PII. */
@@ -124,8 +216,9 @@ export function sanitizeAuditOpAndDiffs(
   excludedSensitiveColumns: ReadonlySet<string>,
   primaryKey: string,
   known?: KnownValues,
+  shortPiiValues?: readonly string[],
 ): { op: RepairOp; sampleDiffs: CellDiffSample[] } {
-  const safeReason = redactAuditText(op.reason, "", known);
+  const safeReason = redactAuditText(op.reason, "", known, shortPiiValues);
   let safeOp: RepairOp;
 
   switch (op.op) {
@@ -146,19 +239,27 @@ export function sanitizeAuditOpAndDiffs(
         const safeMapping: Record<string, string | null> = {};
         let dupIdx = 0;
         for (const [k, v] of Object.entries(op.mapping)) {
-          let safeKey = redactAuditText(k, op.column, known);
+          let safeKey = redactAuditText(k, op.column, known, shortPiiValues);
           if (Object.hasOwn(safeMapping, safeKey)) {
             dupIdx += 1;
             safeKey = `${safeKey}_${dupIdx}`;
           }
-          safeMapping[safeKey] = v === null ? null : redactAuditText(v, op.column, known);
+          safeMapping[safeKey] =
+            v === null ? null : redactAuditText(v, op.column, known, shortPiiValues);
         }
         safeOp = {
           ...op,
           reason: safeReason,
           mapping: safeMapping,
           ...(op.whereSql !== undefined
-            ? { whereSql: redactAuditText(op.whereSql, "", known) }
+            ? {
+                whereSql: redactAuditText(
+                  redactSqlStringLiteralsForAudit(op.whereSql),
+                  "",
+                  known,
+                  shortPiiValues,
+                ),
+              }
             : {}),
         };
       }
@@ -173,14 +274,14 @@ export function sanitizeAuditOpAndDiffs(
         ...(op.sentinelValues
           ? {
               sentinelValues: op.sentinelValues.map((tok) =>
-                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known),
+                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known, shortPiiValues),
               ),
             }
           : {}),
         ...(op.excludeSentinels
           ? {
               excludeSentinels: op.excludeSentinels.map((tok) =>
-                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known),
+                colExcluded ? "[REDACTED]" : redactAuditText(tok, op.column, known, shortPiiValues),
               ),
             }
           : {}),
@@ -197,13 +298,18 @@ export function sanitizeAuditOpAndDiffs(
               rowIds: op.selector.rowIds.map((rid) => {
                 if (pkExcluded) return "[REDACTED]";
                 const str = String(rid);
-                const scrubbed = redactAuditText(str, primaryKey, known);
+                const scrubbed = redactAuditText(str, primaryKey, known, shortPiiValues);
                 return scrubbed !== str ? scrubbed : rid;
               }),
             }
           : {
               type: "sql" as const,
-              query: redactAuditText(op.selector.query, "", known),
+              query: redactAuditText(
+                redactSqlStringLiteralsForAudit(op.selector.query),
+                "",
+                known,
+                shortPiiValues,
+              ),
             };
       safeOp = {
         ...op,
@@ -227,10 +333,27 @@ export function sanitizeAuditOpAndDiffs(
     ...diff,
     primaryKeyValue: excludedSensitiveColumns.has(primaryKey)
       ? "[REDACTED]"
-      : (redactAuditCellValue(diff.primaryKeyValue, primaryKey, excludedSensitiveColumns, known) ??
-        diff.primaryKeyValue),
-    before: redactAuditCellValue(diff.before, diff.column, excludedSensitiveColumns, known),
-    after: redactAuditCellValue(diff.after, diff.column, excludedSensitiveColumns, known),
+      : (redactAuditCellValue(
+          diff.primaryKeyValue,
+          primaryKey,
+          excludedSensitiveColumns,
+          known,
+          shortPiiValues,
+        ) ?? diff.primaryKeyValue),
+    before: redactAuditCellValue(
+      diff.before,
+      diff.column,
+      excludedSensitiveColumns,
+      known,
+      shortPiiValues,
+    ),
+    after: redactAuditCellValue(
+      diff.after,
+      diff.column,
+      excludedSensitiveColumns,
+      known,
+      shortPiiValues,
+    ),
   }));
 
   return { op: safeOp, sampleDiffs };
@@ -239,14 +362,17 @@ export function sanitizeAuditOpAndDiffs(
 function sensitiveColumnsAndKnown(
   profile: TableProfile,
   overlays?: ProbePolicyOverlays,
-): { sensitive: Set<string>; known: KnownValues } {
+): { sensitive: Set<string>; known: KnownValues; shortPiiSet: Set<string> } {
   const candidates = new Map(profile.columns.map((c) => [c.name, [
     ...c.topValues.map((v) => v.value), ...c.patternSketch.flatMap((p) => p.examples),
     ...profile.sampleRows.map((r) => String(r[c.name] ?? "")),
   ]]));
   const known = new KnownValues();
+  const shortPiiSet = new Set<string>();
   for (const [column, values] of candidates) {
+    const hasKind = columnKind(column) !== undefined;
     for (const value of values) {
+      if (hasKind) addShortPiiValue(shortPiiSet, value);
       for (const hit of columnRules(value, column)) {
         known.add(value.slice(hit.start, hit.end), hit.kind);
       }
@@ -264,8 +390,11 @@ function sensitiveColumnsAndKnown(
     if (decision === "allow_expose" && policy?.stage === "enforced") sensitive.delete(column);
     // Pseudonymization is unavailable in this view: exclude the column fail-closed.
     if (decision === "force_exclude" || decision === "pseudonymize") sensitive.add(column);
+    if (sensitive.has(column)) {
+      for (const value of values) addShortPiiValue(shortPiiSet, value);
+    }
   }
-  return { sensitive, known };
+  return { sensitive, known, shortPiiSet };
 }
 
 interface PreparedSemanticGuard {
@@ -309,16 +438,6 @@ function prepareSemanticGuards(
   } catch (err) {
     fs.rmSync(tmpFile, { force: true });
     throw err;
-  }
-}
-
-function commitPreparedSemanticGuards(prepared: PreparedSemanticGuard): void {
-  if (prepared.shouldDelete) {
-    if (fs.existsSync(prepared.file)) fs.unlinkSync(prepared.file);
-    return;
-  }
-  if (prepared.tmpFile) {
-    fs.renameSync(prepared.tmpFile, prepared.file);
   }
 }
 
@@ -453,7 +572,7 @@ export async function compileVerifiedDuckDbGate(
   // Step 2: Seed sensitive columns & KnownValues from schema, sampled values, policy overlays, and explicit CLI overrides.
   // Non-sensitive columns without an enforced `allow_expose` policy are further checked via a single-pass
   // deterministic `valueRules` early-exit scan while streaming `raw_immutable_snapshot`.
-  const { sensitive: detectedSensitive, known } = sensitiveColumnsAndKnown(
+  const { sensitive: detectedSensitive, known, shortPiiSet } = sensitiveColumnsAndKnown(
     profile,
     params.policyOverlays,
   );
@@ -462,6 +581,16 @@ export async function compileVerifiedDuckDbGate(
       detectedSensitive.add(col);
     }
   }
+  const shortPiiSourceCols = new Set<string>(
+    profile.columns
+      .map((c) => c.name)
+      .filter((name) => {
+        if (name === "_row_id") return false;
+        const policy = params.policyOverlays?.columnPrivacy[name];
+        if (policy?.decision === "allow_expose" && policy.stage === "enforced") return false;
+        return Boolean(columnKind(name)) || detectedSensitive.has(name);
+      }),
+  );
   const columnKindCols = new Set<string>(
     profile.columns
       .map((c) => c.name)
@@ -591,6 +720,11 @@ export async function compileVerifiedDuckDbGate(
     for (const rawRow of sqliteStmt.iterate()) {
       const rec = rawRow as Record<string, unknown>;
       const rowId = Number(rec._row_id);
+      for (const col of shortPiiSourceCols) {
+        const val = rec[col];
+        if (val === null || val === undefined) continue;
+        addShortPiiValue(shortPiiSet, String(val));
+      }
       for (const col of columnKindCols) {
         const val = rec[col];
         if (val === null || val === undefined) continue;
@@ -610,7 +744,9 @@ export async function compileVerifiedDuckDbGate(
               for (const hit of hits) {
                 known.add(text.slice(hit.start, hit.end), hit.kind);
               }
+              addShortPiiValue(shortPiiSet, text);
               detectedSensitive.add(col);
+              shortPiiSourceCols.add(col);
               scanRemainingCols.delete(col);
             }
           }
@@ -628,13 +764,16 @@ export async function compileVerifiedDuckDbGate(
     }
     await flushRawBatch();
 
-    // Also register any PII values present in quarantined raw records so KnownValues catches them in reasons/diffs
+    // Also register any PII values present in quarantined raw records so KnownValues & shortPiiValues catch them in reasons/diffs
     for (const q of dryRun.quarantineEntries) {
       try {
         const parsedRaw = JSON.parse(q.rawRecordJson) as Record<string, unknown>;
         for (const [col, val] of Object.entries(parsedRaw)) {
           if (val === null || val === undefined || col === "_row_id") continue;
           const text = String(val);
+          if (shortPiiSourceCols.has(col) || detectedSensitive.has(col)) {
+            addShortPiiValue(shortPiiSet, text);
+          }
           for (const hit of columnRules(text, col)) {
             known.add(text.slice(hit.start, hit.end), hit.kind);
           }
@@ -646,6 +785,9 @@ export async function compileVerifiedDuckDbGate(
         // Ignore non-JSON raw record
       }
     }
+
+    // Sort longest-first so longer sensitive values match ahead of substrings
+    const shortPiiValues = [...shortPiiSet].sort((a, b) => b.length - a.length);
 
     // Finalize physical column exclusions after full-table deterministic value scan completes
     const excludedSensitiveCols = colNames.filter((name) => detectedSensitive.has(name));
@@ -680,8 +822,8 @@ export async function compileVerifiedDuckDbGate(
     for (const q of dryRun.quarantineEntries) {
       const safePkVal = detectedSensitive.has(profile.primaryKey)
         ? String(q.rowId)
-        : redactAuditText(q.primaryKeyValue, profile.primaryKey, known);
-      const safeReason = redactAuditText(q.reason, "", known);
+        : redactAuditText(q.primaryKeyValue, profile.primaryKey, known, shortPiiValues);
+      const safeReason = redactAuditText(q.reason, "", known, shortPiiValues);
       qTuples.push(
         `(${q.rowId}, ${sqlStringLiteral(safePkVal)}, ${sqlStringLiteral(q.findingId)}, ` +
           `${sqlStringLiteral(q.conflictKind)}, ${sqlStringLiteral(safeReason)}, ` +
@@ -957,6 +1099,7 @@ export async function compileVerifiedDuckDbGate(
         excludedSensitiveSet,
         profile.primaryKey,
         known,
+        shortPiiValues,
       );
       logs.push({
         occurredAt: parentCase?.updatedAt ?? verifiedAt,
@@ -1117,13 +1260,10 @@ export async function compileVerifiedDuckDbGate(
     await conn.run("COMMIT;");
     await conn.run("CHECKPOINT;");
 
-    // Close handles cleanly before atomically moving the compiled DuckDB file into place.
+    // Close handles cleanly before transactionally publishing all 3 gate artifacts
+    // (verified_gate.duckdb, clinic.semantic.yaml, gate_receipt.json) with backup + rollback on any failure.
     closeHandles();
     fs.rmSync(`${tmpDuckPath}.wal`, { force: true });
-    fs.renameSync(tmpDuckPath, absDuckPath);
-    fs.rmSync(`${absDuckPath}.wal`, { force: true });
-    commitPreparedSemanticGuards(preparedSemantic);
-    committed = true;
 
     const receipt = buildGateReceipt({
       gateVersion: GATE_VERSION,
@@ -1146,10 +1286,89 @@ export async function compileVerifiedDuckDbGate(
       maker: makerChecker.maker,
       checker: makerChecker.checker,
     });
-    const receiptPath = writeGateReceipt(
-      params.receiptPath ?? defaultReceiptPath(absDuckPath),
-      receipt,
-    );
+
+    const targetReceiptPath = path.resolve(params.receiptPath ?? defaultReceiptPath(absDuckPath));
+    fs.mkdirSync(path.dirname(targetReceiptPath), { recursive: true });
+    const publishNonce = `${process.pid}.${randomUUID()}`;
+    const tmpReceiptPath = `${targetReceiptPath}.${publishNonce}.tmp`;
+    const bakDuckPath = `${absDuckPath}.${publishNonce}.bak`;
+    const bakSemanticPath = `${preparedSemantic.file}.${publishNonce}.bak`;
+    const bakReceiptPath = `${targetReceiptPath}.${publishNonce}.bak`;
+
+    // Stage receipt JSON to temp file and fsync before moving any live artifact
+    const receiptFd = fs.openSync(tmpReceiptPath, "wx", 0o600);
+    try {
+      fs.writeFileSync(receiptFd, `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
+      fs.fsyncSync(receiptFd);
+    } finally {
+      fs.closeSync(receiptFd);
+    }
+
+    let movedDuckBak = false;
+    let movedSemanticBak = false;
+    let movedReceiptBak = false;
+    let placedDuck = false;
+    let placedSemantic = false;
+    let placedReceipt = false;
+
+    try {
+      // Phase 1: Back up any pre-existing live artifacts
+      if (fs.existsSync(absDuckPath)) {
+        fs.renameSync(absDuckPath, bakDuckPath);
+        movedDuckBak = true;
+      }
+      if (fs.existsSync(preparedSemantic.file)) {
+        fs.renameSync(preparedSemantic.file, bakSemanticPath);
+        movedSemanticBak = true;
+      }
+      if (fs.existsSync(targetReceiptPath)) {
+        if (fs.statSync(targetReceiptPath).isDirectory()) {
+          throw new Error(`EISDIR: receipt path is a directory: ${targetReceiptPath}`);
+        }
+        fs.renameSync(targetReceiptPath, bakReceiptPath);
+        movedReceiptBak = true;
+      }
+
+      // Phase 2: Publish all three staged artifacts
+      fs.renameSync(tmpDuckPath, absDuckPath);
+      placedDuck = true;
+      fs.rmSync(`${absDuckPath}.wal`, { force: true });
+
+      if (!preparedSemantic.shouldDelete && preparedSemantic.tmpFile) {
+        fs.renameSync(preparedSemantic.tmpFile, preparedSemantic.file);
+        placedSemantic = true;
+      }
+
+      fs.renameSync(tmpReceiptPath, targetReceiptPath);
+      placedReceipt = true;
+      committed = true;
+
+      // Phase 3: Remove backups after full 3-artifact publication succeeds
+      if (movedDuckBak) fs.rmSync(bakDuckPath, { force: true });
+      if (movedSemanticBak) fs.rmSync(bakSemanticPath, { force: true });
+      if (movedReceiptBak) fs.rmSync(bakReceiptPath, { force: true });
+    } catch (publishErr) {
+      // Transactional rollback: undo any placed artifacts and restore all backups cleanly
+      const restoreFile = (placed: boolean, target: string, hadBak: boolean, bak: string): void => {
+        try {
+          if (placed && fs.existsSync(target)) {
+            fs.rmSync(target, { force: true });
+          }
+          if (hadBak && fs.existsSync(bak)) {
+            fs.renameSync(bak, target);
+          }
+        } catch {
+          // Best-effort rollback for remaining files
+        }
+      };
+      restoreFile(placedReceipt, targetReceiptPath, movedReceiptBak, bakReceiptPath);
+      restoreFile(placedSemantic, preparedSemantic.file, movedSemanticBak, bakSemanticPath);
+      restoreFile(placedDuck, absDuckPath, movedDuckBak, bakDuckPath);
+      fs.rmSync(tmpReceiptPath, { force: true });
+      throw publishErr;
+    }
+
+    const receiptPath = targetReceiptPath;
 
     return {
       duckdbPath: absDuckPath,

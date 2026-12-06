@@ -34,6 +34,9 @@ const DEFAULT_SENTINEL_LOWER = new Set(
 interface ColumnSentinelAnalysis {
   includeTokens: string[];
   excludeTokens: string[];
+  unresolvedAmbiguousTokens: string[];
+  hasUnresolvedAmbiguous: boolean;
+  hasUnambiguousOrIncluded: boolean;
   isAmbiguousOnly: boolean;
 }
 
@@ -97,7 +100,7 @@ function analyzeColumnSentinels(
     if (typeof val === "string" && val.trim() !== "") observed.add(val.trim());
   }
 
-  let hasAmbiguous = false;
+  const unresolvedAmbiguousMap = new Map<string, string>();
   let hasUnambiguous = false;
   let hasExplicitInclude = false;
 
@@ -113,14 +116,21 @@ function analyzeColumnSentinels(
       continue;
     }
     if (AMBIGUOUS_SENTINEL_LOWER.has(lower)) {
-      hasAmbiguous = true;
+      unresolvedAmbiguousMap.set(lower, token);
     }
   }
+
+  const unresolvedAmbiguousTokens = [...unresolvedAmbiguousMap.values()];
+  const hasUnresolvedAmbiguous = unresolvedAmbiguousTokens.length > 0;
+  const hasUnambiguousOrIncluded = hasUnambiguous || hasExplicitInclude;
 
   return {
     includeTokens: [...includedMap.values()],
     excludeTokens: [...excludedMap.values()],
-    isAmbiguousOnly: hasAmbiguous && !hasUnambiguous && !hasExplicitInclude,
+    unresolvedAmbiguousTokens,
+    hasUnresolvedAmbiguous,
+    hasUnambiguousOrIncluded,
+    isAmbiguousOnly: hasUnresolvedAmbiguous && !hasUnambiguousOrIncluded,
   };
 }
 
@@ -244,10 +254,10 @@ export function buildGateCaseFiles(
         (c) => c !== "_row_id" && c !== profile.primaryKey,
       );
       if (droppable.length > 0) {
-        const allSentinelAmbiguousOnly =
+        const allSentinelHasAmbiguous =
           f.id === "nonai-all-sentinel-empty-col" &&
-          droppable.some((c) => analyzeColumnSentinels(profile, f, c, options?.rules).isAmbiguousOnly);
-        routingGate = allSentinelAmbiguousOnly ? "hold_for_human" : "auto_recommend";
+          droppable.some((c) => analyzeColumnSentinels(profile, f, c, options?.rules).hasUnresolvedAmbiguous);
+        routingGate = allSentinelHasAmbiguous ? "hold_for_human" : "auto_recommend";
         candidateOptions.push({
           key: "A",
           label: `在可信视图中物理剥离冗余/技术列 [${droppable.join(", ")}]`,
@@ -299,22 +309,62 @@ export function buildGateCaseFiles(
     ) {
       const colName = f.columns[0];
       const sentinelInfo = analyzeColumnSentinels(profile, f, colName, options?.rules);
-      routingGate = sentinelInfo.isAmbiguousOnly ? "hold_for_human" : "auto_recommend";
-      candidateOptions.push({
-        key: "A",
-        label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
-        ops: [
-          {
-            op: "NormalizeColumnFormat",
-            findingId: f.id,
-            column: colName,
-            rule: "sentinel_to_null",
-            ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
-            ...(sentinelInfo.excludeTokens.length > 0 ? { excludeSentinels: sentinelInfo.excludeTokens } : {}),
-            reason: f.title,
-          },
-        ],
-      });
+      if (sentinelInfo.hasUnresolvedAmbiguous && sentinelInfo.hasUnambiguousOrIncluded) {
+        // Mixed unambiguous + unresolved ambiguous sentinels (e.g. "未知" + "无"):
+        // Never auto-approve converting ambiguous tokens; hold for human with Option A (unambiguous only) vs Option B (all).
+        routingGate = "hold_for_human";
+        const excludeWithAmbiguous = dedupeNonEmpty([
+          ...sentinelInfo.excludeTokens,
+          ...sentinelInfo.unresolvedAmbiguousTokens,
+        ]);
+        candidateOptions.push({
+          key: "A",
+          label: `仅将列「${colName}」中的无歧义伪空值归一为 NULL（保留 ${sentinelInfo.unresolvedAmbiguousTokens.map((t) => `'${t}'`).join("/")} 原值）`,
+          ops: [
+            {
+              op: "NormalizeColumnFormat",
+              findingId: f.id,
+              column: colName,
+              rule: "sentinel_to_null",
+              ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
+              excludeSentinels: excludeWithAmbiguous,
+              reason: f.title,
+            },
+          ],
+        });
+        candidateOptions.push({
+          key: "B",
+          label: `将列「${colName}」中全部伪空值（含 ${sentinelInfo.unresolvedAmbiguousTokens.map((t) => `'${t}'`).join("/")}）归一为规范 NULL`,
+          ops: [
+            {
+              op: "NormalizeColumnFormat",
+              findingId: f.id,
+              column: colName,
+              rule: "sentinel_to_null",
+              ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
+              ...(sentinelInfo.excludeTokens.length > 0 ? { excludeSentinels: sentinelInfo.excludeTokens } : {}),
+              reason: f.title,
+            },
+          ],
+        });
+      } else {
+        routingGate = sentinelInfo.hasUnresolvedAmbiguous ? "hold_for_human" : "auto_recommend";
+        candidateOptions.push({
+          key: "A",
+          label: `将列「${colName}」中的伪空值占位词（「暂无*」「未知」等）归一为规范 NULL`,
+          ops: [
+            {
+              op: "NormalizeColumnFormat",
+              findingId: f.id,
+              column: colName,
+              rule: "sentinel_to_null",
+              ...(sentinelInfo.includeTokens.length > 0 ? { sentinelValues: sentinelInfo.includeTokens } : {}),
+              ...(sentinelInfo.excludeTokens.length > 0 ? { excludeSentinels: sentinelInfo.excludeTokens } : {}),
+              reason: f.title,
+            },
+          ],
+        });
+      }
     }
 
     if (isDeterministicProbe && f.id === "nonai-exact-dup-rows" && !isUnverifiedCritic) {
@@ -384,7 +434,12 @@ export function buildGateCaseFiles(
       (!isMetricMix || explicitQuarantine) &&
       f.affectedCount < profile.rowCount
     ) {
-      const qKey = candidateOptions.length === 0 ? "Q" : "B";
+      const qKey =
+        candidateOptions.length === 0
+          ? "Q"
+          : candidateOptions.length === 1
+            ? "B"
+            : "C";
       candidateOptions.push({
         key: qKey,
         label: `物理隔离该 ${f.affectedCount} 行冲突/存疑记录至 quarantine_conflicts（严禁臆测覆盖真值）`,
@@ -526,12 +581,19 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
   });
 }
 
-export function reconcileStudioCases(cases: readonly Case[], baseline: readonly GateCaseFile[]): {cases: GateCaseFile[]; newCases: GateCaseFile[]} {
+export function reconcileStudioCases(
+  cases: readonly Case[],
+  baseline: readonly GateCaseFile[],
+  options?: { activeRules?: readonly ClinicRule[]; allowRuleSuppressed?: boolean },
+): {cases: GateCaseFile[]; newCases: GateCaseFile[]} {
   const baselineById = new Map(baseline.map((c) => [c.findingId, c]));
   const suppressed = cases.filter((c) => !c.findingId || !baselineById.has(c.findingId));
-  // Superseded findings (including previously QUARANTINED / APPROVED / COMPILED cases eliminated by newly enforced rules)
-  // are safely dropped/archived on recompilation; only unready/drifted states block reconciliation.
-  const unsafe = suppressed.find((c) => ['STALE', 'DETECTED', 'TRIALED'].includes(c.status));
+  const allowRuleSuppressed =
+    options?.allowRuleSuppressed === true || Boolean(options?.activeRules && options.activeRules.length > 0);
+  const safeSuppressedStatuses = allowRuleSuppressed
+    ? ['ARCHIVED', 'REJECTED', 'RULE_DRAFTED', 'AUTO_APPROVED', 'AWAITING_HUMAN', 'QUARANTINED', 'APPROVED', 'COMPILED']
+    : ['ARCHIVED', 'REJECTED', 'RULE_DRAFTED', 'AUTO_APPROVED', 'AWAITING_HUMAN'];
+  const unsafe = suppressed.find((c) => !safeSuppressedStatuses.includes(c.status));
   if (unsafe) {
     throw new ContractError(
       'ILLEGAL_TRANSITION',
@@ -539,6 +601,7 @@ export function reconcileStudioCases(cases: readonly Case[], baseline: readonly 
     );
   }
 
+  const existingCaseIds = new Set(cases.map((c) => c.caseId));
   const retained: Case[] = [];
   const reopened: GateCaseFile[] = [];
   const represented = new Set<string>();
@@ -552,8 +615,19 @@ export function reconcileStudioCases(cases: readonly Case[], baseline: readonly 
       typeof c.uiHints?.affectedCount === 'number' &&
       c.uiHints.affectedCount !== base.affectedCount
     ) {
+      let reopenedId = base.caseId;
+      if (existingCaseIds.has(reopenedId)) {
+        reopenedId = `${base.caseId}-reopened-${base.affectedCount}`;
+        let suffix = 2;
+        while (existingCaseIds.has(reopenedId)) {
+          reopenedId = `${base.caseId}-reopened-${base.affectedCount}-${suffix}`;
+          suffix += 1;
+        }
+      }
+      existingCaseIds.add(reopenedId);
       reopened.push({
         ...base,
+        caseId: reopenedId,
         status: 'pending_review',
         actor: 'unassigned',
         selectedOptionKey: null,
@@ -564,8 +638,9 @@ export function reconcileStudioCases(cases: readonly Case[], baseline: readonly 
     retained.push(c);
   }
 
-  const newCases = baseline.filter((c) => !represented.has(c.findingId));
-  return {cases: [...studioCasesToGate(retained, baseline), ...reopened, ...newCases], newCases};
+  const brandNew = baseline.filter((c) => !represented.has(c.findingId));
+  const newCases = [...reopened, ...brandNew];
+  return {cases: [...studioCasesToGate(retained, baseline), ...newCases], newCases};
 }
 
 /**
@@ -684,10 +759,12 @@ export function collectApprovedRepairOps(cases: GateCaseFile[]): RepairOp[] {
 export function appendHumanGoldenRegression(
   jsonlPath: string,
   cases: GateCaseFile[],
+  options?: { datasetKey?: string },
 ): number {
   const humanCases = cases.filter((c) => c.actor === "human-operator");
   if (humanCases.length === 0) return 0;
   const store = new RuleStore(path.dirname(jsonlPath), {regressionPath: jsonlPath});
+  const datasetKey = options?.datasetKey?.trim() || undefined;
   for (const c of humanCases) {
     const decision =
       c.status === "quarantined"
@@ -742,7 +819,7 @@ export function appendHumanGoldenRegression(
     const finalPreserved = dedupeNonEmpty(preservedTokens);
     const finalTreated = dedupeNonEmpty(treatedAsSentinel);
 
-    // 2. Numeric verdict (`numericVerdict`)
+    // 2. Numeric verdict (`numericVerdict`) — negation-aware: disallow cues take precedence over allow cues
     let numericVerdict:
       | { column: string; allowZero?: boolean; allowSciNotation?: boolean; min?: number; max?: number }
       | undefined;
@@ -751,15 +828,27 @@ export function appendHumanGoldenRegression(
       const nv: { column: string; allowZero?: boolean; allowSciNotation?: boolean; min?: number; max?: number } = {
         column: primaryCol,
       };
-      if (
+      const disallowZeroRe =
+        /(?:不允许为?\s*0|不得为?\s*0|不能为?\s*0|禁止为?\s*0|不为?\s*0|不能等于\s*0|不允许为?\s*零|不得为?\s*零|不能为?\s*零|disallow\s*zero|disallowZero)/i;
+      const allowZeroRe =
+        /(?:允许为?\s*0|允许为?\s*零|0\s*元?\s*(?:表示|代表|是)?\s*(?:免费|有效|合法|正常)|allowZero)/i;
+      if (disallowZeroRe.test(rationale)) {
+        nv.allowZero = false;
+      } else if (
         (c.findingId.startsWith("nonai-zero-sentinel-") && decision === "skipped") ||
-        /(?:允许为?\s*0|允许为?\s*零|0\s*元?\s*(?:表示|代表|是)?\s*(?:免费|有效|合法|正常)|allowZero)/i.test(rationale)
+        allowZeroRe.test(rationale)
       ) {
         nv.allowZero = true;
       }
-      if (
+
+      const disallowSciRe =
+        /(?:不允许科学计数|不得科学计数|不能科学计数|禁止科学计数|不允许科学记数|不得科学记数|不能科学记数|disallowSciNotation)/i;
+      const allowSciRe = /(?:允许科学计数|保留科学计数|允许科学记数|保留科学记数|allowSciNotation)/i;
+      if (disallowSciRe.test(rationale)) {
+        nv.allowSciNotation = false;
+      } else if (
         (c.findingId.startsWith("nonai-sci-notation-") && decision === "skipped") ||
-        /(?:允许科学计数|保留科学计数|allowSciNotation)/i.test(rationale)
+        allowSciRe.test(rationale)
       ) {
         nv.allowSciNotation = true;
       }
@@ -785,23 +874,24 @@ export function appendHumanGoldenRegression(
       }
     }
 
-    // 3. Privacy decision (`privacyDecision`)
+    // 3. Privacy decision (`privacyDecision`) — negation-aware: deny cues take precedence over allow cues
     let privacyDecision: "force_exclude" | "pseudonymize" | "allow_expose" | undefined;
+    const denyExposeRe =
+      /(?:不要放开|不得放开|禁止放开|不能放开|不可放开|不允许放开|禁止暴露|不得暴露|不要暴露|不能暴露|不允许暴露|禁止展示|不得展示|禁止公开|不得公开|不可公开|强制排除|必须脱敏|force_exclude)/i;
+    const allowExposeRe =
+      /(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|不脱敏|allow_expose)/i;
     if (
       c.columns.length > 0 &&
-      /(?:假名|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|不要放开|禁止放开|放开.*原值|允许展示|允许公开|允许暴露|禁止暴露|强制排除|allow_expose|force_exclude)/i.test(
-        rationale,
-      )
+      (denyExposeRe.test(rationale) ||
+        /(?:假名|hmac|pseudonym|脱敏|屏蔽|剥离.*敏感|敏感列|隐私|放开.*原值|允许展示|允许公开|允许暴露|allow_expose)/i.test(
+          rationale,
+        ))
     ) {
       if (/(?:假名|hmac|pseudonym)/i.test(rationale)) {
         privacyDecision = "pseudonymize";
-      } else if (
-        /(?:不要放开|不得放开|禁止放开|不能放开|禁止暴露|不得暴露|不要暴露|禁止公开|强制排除|必须脱敏|force_exclude)/i.test(
-          rationale,
-        )
-      ) {
+      } else if (denyExposeRe.test(rationale)) {
         privacyDecision = "force_exclude";
-      } else if (/(?:放开|豁免脱敏|保留原值|允许展示|允许公开|允许暴露|不是敏感|不脱敏|allow_expose)/i.test(rationale)) {
+      } else if (allowExposeRe.test(rationale)) {
         privacyDecision = "allow_expose";
       }
     }
@@ -842,6 +932,7 @@ export function appendHumanGoldenRegression(
     store.appendRegression({
       recordedAt: c.updatedAt,
       sourceSha256: c.sourceSha256,
+      ...(datasetKey ? { datasetKey } : {}),
       caseId: c.caseId,
       findingId: c.findingId,
       kind: c.kind,

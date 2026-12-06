@@ -90,7 +90,6 @@ const SAFE_WHERE_KEYWORDS = new Set([
   "true",
   "false",
   "like",
-  "ilike",
   "glob",
   "between",
   "case",
@@ -121,7 +120,6 @@ const SAFE_WHERE_FUNCTIONS = new Set([
   "instr",
   "replace",
   "cast",
-  "try_cast",
 ]);
 
 const SAFE_CAST_TYPES = new Set([
@@ -989,6 +987,115 @@ export function previewRepairOpsWithSavepoint(
 }
 
 /**
+ * Rewrite column references inside a validated `MapDictionaryValue.whereSql` predicate so
+ * that DuckDB's single-SELECT projection sees the accumulated column expressions produced
+ * by earlier column-level RepairOps (matching SQLite's sequential `projected_dataset` updates).
+ * Single-quoted string literals, function names, SQL keywords, and CAST type names are never rewritten.
+ */
+function rewriteWhereSqlWithProjections(
+  whereSql: string,
+  exprByCol: ReadonlyMap<string, string>,
+): string {
+  const lowerLookup = new Map<string, { col: string; expr: string }>();
+  for (const [col, expr] of exprByCol.entries()) {
+    const key = col.toLowerCase();
+    if (!lowerLookup.has(key)) lowerLookup.set(key, { col, expr });
+  }
+  const resolveExpr = (ident: string): string | undefined => {
+    const exact = exprByCol.get(ident);
+    if (exact !== undefined) {
+      return exact !== quoteIdent(ident) ? `(${exact})` : undefined;
+    }
+    const ci = lowerLookup.get(ident.toLowerCase());
+    if (ci && ci.expr !== quoteIdent(ci.col)) {
+      return `(${ci.expr})`;
+    }
+    return undefined;
+  };
+
+  let out = "";
+  let i = 0;
+  let prevWordLower = "";
+
+  const peekNextNonWs = (from: number): string | undefined => {
+    let k = from;
+    while (k < whereSql.length && /\s/.test(whereSql[k])) k += 1;
+    return whereSql[k];
+  };
+
+  while (i < whereSql.length) {
+    const ch = whereSql[i];
+    if (/\s/.test(ch)) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < whereSql.length) {
+        if (whereSql[j] === "'") {
+          if (whereSql[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += whereSql.slice(i, j);
+      prevWordLower = "";
+      i = j;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let inner = "";
+      while (j < whereSql.length) {
+        if (whereSql[j] === '"') {
+          if (whereSql[j + 1] === '"') {
+            inner += '"';
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        inner += whereSql[j];
+        j += 1;
+      }
+      const nextCh = peekNextNonWs(j);
+      const replaced = nextCh === "(" ? undefined : resolveExpr(inner);
+      out += replaced ?? whereSql.slice(i, j);
+      prevWordLower = "";
+      i = j;
+      continue;
+    }
+    if (/[\p{L}_]/u.test(ch)) {
+      const m = /^[\p{L}\p{N}_]+/u.exec(whereSql.slice(i));
+      const word = m ? m[0] : ch;
+      const lower = word.toLowerCase();
+      const j = i + word.length;
+      const nextCh = peekNextNonWs(j);
+      const isFuncCall = nextCh === "(";
+      const isCastType = prevWordLower === "as" && SAFE_CAST_TYPES.has(lower);
+      const isKeyword = SAFE_WHERE_KEYWORDS.has(lower);
+      const replaced =
+        isFuncCall || isCastType || isKeyword ? undefined : resolveExpr(word);
+      out += replaced ?? word;
+      prevWordLower = lower;
+      i = j;
+      continue;
+    }
+    out += ch;
+    prevWordLower = "";
+    i += 1;
+  }
+
+  return out;
+}
+
+/**
  * Compile approved column-level RepairOps into portable SQL SELECT projection expressions
  * for materializing `_repaired_stage_table` inside Verified DuckDB.
  */
@@ -1013,7 +1120,10 @@ export function compileRepairedColumnProjections(
       exprByCol.set(op.column, nextExpr);
     } else if (op.op === "MapDictionaryValue") {
       const prevExpr = exprByCol.get(op.column) ?? quoteIdent(op.column);
-      const { nextExpr } = buildMapDictionarySqlExpr(prevExpr, op.mapping, op.whereSql);
+      const effectiveWhere = op.whereSql?.trim()
+        ? rewriteWhereSqlWithProjections(op.whereSql, exprByCol)
+        : undefined;
+      const { nextExpr } = buildMapDictionarySqlExpr(prevExpr, op.mapping, effectiveWhere);
       exprByCol.set(op.column, nextExpr);
     }
   }

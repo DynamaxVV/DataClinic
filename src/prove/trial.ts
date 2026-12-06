@@ -27,6 +27,14 @@ function singleSelect(sql:string):boolean {
 function extractReferencedColumnsFromSql(sql: string, knownColumns: readonly string[]): string[] {
   const knownSet = new Set(knownColumns.filter((c) => c !== '_row_id'));
   if (knownSet.size === 0) return [];
+  const canonicalByLower = new Map<string, string>();
+  for (const col of knownSet) {
+    const key = col.toLowerCase();
+    if (!canonicalByLower.has(key)) canonicalByLower.set(key, col);
+  }
+  const resolveCanonical = (ident: string): string | undefined =>
+    knownSet.has(ident) ? ident : canonicalByLower.get(ident.toLowerCase());
+
   const referenced = new Set<string>();
   let i = 0;
   while (i < sql.length) {
@@ -68,15 +76,16 @@ function extractReferencedColumnsFromSql(sql: string, knownColumns: readonly str
         ident += sql[i];
         i += 1;
       }
-      if (knownSet.has(ident)) referenced.add(ident);
+      const matched = resolveCanonical(ident);
+      if (matched) referenced.add(matched);
       continue;
     }
-    if (/[A-Za-z_\u4e00-\u9fff]/.test(c)) {
-      let end = i + 1;
-      while (end < sql.length && /[A-Za-z0-9_\u4e00-\u9fff]/.test(sql[end])) end += 1;
-      const ident = sql.slice(i, end);
-      if (knownSet.has(ident)) referenced.add(ident);
-      i = end;
+    if (/[\p{L}_]/u.test(c)) {
+      const m = /^[\p{L}\p{N}_]+/u.exec(sql.slice(i));
+      const ident = m ? m[0] : c;
+      const matched = resolveCanonical(ident);
+      if (matched) referenced.add(matched);
+      i += ident.length;
       continue;
     }
     i += 1;
@@ -84,25 +93,20 @@ function extractReferencedColumnsFromSql(sql: string, knownColumns: readonly str
   return [...referenced];
 }
 function orderOpsForTrial(ops: readonly RepairOp[]): RepairOp[] {
-  let lastDedupIdx = -1;
-  for (let i = 0; i < ops.length; i += 1) {
-    if (ops[i].op === 'DeduplicateExactRows') lastDedupIdx = i;
-  }
-  if (lastDedupIdx === -1) return [...ops];
-  const deferredDrops: RepairOp[] = [];
-  const ordered: RepairOp[] = [];
-  for (let i = 0; i < ops.length; i += 1) {
-    const op = ops[i];
-    if (i < lastDedupIdx && op.op === 'DropRedundantColumns') {
-      deferredDrops.push(op);
-      continue;
-    }
-    ordered.push(op);
-    if (i === lastDedupIdx && deferredDrops.length > 0) {
-      ordered.push(...deferredDrops);
+  // Execute row-partitioning ops (QuarantineRows, DeduplicateExactRows) against untouched raw
+  // snapshot rows before column normalizations or column drops so repairs cannot manufacture
+  // synthetic duplicates and column drops cannot break dedup, while preserving caller order
+  // between QuarantineRows and DeduplicateExactRows.
+  const rowPartitionOps: RepairOp[] = [];
+  const columnTransformOps: RepairOp[] = [];
+  for (const op of ops) {
+    if (op.op === 'QuarantineRows' || op.op === 'DeduplicateExactRows') {
+      rowPartitionOps.push(op);
+    } else {
+      columnTransformOps.push(op);
     }
   }
-  return ordered;
+  return [...rowPartitionOps, ...columnTransformOps];
 }
 function select(db:DatabaseSync,sql:string,primaryKey:string): {rows:Row[];key:string} {
   if(!singleSelect(sql)) throw new ContractError('SCHEMA_INVALID','Expected single read-only selector');
