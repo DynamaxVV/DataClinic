@@ -92,10 +92,19 @@ function extractSentinelTokensFromRationale(
   rationale: string,
   profile: TableProfile,
   column: string,
+  finding?: VerifiedFinding,
 ): string[] {
   const colNames = new Set(profile.columns.map((c) => c.name));
   const quoted = extractQuotedTokens(rationale).filter((t) => !colNames.has(t));
   if (quoted.length > 0) return quoted;
+
+  // Zero-sentinel findings naturally discuss 0 / 零值 without requiring quotes
+  if (
+    finding?.id.startsWith("nonai-zero-sentinel-") &&
+    (/(?:^|[^\d.])0(?:\.0+)?(?:[^\d.]|$)/.test(rationale) || rationale.includes("零"))
+  ) {
+    return ["0"];
+  }
 
   // Fallback: detect known sentinel tokens mentioned verbatim in rationale
   const lower = rationale.toLowerCase();
@@ -274,8 +283,25 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
     });
   }
 
+  // Parse numeric bounds ahead of sentinel_override so explicit numeric constraints (e.g. "不能为0")
+  // route to numeric_guard, while "零值/0 为真实业务值，保留" on zero-sentinel routes to sentinel_override.
+  const bounds = parseNumericBounds(rationale);
+  const hasNumericBounds =
+    bounds.min !== undefined ||
+    bounds.max !== undefined ||
+    bounds.disallowZero === true ||
+    bounds.disallowSciNotation === true;
+
   // 3. sentinel_override
+  const isZeroSentinelFinding = Boolean(input.finding?.id.startsWith("nonai-zero-sentinel-"));
+  const isZeroKeepIntent =
+    isZeroSentinelFinding &&
+    !bounds.disallowZero &&
+    /(?:不是缺|不是缺失|不是空|不是伪空|不要转|别转|保留|有效值|真实|合法|合理|正常|允许为\s*0|允许为\s*零|not\s+missing|exclude)/i.test(
+      rationale,
+    );
   const isSentinelExclude =
+    isZeroKeepIntent ||
     /(?:不是缺|不是缺失|不是空|不是伪空|不要转.*空|别转成?空|不要转.*null|别转.*null|表示不适用|保留原值|保留.*不转|有效值|not\s+missing|exclude)/i.test(
       rationale,
     );
@@ -284,23 +310,25 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
       rationale,
     );
   if (
-    isSentinelExclude ||
-    isSentinelInclude ||
+    (!bounds.disallowZero && (isSentinelExclude || isSentinelInclude)) ||
     input.finding?.id.startsWith("nonai-sentinel-") ||
     input.finding?.id === "nonai-all-sentinel-empty-col"
   ) {
-    const col = resolveTargetColumn(input, (c) => c.inferredType === "text");
+    const col = resolveTargetColumn(
+      input,
+      (c) => (isZeroSentinelFinding ? c.inferredType === "float" || c.inferredType === "int" : c.inferredType === "text"),
+    );
     if (!col) {
       throw new ContractError(
         "SCHEMA_INVALID",
         "Cannot resolve target column for sentinel_override",
       );
     }
-    const tokens = extractSentinelTokensFromRationale(rationale, input.profile, col);
+    const tokens = extractSentinelTokensFromRationale(rationale, input.profile, col, input.finding);
     if (tokens.length === 0) {
       throw new ContractError(
         "SCHEMA_INVALID",
-        "Cannot extract sentinel token(s) from rationale; wrap target token in quotes (e.g. '无')",
+        "无法从理由中提取占位词，请用引号标出目标值（例如 '无' 或 '0'）(Cannot extract sentinel token(s) from rationale)",
       );
     }
     if (isSentinelInclude && !isSentinelExclude) {
@@ -322,12 +350,6 @@ export function distillRuleOffline(input: DistillRuleInput): ClinicRule {
   }
 
   // 4. numeric_guard
-  const bounds = parseNumericBounds(rationale);
-  const hasNumericBounds =
-    bounds.min !== undefined ||
-    bounds.max !== undefined ||
-    bounds.disallowZero === true ||
-    bounds.disallowSciNotation === true;
   if (hasNumericBounds || input.finding?.id.startsWith("nonai-sci-notation-")) {
     const col = resolveTargetColumn(
       input,

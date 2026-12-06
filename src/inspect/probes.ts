@@ -115,6 +115,7 @@ interface EffectiveSentinelSpec {
   hasCustomInclude: boolean;
   appliedRuleIds: string[];
   hasAnySentinel: boolean;
+  excludedTokens: Set<string>;
 }
 
 function buildEffectiveSentinelSpec(
@@ -161,6 +162,7 @@ function buildEffectiveSentinelSpec(
       hasCustomInclude,
       appliedRuleIds,
       hasAnySentinel: false,
+      excludedTokens: excluded,
     };
   }
 
@@ -174,6 +176,7 @@ function buildEffectiveSentinelSpec(
     hasCustomInclude,
     appliedRuleIds,
     hasAnySentinel: true,
+    excludedTokens: excluded,
   };
 }
 
@@ -655,31 +658,37 @@ export async function runDeterministicProbes(
         verified.routingGate = "auto_recommend";
         findings.push(verified);
       } else {
-        const zeroWhere = `TRIM(${colId}) IN ('0', '0.0', '0.00')`;
-        const zeroCnt = Number(
-          (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${zeroWhere})`, 1)).rows[0]
-            ?.cnt ?? 0,
+        const zeroSpec = buildEffectiveSentinelSpec(col.name, colId, activeRules);
+        const zeroLiterals = ["0", "0.0", "0.00"].filter(
+          (lit) => !zeroSpec.excludedTokens.has(lit) && !zeroSpec.excludedTokens.has("0"),
         );
-        if (
-          zeroCnt >= minZeroCnt &&
-          zeroCnt / profile.rowCount >= 0.1 &&
-          (realFractionCnt > 0 || floatBucket.ratio >= 0.1)
-        ) {
-          const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
-          const draft: FindingDraft = {
-            id: `nonai-zero-sentinel-${col.name}`,
-            kind: "field_pollution",
-            tier: "deterministic",
-            severity: "medium",
-            columns: [col.name],
-            title: `连续数值/坐标列「${col.name}」大量填充字面量 '0' 作为缺失占位`,
-            selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${zeroWhere}` },
-            rootCause: `真实小数列中出现 ${zeroCnt} 行字面量 '0' / '0.0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
-            suggestion: "确认 '0' 是否代表缺失，在数值聚合或地图展示前转为 NULL。",
-          };
-          const verified = await ws.verifyDraft(draft);
-          verified.routingGate = "hold_for_human";
-          findings.push(verified);
+        if (zeroLiterals.length > 0) {
+          const zeroWhere = `TRIM(${colId}) IN (${zeroLiterals.map(sqlLiteral).join(", ")})`;
+          const zeroCnt = Number(
+            (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${zeroWhere})`, 1)).rows[0]
+              ?.cnt ?? 0,
+          );
+          if (
+            zeroCnt >= minZeroCnt &&
+            zeroCnt / profile.rowCount >= 0.1 &&
+            (realFractionCnt > 0 || floatBucket.ratio >= 0.1)
+          ) {
+            const sliceNote = await findSliceConcentration(ws, zeroWhere, [col.name]);
+            const draft: FindingDraft = {
+              id: `nonai-zero-sentinel-${col.name}`,
+              kind: "field_pollution",
+              tier: "deterministic",
+              severity: "medium",
+              columns: [col.name],
+              title: `连续数值/坐标列「${col.name}」大量填充字面量 '0' 作为缺失占位`,
+              selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${zeroWhere}` },
+              rootCause: `真实小数列中出现 ${zeroCnt} 行字面量 '0' / '0.0'，疑似多源合并时将缺失值填零。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+              suggestion: "确认 '0' 是否代表缺失，在数值聚合或地图展示前转为 NULL。",
+            };
+            const verified = await ws.verifyDraft(draft);
+            verified.routingGate = "hold_for_human";
+            findings.push(verified);
+          }
         }
       }
     } else if (col.inferredType === "text" && (intBucket || floatBucket)) {

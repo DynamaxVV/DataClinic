@@ -137,6 +137,7 @@ function checkContradiction(
       const targetsCol =
         entry.columns.includes(rule.column) ||
         entry.findingId === `nonai-sentinel-${rule.column}` ||
+        entry.findingId === `nonai-zero-sentinel-${rule.column}` ||
         (entry.findingId === "nonai-all-sentinel-empty-col" && entry.columns.includes(rule.column));
       if (!targetsCol) return null;
 
@@ -152,6 +153,7 @@ function checkContradiction(
         if (
           treated.length === 0 &&
           (entry.findingId === `nonai-sentinel-${rule.column}` ||
+            entry.findingId === `nonai-zero-sentinel-${rule.column}` ||
             entry.findingId === "nonai-all-sentinel-empty-col")
         ) {
           return `历史裁决已批准对列「${rule.column}」执行伪空值转空（${entry.findingId}），与新规则 excludeTokens 冲突`;

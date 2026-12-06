@@ -619,6 +619,7 @@ tr:last-child td { border-bottom: none; }
 .rm-v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .rm-v.bad { color: var(--bad); }
 .rm-v.ok { color: var(--ok); }
+.rm-v.warn { color: var(--warn); }
 .code-pre {
   margin: 0;
   padding: 10px;
@@ -1016,6 +1017,7 @@ const STUDIO_APP_SCRIPT = `(() => {
   };
   const REJECT_PRESETS = [
     "「无」为合法业务值，保留原值",
+    "「0」为真实业务值，不是缺失，保留原值",
     "同标段合法多期签署，勿自动合并",
     "跨量纲指标，禁止直接求和"
   ];
@@ -1365,12 +1367,20 @@ const STUDIO_APP_SCRIPT = `(() => {
       const awaiting = state.cases.filter((x) => x.status === "AWAITING_HUMAN" || x.status === "RULE_DRAFTED").length;
       const quarantined = state.cases.filter((x) => x.status === "QUARANTINED").length;
       const approved = state.cases.filter((x) => x.status === "APPROVED" || x.status === "AUTO_APPROVED" || x.status === "COMPILED").length;
-      const rules = (state.rules || []).filter((r) => r.stage === "canary" || r.stage === "enforced").length;
+      const enforcedRules = (state.rules || []).filter((r) => r.enabled !== false && r.stage === "enforced").length;
+      const canaryRules = (state.rules || []).filter((r) => r.enabled !== false && r.stage === "canary").length;
+      const activeCompileRules = enforcedRules + (state.includeCanary ? canaryRules : 0);
+      const rulesLabel =
+        canaryRules === 0
+          ? String(enforcedRules)
+          : state.includeCanary
+            ? String(activeCompileRules) + "（含灰度 " + canaryRules + "）"
+            : String(enforcedRules) + "（灰度 " + canaryRules + " 待晋升）";
       const rows = [
         ["高危待裁", awaiting, awaiting > 0],
         ["已隔离", quarantined, false],
         ["已批准 / 自动", approved, false],
-        ["生效规则", rules, false]
+        ["生效规则", rulesLabel, false]
       ];
       for (const [label, val, highlight] of rows) {
         kpi.appendChild(el("div", { className: "kpi-row" + (highlight ? " need" : "") }, [
@@ -1564,9 +1574,30 @@ const STUDIO_APP_SCRIPT = `(() => {
     const passed = summary ? (summary.passed || 0) : 0;
     const contradictions = summary ? (summary.contradictions || 0) : 0;
 
+    const imp = bt && bt.currentTableImpact ? bt.currentTableImpact : null;
+    const noCurrentEffect = Boolean(
+      imp &&
+      imp.beforeAffectedRows > 0 &&
+      imp.afterAffectedRows === imp.beforeAffectedRows &&
+      imp.eliminatedFalsePositiveRows === 0 &&
+      imp.addedHitRows === 0 &&
+      (!Array.isArray(imp.sampleDiffs) || imp.sampleDiffs.length === 0)
+    );
+    const stageNeedsPromote = rule.stage === "canary" && !(state && state.includeCanary);
+    const badgeTone = contradictions > 0 ? "bad" : (noCurrentEffect || stageNeedsPromote) ? "warn" : "ok";
+    const badgeText =
+      rule.stage +
+      (contradictions > 0
+        ? " · 误伤 " + contradictions
+        : stageNeedsPromote
+          ? " · 待晋升生效"
+          : noCurrentEffect
+            ? " · 当前表 0 变化"
+            : " · 0 误伤");
+
     box.appendChild(el("div", { className: "section-title" }, [
       el("span", { textContent: "规则草案与回测 · " + rule.type }),
-      el("span", { className: "pill " + (contradictions > 0 ? "bad" : "ok"), textContent: rule.stage + (contradictions > 0 ? " · 误伤 " + contradictions : " · 0 误伤") })
+      el("span", { className: "pill " + badgeTone, textContent: badgeText })
     ]));
 
     const maxBar = Math.max(1, passed, contradictions);
@@ -1587,8 +1618,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       ])
     ]));
 
-    if (bt && bt.currentTableImpact) {
-      const imp = bt.currentTableImpact;
+    if (imp) {
       box.appendChild(el("div", { className: "rule-metrics" }, [
         el("div", { className: "rm-card" }, [
           el("div", { className: "rm-k", textContent: "原命中行" }),
@@ -1600,7 +1630,10 @@ const STUDIO_APP_SCRIPT = `(() => {
         ]),
         el("div", { className: "rm-card" }, [
           el("div", { className: "rm-k", textContent: "消除误报" }),
-          el("div", { className: "rm-v ok", textContent: fmtNum(imp.eliminatedFalsePositiveRows) })
+          el("div", {
+            className: "rm-v " + (noCurrentEffect ? "warn" : "ok"),
+            textContent: noCurrentEffect ? "0（当前表无变化）" : fmtNum(imp.eliminatedFalsePositiveRows)
+          })
         ])
       ]));
       if (Array.isArray(imp.sampleDiffs) && imp.sampleDiffs.length) {
@@ -1809,7 +1842,7 @@ const STUDIO_APP_SCRIPT = `(() => {
       id: "reject-reason",
       className: "input",
       rows: "2",
-      placeholder: "输入业务理由或点击上方快捷口径"
+      placeholder: "输入业务理由（引用具体值可用引号，如 '无' 或 '0' 为合法值，保留原值）"
     });
     const chipRow = el("div", { className: "chip-row" }, REJECT_PRESETS.map((text) =>
       el("button", {
@@ -2605,6 +2638,7 @@ const STUDIO_APP_SCRIPT = `(() => {
     } else {
       for (const run of launcherState.recentRuns) {
         const meta = el("div", { className: "recent-meta" }, [
+          run.sheetName ? el("span", { className: "pill neutral", textContent: "Sheet: " + run.sheetName }) : null,
           typeof run.healthScore === "number"
             ? el("span", { className: "pill neutral", textContent: run.healthScore.toFixed(1) + (run.healthGrade ? " · " + run.healthGrade : "") })
             : null,

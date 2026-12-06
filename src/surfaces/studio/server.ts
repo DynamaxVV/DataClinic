@@ -2001,6 +2001,8 @@ function findExistingRunForSheet(
 interface RecentRunSummary {
   runId: string;
   sourceFile: string;
+  sourceFormat: string | null;
+  sheetName: string | null;
   healthScore: number | null;
   healthGrade: string | null;
   pendingCount: number;
@@ -2052,6 +2054,8 @@ function listRecentRuns(runsDir: string, limit = 30): RecentRunSummary[] {
     }
 
     let sourceRaw: string | undefined;
+    let sourceFormat: string | null = null;
+    let sheetName: string | null = null;
     let healthScore: number | null = null;
     let healthGrade: string | null = null;
     let latestMtime = manifestStat.mtimeMs;
@@ -2063,11 +2067,15 @@ function listRecentRuns(runsDir: string, limit = 30): RecentRunSummary[] {
         if (!st.isSymbolicLink() && st.isFile()) {
           latestMtime = Math.max(latestMtime, st.mtimeMs);
           const summary = JSON.parse(fs.readFileSync(summaryPath, "utf8")) as {
+            sheetName?: string | null;
             meta?: { source_file?: string; data_health_index?: number; health_grade?: string };
             healthIndex?: { data_health_index?: number; grade?: string };
           };
           if (typeof summary.meta?.source_file === "string" && summary.meta.source_file.trim()) {
             sourceRaw = summary.meta.source_file;
+          }
+          if (typeof summary.sheetName === "string" && summary.sheetName.trim()) {
+            sheetName = summary.sheetName.trim();
           }
           if (typeof summary.meta?.data_health_index === "number") {
             healthScore = summary.meta.data_health_index;
@@ -2093,7 +2101,9 @@ function listRecentRuns(runsDir: string, limit = 30): RecentRunSummary[] {
           latestMtime = Math.max(latestMtime, st.mtimeMs);
           const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
             sourcePath?: string;
-            profile?: { tableName?: string };
+            sourceFormat?: string | null;
+            sheetName?: string | null;
+            profile?: { tableName?: string; sheetName?: string; sourceFormat?: string };
             healthIndex?: { data_health_index?: number; grade?: string };
           };
           if (!sourceRaw && typeof report.sourcePath === "string" && report.sourcePath.trim()) {
@@ -2101,6 +2111,14 @@ function listRecentRuns(runsDir: string, limit = 30): RecentRunSummary[] {
           }
           if (!sourceRaw && typeof report.profile?.tableName === "string" && report.profile.tableName.trim()) {
             sourceRaw = report.profile.tableName;
+          }
+          if (!sourceFormat) {
+            const fmt = report.sourceFormat ?? report.profile?.sourceFormat;
+            if (typeof fmt === "string" && fmt.trim()) sourceFormat = fmt.trim();
+          }
+          if (!sheetName) {
+            const sh = report.sheetName ?? report.profile?.sheetName;
+            if (typeof sh === "string" && sh.trim()) sheetName = sh.trim();
           }
           if (healthScore === null && typeof report.healthIndex?.data_health_index === "number") {
             healthScore = report.healthIndex.data_health_index;
@@ -2119,6 +2137,8 @@ function listRecentRuns(runsDir: string, limit = 30): RecentRunSummary[] {
     found.push({
       runId: entry.name,
       sourceFile,
+      sourceFormat,
+      sheetName,
       healthScore,
       healthGrade,
       pendingCount,
@@ -2221,6 +2241,7 @@ interface ActiveSession {
   lastCompiledManifestSig: string | null;
   lastCompiledOpsByCaseId: Map<string, string>;
   lastCompiledOpsByFindingId: Map<string, string>;
+  prefetchedDistill?: { caseId: string; reason: string; rule: ClinicRule };
 }
 
 interface StagedInitialCompile {
@@ -2967,12 +2988,20 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             throw new ContractError("SCHEMA_INVALID", "Table profile is required to distill rules");
           }
 
-          // Stateless deterministic column resolution
+          // Stateless deterministic column resolution (reuse pre-flight distilled rule when rejectFirst already validated it)
+          const prefetched =
+            session.prefetchedDistill &&
+            session.prefetchedDistill.caseId === c.caseId &&
+            session.prefetchedDistill.reason === cmd.reason
+              ? session.prefetchedDistill.rule
+              : undefined;
+          session.prefetchedDistill = undefined;
           const finding = c.findingId ? session.findingsById.get(c.findingId) : undefined;
           const columnHint = resolveColumnHintForCase(session, c);
           const distillMode = session.distillMode;
-          const distilled =
-            distillMode === "offline"
+          const distilled = prefetched
+            ? { rule: prefetched }
+            : distillMode === "offline"
               ? {
                   rule: distillRuleOffline({
                     profile: session.profile,
@@ -3804,6 +3833,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
         sourceSha256: "0".repeat(64),
         sourceDrift: false,
         privacyMode: options.privacyMode ?? "offline",
+        includeCanary: options.includeCanary ?? false,
         gateAvailable: false,
         mcpSnippet: buildSanitizedMcpConfigSnippet("dataset"),
         probePresets: [] as StudioProbePreset[],
@@ -3870,6 +3900,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
       sourceSha256: liveSourceSha256,
       sourceDrift,
       privacyMode: session.privacyMode,
+      includeCanary: session.includeCanary,
       gateAvailable,
       mcpSnippet: buildSanitizedMcpConfigSnippet(session.sourceDisplayName),
       probePresets: buildProbePresets(session.outDir, allFindings),
@@ -5037,26 +5068,114 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             explicitAutoBacktest === undefined ? Boolean(session.ws) : explicitAutoBacktest === true;
 
           if (rejectFirst) {
-            const rejectEnv = await session.engine.execute(
-              {
-                type: "decide",
-                caseId,
-                sourceSha256: suppliedSourceSha,
-                caseVersion: suppliedCaseVersion,
-                to: "REJECTED",
-                reason,
-              },
-              "human-operator",
-            );
-            if (!rejectEnv.ok) {
-              return { status: httpStatusForErrorCode(rejectEnv.error.code), body: rejectEnv };
+            // Atomic pre-flight BEFORE mutating case status to REJECTED: validate optimistic lock,
+            // distill rule draft, and check semantic duplicates so a distill error never leaves the case half-committed.
+            const targetCase = session.caseStore.read().find((item) => item.caseId === caseId);
+            if (!targetCase) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: { code: "SCHEMA_INVALID", message: `Unknown case '${caseId}'` },
+                },
+              };
             }
-            broadcast("case_updated", {
-              caseId,
-              status: "REJECTED",
-              caseVersion: rejectEnv.caseVersion,
-              auditSeq: rejectEnv.audit.seq,
-            });
+            const actualSha = computeActualSourceSha256(session, targetCase.sourceSha256);
+            if (actualSha !== targetCase.sourceSha256) {
+              session.caseStore.transition(targetCase.caseId, "REJECTED", {
+                actualSourceSha256: actualSha,
+                expectedSourceSha256: suppliedSourceSha,
+                expectedCaseVersion: suppliedCaseVersion,
+                reason,
+              });
+            }
+            if (!suppliedSourceSha || suppliedSourceSha !== targetCase.sourceSha256) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: { code: "SOURCE_HASH_DRIFT", message: "Client source binding is missing or stale" },
+                },
+              };
+            }
+            if (!suppliedCaseVersion || suppliedCaseVersion !== caseVersion(targetCase)) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: { code: "STALE_CASE_VERSION", message: "Case changed; reload before deciding" },
+                },
+              };
+            }
+            if (targetCase.status !== "AWAITING_HUMAN") {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: {
+                    code: "ILLEGAL_TRANSITION",
+                    message: `${targetCase.status} -> REJECTED`,
+                  },
+                },
+              };
+            }
+            if (!reason) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: { code: "ILLEGAL_TRANSITION", message: "Rejection requires a reason" },
+                },
+              };
+            }
+            if (!session.profile) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: { code: "SCHEMA_INVALID", message: "Table profile is required to distill rules" },
+                },
+              };
+            }
+
+            const finding = targetCase.findingId ? session.findingsById.get(targetCase.findingId) : undefined;
+            const columnHint = resolveColumnHintForCase(session, targetCase);
+            const preDistilled =
+              session.distillMode === "offline"
+                ? {
+                    rule: distillRuleOffline({
+                      profile: session.profile,
+                      finding,
+                      caseId: targetCase.caseId,
+                      rationale: reason,
+                      columnHint,
+                    }),
+                  }
+                : await distillRule({
+                    profile: session.profile,
+                    finding,
+                    caseId: targetCase.caseId,
+                    rationale: reason,
+                    columnHint,
+                    mode: session.distillMode,
+                    modelId: session.modelId,
+                    outboundPayloadPath: session.outDir
+                      ? path.join(session.outDir, "distill_outbound_payload.json")
+                      : undefined,
+                  });
+            const preFp = ruleFingerprint(preDistilled.rule);
+            const existingRules = session.ruleStore.read().rules;
+            if (existingRules.some((r) => r.id === preDistilled.rule.id)) {
+              throw new ContractError("SCHEMA_INVALID", `Rule id '${preDistilled.rule.id}' already exists`);
+            }
+            const preDup = existingRules.find((r) => r.stage !== "archived" && ruleFingerprint(r) === preFp);
+            if (preDup) {
+              throw new ContractError(
+                "SCHEMA_INVALID",
+                `Semantically duplicate rule already exists ('${preDup.id}', fingerprint ${preFp})`,
+              );
+            }
+            session.prefetchedDistill = { caseId, reason, rule: preDistilled.rule };
           } else {
             // M2: Enforce sourceSha256 + caseVersion optimistic lock before executing distill
             const targetCase = session.caseStore.read().find((item) => item.caseId === caseId);
@@ -5099,10 +5218,38 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
             }
           }
 
-          const distillEnv = (await session.engine.execute(
-            { type: "distill", caseId, reason },
-            "human-operator",
-          )) as Envelope<{ ruleId: string }>;
+          let distillEnv: Envelope<{ ruleId: string }>;
+          try {
+            if (rejectFirst) {
+              const rejectEnv = await session.engine.execute(
+                {
+                  type: "decide",
+                  caseId,
+                  sourceSha256: suppliedSourceSha,
+                  caseVersion: suppliedCaseVersion,
+                  to: "REJECTED",
+                  reason,
+                },
+                "human-operator",
+              );
+              if (!rejectEnv.ok) {
+                return { status: httpStatusForErrorCode(rejectEnv.error.code), body: rejectEnv };
+              }
+              broadcast("case_updated", {
+                caseId,
+                status: "REJECTED",
+                caseVersion: rejectEnv.caseVersion,
+                auditSeq: rejectEnv.audit.seq,
+              });
+            }
+
+            distillEnv = (await session.engine.execute(
+              { type: "distill", caseId, reason },
+              "human-operator",
+            )) as Envelope<{ ruleId: string }>;
+          } finally {
+            session.prefetchedDistill = undefined;
+          }
 
           if (!distillEnv.ok) {
             return { status: httpStatusForErrorCode(distillEnv.error.code), body: distillEnv };

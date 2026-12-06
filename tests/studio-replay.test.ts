@@ -4456,4 +4456,294 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("Dogfooding fixes: atomic rejectFirst distill, zero-sentinel unquoted exclusion (N->0 backtest + contradiction), includeCanary state/compile clarity, and sheetName in /api/runs", async () => {
+    const dir = makeTempDir("dc-dogfood-fixes-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    // Table with real decimals + 4 zero rows -> triggers nonai-zero-sentinel-出境人数
+    const zeroCsv = path.join(dir, "tourism_zero.csv");
+    fs.writeFileSync(
+      zeroCsv,
+      [
+        "月份,出境人数",
+        "2026-01,12.5",
+        "2026-02,18.4",
+        "2026-03,0",
+        "2026-04,0",
+        "2026-05,21.7",
+        "2026-06,0",
+        "2026-07,15.3",
+        "2026-08,0",
+        "2026-09,29.1",
+        "2026-10,33.6",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 2-sheet XLSX to verify GET /api/runs exposes distinct sheetName & sourceFormat
+    const crc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (const b of buf) {
+        crc ^= b;
+        for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+    const buildZip = (entries: Array<{ name: string; data: string }>): Buffer => {
+      const locals: Buffer[] = [];
+      const centrals: Buffer[] = [];
+      let offset = 0;
+      for (const e of entries) {
+        const nameBuf = Buffer.from(e.name, "utf8");
+        const rawBuf = Buffer.from(e.data, "utf8");
+        const comp = deflateRawSync(rawBuf);
+        const crc = crc32(rawBuf);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0x0800, 6);
+        local.writeUInt16LE(8, 8);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(comp.length, 18);
+        local.writeUInt32LE(rawBuf.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(0x0800, 8);
+        cd.writeUInt16LE(8, 10);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(comp.length, 20);
+        cd.writeUInt32LE(rawBuf.length, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt32LE(offset, 42);
+        locals.push(local, nameBuf, comp);
+        centrals.push(cd, nameBuf);
+        offset += local.length + nameBuf.length + comp.length;
+      }
+      const cdBuf = Buffer.concat(centrals);
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(entries.length, 8);
+      end.writeUInt16LE(entries.length, 10);
+      end.writeUInt32LE(cdBuf.length, 12);
+      end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, cdBuf, end]);
+    };
+    const wbPath = path.join(dir, "multi_recent.xlsx");
+    fs.writeFileSync(
+      wbPath,
+      buildZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="旅游指标" sheetId="1" r:id="rId1"/><sheet name="企业趋势" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>月份</t></is></c><c r="B1" t="inlineStr"><is><t>数值</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>2026-01</t></is></c><c r="B2"><v>10</v></c></row>
+          </sheetData></worksheet>`,
+        },
+        {
+          name: "xl/worksheets/sheet2.xml",
+          data: `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>月份</t></is></c><c r="B1" t="inlineStr"><is><t>户数</t></is></c></row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>2026-01</t></is></c><c r="B2"><v>50</v></c></row>
+          </sheetData></worksheet>`,
+        },
+      ]),
+    );
+
+    const studio = await startStudioServer({ runsDir, host: "127.0.0.1", port: 0 });
+    const headers = {
+      "X-Studio-Token": studio.sessionToken,
+      "Content-Type": "application/json",
+      Origin: studio.url,
+    };
+
+    try {
+      const openRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: zeroCsv }),
+      });
+      assert.equal(openRes.status, 200);
+      const st = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        sessionId: string;
+        runId: string;
+        includeCanary: boolean;
+        sourceSha256: string;
+        cases: Array<{ caseId: string; findingId?: string; status: string; caseVersion: string }>;
+      };
+      assert.equal(st.includeCanary, false, "GET /api/state must expose includeCanary=false by default");
+      const zeroCase = st.cases.find((c) => c.findingId === "nonai-zero-sentinel-出境人数");
+      assert.ok(zeroCase && zeroCase.status === "AWAITING_HUMAN", "expected AWAITING_HUMAN zero-sentinel case");
+
+      // 1. Atomic rejectFirst: invalid/unparseable rationale returns 400 and MUST NOT mutate case to REJECTED!
+      const badDistill = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": st.sessionId },
+        body: JSON.stringify({
+          caseId: zeroCase.caseId,
+          reason: "这个看着有点怪",
+          rejectFirst: true,
+          sourceSha256: st.sourceSha256,
+          caseVersion: zeroCase.caseVersion,
+        }),
+      });
+      assert.equal(badDistill.status, 400);
+      const stAfterBad = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        cases: Array<{ caseId: string; status: string; caseVersion: string }>;
+      };
+      const sameCaseAfterBad = stAfterBad.cases.find((c) => c.caseId === zeroCase.caseId);
+      assert.equal(
+        sameCaseAfterBad?.status,
+        "AWAITING_HUMAN",
+        "failed rejectFirst distill must NOT half-commit the case to REJECTED",
+      );
+      assert.equal(sameCaseAfterBad?.caseVersion, zeroCase.caseVersion);
+      const regPath = path.join(runsDir, st.runId, "golden_regression.jsonl");
+      assert.equal(fs.existsSync(regPath), false, "failed rejectFirst distill must not append regression entry");
+
+      // 2. Unquoted Chinese rationale for zero-sentinel ("零值代表当月无出境记录，属于真实业务值，保留") distills cleanly AND eliminates 4 -> 0 false positives!
+      const goodDistill = await fetch(`${studio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": st.sessionId },
+        body: JSON.stringify({
+          caseId: zeroCase.caseId,
+          reason: "零值代表当月无出境记录，属于真实业务值，保留",
+          rejectFirst: true,
+          sourceSha256: st.sourceSha256,
+          caseVersion: zeroCase.caseVersion,
+        }),
+      });
+      assert.equal(goodDistill.status, 200);
+      const goodBody = (await goodDistill.json()) as {
+        data: {
+          ruleId: string;
+          caseVersion: string;
+          rule: { type: string; column: string; excludeTokens?: string[]; stage: string };
+          backtest: {
+            currentTableImpact: {
+              beforeAffectedRows: number;
+              afterAffectedRows: number;
+              eliminatedFalsePositiveRows: number;
+              removedFindingIds: string[];
+            };
+            summary: { contradictions: number };
+          };
+        };
+      };
+      assert.equal(goodBody.data.rule.type, "sentinel_override");
+      assert.equal(goodBody.data.rule.column, "出境人数");
+      assert.deepEqual(goodBody.data.rule.excludeTokens, ["0"]);
+      assert.equal(goodBody.data.backtest.currentTableImpact.beforeAffectedRows, 4);
+      assert.equal(goodBody.data.backtest.currentTableImpact.afterAffectedRows, 0);
+      assert.equal(goodBody.data.backtest.currentTableImpact.eliminatedFalsePositiveRows, 4);
+      assert.ok(
+        goodBody.data.backtest.currentTableImpact.removedFindingIds.includes("nonai-zero-sentinel-出境人数"),
+        "sentinel_override excludeTokens:['0'] must suppress nonai-zero-sentinel in probes & backtest",
+      );
+      assert.equal(goodBody.data.backtest.summary.contradictions, 0);
+
+      // 3. Commit canary -> promote enforced -> recompile -> gate_summary / DuckDB anchors non-empty rules_sha256
+      const commitCanary = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(goodBody.data.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: { ...headers, "X-Studio-Session-Id": st.sessionId },
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st.sourceSha256,
+            caseVersion: goodBody.data.caseVersion,
+            stage: "canary",
+          }),
+        },
+      );
+      assert.equal(commitCanary.status, 200);
+      const stAfterCanary = (await (await fetch(`${studio.url}/api/state`, { headers })).json()) as {
+        cases: Array<{ caseId: string; caseVersion: string }>;
+        rules: Array<{ id: string; stage: string }>;
+      };
+      const archivedCaseVer = stAfterCanary.cases.find((c) => c.caseId === zeroCase.caseId)!.caseVersion;
+      const promoteEnforced = await fetch(
+        `${studio.url}/api/rules/${encodeURIComponent(goodBody.data.ruleId)}/commit`,
+        {
+          method: "POST",
+          headers: { ...headers, "X-Studio-Session-Id": st.sessionId },
+          body: JSON.stringify({
+            caseId: zeroCase.caseId,
+            sourceSha256: st.sourceSha256,
+            caseVersion: archivedCaseVer,
+            stage: "enforced",
+            confirmCapability: true,
+          }),
+        },
+      );
+      assert.equal(promoteEnforced.status, 200);
+
+      const compileAfterEnforce = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": st.sessionId },
+        body: "{}",
+      });
+      assert.equal(compileAfterEnforce.status, 200);
+      const summaryAfter = JSON.parse(
+        fs.readFileSync(path.join(runsDir, st.runId, "gate_summary.json"), "utf8"),
+      ) as { meta: { rules_sha256: string } };
+      const emptyRulesHash = createHash("sha256").update("[]").digest("hex");
+      assert.notEqual(
+        summaryAfter.meta.rules_sha256,
+        emptyRulesHash,
+        "enforced sentinel_override rule must be anchored in compiled gate rules_sha256",
+      );
+
+      // 4. Open both sheets of 2-sheet XLSX -> GET /api/runs must include sheetName & sourceFormat for each run
+      const openWb1 = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "path", path: wbPath, sheet: "旅游指标" }),
+      });
+      assert.equal(openWb1.status, 200);
+      const wb1Data = ((await openWb1.json()) as { data: { sessionId: string; runId: string } }).data;
+      const swWb2 = await fetch(`${studio.url}/api/session/settings`, {
+        method: "POST",
+        headers: { ...headers, "X-Studio-Session-Id": wb1Data.sessionId },
+        body: JSON.stringify({ sheet: "企业趋势" }),
+      });
+      assert.equal(swWb2.status, 200);
+      const wb2RunId = ((await swWb2.json()) as { data: { runId: string } }).data.runId;
+
+      const runsResp = (await (await fetch(`${studio.url}/api/runs`, { headers })).json()) as {
+        ok: boolean;
+        data: { runs: Array<{ runId: string; sourceFile: string; sourceFormat: string | null; sheetName: string | null }> };
+      };
+      assert.equal(runsResp.ok, true);
+      const r1 = runsResp.data.runs.find((r) => r.runId === wb1Data.runId);
+      const r2 = runsResp.data.runs.find((r) => r.runId === wb2RunId);
+      assert.equal(r1?.sheetName, "旅游指标");
+      assert.equal(r1?.sourceFormat, "xlsx");
+      assert.equal(r2?.sheetName, "企业趋势");
+      assert.equal(r2?.sourceFormat, "xlsx");
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
