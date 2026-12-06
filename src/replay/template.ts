@@ -1,5 +1,6 @@
 import { Value } from "typebox/value";
 import { ContractError, ReplaySchema, type Replay } from "../contracts/index.js";
+import { computeReplayPayloadSha256 } from "../verify/verify-export.js";
 
 export interface RenderReplayHtmlOptions {
   title?: string;
@@ -32,9 +33,10 @@ export function serializeEmbeddedJson(value: unknown): string {
 }
 
 /**
- * Pure ES2020 browser/WebCrypto hash-chain verifier matching `src/engine.ts:42-43` and
- * `src/contracts/case.ts:39-57` byte-for-byte. Has zero DOM dependency so it runs identically
- * in offline browsers and in Node's `globalThis.crypto.subtle` test harness.
+ * Pure ES2020 browser/WebCrypto hash-chain & payload digest verifier matching `src/engine.ts`,
+ * `src/contracts/case.ts`, and `src/verify/verify-export.ts` byte-for-byte.
+ * Has zero DOM dependency and automatically falls back to pure-JS FIPS 180-4 SHA-256
+ * when `crypto.subtle` is absent or rejects in insecure `file://` contexts.
  */
 export const REPLAY_VERIFIER_SCRIPT = `(() => {
   const ZERO_HASH = "0".repeat(64);
@@ -163,10 +165,57 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
   async function sha256Hex(text) {
     const bytes = encodeUtf8(text);
     if (globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === "function") {
-      const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      try {
+        const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      } catch {
+        // Fall back cleanly to pure-JS FIPS 180-4 SHA-256 when WebCrypto rejects on file:// or insecure origins
+      }
     }
     return sha256JsBytes(bytes);
+  }
+
+  async function computeReplayPayloadSha256(replay) {
+    return sha256Hex(canonicalJson({
+      schema: replay.schema,
+      cases: replay.cases,
+      conservation: replay.conservation,
+      excludedColumns: replay.excludedColumns,
+      meteringSummary: replay.meteringSummary
+    }));
+  }
+
+  async function verifyReplayPayload(replay, anchor) {
+    if (!replay || typeof replay !== "object" || Array.isArray(replay)) {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        reason: "Missing replay object"
+      };
+    }
+    const computed = await computeReplayPayloadSha256(replay);
+    const expectedRaw = anchor && typeof anchor === "object" ? anchor.payloadSha256 : undefined;
+    if (expectedRaw !== undefined && expectedRaw !== null) {
+      const trimmed = String(expectedRaw).trim();
+      if (!SHA256_RE.test(trimmed) || trimmed !== computed) {
+        return {
+          valid: false,
+          code: "CHAIN_BROKEN",
+          payloadSha256: computed,
+          expectedPayloadSha256: trimmed,
+          reason: "Replay payload SHA-256 mismatch against data-payload-sha256 anchor"
+        };
+      }
+    }
+    return {
+      valid: true,
+      code: null,
+      payloadSha256: computed,
+      expectedPayloadSha256: expectedRaw ? String(expectedRaw).trim() : computed,
+      reason: null
+    };
   }
 
   async function verifyAuditChain(auditChain, anchor) {
@@ -235,7 +284,64 @@ export const REPLAY_VERIFIER_SCRIPT = `(() => {
     return { valid: true, code: null, firstBrokenSeq: null, headHash: prevHash, entryCount: entries.length, reason: null };
   }
 
-  globalThis.DataClinicReplayVerifier = { ZERO_HASH, canonicalJson, sha256Hex, verifyAuditChain };
+  async function verifyReplay(replay, anchor) {
+    const chainRes = await verifyAuditChain(replay && replay.auditChain, anchor);
+    const payloadRes = await verifyReplayPayload(replay, anchor);
+    const c = replay && replay.conservation ? replay.conservation : null;
+    const conservationBalanced = Boolean(
+      c && Number(c.raw) === Number(c.clean) + Number(c.quarantined) + Number(c.deduplicated)
+    );
+    if (!chainRes.valid) {
+      return {
+        ...chainRes,
+        payloadValid: payloadRes.valid,
+        payloadSha256: payloadRes.payloadSha256,
+        conservationBalanced
+      };
+    }
+    if (!payloadRes.valid) {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        firstBrokenSeq: chainRes.entryCount || 1,
+        headHash: chainRes.headHash,
+        entryCount: chainRes.entryCount,
+        payloadValid: false,
+        payloadSha256: payloadRes.payloadSha256,
+        conservationBalanced,
+        reason: payloadRes.reason
+      };
+    }
+    if (!conservationBalanced) {
+      return {
+        valid: false,
+        code: "CHAIN_BROKEN",
+        firstBrokenSeq: chainRes.entryCount || 1,
+        headHash: chainRes.headHash,
+        entryCount: chainRes.entryCount,
+        payloadValid: true,
+        payloadSha256: payloadRes.payloadSha256,
+        conservationBalanced: false,
+        reason: "Row conservation equation violated (raw != clean + quarantined + deduplicated)"
+      };
+    }
+    return {
+      ...chainRes,
+      payloadValid: true,
+      payloadSha256: payloadRes.payloadSha256,
+      conservationBalanced: true
+    };
+  }
+
+  globalThis.DataClinicReplayVerifier = {
+    ZERO_HASH,
+    canonicalJson,
+    sha256Hex,
+    computeReplayPayloadSha256,
+    verifyAuditChain,
+    verifyReplayPayload,
+    verifyReplay
+  };
 })();`;
 
 const REPLAY_APP_SCRIPT = `(() => {
@@ -301,6 +407,15 @@ const REPLAY_APP_SCRIPT = `(() => {
         const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
         apply(next);
         try { localStorage.setItem("dataclinic-theme", next); } catch {}
+      });
+    }
+  }
+
+  function initPrint() {
+    const btn = document.getElementById("print-report-btn");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        if (typeof globalThis.print === "function") globalThis.print();
       });
     }
   }
@@ -447,7 +562,7 @@ const REPLAY_APP_SCRIPT = `(() => {
     for (let i = 0; i < entries.length; i += 1) {
       const e = entries[i];
       const seqNum = Number.isInteger(e.seq) ? e.seq : i + 1;
-      const isBroken = !verification.valid && verification.firstBrokenSeq === seqNum;
+      const isBroken = !verification.valid && verification.payloadValid !== false && verification.firstBrokenSeq === seqNum;
       const row = el("div", {
         className: "chain-row" + (isBroken ? " broken" : ""),
         "data-seq": String(seqNum),
@@ -483,41 +598,70 @@ const REPLAY_APP_SCRIPT = `(() => {
     const badge = document.getElementById("verify-badge");
     const detail = document.getElementById("verify-detail");
     const head = document.getElementById("verify-head");
+    const payloadLine = document.getElementById("verify-payload");
     if (!banner || !badge || !detail || !head) return;
 
     if (result.valid) {
       banner.className = "verify-banner ok";
       banner.setAttribute("data-verify-state", "verified");
       badge.className = "pill ok";
-      badge.textContent = "哈希链已离线验真";
-      detail.textContent = "已离线重算 " + result.entryCount + " 条记录并核对导出锚点（可检出未重算哈希的就地篡改与尾截断）";
-      head.textContent = "链头 " + result.headHash;
+      badge.textContent = "哈希链与载荷已离线验真";
+      detail.textContent = "已离线重算 " + result.entryCount + " 条审计记录与全量载荷 SHA-256，与导出锚点完全一致";
+      head.textContent = "链头哈希 " + result.headHash;
+      if (payloadLine && result.payloadSha256) {
+        payloadLine.textContent = "载荷摘要 " + result.payloadSha256;
+      }
     } else {
       banner.className = "verify-banner bad";
       banner.setAttribute("data-verify-state", "CHAIN_BROKEN");
       badge.className = "pill bad";
       badge.textContent = "CHAIN_BROKEN";
-      detail.textContent = "首个断链序号 seq = #" + String(result.firstBrokenSeq) + (result.reason ? " · " + result.reason : "");
+      detail.textContent = (result.payloadValid === false ? "载荷摘要失配" : ("首个断链序号 seq = #" + String(result.firstBrokenSeq))) + (result.reason ? " · " + result.reason : "");
       head.textContent = "最后完整链头 " + result.headHash;
+      if (payloadLine && result.payloadSha256) {
+        payloadLine.textContent = "实算载荷摘要 " + result.payloadSha256;
+      }
+    }
+  }
+
+  function renderSignOffSummary(replay, verification) {
+    const stateEl = document.getElementById("signoff-verify-state");
+    const headEl = document.getElementById("signoff-head-hash");
+    const payloadEl = document.getElementById("signoff-payload-hash");
+    const eqEl = document.getElementById("signoff-conservation");
+    if (stateEl) {
+      stateEl.textContent = verification.valid ? "VERIFIED (PASS)" : "CHAIN_BROKEN (BLOCKED)";
+      stateEl.className = "pill " + (verification.valid ? "ok" : "bad");
+    }
+    if (headEl) headEl.textContent = verification.headHash || "—";
+    if (payloadEl) payloadEl.textContent = verification.payloadSha256 || "—";
+    const c = replay && replay.conservation ? replay.conservation : { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 };
+    if (eqEl) {
+      eqEl.textContent = fmtNum(c.raw) + " = " + fmtNum(c.clean) + " + " + fmtNum(c.quarantined) + " + " + fmtNum(c.deduplicated);
     }
   }
 
   async function boot() {
     initTheme();
+    initPrint();
     const dataEl = document.getElementById("dataclinic-replay-data");
     if (!dataEl) return;
     let replay;
     try {
       replay = JSON.parse(dataEl.textContent || "{}");
     } catch (err) {
-      renderVerifyBanner({
+      const broken = {
         valid: false,
         code: "CHAIN_BROKEN",
         firstBrokenSeq: 1,
         headHash: "0".repeat(64),
         entryCount: 0,
+        payloadValid: false,
+        payloadSha256: null,
         reason: "Embedded JSON parse failed"
-      });
+      };
+      renderVerifyBanner(broken);
+      renderSignOffSummary(null, broken);
       return;
     }
 
@@ -529,11 +673,12 @@ const REPLAY_APP_SCRIPT = `(() => {
     const verifier = globalThis.DataClinicReplayVerifier;
     const anchor = {
       entryCount: dataEl.dataset ? dataEl.dataset.entryCount : dataEl.getAttribute("data-entry-count"),
-      headHash: dataEl.dataset ? dataEl.dataset.headHash : dataEl.getAttribute("data-head-hash")
+      headHash: dataEl.dataset ? dataEl.dataset.headHash : dataEl.getAttribute("data-head-hash"),
+      payloadSha256: dataEl.dataset ? dataEl.dataset.payloadSha256 : dataEl.getAttribute("data-payload-sha256")
     };
     let verification;
     try {
-      verification = await verifier.verifyAuditChain(replay.auditChain, anchor);
+      verification = await verifier.verifyReplay(replay, anchor);
     } catch (err) {
       verification = {
         valid: false,
@@ -541,11 +686,14 @@ const REPLAY_APP_SCRIPT = `(() => {
         firstBrokenSeq: 1,
         headHash: "0".repeat(64),
         entryCount: 0,
+        payloadValid: false,
+        payloadSha256: null,
         reason: err instanceof Error ? err.message : String(err)
       };
     }
 
     renderVerifyBanner(verification);
+    renderSignOffSummary(replay, verification);
     renderAuditChain(
       replay.auditChain && Array.isArray(replay.auditChain.entries) ? replay.auditChain.entries : [],
       verification
@@ -560,37 +708,42 @@ const REPLAY_APP_SCRIPT = `(() => {
 })();`;
 
 const REPLAY_STYLES = `:root {
-  --bg: #f6f7f9;
-  --surface: #ffffff;
-  --surface-alt: #f0f2f6;
-  --border: #dde2ea;
-  --fg: #111827;
-  --muted: #5b6472;
-  --ok: #0f766e;
-  --ok-bg: #e6f6f3;
-  --warn: #b45309;
-  --warn-bg: #fef3c7;
-  --bad: #be123c;
-  --bad-bg: #ffe4e8;
-  --info: #2563eb;
-  --radius: 10px;
+  --bg: #F7F8FA;
+  --surface: #FFFFFF;
+  --surface-alt: #F1F4F7;
+  --border: #D9E0E8;
+  --border-strong: #B8C4D0;
+  --fg: #0F172A;
+  --muted: #475569;
+  --primary: #0D7377;
+  --ok: #0E7C5B;
+  --ok-bg: #E6F5EF;
+  --warn: #C85A17;
+  --warn-bg: #FEF2E7;
+  --bad: #B91C1C;
+  --bad-bg: #FDECEC;
+  --info: #0D7377;
+  --radius: 6px;
+  --radius-sm: 4px;
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 :root[data-theme="dark"] {
-  --bg: #0d1117;
-  --surface: #151b23;
-  --surface-alt: #1d2530;
-  --border: #2a3441;
-  --fg: #ecf0f5;
-  --muted: #93a0b2;
-  --ok: #34d399;
-  --ok-bg: #0d2b24;
-  --warn: #fbbf24;
-  --warn-bg: #2e230d;
-  --bad: #fb7185;
-  --bad-bg: #32131c;
-  --info: #60a5fa;
+  --bg: #0B0F14;
+  --surface: #121820;
+  --surface-alt: #1A222D;
+  --border: #283342;
+  --border-strong: #3C4D63;
+  --fg: #ECF1F6;
+  --muted: #9AA8BA;
+  --primary: #2DD4BF;
+  --ok: #34D399;
+  --ok-bg: #0C2A21;
+  --warn: #F59E0B;
+  --warn-bg: #2D200C;
+  --bad: #F87171;
+  --bad-bg: #311216;
+  --info: #38BDF8;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
@@ -602,13 +755,14 @@ html, body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-text-size-adjust: 100%;
+  overflow-x: clip;
 }
 .page {
-  max-width: 1120px;
+  max-width: 1080px;
   margin: 0 auto;
-  padding: 16px;
+  padding: 18px 16px 32px;
   display: grid;
-  gap: 16px;
+  gap: 14px;
 }
 .topbar {
   display: flex;
@@ -618,32 +772,44 @@ html, body {
   padding: 12px 16px;
   background: var(--surface);
   border: 1px solid var(--border);
+  border-top: 3px solid var(--primary);
   border-radius: var(--radius);
 }
-.brand { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; }
-.brand span { color: var(--muted); font-weight: 500; margin-left: 6px; font-size: 13px; }
+.brand {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.brand span { color: var(--muted); font-weight: 500; font-size: 13px; }
 .meta-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.topbar-right { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .btn {
   appearance: none;
   border: 1px solid var(--border);
-  background: var(--surface-alt);
+  background: var(--surface);
   color: var(--fg);
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   padding: 5px 11px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  font-family: inherit;
 }
-.btn:hover { border-color: var(--muted); }
+.btn:hover { background: var(--surface-alt); border-color: var(--border-strong); }
+.btn.primary { background: var(--primary); color: #FFFFFF; border-color: var(--primary); }
+:root[data-theme="dark"] .btn.primary { color: #042F2E; }
 .pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .pill.ok { background: var(--ok-bg); color: var(--ok); }
 .pill.warn { background: var(--warn-bg); color: var(--warn); }
@@ -653,6 +819,7 @@ html, body {
   padding: 14px 16px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
+  border-left: 4px solid var(--border-strong);
   background: var(--surface);
   display: grid;
   gap: 6px;
@@ -670,7 +837,7 @@ html, body {
 .grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 14px;
 }
 .card {
   background: var(--surface);
@@ -687,9 +854,11 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
 }
 .card-title { font-weight: 700; font-size: 15px; margin: 0; }
-.count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
 .eq {
   display: flex;
   flex-wrap: wrap;
@@ -705,15 +874,15 @@ html, body {
 .eq .info { color: var(--info); }
 .bar {
   display: flex;
-  height: 10px;
-  border-radius: 5px;
+  height: 9px;
+  border-radius: 3px;
   overflow: hidden;
   background: var(--surface-alt);
 }
 .seg-clean { background: var(--ok); }
 .seg-quar { background: var(--warn); }
 .seg-dedup { background: var(--info); }
-.legend { display: flex; flex-wrap: wrap; gap: 10px 16px; font-size: 12px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 10px 16px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -721,7 +890,7 @@ html, body {
   font-family: var(--font-mono);
   font-size: 12px;
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--surface-alt);
   border: 1px solid var(--border);
   overflow-wrap: anywhere;
@@ -732,8 +901,8 @@ html, body {
   gap: 8px;
 }
 .metric-cell {
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
   background: var(--surface-alt);
   min-width: 0;
 }
@@ -742,7 +911,7 @@ html, body {
 .cases-list, .chain-list { display: grid; gap: 10px; }
 .case-card, .chain-row {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 12px;
   display: grid;
   gap: 8px;
@@ -772,8 +941,9 @@ html, body {
 .code-box {
   margin: 0;
   padding: 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--surface-alt);
+  border: 1px solid var(--border);
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: pre-wrap;
@@ -786,10 +956,10 @@ html, body {
   font-size: 12px;
   font-weight: 700;
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--surface-alt);
 }
-.seq-badge.bad { background: var(--bad); color: #fff; }
+.seq-badge.bad { background: var(--bad); color: #FFFFFF; }
 .chain-cmd { font-family: var(--font-mono); font-size: 13px; }
 .chain-ts { margin-left: auto; font-size: 12px; font-family: var(--font-mono); }
 .chain-hashes { display: grid; gap: 4px; font-family: var(--font-mono); font-size: 12px; }
@@ -800,21 +970,94 @@ html, body {
   color: var(--bad);
   overflow-wrap: anywhere;
 }
+.signoff-card {
+  border-top: 2px solid var(--fg);
+}
+.signoff-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  font-size: 12px;
+}
+.signoff-kv { display: grid; gap: 2px; min-width: 0; }
+.signoff-kv-label { color: var(--muted); font-weight: 600; }
+.signoff-kv-val { font-family: var(--font-mono); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.signoff-lines {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.signoff-slot {
+  display: grid;
+  gap: 28px;
+}
+.signoff-slot-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.signoff-rule {
+  border-bottom: 1px solid var(--border-strong);
+  height: 1px;
+}
 .muted { color: var(--muted); }
 .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+
 @media (max-width: 720px) {
   .page { padding: 10px; gap: 12px; }
   .topbar { padding: 10px 12px; }
-  .topbar-right { margin-left: 0; width: 100%; justify-content: space-between; }
-  .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .topbar-right { margin-left: 0; width: 100%; justify-content: flex-start; }
+  .grid-2, .signoff-meta, .signoff-lines { grid-template-columns: minmax(0, 1fr); }
   .chain-ts { margin-left: 0; width: 100%; }
   .eq { font-size: 19px; }
+}
+
+@media print {
+  @page { margin: 14mm; }
+  :root, :root[data-theme="dark"] {
+    --bg: #FFFFFF;
+    --surface: #FFFFFF;
+    --surface-alt: #F6F8FA;
+    --border: #CBD5E1;
+    --border-strong: #64748B;
+    --fg: #0F172A;
+    --muted: #475569;
+    --primary: #0D7377;
+    --ok: #0E7C5B;
+    --ok-bg: #E6F5EF;
+    --warn: #C85A17;
+    --warn-bg: #FEF2E7;
+    --bad: #B91C1C;
+    --bad-bg: #FDECEC;
+  }
+  html, body {
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+    font-size: 11.5pt;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .page { max-width: none; padding: 0; gap: 10pt; }
+  .no-print { display: none !important; }
+  .card, .verify-banner, .case-card, .chain-row, .signoff-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    box-shadow: none;
+  }
+  .code-box {
+    max-height: none;
+    overflow: visible;
+  }
 }`;
 
 /**
  * Render a completely self-contained, zero-external-link offline `replay.html`.
  * Embeds the validated `dataclinic.replay/v1` JSON in `<script id="dataclinic-replay-data" type="application/json">`
- * and verifies `auditChain.entries` live on load via WebCrypto SHA-256.
+ * with `data-entry-count`, `data-head-hash`, and `data-payload-sha256` cryptographic anchors,
+ * verifies both `auditChain.entries` and the full replay payload digest live on load via WebCrypto (with pure-JS SHA-256 fallback),
+ * and formats cleanly for printable governance sign-off via `@media print`.
  */
 export function renderReplayHtml(
   payload: Replay,
@@ -829,8 +1072,12 @@ export function renderReplayHtml(
 
   const entryCount = payload.auditChain.entries.length;
   const headHash = payload.auditChain.entries[entryCount - 1].entryHash;
-  const pageTitle = escapeHtml(options.title?.trim() || "数诊 DataClinic · 离线回放");
+  const payloadSha256 = computeReplayPayloadSha256(payload);
+  const pageTitle = escapeHtml(options.title?.trim() || "DataClinic 数诊 · 治理签核回放单");
   const sourceFile = options.sourceFile?.trim() ? escapeHtml(options.sourceFile.trim()) : "";
+  const generatedAt = escapeHtml(
+    options.generatedAt?.trim() || payload.auditChain.entries[entryCount - 1].timestamp || "",
+  );
   const healthBadge =
     typeof options.healthScore === "number" && Number.isFinite(options.healthScore)
       ? `${options.healthScore.toFixed(1)}${options.healthGrade ? ` · ${escapeHtml(options.healthGrade)}` : ""}`
@@ -838,7 +1085,7 @@ export function renderReplayHtml(
   const embeddedJson = serializeEmbeddedJson(payload);
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -849,23 +1096,26 @@ export function renderReplayHtml(
 <body>
 <div class="page">
   <header class="topbar">
-    <div class="brand">数诊<span>DataClinic Replay</span></div>
+    <div class="brand">DataClinic 数诊<span>治理签核回放单</span></div>
     <div class="meta-group">
       ${sourceFile ? `<code class="mono-tag">${sourceFile}</code>` : ""}
       ${healthBadge ? `<span class="pill neutral">健康度 ${healthBadge}</span>` : ""}
+      ${generatedAt ? `<span class="mono-tag">${generatedAt}</span>` : ""}
     </div>
     <div class="topbar-right">
       <span class="pill neutral">离线只读</span>
-      <button type="button" class="btn" id="theme-toggle" aria-label="切换主题">暗色</button>
+      <button type="button" class="btn primary no-print" id="print-report-btn">打印 / 另存 PDF</button>
+      <button type="button" class="btn no-print" id="theme-toggle" aria-label="切换主题">暗色</button>
     </div>
   </header>
 
   <section class="verify-banner" id="verify-banner" data-verify-state="pending" aria-live="polite">
     <div class="verify-top">
       <span class="pill neutral" id="verify-badge">验真中</span>
-      <span class="verify-detail" id="verify-detail">正在离线重算 SHA-256 哈希链</span>
+      <span class="verify-detail" id="verify-detail">正在离线重算 SHA-256 哈希链与载荷摘要</span>
     </div>
     <div class="verify-head" id="verify-head"></div>
+    <div class="verify-head" id="verify-payload"></div>
   </section>
 
   <div class="grid-2">
@@ -904,9 +1154,48 @@ export function renderReplayHtml(
     </div>
     <div class="chain-list" id="chain-list"></div>
   </section>
+
+  <section class="card signoff-card" id="signoff-section" aria-label="治理签核栏">
+    <div class="card-head">
+      <h2 class="card-title">治理签核凭证</h2>
+      <span class="pill neutral" id="signoff-verify-state">验真中</span>
+    </div>
+    <div class="signoff-meta">
+      <div class="signoff-kv">
+        <span class="signoff-kv-label">审计链头哈希 (Chain Head SHA-256)</span>
+        <span class="signoff-kv-val" id="signoff-head-hash">—</span>
+      </div>
+      <div class="signoff-kv">
+        <span class="signoff-kv-label">载荷摘要 (Payload SHA-256)</span>
+        <span class="signoff-kv-val" id="signoff-payload-hash">—</span>
+      </div>
+      <div class="signoff-kv">
+        <span class="signoff-kv-label">行守恒等式 (raw = clean + quarantined + deduplicated)</span>
+        <span class="signoff-kv-val" id="signoff-conservation">—</span>
+      </div>
+      <div class="signoff-kv">
+        <span class="signoff-kv-label">数据源与导出时间</span>
+        <span class="signoff-kv-val">${sourceFile || "未命名数据源"}${generatedAt ? ` · ${generatedAt}` : ""}</span>
+      </div>
+    </div>
+    <div class="signoff-lines">
+      <div class="signoff-slot">
+        <span class="signoff-slot-label">操作人 (Operator)</span>
+        <div class="signoff-rule"></div>
+      </div>
+      <div class="signoff-slot">
+        <span class="signoff-slot-label">复核人 (Reviewer)</span>
+        <div class="signoff-rule"></div>
+      </div>
+      <div class="signoff-slot">
+        <span class="signoff-slot-label">签核日期 / 时间戳 (Timestamp)</span>
+        <div class="signoff-rule"></div>
+      </div>
+    </div>
+  </section>
 </div>
 
-<script id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${escapeHtml(headHash)}">${embeddedJson}</script>
+<script id="dataclinic-replay-data" type="application/json" data-entry-count="${entryCount}" data-head-hash="${escapeHtml(headHash)}" data-payload-sha256="${escapeHtml(payloadSha256)}">${embeddedJson}</script>
 <script id="dataclinic-replay-verifier">${REPLAY_VERIFIER_SCRIPT}</script>
 <script id="dataclinic-replay-app">${REPLAY_APP_SCRIPT}</script>
 </body>
