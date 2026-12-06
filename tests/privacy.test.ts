@@ -727,3 +727,53 @@ test('high-frequency government PII column names match without enterprise/metada
   assert.equal(columnRules('E12345678', '护照号')[0]?.kind, 'ACCOUNT');
   assert.equal(columnRules('李明', '经办人')[0]?.kind, 'NAME');
 });
+
+test('real-world false-positive guards: sentinel/masked KnownValues isolation & unhyphenated serial numbers', async () => {
+  // Sentinel strings (>=8 UTF-8 bytes) and masked tokens must never poison KnownValues into unrelated columns.
+  assert.deepEqual(columnRules('无记录', '项目负责人'), []);
+  assert.deepEqual(columnRules('暂无数据', '联系人'), []);
+  assert.deepEqual(columnRules('N/A', '住址'), []);
+
+  const known = new KnownValues();
+  known.add('无记录', 'NAME');
+  known.add('暂无数据', 'NAME');
+  known.add('张*川', 'NAME');
+  known.add('***********', 'ADDRESS');
+  known.add('杭州市滨江区***********', 'ADDRESS');
+  known.add('张三丰', 'NAME');
+  assert.deepEqual(known.detect('无记录', '统一社会信用代码'), []);
+  assert.deepEqual(known.detect('暂无数据', '统一社会信用代码'), []);
+  assert.deepEqual(known.detect('张*川', '备注'), []);
+  assert.deepEqual(known.detect('***********', '备注'), []);
+  assert.equal(known.detect('请找张三丰复核', '备注')[0]?.kind, 'NAME');
+
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload(
+    {
+      项目负责人: '无记录',
+      统一社会信用代码: '无记录',
+      联系人: '张三丰',
+      备注: '请联系张三丰',
+      印刷号: '02200720001',
+      设备标识: '058621103045',
+    },
+    { key, outDir: dir },
+  );
+  const parsed = JSON.parse(res.json) as Record<string, string>;
+  assert.equal(parsed['统一社会信用代码'], '无记录');
+  assert.equal(parsed['印刷号'], '02200720001');
+  assert.equal(parsed['设备标识'], '058621103045');
+  assert.ok(!res.json.includes('张三丰'));
+
+  // Bare 0-prefixed serial numbers without hyphen/prefix must not trigger landline PHONE in neutral columns.
+  assert.deepEqual(valueRules('02200720001', '印刷号'), []);
+  assert.deepEqual(valueRules('058621103045', '设备标识'), []);
+
+  // Positive controls: hyphenated landlines, explicit-prefix unhyphenated landlines, phone-column landlines,
+  // and real citizen ID cards mistyped into license columns must STILL be caught.
+  assert.equal(valueRules('某医药公司仓库0516-66668573', '收件单位名称')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('客服0571－88886666', '说明')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('固话057188886666', '说明')[0]?.kind, 'PHONE');
+  assert.equal(columnRules('057188886666', '联系电话')[0]?.kind, 'PHONE');
+  assert.equal(valueRules('330726197808164922', '食堂食品经营许可证编号')[0]?.kind, 'ID_CARD');
+});

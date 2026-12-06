@@ -168,18 +168,88 @@ function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 function normalizeViewSql(sql: string): string {
-  return sql
-    .replace(/;\s*$/, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/EXCLUDE\s*\(([^)]*)\)/i, (_match, list: string) => {
-      const columns = list
-        .split(",")
-        .map((column) => column.trim())
-        .filter(Boolean)
-        .sort();
-      return `EXCLUDE (${columns.join(", ")})`;
-    });
+  const collapsed = sql.replace(/;\s*$/, "").replace(/\s+/g, " ").trim();
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < collapsed.length; i++) {
+    const ch = collapsed[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (collapsed[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        if (collapsed[i + 1] === '"') i += 1;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    const prev = i > 0 ? collapsed[i - 1] : " ";
+    if (!/[A-Za-z0-9_$]/.test(prev) && /^EXCLUDE\s*\(/i.test(collapsed.slice(i))) {
+      const openIdx = collapsed.indexOf("(", i);
+      const columns: string[] = [];
+      let current = "";
+      let depth = 1;
+      let quote = false;
+      let closeIdx = -1;
+      for (let j = openIdx + 1; j < collapsed.length; j++) {
+        const c = collapsed[j];
+        if (quote) {
+          current += c;
+          if (c === '"') {
+            if (collapsed[j + 1] === '"') {
+              current += '"';
+              j += 1;
+            } else {
+              quote = false;
+            }
+          }
+          continue;
+        }
+        if (c === '"') {
+          quote = true;
+          current += c;
+        } else if (c === "(") {
+          depth += 1;
+          current += c;
+        } else if (c === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            closeIdx = j;
+            break;
+          }
+          current += c;
+        } else if (c === "," && depth === 1) {
+          if (current.trim()) columns.push(current.trim());
+          current = "";
+        } else {
+          current += c;
+        }
+      }
+      if (closeIdx !== -1) {
+        if (current.trim()) columns.push(current.trim());
+        columns.sort();
+        return (
+          collapsed.slice(0, i) +
+          `EXCLUDE (${columns.join(", ")})` +
+          collapsed.slice(closeIdx + 1)
+        );
+      }
+      break;
+    }
+  }
+  return collapsed;
 }
 
 

@@ -20,6 +20,12 @@ import type {
  */
 export const PROBE_SENTINEL_TOKENS: readonly string[] = [...DEFAULT_SENTINEL_TOKENS];
 
+const UNIT_MIX_EXCLUDED_COL_RE =
+  /(?:地址|坐落|位置|地点|门牌|日期|时间|年月|月份|印刷号|工作区|小班|林班|邮编|电话|手机|address|date|time)|(?:房号|幢号|栋号|楼号|单元号|室号|层号|车位|编号|代码|标识|名称|许可证号?)\d*$/i;
+
+const REAL_UNIT_VALUE_RE =
+  /^[+-]?\d+(?:\.\d+)?\s*(?:%|‰|万?亿元?|千?万元?|元(?:人民币)?|美元|角|分|亿|万|平方公里|平方千米|平方米|平米|平方|㎡|m2|m²|公顷|亩|千米|公里|米|厘米|毫米|km2|km²|km|cm|mm|m|万吨|吨|千克|公斤|克|斤|两|kg|mg|g|t|万立方米|立方米|立方|方|m3|m³|升|毫升|ml|l|万千瓦时|千瓦时|万千瓦|千瓦|兆瓦|瓦|度|kwh|kw|mw|va|w|v|a|tb|gb|mb|kb|万户|户|家|万人次|人次|万人|人|名|位|个|台|套|辆|艘|架|座|处|间|床|张|条|件|项|笔|次|份|本|册|只|头|羽|尾|棵|株|根|片|块|箱|袋|瓶|盒|包|支|把|副|双|对|天|小时|分钟|秒|周|个月|岁|℃|°c)(?:\/(?:年|月|日|天|小时|次|人|户|㎡|平方米|平米|吨|公里|千米|km|m2|m²|kg))?$/i;
+
 export type ConflictRoute = "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
 
 export interface ConflictRoutingOverlay {
@@ -508,11 +514,17 @@ export async function runDeterministicProbes(
     }
   }
 
+  const allSentinelSet = new Set(allSentinelCols);
+  const trulyEmptySet = new Set(trulyEmptyCols);
+
   // 5. Primary-key / identifier columns with blank keys or conflicting cross-row attributes
   for (const col of profile.columns) {
     if (col.name === pk || profile.rowCount === 0) continue;
+    if (col.inferredType === "empty" || trulyEmptySet.has(col.name) || allSentinelSet.has(col.name)) {
+      continue;
+    }
     const looksLikeUniqueId =
-      /(?:主键|primary_?key|^id$|^tid$)/i.test(col.name) ||
+      (/(?:主键|primary_?key|^id$|^tid$)/i.test(col.name) && !/ids$/i.test(col.name)) ||
       (/(?:编号|_id)$/i.test(col.name) && col.distinctCount >= 2 && col.uniqueRatio >= 0.5);
     if (!looksLikeUniqueId) continue;
 
@@ -557,8 +569,6 @@ export async function runDeterministicProbes(
   }
 
   // 6. Partial sentinel / pseudo-null value clustering (excluding already-flagged all-sentinel columns)
-  const allSentinelSet = new Set(allSentinelCols);
-  const trulyEmptySet = new Set(trulyEmptyCols);
   const minSentinelCnt = profile.rowCount < 50 ? 2 : 10;
   const minSentinelRatio = profile.rowCount < 50 ? 0.1 : 0.05;
   for (const col of profile.columns) {
@@ -691,14 +701,20 @@ export async function runDeterministicProbes(
           }
         }
       }
-    } else if (col.inferredType === "text" && (intBucket || floatBucket)) {
+    } else if (
+      col.inferredType === "text" &&
+      (intBucket || floatBucket) &&
+      !UNIT_MIX_EXCLUDED_COL_RE.test(col.name)
+    ) {
       // 7c. Unit mixing within the same numeric/text column
       const numericRatio = (intBucket?.ratio ?? 0) + (floatBucket?.ratio ?? 0);
       const unitBucket = col.patternSketch.find(
         (b) =>
           b.pattern !== "<int>" &&
           b.pattern !== "<float>" &&
-          /\\d\+(?:\.\\d\+)?(?:<cjk>|%)/.test(b.pattern) &&
+          /^[+-]?\\d\+/.test(b.pattern) &&
+          b.examples.length > 0 &&
+          b.examples.every((ex) => REAL_UNIT_VALUE_RE.test(ex.trim())) &&
           (b.count >= 2 || b.ratio >= 0.03),
       );
       if (numericRatio >= 0.15 && unitBucket) {

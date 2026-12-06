@@ -13,7 +13,22 @@ export const PLACEHOLDER_GLOBAL_RE =
 
 const cnMobileCore = /^1(?:3\d|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8\d|9[0-35-9])\d{8}$/;
 
-export const landlineRe = /^0(?:10|2\d|[3-9]\d{2})-?\d{7,8}$/;
+export const landlineRe = /^0(?:10|2\d|[3-9]\d{2})[-－]?\d{7,8}$/;
+
+const privacySentinelRe =
+  /^(?:无|无记录|无数据|无信息|无内容|暂无|暂无记录|暂无数据|暂无信息|暂无内容|未知|不详|未填|未填写|未提供|未采集|未录入|未公示|未公开|未申报|空|空值|缺省|缺失|不适用|不涉及|null|none|nil|nan|n\/a|na|unknown|empty|undefined|[-—–_./\\·•\s]+)$/i;
+
+const maskedValueRe = /^(?:\*+|[^*\s]{1,4}\*+[^*\s]{0,4}|.*\*{3,}.*)$/;
+
+export function isPrivacySentinel(value: string): boolean {
+  const v = value.trim();
+  return !v || privacySentinelRe.test(v);
+}
+
+export function isMaskedValue(value: string): boolean {
+  const v = value.trim();
+  return Boolean(v) && maskedValueRe.test(v);
+}
 
 export function validPhone(s: string): boolean {
   const stripped = s.replace(/^(?:\+86[ -]?|86-)/, '');
@@ -84,6 +99,7 @@ export function columnRules(text: string, column: string): Detection[] {
   if (kind === 'ID_CARD' && !validIdCard(v)) return [];
   if (kind === 'BANK_CARD' && !validBankCard(v)) return [];
   if (kind === 'EMAIL' && !/^[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}$/.test(v)) return [];
+  if ((kind === 'NAME' || kind === 'ADDRESS' || kind === 'ACCOUNT') && isPrivacySentinel(v)) return [];
   const start = text.indexOf(v);
   return [{ kind, by: 'column-rules', column, start, end: start + v.length, confidence: 1 }];
 }

@@ -170,4 +170,68 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       /Disallowed overseas\/proxy model/,
     );
   });
+
+  it("limits nonai-unit-mix to genuine numeric measurement units and skips dates, addresses, and room/group codes", async () => {
+    const csv = path.join(testRoot, "unit-mix-precision.csv");
+    fs.writeFileSync(
+      csv,
+      [
+        "id,拒报时间,回收网点地址2,幢号,房号,工作区,投资额,占地面积",
+        "1,2020年3月,舟山市定海区三益路58号,11,302,0001,150000,500",
+        "2,0,0,249幢,502阁,68组,20万元,120.5㎡",
+        "3,2020年4月,舟山市定海区东港路99号,22,201,0002,300000,800",
+        "4,0,0,3商,7号,64组,15万元,300平方米",
+        "5,0,0,12,301,0003,400000,600",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ws = await createWorkspace({
+      sourcePath: csv,
+      cacheDir: path.join(testRoot, "c-unit-mix"),
+    });
+    try {
+      const result = await createNonAiStrategy().run({
+        ws,
+        tools: [],
+        pluginTools: [],
+        budget: { maxTurnsPerAgent: 1 },
+      });
+      const unitIds = result.findings.map((f) => f.id).filter((id) => id.startsWith("nonai-unit-mix-"));
+      assert.deepEqual(unitIds.sort(), ["nonai-unit-mix-占地面积", "nonai-unit-mix-投资额"]);
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("does not trigger nonai-dup-pk on all-empty columns or plural foreign-key ids lists", async () => {
+    const csv = path.join(testRoot, "empty-fk-ids.csv");
+    fs.writeFileSync(
+      csv,
+      [
+        "主键id,实施主体主键ids,关联主键ids,合同编号,金额",
+        "1,,101;102,HT-001,100",
+        "2,,101;102,HT-001,200",
+        "3,,103,HT-002,300",
+        "4,,104,HT-003,400",
+      ].join("\n"),
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csv,
+      cacheDir: path.join(testRoot, "c-empty-fk"),
+    });
+    try {
+      const result = await createNonAiStrategy().run({
+        ws,
+        tools: [],
+        pluginTools: [],
+        budget: { maxTurnsPerAgent: 1 },
+      });
+      const dupPkIds = result.findings.map((f) => f.id).filter((id) => id.startsWith("nonai-dup-pk-"));
+      assert.deepEqual(dupPkIds, ["nonai-dup-pk-合同编号"]);
+    } finally {
+      await ws.close();
+    }
+  });
 });

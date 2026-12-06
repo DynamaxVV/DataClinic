@@ -5,15 +5,16 @@
 
 ## 1. 当前总进度（v0.3 黄金骨架 + P0–P1 主链路 + 多格式接入与零参 Studio Workbench 全部收官）
 
-- **时间点**：2026-12-05 22:25（EST）
+- **时间点**：2026-12-06 01:05（EST）
 - **本地归档分支**：`archive/v0.2-legacy` @ `5f1279a`（完整 v0.2 历史现场，严禁推远端）
-- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI、多格式 `.xlsx`/`.tsv`/`.parquet` 接入 + 零参 Workbench + 即贴即用 `mcp.json` 升级 W-WB 均已落地，Worktree 清零，未动 `zj-opendata-hub`）
+- **当前主分支**：`master`（Wave 1–4、P0 主链路接线 W-A、AstrLink ONNX 真机推理 W-B、P1 实表 Demo W-C、Studio 演播室与离线 SHA-256 升级 W-UI、多格式 `.xlsx`/`.tsv`/`.parquet` 接入 + 零参 Workbench + 即贴即用 `mcp.json` 升级 W-WB，以及未见真实表狗食/108 表压测修复收口均已落地，Worktree 清零，未动 `zj-opendata-hub`）
 - **实测验证基线**：
   - `source /Volumes/E/cache-env.sh && npm run contracts:check && npm run typecheck && npm test && npm run eval`
   - **`contracts:check`**：通过（`docs/contracts.md` 同步）
   - **`typecheck`**：0 错误（含 3 份 `demos/*/run.ts` 严格检查 0 错误）
-  - **`npm test`**：**150 / 150 通过**（14 套件，0 跳过，含多格式 `.xlsx`/`.tsv`/`.parquet` 13 项单测、Workbench 零参启动与多工作表隔离、跨目录 `StdioClientTransport` 实跑及跨会话身份/源哈希漂移/规则隔离全链路回归）
+  - **`npm test`**：**155 / 155 通过**（14 套件，0 跳过，含多格式 `.xlsx`/`.tsv`/`.parquet` 13 项单测、Workbench 零参启动与多工作表隔离、跨目录 `StdioClientTransport` 实跑、狗食飞轮原子性/零值哨兵/灰度标签及未见表隐私精确率/引号感知 `EXCLUDE` 验真回归）
   - **`npm run eval`**：**9 / 9 黄金场景通过**（`GC-001`..`GC-008` + 54 条对抗 SQL）
+  - **108 张去重未见真表 + 多格式工作台压测**：跨 `data_b_to_a`、`01_省级增量`、`02_市级B对照`、`03_杭湖大表抽样` 108 张去重表（4 份伪装 `.xls` 正常拦截，**104/104 有效表独立验真全绿**）+ 11 组多格式压测（`TOTAL_ISSUES=0`）+ 7 组端到端工作台/飞轮/跨目录 MCP 场景 100% 通过。
   - **路径清洁度**：`src/`、`scripts/`、`tests/`、`demos/`、`examples/` 个人绝对路径扫描清零；`GET /api/state` 全程保持 `<DATACLINIC_ROOT>` / `<GATE_DB>` 脱敏占位。
   - **AstrLink Guard ONNX 真机 CPU 推理**：模型已验证落盘至 `/Volumes/E/cache/dataclinic/models/astrlink-guard`（单次 `O_NOFOLLOW` 内存字节加载零 TOCTOU）；《衢州招投标》30 行（210 格）命中 `ADDRESS: 121, NAME: 56`（0.22 ms/cell），《临平专利》阴性对照 50 行（250 格）**0 误杀**。
   - **Magpie 国产模型实表 Demo（`demos/`）**：3 套端到端脚本（`ai-failure-vs-mcp`、`rule-flywheel`、`tamper-verify`）与跨目录 `examples/mcp-configs/` 模板全部实跑通过且经隐私扫描 0 手机号/身份证泄漏。

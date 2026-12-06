@@ -39,6 +39,16 @@ function contextOK(t: string, s: number, e: number): boolean {
   return true;
 }
 
+function landlineContextOK(t: string, s: number, e: number): boolean {
+  if (!contextOK(t, s, e)) return false;
+  const val = t.slice(s, e);
+  // Hyphenated landlines carry structural cues; bare 0-prefixed 10-12 digit numbers in neutral
+  // columns (e.g. print serials or device IDs) require an explicit phone/tel prefix.
+  if (val.includes('-') || val.includes('－')) return true;
+  const before = t.slice(Math.max(0, s - 32), s);
+  return explicitPiiPrefix.test(before);
+}
+
 /** Strict 1:1 UTF-16 length-preserving ASCII lowercasing (avoids Unicode expansion like İ -> i\u0307). */
 function toAsciiLower(s: string): string {
   return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
@@ -101,13 +111,13 @@ export const defaultValueRules: ValueRule[] = [
   },
   {
     kind: 'PHONE',
-    re: /0(?:10|2\d|[3-9]\d{2})-?\d{7,8}/g,
+    re: /0(?:10|2\d|[3-9]\d{2})[-－]?\d{7,8}/g,
     markers: ['0'],
     back: 0,
     ahead: 13,
     bound: true,
     skipNonPiiColumn: true,
-    at: contextOK,
+    at: landlineContextOK,
   },
 ];
 

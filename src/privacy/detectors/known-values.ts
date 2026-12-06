@@ -1,5 +1,10 @@
 import type { Detection, PiiKind } from '../../contracts/privacy.js';
-import { PLACEHOLDER_EXACT_RE, PLACEHOLDER_GLOBAL_RE } from './column-rules.js';
+import {
+  PLACEHOLDER_EXACT_RE,
+  PLACEHOLDER_GLOBAL_RE,
+  isMaskedValue,
+  isPrivacySentinel,
+} from './column-rules.js';
 
 const wordChar = /[A-Za-z0-9_]/;
 
@@ -8,7 +13,13 @@ export class KnownValues {
   private readonly values = new Map<string, PiiKind>();
 
   add(value: string, kind: PiiKind): void {
-    if (Buffer.byteLength(value, 'utf8') >= 8 && !PLACEHOLDER_EXACT_RE.test(value.trim())) {
+    const trimmed = value.trim();
+    if (
+      Buffer.byteLength(value, 'utf8') >= 8 &&
+      !PLACEHOLDER_EXACT_RE.test(trimmed) &&
+      !isPrivacySentinel(trimmed) &&
+      !isMaskedValue(trimmed)
+    ) {
       this.values.set(value, kind);
     }
   }

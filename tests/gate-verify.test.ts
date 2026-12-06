@@ -424,6 +424,48 @@ describe("independent verification and offline export (S6)", () => {
     assert.throws(() => verifyExportFile(filePath), CHAIN_BROKEN);
   });
 
+  it("verifies clean_verified_view when excluded/dropped column names contain ASCII parentheses or commas", async () => {
+    const dir = path.join(TEST_ROOT, "paren-comma-cols");
+    fs.mkdirSync(dir, { recursive: true });
+    const csvPath = path.join(dir, "special_headers.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        '主键id,项目名称,"实施主体(中文)","空列A,B",联系电话',
+        '1,示范项目一,,,13800138000',
+        '2,示范项目二,,,13900139000',
+      ].join("\n"),
+      "utf8",
+    );
+    const ws = await createWorkspace({
+      sourcePath: csvPath,
+      cacheDir: path.join(dir, "cache"),
+    });
+    try {
+      const probes = await runDeterministicProbes(ws);
+      const health = computeDataHealthIndex(ws.profile, probes.findings);
+      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const duckdbPath = path.join(dir, "verified_gate.duckdb");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: ws.sqlitePath,
+        profile: ws.profile,
+        healthIndex: health,
+        cases,
+        privacyMode: "offline",
+        duckdbPath,
+        findings: probes.findings,
+        policyOverlays: probes.policyOverlays,
+      });
+      const verified = await verifyGateSafe({ duckdbPath, receiptPath: compiled.receiptPath });
+      assert.equal(verified.ok, true, verified.ok ? "" : `${verified.code}: ${verified.message}`);
+    } finally {
+      await ws.close();
+    }
+  });
+
   it("runs the full golden evaluation (GC-001..GC-008 + adversarial query gate)", () => {
     const result = spawnSync(
       process.execPath,
