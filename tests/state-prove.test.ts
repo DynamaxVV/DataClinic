@@ -579,4 +579,68 @@ test('R2 M11 & M12: rule-specific suppression in reconcileStudioCases and ARCHIV
  assert.equal(dedupStaleRes.cases[0].status,'pending_review');
  assert.equal(dedupStaleRes.newCases.length,1);
  assert.equal(dedupStaleRes.reconciledStudioCases.length,1);
+
+ // R4 M2: AUTO_APPROVED case must reopen to pending_review if baseline now requires hold_for_human OR drifted
+ const autoBaseHold=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'hold_for_human',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-1',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const persistedAuto:Case={
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  sourceSha256,
+  status:'AUTO_APPROVED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:4,findingFingerprint:'fp-auto-1',selectedOptionKey:'A'},
+ };
+ const autoHoldRes=reconcileStudioCases([persistedAuto],[autoBaseHold]);
+ assert.equal(autoHoldRes.cases.length,1);
+ assert.equal(autoHoldRes.cases[0].status,'pending_review','AUTO_APPROVED must reopen when baseline routingGate becomes hold_for_human');
+ assert.equal(autoHoldRes.newCases.length,1);
+ assert.equal(autoHoldRes.reconciledStudioCases.length,1);
+ assert.equal(autoHoldRes.reconciledStudioCases[0].status,'AWAITING_HUMAN');
+
+ const autoBaseDrifted=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'auto_recommend',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-2',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const autoDriftRes=reconcileStudioCases([persistedAuto],[autoBaseDrifted]);
+ assert.equal(autoDriftRes.cases.length,1);
+ assert.equal(autoDriftRes.cases[0].status,'pending_review','AUTO_APPROVED must reopen when findingFingerprint drifted');
+ assert.equal(autoDriftRes.newCases.length,1);
+
+ const autoBaseValid=makeGateCase({
+  caseId:'case-auto-sent',
+  findingId:'nonai-sentinel-备注',
+  routingGate:'auto_recommend',
+  affectedCount:4,
+  findingFingerprint:'fp-auto-1',
+  options:[{key:'A',label:'归一化',ops:[{op:'NormalizeColumnFormat',findingId:'nonai-sentinel-备注',column:'备注',rule:'sentinel_to_null',reason:'sentinel'}]}],
+ });
+ const autoKeepRes=reconcileStudioCases([persistedAuto],[autoBaseValid]);
+ assert.equal(autoKeepRes.cases.length,1);
+ assert.equal(autoKeepRes.cases[0].status,'approved_auto');
+ assert.equal(autoKeepRes.newCases.length,0);
+
+ // R4 Minor #4: affectedCount mismatch MUST still trigger drift even when findingFingerprint strings match
+ const sameFpDiffCount:Case={
+  caseId:'case-same-fp-diff-cnt',
+  findingId:'nonai-dup-pk-id',
+  sourceSha256,
+  status:'QUARANTINED',
+  updatedAt:'2026-12-06T00:00:00Z',
+  uiHints:{affectedCount:99,findingFingerprint:'fp-v2',selectedOptionKey:'Q'},
+ };
+ const diffCountRes=reconcileStudioCases([sameFpDiffCount],[baselineV2]);
+ assert.equal(diffCountRes.cases.length,1);
+ assert.equal(diffCountRes.cases[0].status,'pending_review','affectedCount mismatch must trigger drift even if findingFingerprint matches');
+ assert.equal(diffCountRes.newCases.length,1);
 });

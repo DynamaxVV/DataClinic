@@ -532,14 +532,16 @@ export class RuleStore {
   }
 
   private withUnifiedLock<T>(fn: () => T): T {
-    // Serialize all mutations across rulesPath and regressionPath under ONE unified lock target
-    // (`this.rulesPath`) when co-located, or in deterministic canonical path order if a custom
-    // cross-directory regressionPath was supplied, preventing concurrent appendRegression vs
-    // transitionStage/recordBacktestSummary anchor races.
-    if (path.dirname(this.regressionPath) === path.dirname(this.rulesPath)) {
-      return withFileLock(this.rulesPath, fn);
+    // ALWAYS lock BOTH resolved rulesPath and resolved regressionPath in canonical lexicographical
+    // order (even when co-located in the same directory) so custom domain rules files (e.g.
+    // `domain.rules.json`) and CLI `appendHumanGoldenRegression` serialize on the exact same
+    // `${path.resolve(regressionPath)}.lock` without any deadlock risk.
+    const rulesTarget = path.resolve(this.rulesPath);
+    const regTarget = path.resolve(this.regressionPath);
+    if (rulesTarget === regTarget) {
+      return withFileLock(rulesTarget, fn);
     }
-    const ordered = [this.rulesPath, this.regressionPath].sort();
+    const ordered = [rulesTarget, regTarget].sort();
     return withFileLock(ordered[0], () => withFileLock(ordered[1], fn));
   }
 
@@ -957,6 +959,68 @@ export class RuleStore {
     return entries;
   }
 
+  private appendRegressionUnlocked(input: GoldenRegressionInput): GoldenRegressionEntry {
+    const existing = this.readRegressionsUnlocked();
+    const seq = existing.length + 1;
+    const prevHash = existing.at(-1)?.entryHash ?? ZERO_HASH;
+    // Strip any stray chain fields so caller-supplied entryHash/seq/prevHash cannot poison the hash body
+    const {
+      entryHash: _ignoredEntryHash,
+      seq: _ignoredSeq,
+      prevHash: _ignoredPrevHash,
+      ...sanitizedInput
+    } = input as GoldenRegressionInput & {
+      entryHash?: unknown;
+      seq?: unknown;
+      prevHash?: unknown;
+    };
+    const body: Omit<GoldenRegressionEntry, "entryHash"> = {
+      ...sanitizedInput,
+      seq,
+      prevHash,
+      entryId: sanitizedInput.entryId?.trim() || `reg-${randomUUID()}`,
+      recordedAt: sanitizedInput.recordedAt ?? new Date().toISOString(),
+    };
+    // Validate candidate structure before hashing and writing (Fail-Closed on unknown enum/fields)
+    const provisionalHash = ZERO_HASH;
+    if (!Value.Check(GoldenRegressionEntrySchema, { ...body, entryHash: provisionalHash })) {
+      throw new ContractError(
+        "SCHEMA_INVALID",
+        "Golden regression entry does not match GoldenRegressionEntrySchema",
+      );
+    }
+    const entryHash = computeRegressionEntryHash(body);
+    const entry: GoldenRegressionEntry = { ...body, entryHash };
+    if (!Value.Check(GoldenRegressionEntrySchema, entry)) {
+      throw new ContractError("SCHEMA_INVALID", "Invalid final golden regression entry");
+    }
+
+    fs.mkdirSync(path.dirname(this.regressionPath), { recursive: true });
+    let needsLeadingNewline = false;
+    if (fs.existsSync(this.regressionPath)) {
+      const st = fs.statSync(this.regressionPath);
+      if (st.size > 0) {
+        const checkFd = fs.openSync(this.regressionPath, "r");
+        try {
+          const tail = Buffer.alloc(1);
+          fs.readSync(checkFd, tail, 0, 1, st.size - 1);
+          needsLeadingNewline = tail[0] !== 0x0a;
+        } finally {
+          fs.closeSync(checkFd);
+        }
+      }
+    }
+    const fd = fs.openSync(this.regressionPath, "a", 0o600);
+    try {
+      const prefix = needsLeadingNewline ? "\n" : "";
+      fs.writeSync(fd, `${prefix}${JSON.stringify(entry)}\n`, undefined, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return entry;
+  }
+
   /**
    * Append one schema-validated, hash-chained human decision record to `golden_regression.jsonl`.
    */
@@ -964,67 +1028,18 @@ export class RuleStore {
     if (!isJsonInput(input)) {
       throw new ContractError("SCHEMA_INVALID", "Golden regression entry must be plain JSON");
     }
-    return this.withUnifiedLock(() => {
-      const existing = this.readRegressionsUnlocked();
-      const seq = existing.length + 1;
-      const prevHash = existing.at(-1)?.entryHash ?? ZERO_HASH;
-      // Strip any stray chain fields so caller-supplied entryHash/seq/prevHash cannot poison the hash body
-      const {
-        entryHash: _ignoredEntryHash,
-        seq: _ignoredSeq,
-        prevHash: _ignoredPrevHash,
-        ...sanitizedInput
-      } = input as GoldenRegressionInput & {
-        entryHash?: unknown;
-        seq?: unknown;
-        prevHash?: unknown;
-      };
-      const body: Omit<GoldenRegressionEntry, "entryHash"> = {
-        ...sanitizedInput,
-        seq,
-        prevHash,
-        entryId: sanitizedInput.entryId?.trim() || `reg-${randomUUID()}`,
-        recordedAt: sanitizedInput.recordedAt ?? new Date().toISOString(),
-      };
-      // Validate candidate structure before hashing and writing (Fail-Closed on unknown enum/fields)
-      const provisionalHash = ZERO_HASH;
-      if (!Value.Check(GoldenRegressionEntrySchema, { ...body, entryHash: provisionalHash })) {
-        throw new ContractError(
-          "SCHEMA_INVALID",
-          "Golden regression entry does not match GoldenRegressionEntrySchema",
-        );
-      }
-      const entryHash = computeRegressionEntryHash(body);
-      const entry: GoldenRegressionEntry = { ...body, entryHash };
-      if (!Value.Check(GoldenRegressionEntrySchema, entry)) {
-        throw new ContractError("SCHEMA_INVALID", "Invalid final golden regression entry");
-      }
+    return this.withUnifiedLock(() => this.appendRegressionUnlocked(input));
+  }
 
-      fs.mkdirSync(path.dirname(this.regressionPath), { recursive: true });
-      let needsLeadingNewline = false;
-      if (fs.existsSync(this.regressionPath)) {
-        const st = fs.statSync(this.regressionPath);
-        if (st.size > 0) {
-          const checkFd = fs.openSync(this.regressionPath, "r");
-          try {
-            const tail = Buffer.alloc(1);
-            fs.readSync(checkFd, tail, 0, 1, st.size - 1);
-            needsLeadingNewline = tail[0] !== 0x0a;
-          } finally {
-            fs.closeSync(checkFd);
-          }
-        }
-      }
-      const fd = fs.openSync(this.regressionPath, "a", 0o600);
-      try {
-        const prefix = needsLeadingNewline ? "\n" : "";
-        fs.writeSync(fd, `${prefix}${JSON.stringify(entry)}\n`, undefined, "utf8");
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      return entry;
-    });
+  /**
+   * Append directly under `${path.resolve(regressionPath)}.lock` without touching an unrelated
+   * default `clinic.rules.json.lock`, serializing cleanly with any RuleStore sharing that ledger.
+   */
+  appendRegressionLedgerOnly(input: GoldenRegressionInput): GoldenRegressionEntry {
+    if (!isJsonInput(input)) {
+      throw new ContractError("SCHEMA_INVALID", "Golden regression entry must be plain JSON");
+    }
+    return withFileLock(path.resolve(this.regressionPath), () => this.appendRegressionUnlocked(input));
   }
 
   /**
@@ -1034,4 +1049,17 @@ export class RuleStore {
   readRegressions(): GoldenRegressionEntry[] {
     return this.readRegressionsUnlocked();
   }
+}
+
+/**
+ * Append a golden regression record directly using the shared `${path.resolve(regressionPath)}.lock`
+ * so CLI/state-machine writers serialize cleanly with any custom `*.rules.json` RuleStore.
+ */
+export function appendRegressionLocked(
+  regressionPath: string,
+  input: GoldenRegressionInput,
+): GoldenRegressionEntry {
+  const absReg = path.resolve(regressionPath);
+  const store = new RuleStore(path.dirname(absReg), { regressionPath: absReg });
+  return store.appendRegressionLedgerOnly(input);
 }

@@ -1871,4 +1871,168 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
       await wsLate.close();
     }
   });
+
+  it("R4 hardening: truncated >80-char topValues false-coverage hold (M1) and 0-row clean_verified_view column parity check (Minor #5)", async () => {
+    const { verifyOpenedGateIdentity } = await import("../src/mcp/read-only-server.js");
+    const { ContractError } = await import("../src/contracts/envelope.js");
+
+    // 1. R4 M1: 8 distinct >80-char '暂无...' values (truncated in topValues with '…') + 1 rare unseen '无'
+    //    Even when raw sampleRows + truncated topValues would inflate observed.size >= distinctCount (10 >= 9),
+    //    nonai-all-sentinel-empty-col MUST hold for human review.
+    const longCsv = path.join(testRoot, "r4-truncated-topvalues.csv");
+    const longRows = ["id,长占位列"];
+    for (let i = 1; i <= 8; i += 1) {
+      const longSentinel = `暂无详细信息说明文本_${String(i).padStart(2, "0")}_${"甲".repeat(82)}`;
+      longRows.push(`${i * 2 - 1},${longSentinel}`);
+      longRows.push(`${i * 2},${longSentinel}`);
+    }
+    longRows.push("17,无");
+    fs.writeFileSync(longCsv, longRows.join("\n") + "\n", "utf8");
+
+    const wsLong = await createWorkspace({
+      sourcePath: longCsv,
+      cacheDir: path.join(testRoot, "cache-r4-long"),
+    });
+    try {
+      const col = wsLong.profile.columns.find((c) => c.name === "长占位列");
+      assert.ok(col);
+      // Construct profile snapshot where topValues only holds the 8 truncated >80-char entries
+      // (omitting rare '无') while sampleRows holds raw untruncated strings so naive observed.size >= distinctCount.
+      const truncatedTopValues = col.topValues
+        .filter((tv) => tv.value !== "无")
+        .slice(0, 8)
+        .map((tv) => ({
+          value: tv.value.length > 80 ? `${tv.value.slice(0, 80)}…` : tv.value,
+          count: tv.count,
+        }));
+      const craftedProfile = {
+        ...wsLong.profile,
+        columns: wsLong.profile.columns.map((c) =>
+          c.name === "长占位列"
+            ? { ...c, distinctCount: 9, topValues: truncatedTopValues, patternSketch: [] }
+            : c,
+        ),
+        sampleRows: wsLong.profile.sampleRows.filter((r) => r["长占位列"] !== "无"),
+      };
+      const allSentinelFinding = {
+        id: "nonai-all-sentinel-empty-col",
+        kind: "schema_slice" as const,
+        tier: "deterministic" as const,
+        severity: "low" as const,
+        columns: ["长占位列"],
+        title: "全伪空占位列",
+        selector: { type: "sql" as const, query: "SELECT id FROM dataset" },
+        rootCause: "all sentinel",
+        suggestion: "drop",
+        affectedCount: 17,
+        affectedRatio: 1,
+        matchedIds: ["1"],
+        sampleRows: craftedProfile.sampleRows.slice(0, 5),
+      };
+      const built = buildGateCaseFiles(craftedProfile, [allSentinelFinding], {
+        autoApproveDeterministic: true,
+      });
+      assert.equal(built[0]?.routingGate, "hold_for_human", "truncated >80-char topValues must never bypass hold_for_human");
+      assert.equal(built[0]?.status, "pending_review");
+    } finally {
+      await wsLong.close();
+    }
+
+    // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view
+    const zeroCleanCsv = path.join(testRoot, "r4-zero-clean.csv");
+    fs.writeFileSync(zeroCleanCsv, "id,指标A,指标B\n1,10,20\n", "utf8");
+    const wsZero = await createWorkspace({
+      sourcePath: zeroCleanCsv,
+      cacheDir: path.join(testRoot, "cache-r4-zero"),
+    });
+    try {
+      const qAllCase = {
+        caseId: "case-q-all",
+        findingId: "manual-q-all",
+        sourceSha256: wsZero.profile.sourceHash,
+        kind: "entity_topology" as const,
+        severity: "high" as const,
+        routingGate: "hold_for_human" as const,
+        status: "quarantined" as const,
+        title: "隔离全部行",
+        columns: ["指标A"],
+        affectedCount: 1,
+        options: [],
+        selectedOptionKey: "Q",
+        approvedOps: [
+          {
+            op: "QuarantineRows" as const,
+            findingId: "manual-q-all",
+            conflictKind: "entity_topology" as const,
+            selector: { type: "sql" as const, query: "SELECT id FROM dataset" },
+            reason: "quarantine all rows",
+          },
+        ],
+        actor: "human-operator" as const,
+        updatedAt: new Date().toISOString(),
+      };
+      const r4Dir = path.join(testRoot, "r4-zero-gate");
+      const r4Db = path.join(r4Dir, "verified_gate.duckdb");
+      const r4Receipt = path.join(r4Dir, "gate_receipt.json");
+      await compileVerifiedDuckDbGate({
+        sqlitePath: wsZero.sqlitePath,
+        profile: wsZero.profile,
+        healthIndex: computeDataHealthIndex(wsZero.profile, []),
+        cases: [qAllCase],
+        findings: [],
+        privacyMode: "offline",
+        duckdbPath: r4Db,
+        receiptPath: r4Receipt,
+      });
+      const verifiedZero = await verifyGateSafe({ duckdbPath: r4Db, receiptPath: r4Receipt });
+      assert.equal(verifiedZero.ok, true);
+      if (verifiedZero.ok) {
+        assert.equal(verifiedZero.report.conservation.clean, 0);
+        // Copy gate and silently drop column 指标B from _repaired_stage_table while preserving
+        // clean_verified_view SQL text (`SELECT * EXCLUDE (...) FROM _repaired_stage_table`),
+        // 0-row content hash, and audit_lineage_log untouched!
+        const droppedColDb = path.join(r4Dir, "dropped_col_zero_clean.duckdb");
+        fs.copyFileSync(r4Db, droppedColDb);
+        {
+          const wInst = await DuckDBInstance.create(droppedColDb);
+          const wConn = await wInst.connect();
+          try {
+            await wConn.run('ALTER TABLE _repaired_stage_table DROP COLUMN "指标B";');
+            await wConn.run("CHECKPOINT;");
+          } finally {
+            wConn.closeSync();
+            wInst.closeSync();
+          }
+        }
+        const dStat = fs.statSync(droppedColDb);
+        const dInst = await DuckDBInstance.create(droppedColDb, { access_mode: "READ_ONLY" });
+        const dConn = await dInst.connect();
+        try {
+          await assert.rejects(
+            () =>
+              verifyOpenedGateIdentity(dConn, droppedColDb, {
+                statBefore: { dev: dStat.dev, ino: dStat.ino, size: dStat.size, mtimeMs: dStat.mtimeMs },
+                canonicalDbPath: fs.realpathSync(droppedColDb),
+                chainHeadHash: verifiedZero.report.chain.headHash,
+                chainEntryCount: verifiedZero.report.chain.entryCount,
+                conservation: {
+                  raw: verifiedZero.report.conservation.raw,
+                  clean: verifiedZero.report.conservation.clean,
+                  quarantined: verifiedZero.report.conservation.quarantined,
+                },
+                contentHashes: verifiedZero.report.contentHashes,
+              }),
+            (err: unknown) => err instanceof ContractError && err.code === "CHAIN_BROKEN",
+            "exact DESCRIBE clean_verified_view column parity must catch dropped column even on 0-row view",
+          );
+        } finally {
+          dConn.closeSync();
+          dInst.closeSync();
+          fs.rmSync(droppedColDb, { force: true });
+        }
+      }
+    } finally {
+      await wsZero.close();
+    }
+  });
 });

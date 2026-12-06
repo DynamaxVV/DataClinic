@@ -20,7 +20,7 @@ import { canonicalJson, type Case } from "./contracts/case.js";
 import { ContractError } from "./contracts/envelope.js";
 import type { ClinicRule } from "./contracts/rule.js";
 import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
-import { RuleStore } from "./rules/store.js";
+import { appendRegressionLocked } from "./rules/store.js";
 
 const AMBIGUOUS_SENTINEL_LOWER = new Set(
   AMBIGUOUS_SENTINEL_TOKENS.map((t) => t.trim().toLowerCase()),
@@ -103,9 +103,15 @@ function analyzeColumnSentinels(
     if (typeof val === "string" && val.trim() !== "") observed.add(val.trim());
   }
 
-  // If column statistics are missing or bounded topValues/samples did not observe every distinct value,
-  // a rare ambiguous token ('无', '-', '--', '/') could exist outside the observed sample.
-  const hasUnobservedDistinct = !colStats || observed.size < colStats.distinctCount;
+  // Compute coverage strictly from colStats.topValues (never mixing truncated topValues/patternSketch
+  // with raw sampleRows into observed.size) and fail closed if any topValues entry was truncated (>=80 chars / '…').
+  const distinctTop = new Set(
+    (colStats?.topValues ?? []).map((tv) => tv.value.trim()).filter(Boolean),
+  );
+  const hasUnobservedDistinct =
+    !colStats ||
+    distinctTop.size < colStats.distinctCount ||
+    [...distinctTop].some((v) => v.length >= 80 || v.endsWith("…"));
 
   const unresolvedAmbiguousMap = new Map<string, string>();
   let hasUnambiguous = false;
@@ -746,15 +752,20 @@ export function isFindingSuppressedByActiveRules(
 }
 
 function hasCaseSnapshotDrifted(c: Case, base: GateCaseFile): boolean {
-  const hasFp =
-    typeof c.uiHints?.findingFingerprint === "string" &&
-    typeof base.findingFingerprint === "string";
-  if (hasFp) {
-    return c.uiHints!.findingFingerprint !== base.findingFingerprint;
-  }
-  return (
+  const countDrifted =
     typeof c.uiHints?.affectedCount === "number" &&
-    c.uiHints.affectedCount !== base.affectedCount
+    c.uiHints.affectedCount !== base.affectedCount;
+  const fpDrifted =
+    typeof c.uiHints?.findingFingerprint === "string" &&
+    typeof base.findingFingerprint === "string" &&
+    c.uiHints.findingFingerprint !== base.findingFingerprint;
+  return countDrifted || fpDrifted;
+}
+
+function isAutoApprovedInvalidated(c: Case, base: GateCaseFile): boolean {
+  return (
+    c.status === "AUTO_APPROVED" &&
+    (base.routingGate === "hold_for_human" || hasCaseSnapshotDrifted(c, base))
   );
 }
 
@@ -804,6 +815,10 @@ export function reconcileStudioCases(
     if (c.status === "ARCHIVED") {
       if (!drifted && !preferredArchivedByFinding.has(c.findingId)) {
         preferredArchivedByFinding.set(c.findingId, c);
+      }
+    } else if (c.status === "AUTO_APPROVED") {
+      if (!isAutoApprovedInvalidated(c, base)) {
+        validNonArchivedFindings.add(c.findingId);
       }
     } else if (
       c.status === "APPROVED" ||
@@ -877,12 +892,12 @@ export function reconcileStudioCases(
     }
 
     if (
-      (c.status === "APPROVED" || c.status === "QUARANTINED" || c.status === "COMPILED") &&
-      hasCaseSnapshotDrifted(c, base)
+      isAutoApprovedInvalidated(c, base) ||
+      ((c.status === "APPROVED" || c.status === "QUARANTINED" || c.status === "COMPILED") &&
+        hasCaseSnapshotDrifted(c, base))
     ) {
-      // Stale approval/quarantine/compile whose underlying finding shifted: never silently apply
-      // the old selectedOptionKey to the mutated baseline ops; exclude stale record and reopen once
-      // (unless a newer valid case for the same findingId is already present).
+      // Stale decision (or AUTO_APPROVED whose baseline now requires human review / drifted):
+      // never silently reuse stale ops; exclude stale record and reopen once unless superseded.
       if (!validNonArchivedFindings.has(c.findingId)) {
         reopenOnce(base);
       }
@@ -1019,7 +1034,7 @@ export function appendHumanGoldenRegression(
 ): number {
   const humanCases = cases.filter((c) => c.actor === "human-operator");
   if (humanCases.length === 0) return 0;
-  const store = new RuleStore(path.dirname(jsonlPath), {regressionPath: jsonlPath});
+  const absJsonlPath = path.resolve(jsonlPath);
   const datasetKey = options?.datasetKey?.trim() || undefined;
   for (const c of humanCases) {
     const decision =
@@ -1185,7 +1200,7 @@ export function appendHumanGoldenRegression(
       };
     }
 
-    store.appendRegression({
+    appendRegressionLocked(absJsonlPath, {
       recordedAt: c.updatedAt,
       sourceSha256: c.sourceSha256,
       ...(datasetKey ? { datasetKey } : {}),

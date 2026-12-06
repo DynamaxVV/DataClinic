@@ -388,6 +388,22 @@ export async function verifyOpenedGateIdentity(
     }
   }
 
+  // Exact column parity against DESCRIBE raw_immutable_snapshot minus excluded/dropped/_source_sha256
+  // closes silent column drops or renames even when clean_verified_view has 0 rows.
+  const rawViewCols = await describeOpenedRelationColumns(conn, "raw_immutable_snapshot");
+  const expectedCleanCols = rawViewCols.filter(
+    (col) => !forbiddenCleanCols.has(col.toLowerCase()),
+  );
+  if (
+    cleanViewCols.length !== expectedCleanCols.length ||
+    expectedCleanCols.some((col, idx) => cleanViewCols[idx] !== col)
+  ) {
+    throw new ContractError(
+      "CHAIN_BROKEN",
+      `Opened DuckDB gate clean_verified_view column parity mismatch (expected [${expectedCleanCols.join(", ")}], got [${cleanViewCols.join(", ")}])`,
+    );
+  }
+
   // Recompute streaming content hashes of all 3 core relations sequentially on the opened connection
   // (a single DuckDB connection permits one active stream result at a time).
   const rawContent = await computeLiveTableContentHash(conn, "raw_immutable_snapshot");

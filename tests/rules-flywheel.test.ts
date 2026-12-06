@@ -2563,6 +2563,79 @@ describe("Rule flywheel hardening: self-contradiction skip, store tamper/conflic
         1,
         "scope='dataset' matches across sourceSha256 versions of the same :sheet: datasetKey",
       );
+
+      // 11. R4 M3: Shared regression ledger lock across custom `domain.rules.json` RuleStore and CLI `appendHumanGoldenRegression`
+      const { appendHumanGoldenRegression } = await import("../src/state-machine.js");
+      const sharedDir = path.join(testRoot, "r4-shared-reg-lock");
+      fs.mkdirSync(sharedDir, { recursive: true });
+      const customRulesPath = path.join(sharedDir, "domain.rules.json");
+      const sharedRegPath = path.join(sharedDir, "golden_regression.jsonl");
+      const domainStore = new RuleStore(customRulesPath, { regressionPath: sharedRegPath });
+      const domainRule = createRuleDraft({
+        id: "r4-domain-rule",
+        type: "sentinel_override",
+        column: "合作类型",
+        excludeTokens: ["无"],
+        rationale: "自定义规则库共享回归锁",
+      });
+      domainStore.addDraft(domainRule);
+      domainStore.transitionStage(domainRule.id, "backtested", {
+        backtestSummary: { passed: 1, failed: 0, contradictions: 0 },
+      });
+
+      const sharedRegLockPath = `${path.resolve(sharedRegPath)}.lock`;
+      const phantomDefaultRulesLock = `${path.join(sharedDir, "clinic.rules.json")}.lock`;
+      fs.writeFileSync(
+        sharedRegLockPath,
+        JSON.stringify({ pid: process.pid, lockToken: "shared-reg-holder", createdAt: new Date().toISOString() }),
+      );
+      const humanDecisionCase: import("../src/types.js").GateCaseFile = {
+        caseId: "case-r4-human",
+        findingId: "nonai-sentinel-合作类型",
+        sourceSha256: ws.profile.sourceHash,
+        kind: "field_pollution",
+        severity: "medium",
+        routingGate: "hold_for_human",
+        status: "skipped",
+        title: "人工跳过",
+        columns: ["合作类型"],
+        affectedCount: 1,
+        options: [],
+        selectedOptionKey: "SKIP",
+        approvedOps: [],
+        actor: "human-operator",
+        note: "保留'无'",
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        // Live lock on shared regressionPath MUST block BOTH custom domain.rules.json promotion AND CLI appendHumanGoldenRegression
+        assert.throws(
+          () => domainStore.transitionStage(domainRule.id, "canary"),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "custom domain.rules.json RuleStore must acquire shared regressionPath lock",
+        );
+        assert.throws(
+          () => appendHumanGoldenRegression(sharedRegPath, [humanDecisionCase]),
+          (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+          "appendHumanGoldenRegression must serialize on the same shared regressionPath lock",
+        );
+      } finally {
+        fs.rmSync(sharedRegLockPath, { force: true });
+      }
+
+      // After releasing shared regression lock, appendHumanGoldenRegression writes cleanly (without touching default clinic.rules.json.lock)
+      // and domainStore immediately sees the newly appended entry and rejects stale promotion!
+      const appended = appendHumanGoldenRegression(sharedRegPath, [humanDecisionCase]);
+      assert.equal(appended, 1);
+      assert.equal(fs.existsSync(sharedRegLockPath), false);
+      assert.equal(fs.existsSync(phantomDefaultRulesLock), false);
+      assert.throws(
+        () => domainStore.transitionStage(domainRule.id, "canary"),
+        (err: unknown) => err instanceof ContractError && err.code === "STALE_CASE_VERSION",
+        "domainStore must observe appendHumanGoldenRegression entry and reject stale backtest promotion",
+      );
+      domainStore.recordBacktestSummary(domainRule.id, { passed: 2, failed: 0, contradictions: 0 });
+      domainStore.transitionStage(domainRule.id, "canary");
     } finally {
       await ws.close();
     }
