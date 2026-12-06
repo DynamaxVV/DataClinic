@@ -1478,7 +1478,11 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(outPopulated.files[0].previewJson.includes(os.homedir()), false);
 
       // Compile gate via /api/compile
-      const compileRes = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ allowPending: true }),
+      });
       assert.equal(compileRes.status, 200);
 
       // /api/verify checks audit chain + all 6 DuckDB read-only checks
@@ -1535,7 +1539,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const recompileRes = await fetch(`${studio.url}/api/compile`, {
         method: "POST",
         headers,
-        body: "{}",
+        body: JSON.stringify({ allowPending: true }),
       });
       assert.equal(recompileRes.status, 200);
     } finally {
@@ -1782,12 +1786,20 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       }
 
       // Compile first so verified_gate.duckdb + gate_receipt.json exist
-      const c0 = await fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" });
+      const c0 = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ allowPending: true }),
+      });
       assert.equal(c0.status, 200);
 
       // Blocking #5: Overlapping concurrent compile + verify + probe-query serialized via shared artifact lock
       const [rCompile, rVerify, rProbe1, rProbe2] = await Promise.all([
-        fetch(`${studio.url}/api/compile`, { method: "POST", headers, body: "{}" }),
+        fetch(`${studio.url}/api/compile`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ allowPending: true }),
+        }),
         fetch(`${studio.url}/api/verify`, { headers }),
         fetch(`${studio.url}/api/probe-query`, {
           method: "POST",
@@ -2852,7 +2864,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       const compileRes = await fetch(`${studio.url}/api/compile`, {
         method: "POST",
         headers: { ...headers, "X-Studio-Session-Id": openPathBody.data.sessionId },
-        body: "{}",
+        body: JSON.stringify({ allowPending: true }),
       });
       assert.equal(compileRes.status, 200);
       const onDiskMcpPath = path.join(runsDir, pathRunId, "mcp_config.snippet.json");

@@ -66,7 +66,7 @@ test('CLI gate, Studio rule flywheel and independent verification share one pipe
     const decided = path.join(dir, 'decided');
     cli('gate', source, '--decisions', path.join(out, 'cases_manifest.json'), '--out', decided);
     assert.ok(new RuleStore(decided).readRegressions().length > 0);
-    const compiled = await post('/api/compile');
+    const compiled = await post('/api/compile', {allowPending: true});
     assert.equal(compiled.conservation.deduplicated, 1);
     assert.ok(JSON.parse(fs.readFileSync(path.join(out, 'gate_receipt.json'), 'utf8')).excluded_sensitive_columns.includes('id'));
     assert.ok((await verifyGateSafe({duckdbPath: path.join(out, 'verified_gate.duckdb'), receiptPath: path.join(out, 'gate_receipt.json')})).ok);
@@ -184,11 +184,11 @@ test('Studio decisions serialize with compile, canary privacy stays closed and r
     writeManifest(path.join(out, 'cases_manifest.json'), [...current, {caseId: 'archived-suppressed', findingId: 'suppressed-finding', status: 'ARCHIVED', sourceSha256: ws.profile.sourceHash, updatedAt: new Date().toISOString()}]);
     const priorDecisions = path.join(dir, 'prior-decisions.json');
     fs.copyFileSync(path.join(out, 'cases_manifest.json'), priorDecisions);
-    const compiled = await post('/api/compile', {});
+    const compiled = await post('/api/compile', {allowPending: true});
     assert.equal(compiled.response.status, 200, JSON.stringify(compiled.json));
     assert.deepEqual(compiled.json.conservation, {raw: 6, clean: 3, quarantined: 2, deduplicated: 1});
     assert.ok(studio.engine.auditEntries.some((entry) => entry.command === 'compile' && entry.ok));
-    const concurrent = await Promise.all([post('/api/compile', {}), post('/api/compile', {})]);
+    const concurrent = await Promise.all([post('/api/compile', {allowPending: true}), post('/api/compile', {allowPending: true})]);
     assert.deepEqual(concurrent.map((r) => r.response.status), [200, 200]);
     assert.equal(Math.abs(concurrent[0].json.audit.seq - concurrent[1].json.audit.seq), 1);
     const stateResponse = await fetch(studio.url + '/api/state', {headers});
@@ -386,7 +386,7 @@ test('single-agent findings survive gate --report and Studio recompile with mand
     const compileRes = await fetch(`${studio.url}/api/compile`, {
       method: 'POST',
       headers,
-      body: '{}',
+      body: JSON.stringify({ allowPending: true }),
     });
     const compiledJson = (await compileRes.json()) as {
       conservation: { raw: number; clean: number; quarantined: number; deduplicated: number };
