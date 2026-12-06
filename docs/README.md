@@ -12,7 +12,7 @@
 | [DESIGN.md](./architecture/DESIGN.md) | v0.3 核心架构设计：四层内核（L1–L4）、5 类封闭规则、回测飞轮、哈希链与 Local Studio 接口契约 |
 | [REFERENCE_AND_ENHANCEMENTS.md](./architecture/REFERENCE_AND_ENHANCEMENTS.md) | 外部参考借鉴与架构加固：Magpie 脱敏机制（消歧/校验位/HMAC 假名/Fail-Closed）、DuckDB MCP 双重防绕过、灰度规则与竞品定位 |
 | [EXTERNAL_PROJECTS_ANALYSIS.md](./architecture/EXTERNAL_PROJECTS_ANALYSIS.md) | 22 个同类开源参考仓（Shield for Data / Paracelsus / FinRet / DataFlow-Agent / Gatekeeper / WebMCP 等）源码级长板拆解与 v0.3.0 对照 |
-| [adr/](./adr/README.md) | 架构决策记录（ADR-0001..0013）：只收已进入代码和测试的决策 |
+| [adr/](./adr/README.md) | 架构决策记录（ADR-0001..0014）：只收已进入代码和测试的决策 |
 
 ## 2. 赛制、导师分享与原始备份（`docs/competition/`）
 
@@ -25,6 +25,7 @@
 | [胡雷分享_文字稿.md](./competition/transcripts/胡雷分享_文字稿.md) | 杭数所胡雷关于公共数据授权运营、数据产权与三证协同分享原始文字稿备份 |
 | [赵新华分享_完整转写稿.md](./competition/transcripts/赵新华分享_完整转写稿.md) | 赵新华律师关于 AI 监管合规、智能体进网管理、数据合规与知识产权分享完整文字转写稿 |
 | [侯振宇分享_完整转写稿.md](./competition/transcripts/侯振宇分享_完整转写稿.md) | 侯振宇关于风险螺旋模型、Project Profile、多 Agent 编排与全自动交付实践完整文字转写稿 |
+| [许崧分享_完整转写稿.md](./competition/transcripts/许崧分享_完整转写稿.md) | 许崧（老许）关于数字游民生态社区、创新者底层操作系统、四大补丁、黄金圈动机论、技术平权与杭州社区资源的完整文字转写稿 |
 
 ## 3. 路演与工程展示材料（`docs/showcase/`）
 

@@ -24,12 +24,12 @@
 | [docs/contracts.md](docs/contracts.md) | 由 `src/contracts/` 自动生成的契约清单（受 `npm run contracts:check` 守护） | 改动命令入参、错误码、能力令牌或规则/案卷结构前 |
 | [docs/DATASETS.md](docs/DATASETS.md) | **数据集区分与使用边界**（`data_hzdata` / `data_poster` / `data_extra` / `data` / `yamibo` / 合成样例的来源、规模、标靶表与口径避坑） | 挑选测试/演示数据、写数据来源说明、核对行数口径前**必读** |
 | [docs/architecture/GOLDEN_SKELETON.md](docs/architecture/GOLDEN_SKELETON.md) | 目标骨架（统一契约、状态机、证明闸门、分层隐私、AST 查询闸门、黄金场景），与 `DESIGN.md` 冲突时以此为准 | 新建模块、改契约或判断能力边界时 |
-| [docs/adr/README.md](docs/adr/README.md) | 只收已进代码的架构决策（ADR-0001..0013） | 引用“已实现”能力前核对；落地新能力后补 ADR |
+| [docs/adr/README.md](docs/adr/README.md) | 只收已进代码的架构决策（ADR-0001..0014） | 引用“已实现”能力前核对；落地新能力后补 ADR |
 | [docs/architecture/DESIGN.md](docs/architecture/DESIGN.md) | v0.3 重构主设计（L1–L4 四层内核、5 类封闭规则、回测飞轮、哈希链、Local Studio API） | 开发核心模块、调整目录或对齐接口契约时 |
 | [docs/architecture/REFERENCE_AND_ENHANCEMENTS.md](docs/architecture/REFERENCE_AND_ENHANCEMENTS.md) | 外部借鉴与安全加固方案（Magpie 脱敏/消歧/HMAC 假名/Fail-Closed、DuckDB MCP 双重锁、灰度规则、竞品定位） | 实现隐私脱敏、MCP 沙箱加固或准备答辩时 |
 | [docs/competition/README.md](docs/competition/README.md) | **赛事说明总览**：五天赛程、四大赛道、60/40 计分公式、提交要求、官方数据接口与五场导师分享索引 | 对齐比赛规则、截止时间、评审维度或检索导师分享时 |
 | [docs/competition/KEY_TAKEAWAYS.md](docs/competition/KEY_TAKEAWAYS.md) | 开营赛制硬节点、评分权重与胡雷分享的公共数据/合规核心事实拆解 | 校准路演口径与公共数据合规红线时 |
-| `docs/competition/` & `transcripts/` | 官方 [第五元素赛制与流程.pdf](docs/competition/第五元素赛制与流程.pdf) 及开营、胡雷、赵新华、侯振宇 4 份完整转写备份 | 仅在需要核对原始宣讲文件或导师原话细节时检索 |
+| `docs/competition/` & `transcripts/` | 官方 [第五元素赛制与流程.pdf](docs/competition/第五元素赛制与流程.pdf) 及开营、胡雷、赵新华、侯振宇、许崧 5 份完整转写备份 | 仅在需要核对原始宣讲文件或导师原话细节时检索 |
 | [docs/showcase/README.md](docs/showcase/README.md) | 路演 PPT、演示脚本、公共数据改进建议与提交文案预留位 | 制作路演交付物与提交材料时 |
 | [docs/showcase/NARRATIVE_AND_OPC_STRATEGY.md](docs/showcase/NARRATIVE_AND_OPC_STRATEGY.md) | **路演叙事重构、红队审校与 OPC 商业路径定稿**（信源红线、两轮证伪清单、开源底板 → 国内迷你 FDE → 出海桌面买断先后路径、五评委对位与 5 分钟单线骨架） | 重写提交说明书/讲稿、做 PPT、校准 OPC 商业口径或准备评委 Q&A 前**必读** |
 | [demos/README.md](demos/README.md) | 工程演示预留区（`ai-failure-vs-mcp` / `rule-flywheel` / `tamper-verify` / `clinic-cases`） | 编写可复现对比演示脚本或整理现场数据门诊案例时 |
@@ -51,22 +51,22 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
 1. **统一契约与引擎门面（`src/contracts/`、`src/engine.ts`）**
    - TypeBox 为唯一事实源（`scripts/gen-contracts.ts` 生成 `docs/contracts.md` 并由 `npm run contracts:check` 防漂移），统一 11 个 `ErrorCode`、3 类出口 `principal`（`human-operator` / `diagnostic-agent` / `downstream-ai`）与一次性 `DC1.<payload>.<hmac>` 能力令牌。
    - 任何被拒或畸形请求经 `engine.ts` 写入审计哈希链且不落原始文本。
-2. **只读快照与确定性探查（`src/ingest/`、`src/inspect/`、`src/health-index.ts`）**
-   - `src/ingest/`（兼容转发 `src/csv-loader.ts` / `src/workspace.ts` / `src/sqlite-worker.ts`）校验文件头魔数（拦截 OLE2 `.xls`、ZIP/XLSX、PDF、HTML），UTF-8 严格解码失败自动回退 `gb18030`，畸形行隔离至 `_malformed_rows`，正常行写入只读 SQLite 快照，并拦截大表笛卡尔自连接。
-   - `src/inspect/probes.ts` 与 `src/strategies/non-ai.ts` 覆盖全空列/全伪空列/非空 `Unnamed_*`、裸露 CDC 列、全行精确重复 vs 主键冲突拆分、伪空值、整型 `.0` 漂移、科学计数法、单位混写、多格式时间倒挂、单列混指标与小表占比求和偏离 100%。
+2. **只读快照、跨表挂载与确定性探查（`src/ingest/`、`src/inspect/`、`src/health-index.ts`）**
+   - `src/ingest/`（兼容转发 `src/csv-loader.ts` / `src/workspace.ts` / `src/sqlite-worker.ts`）校验文件头魔数（拦截 OLE2 `.xls`、ZIP/XLSX、PDF、HTML），UTF-8 严格解码失败自动回退 `gb18030`，支持 `.csv` / `.tsv` / `.jsonl`（通过 `JSON.parse` `context.source` 无损保留 64 位超安全整数原值）/ `.xlsx` / `.parquet`，支持挂载最多 10 张只读参照表（`ref_1..ref_10`），隔离畸形行至 `_malformed_rows`（交付 DuckDB 守恒四元组中的 `raw` 统计成功解析入库的结构化记录数，语法坏行记录于 `report.json` 与缓存 `_malformed_rows`），并拦截大表及跨表无索引笛卡尔关联。
+   - `src/inspect/probes.ts`、`src/inspect/cross-table.ts` 与 `src/strategies/non-ai.ts` 覆盖全空列/全伪空列/非空 `Unnamed_*`、裸露 CDC 列、全行精确重复 vs 主键冲突拆分、伪空值、整型 `.0` 漂移、科学计数法、单位混写、多格式时间倒挂、多维混指标（自动配对 1:1 `<stem>代码 -> <stem>名称` 等价组、按函数依赖裁剪冗余维度、自动识别 `nonAdditive` 不可加口径）、小表占比求和偏离 100%，以及跨表关系发现（代码键优先于实体名称）与 X1（同构分片重复）/ X2（高唯一外键断链）/ X3（二元状态矛盾）保守探针（全量路由 `hold_for_human`）。
    - `src/health-index.ts` 确定性计算 `data_health_index`（0–100 分及 A–D 分级），支持 `--catalog` 核对标称行数与字段名差异。
-3. **四层隐私检测、假名化与受限单 Agent 诊断（`src/privacy/`、`src/inspect/single-agent.ts`）**
-   - 默认 `--mode offline` 物理禁止外网；仅在 `--mode redacted | local-llm` 下允许境内/本地端点运行加固后的单 Agent 诊断（`ma-lenses` 与 `with-critic` 已从主干移除并归档于 `archive/v0.2-legacy`）。
+3. **四层隐私检测、假名化与受限单 Agent 诊断（`src/privacy/`、`src/inspect/agent-scan.ts`）**
+   - 默认 `--mode offline` 物理禁止外网（不对「物理单位配指数属性」加离线硬编码特判）；仅在 `--mode redacted | local-llm` 下允许境内/本地端点运行加固后的单 Agent 诊断（`ma-lenses` 与 `with-critic` 已从主干移除并归档于 `archive/v0.2-legacy`），内置跨列单位/量级矛盾、分项加总、业务逻辑与 `ref_*` 跨表 `JOIN` 审计指引；`submit_finding` 严格锚定外层 `FROM` 的 `dataset` 主键或别名，挂载参照表的 PII / 自由文本列同步接入隐私追踪与出域残余拦截。
    - `src/privacy/` 实现列级校验位（身份证 Mod-11 / 银行卡 Luhn / 手机与座机号段）、值级 Magpie 规则与 Unicode 等长索引防护、`<8B` 门槛已知值追踪、自由文本本地 NER 框架（含无明文哈希缓存）、RFC 4648 小写 Base32 确定性 HMAC 假名（`0600` 密钥权限），以及 Fail-Closed 出域闸门（审计落盘 `outbound_payload.json` 严禁含原值）。
 4. **案卷状态机、证明闸门与规则飞轮（`src/cases/`、`src/prove/`、`src/rules/`）**
-   - `src/cases/` 强制状态迁移白名单、`caseVersion` 乐观锁、服务端/客户端源哈希分离（`SOURCE_HASH_DRIFT` 标记全部非终态为 `STALE`）与原子持久化。
-   - `src/prove/` 与 `src/dsl.ts` 仅允许 5 类封闭算子：`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`DeduplicateExactRows`、`QuarantineRows`；全部先在内存 SQLite `SAVEPOINT` 试算并过独立残差核验，严守 `raw == clean + quarantined + deduplicated`；跨行实体冲突与打平候选（`ambiguous_tie`）禁止猜值覆盖，强制隔离或升级人工；支持只收紧 `clinic.playbook.yaml` 与离线只读 BM25 手册检索。
-   - `src/rules/` 支持 5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`），打通人工驳回理由提炼 → 真实快照与哈希链回归账本 `golden_regression.jsonl` 回测（零隐性历史矛盾）→ `draft -> backtested -> canary -> enforced` 生命周期。
+   - `src/cases/` 强制状态迁移白名单、`caseVersion` 乐观锁、服务端/客户端源哈希分离（`SOURCE_HASH_DRIFT` 标记全部非终态为 `STALE`）与原子持久化；`src/state-machine.ts` 在编译前为 `nonai-xtab-*` 等跨表隔离算子物化 `{ type: "ids" }` 主键行集以支持独立编译与试算。
+   - `src/dsl.ts` 与 `src/prove/` 仅允许 5 类封闭算子：`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`DeduplicateExactRows`、`QuarantineRows`；主链编译经内存 SQLite `SAVEPOINT` 试算（强制校验 `DropRedundantColumns` 仅允许全空/全伪空/CDC 技术列）并严守 `raw == clean + quarantined + deduplicated`；`src/prove/` 中的内存独立残差核验、打平候选（`ambiguous_tie`）升级、只收紧 `clinic.playbook.yaml` 与离线只读 BM25 手册检索已在 `golden/run.ts` 与单测验证，尚未全量并入大表主链编译。
+   - `src/rules/` 支持 5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`，含 `dimensionColumns` 多维支持），打通人工驳回理由提炼 → 真实快照与哈希链回归账本 `golden_regression.jsonl` 回测（零隐性历史矛盾）→ `draft -> backtested -> canary -> enforced` 生命周期。
 5. **哈希链编译、AST 只读 MCP、独立验真与本地审查/回放（`src/audit/`、`src/gate/`、`src/query-gate/`、`src/mcp/`、`src/verify/`、`src/surfaces/studio/`、`src/replay/`）**
    - `src/gate/duckdb-compiler.ts` 编译单文件 `verified_gate.duckdb`，通过流式读取将三表内容 SHA-256、视图定义与守恒四元组锚定进 `audit_lineage_log` 哈希链并签发 `gate_receipt.json`。
-   - `src/query-gate/` 以 DuckDB 原生 `extractStatements` + `json_serialize_sql` AST 五道关白名单与引擎硬锁（`enable_external_access=false`、`lock_configuration=true`）替代旧词法扫描，并配合 `clinic.semantic.yaml` 拦截混指标聚合与提供参数化已审核模板；`src/mcp/` 暴露只读计量 MCP 并记录 `provenance` 分档计量。
+   - `src/query-gate/` 以 DuckDB 原生 `extractStatements` + `json_serialize_sql` AST 五道关白名单与引擎硬锁（`enable_external_access=false`、`lock_configuration=true`）替代旧词法扫描，并配合 `clinic.semantic.yaml`（多维等价组、`nonAdditive` 及 `equivalentValues` 代码映射）拦截混指标聚合、未加和过滤 `SUM`/`TOTAL`（含 `WINDOW_AGGREGATE`）与提供参数化已审核模板；`src/mcp/` 暴露只读计量 MCP 并记录 `provenance` 分档计量。
    - `src/verify/` 与 `src/gate/` 物理零依赖隔离，提供 `npm run verify`（独立只读验 DuckDB + 凭单）与 `npm run verify:export`（零 DuckDB 验 `replay.html` 与审计链 JSON）。
-   - `src/surfaces/studio/` 提供零依赖本地 HTTP+SSE 审查台（`Host`/`Origin`/`X-Studio-Token` 防 DNS rebinding、单键 `A`/`Q`/`R`、规则飞轮实时回测），`src/replay/` 导出零外链单文件 `replay.html`（内置 WebCrypto 哈希链重算与尾截断锚定）。
+   - `src/surfaces/studio/` 提供零依赖本地 HTTP+SSE 审查台（`Host`/`Origin`/`X-Studio-Token` 防 DNS rebinding、单键 `A`/`Q`/`R`、规则飞轮实时回测、多文件/参照路径上传挂载与脱敏 `/api/state`），`src/replay/` 导出零外链单文件 `replay.html`（内置 WebCrypto 哈希链重算与尾截断锚定）。
 
 ## 3. Agent 与确定性代码的职责边界
 
@@ -109,15 +109,15 @@ DataClinic 的定位是挡在原始表格与下游 AI 之间的**本地可信数
 
 协作修改前请严格区分现状与计划，勿将未实现项当作现成功能引用：
 
-- **已实现并通过全量验证（`contracts:check`、`typecheck`、131 项单测、9 项黄金总测与视觉验收）**：
+- **已实现并通过全量验证（`contracts:check`、`typecheck`、`build`、267 项单测 / 21 文件 / 22 套件、9 项黄金总测与视觉验收）**：
   - S0 TypeBox 统一契约、`src/engine.ts`、3 类 `principal` 鉴权、一次性 `DC1.*` 能力令牌与拒绝审计哈希链（`src/contracts/`、`scripts/gen-contracts.ts`）；
-  - L1 只读接入、魔数拦截、`gb18030` 回退、`_malformed_rows` 隔离、大表笛卡尔自连接拦截（`src/ingest/`）；
-  - S1+S8 DuckDB 原生 AST 五道关查询闸门、引擎硬锁、`clinic.semantic.yaml` 混指标护栏（含单位括号/百分比文本列自动生成）与模板化查询、`provenance` 分档计量、54 条对抗 SQL 评测集（`src/query-gate/`、`src/mcp/`）；
-  - S2+S3 案卷状态机白名单、`caseVersion` 乐观锁、源哈希漂移锁、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算、独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 检索（`src/cases/`、`src/prove/`）；
+  - L1 多格式只读接入（含 64 位 JSONL 大整数无损保留与最多 10 张只读参照表 `ref_1..ref_10` 挂载与索引）、魔数拦截、`gb18030` 回退、`_malformed_rows` 隔离、大表及跨表笛卡尔连接拦截（`src/ingest/`）；
+  - S1+S8 DuckDB 原生 AST 五道关查询闸门、引擎硬锁、`clinic.semantic.yaml` 多维混指标与不可加护栏（自动识别 `<stem>代码 -> <stem>名称` 等价组、函数依赖裁剪及 `nonAdditive` `SUM`/`TOTAL`/窗口拦截）、返回层污点脱敏（防审计元数据列别名绕过）与模板化查询、stdio + Streamable HTTP 只读计量 MCP（`provenance` 分档计量）、54 条正反 SQL 评测集（35 拦 19 放）（`src/query-gate/`、`src/mcp/`）；
+  - S2+S3 案卷状态机白名单、`caseVersion` 乐观锁、源哈希漂移锁、5 类封闭算子（含 `DeduplicateExactRows`）`SAVEPOINT` 试算与 `DropRedundantColumns` 非空列主链硬拦截、跨表隔离 `{ type: "ids" }` 物化编译；`src/prove/` 独立残差核验、`ambiguous_tie` 打平升级、只收紧 Playbook 与离线只读 BM25 检索（已由黄金总测与单测守护，`src/cases/`、`src/prove/`）；
   - S4+S7 四层隐私检测链、Unicode 等长索引防护、`<8B` 已知值追踪、确定性 HMAC 假名、Fail-Closed 出域闸门与 `outbound_payload.json` 留档、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理运行时、模型拉取/校验脚本与无明文哈希缓存（`src/privacy/`、`scripts/pull-ner-model.ts`）；
-  - S5+Inspect 确定性探针升级、加固单 Agent 诊断、5 类封闭规则飞轮（`distill` / `backtest` / `store` / 灰度生命周期）与 `golden_regression.jsonl` 哈希链回归账本（`src/inspect/`、`src/rules/`）；
-  - S6 流式表内容哈希链编译、`gate_receipt.json`、物理隔离只读验真（`src/verify/`）、一键黄金总测（`golden/run.ts`）、零依赖 Local Studio HTTP+SSE 演播室审查台（Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图叠加、投屏/暗色/移动适配，`src/surfaces/studio/`）与零外链单文件离线 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底，`src/replay/`）；
-  - 实表端到端演示、最小样例与客户端配置：3 套实表可复现 Demo（`demos/ai-failure-vs-mcp/`、`demos/rule-flywheel/`、`demos/tamper-verify/`）、最小合成样例与 5 类封闭规则模板（`examples/sample-data/`、`examples/rules/`），以及跨工作目录即插即用 stdio MCP 客户端配置模板（`examples/mcp-configs/`）。
+  - S5+Inspect 确定性探针升级（含 X1/X2/X3 保守跨表探针与结构化代码连接键优先）、增强 `--ai` 单 Agent 语义/跨表审计与 `dataset` 外层选择器锚定、5 类封闭规则飞轮（含多维 `metric_mix_guard.dimensionColumns`，`distill` / `backtest` / `store` / 灰度生命周期）与 `golden_regression.jsonl` 哈希链回归账本（`src/inspect/`、`src/rules/`）；
+  - S6 流式表内容哈希链编译、`gate_receipt.json`、物理隔离 10 项只读验真（`src/verify/`，并前置守护 `deliver` 交付包导出）、一键黄金总测（`golden/run.ts`）、零依赖 Local Studio HTTP+SSE 演播室审查台（含多文件/参照路径上传挂载、Step-3 信任交付与红/绿盾 MCP 试探、P1–P99 内联 SVG 直方图叠加、投屏/暗色/移动适配，`src/surfaces/studio/`）与零外链单文件离线 `replay.html`（WebCrypto + 纯 JS FIPS 180-4 SHA-256 兜底，`src/replay/`）；
+  - 实表端到端演示、最小样例与客户端配置：4 套可复现 Demo（`demos/ai-failure-vs-mcp/`、`demos/rule-flywheel/`、`demos/tamper-verify/`、`demos/http-mcp-commerce/`）、最小合成样例与 5 类封闭规则模板（`examples/sample-data/`、`examples/rules/`），以及跨工作目录即插即用 stdio/HTTP MCP 客户端配置模板（`examples/mcp-configs/`）。
 - **尚未实现（后续按需开发）**：
   - `Shield for Data` 自由文本未授权数字硬熔断（结构化计数字段已由 SQL 确定性回算，模型自由文本 `rootCause` 尚未做数字白名单拦截）；
   - `plugins/export-adapters/` 下的合规文书导出插件与赛事在线 REST API 拉取脚本。
@@ -134,18 +134,21 @@ npm run typecheck
 npm test
 npm run eval
 
-# 3. 诊断单表（默认 --mode offline 仅允许 non-ai 策略）
+# 3. 诊断单表或主表+参照表（默认 --mode offline 仅允许 non-ai 策略）
 npm run diagnose -- /path/to/data.csv --mode offline --strategy non-ai --out runs/demo-check
+npm run diagnose -- /path/to/primary.csv --ref /path/to/ref.csv --mode offline --out runs/demo-xtab
 
-# 4. 编译可信数据闸门并执行物理隔离的独立验真
-npm run gate -- /path/to/data.csv --mode offline --out runs/demo-gate
-npm run gate -- /path/to/data.csv --mode offline --rules runs/demo-gate/clinic.rules.json --include-canary --out runs/demo-rules
+# 4. 编译可信数据闸门并执行物理隔离的独立验真（生产/演示建议显式加 --fail-on-pending 并输出到全新目录）
+npm run gate -- /path/to/data.csv --mode offline --fail-on-pending --out runs/demo-gate
+npm run gate -- /path/to/primary.csv --ref /path/to/ref.csv --mode offline --fail-on-pending --out runs/demo-xtab-gate
+npm run gate -- /path/to/data.csv --mode offline --rules runs/demo-gate/clinic.rules.json --include-canary --fail-on-pending --out runs/demo-rules
 npm run verify -- runs/demo-gate/verified_gate.duckdb --receipt runs/demo-gate/gate_receipt.json
 # 在 Studio 导出 replay.html 后验证
 npm run verify:export -- /path/to/replay.html
 
 # 5. 启动 Local Studio 审查台 / 只读计量 MCP 服务
 npm run studio -- --run runs/demo-gate --source /path/to/data.csv
+npm run studio -- --run runs/demo-xtab-gate --source /path/to/primary.csv --ref /path/to/ref.csv
 npm run mcp -- --db runs/demo-gate/verified_gate.duckdb
 ```
 

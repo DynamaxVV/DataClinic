@@ -17,5 +17,6 @@ ADR 只记录已经进入代码、测试和可运行契约的决策，路线图�
 | [0011](0011-rule-flywheel-and-inspect-upgrade.md) | 五类封闭规则飞轮、历史矛盾回测与探针/单 Agent 安全升级 | 已采纳（S5+Inspect） |
 | [0012](0012-hash-chain-and-independent-verify.md) | 审计哈希链编译、物理隔离只读验真与黄金总测 | 已采纳（S6 后端） |
 | [0013](0013-local-studio-and-offline-replay.md) | 零依赖 Local Studio HTTP+SSE 审查台与单文件离线回放页 | 已采纳（S6 前端） |
+| [0014](0014-multi-dim-semantic-guard-and-reference-tables.md) | 多维混指标不可加语义守卫、增强单 Agent 语义排查与方案一多表参照联动 | 已采纳 |
 
-v0.3 黄金骨架 S0–S8 全部核心决策均已落入代码并完成对应 ADR。
+v0.3 黄金骨架 S0–S8 及后续多维语义与跨表参照核心决策均已落入代码并完成对应 ADR。

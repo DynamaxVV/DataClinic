@@ -4,7 +4,7 @@
 
 ## 运行前提
 
-- 已安装 Node.js 20+，并在仓库根目录执行过 `npm install`
+- 已安装 Node.js 22.5+（推荐 22.13+ / 24+，因内核依赖内置 `node:sqlite`），并在仓库根目录执行过 `npm install`
 - macOS 构建需系统自带 Xcode Command Line Tools（`swiftc`、`iconutil`、`codesign`），系统版本 macOS 12+
 - Windows 需系统自带 PowerShell 与 Microsoft Edge 或 Google Chrome
 

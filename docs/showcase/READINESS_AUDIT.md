@@ -12,9 +12,9 @@
 
 | 检查维度 | 核验状态 | 实测细节 |
 |---|---|---|
-| 核心源码与测试基线 | **真实全绿** | `npm run contracts:check` 通过；`npm run typecheck` 0 错误；`npm test` **157/157** 通过（14 套件，含经纬度探针、Studio 样本列、多格式 `.xlsx`/`.tsv`/`.parquet` 与防漏检/狗食回归测试）；`npm run eval` 9/9 黄金场景（含 54 条对抗 SQL）通过；145 张去重真实表压测中 4 份伪装 `.xls` 正常拦截、**141/141** 有效表独立验真通过 |
-| 独立验真与离线回放 | **真实有效** | `npm run verify` 与 `npm run verify:export` 均通过；单单元格篡改触发 `CHAIN_BROKEN`，删行触发 `CONSERVATION_VIOLATED` |
-| 竞赛提交与路演材料 | **文字稿已齐，待出 PPT** | `submission-brief.md`、`demo-script.md` 与 `public-data-proposal.md` 均已成稿；仅剩 `pitch-deck/`（PPT/PDF 终稿）与 `media/` |
+| 核心源码与测试基线 | **真实全绿（冻结收口）** | `npm run contracts:check` 通过；`npm run typecheck` + `npm run build`（`npm test` 自动 `pretest`）0 错误；`npm test` **267/267** 通过（21 文件 / 22 套件，含冻结前 JSONL 64 位整数无损、MCP 别名脱敏、`deliver` 前置独立验真与 `DropRedundantColumns` 非空列硬拦截回归）；`npm run eval` 9/9 黄金场景（含 54 条正反 SQL 用例：35 拦 19 放）通过；145 张去重真实表压测中 4 份伪装 `.xls` 正常拦截、**141/141** 有效表独立验真通过 |
+| 独立验真与离线回放 | **真实有效（10 项全绿）** | `npm run verify`（10 项检查）与 `npm run verify:export` 均通过，全部 5 套核心演示库已用冻结版重编译并全绿；`deliver` 导出前置强制独立验真，单单元格篡改触发 `CHAIN_BROKEN`，删行触发 `CONSERVATION_VIOLATED` |
+| 竞赛提交与路演材料 | **终稿已齐并同步口径** | `submission-brief.md`、`demo-script.md`、`public-data-proposal.md` 与 `pitch-deck/`（单页交互 HTML + PDF）均已成稿并完成冻结口径同步 |
 | 最小样例、路径与配置一致性 | **已收口** | 已补齐 `examples/sample-data/clinic_minimal_demo.csv` 与 `examples/rules/clinic.rules.json` 并过 `gate` + `verify` 实跑；已修正 `README.md` / `examples/README.md` 的 stdio MCP 客户端文案；全仓跟踪文档本机绝对路径已清零 |
 
 ---
@@ -67,25 +67,18 @@
 
 ### 三（续）、40+ 张实表全链路只读审计新发现的待闭环项（2026-12-06 源码复核）
 
-结合全链路源码通读与 40+ 张浙江公共开放原表（`data_poster` / `data_extra`）的只读扫表实测，确认当前仍存在以下需优先收口的纯规则与状态机工程缺口（均在 `--mode offline` 下稳定触发，与大模型调用无关）：
+结合全链路源码通读与 40+ 张浙江公共开放原表（`data_poster` / `data_extra`）的只读扫表实测，更新如下工程状态核对（按当前工作树实况区分已收口项与仍待补齐项）：
 
-1. **[待修 P0-A] 默认 `autoQuarantine` 越权隔离（`metric-mix` 已在工作区封堵，余留低唯一率外键与比例熔断）**
-   - **已封堵部分**：当前工作区 [src/state-machine.ts:197-248](../../src/state-machine.ts#L197-L248) 已新增 `isMetricMix` 拦截，`nonai-metric-mix-*` 与 `rule-metric-mix-*` 不再生成 `QuarantineRows` 选项也不参与自动隔离（堵住了《第三产业行业分布信息》10,582 / 10,599 行 99.84% 误隔）。
-   - **未闭环部分**：[src/state-machine.ts:240-259](../../src/state-machine.ts#L240-L259) 仅判断了规则标签 `route:hold_for_human`，既未尊重探针默认的 `routingGate = "hold_for_human"` 也未加隔离比例熔断，只要非 `metric-mix` 确定性案卷属于 `entity_topology`、`constraint_ref` 或 `nonai-dup-pk-*` 且 `affectedCount < rowCount` 仍会默认置为 `QUARANTINED`；同时 [src/inspect/probes.ts:555-558](../../src/inspect/probes.ts#L555-L558) 对匹配 `主键`/`id`/`tid` 的列仍无唯一率门槛，也未在表已有真主键时跳过 1:N 外键列。
-   - **实测影响**：直接跑默认 `npm run gate` 时，《数字社会服务人次信息》仍会把唯一率 2.8% 的外键 `应用主键` 当单列主键隔离 **43,368 / 43,378 行（99.98%）**；《招商楼宇层信息》把唯一率 5.4% 的 `ID` 隔离 **984 / 985 行（99.90%）**；招投标合同/公示表把 1:N 外键 `招标项目编号`、`标段（包）编号` 自动隔离 53–1,447 行。
-   - **修法**：① `nonai-dup-pk-*` 为 `主键`/`id`/`tid` 补齐高唯一率门槛，并在表已有独立唯一主键时跳过其他外键列；② 收紧 `autoQuarantine`，仅对显式规则 `route:quarantine` 授权项执行自动隔离（尊重 `routingGate = "hold_for_human"`），并加设受影响比例熔断（如超过 20% 强制挂起 `AWAITING_HUMAN`）。
+1. **[已在主干/工作树收口] `nonai-dup-pk` 唯一率门槛、`"无"` 歧义转人工与 `sentinel_override` 执行链**：
+   - [src/inspect/probes.ts](../../src/inspect/probes.ts) 与 [src/state-machine.ts:291-394](../../src/state-machine.ts#L291-L394) 已收紧 `dup-pk` 唯一率条件并堵住 `metric-mix` 与低唯一率外键的盲目自动隔离；
+   - 高歧义单字（`"无"`/`"-"`/`"--"`/`"/"`）在混合列或全伪空场景下已路由至 `hold_for_human` 且携带 `excludeSentinels`，[src/dsl.ts:701-745](../../src/dsl.ts#L701-L745) 的 `buildNormalizeSqlExpr` 已接收并执行 `excludeSentinels` 与 `includeTokens`；
+   - CDC 值域检查、10/13 位 Epoch 时间戳及同业务前缀配对已在探针中补齐。
 
-2. **[待修 P0-B] 高歧义单字 `"无"` 等占位词默认自动转空/删整列，且 Studio 无法覆写 `AUTO_APPROVED` / `QUARANTINED`**
-   - **依据**：[src/dsl.ts:11-35](../../src/dsl.ts#L11-L35) 把高歧义值 `"无"`、`"-"`、`"--"`、`"/"` 与无歧义占位词（`暂无*`、`未知`、`null`、`N/A`）同列并统一走 `AUTO_APPROVED`；[src/contracts/case.ts:9-10](../../src/contracts/case.ts#L9-L10) 与 [src/surfaces/studio/template.ts:1225-1227](../../src/surfaces/studio/template.ts#L1225-L1227) 锁死 `AUTO_APPROVED` 与 `QUARANTINED` 无法转入 `REJECTED`。
-   - **实测影响**：《衢州市招投标中标候选人公示信息》《招标公告信息》中具有明确“没有否决/未延期”业务语义的全列 `"无"` 会被 `nonai-all-sentinel-empty-col` 自动物理删列；《浙江省中外合作办学项目信息表》11 列 `"无"` 自动抹为 `NULL`，且默认启动 Studio 后人工无法在界面点「驳回并提炼规则」。
-   - **修法**：把伪空词拆为无歧义强占位词（可 `auto_recommend`）与高歧义词（`"无"`/`"-"`/`"/"` 强制 `hold_for_human` 且不自动删整列）；同时开放状态机与 Studio 对未最终归档的 `AUTO_APPROVED`/`QUARANTINED` 案卷执行人工驳回与规则提炼。
-
-3. **[待修 P1-C] 规则执行、证明校验与次级探针/展示脱节（5 项）**
-   - **`sentinel_override` 豁免未贯通执行层**：[src/dsl.ts:259-305](../../src/dsl.ts#L259-L305) 的 `buildNormalizeSqlExpr` 尚无 `excludeSentinels` 参数且硬编码 `SUBSTR(TRIM(col), 1, 2) = '暂无'`，[src/state-machine.ts:139-155](../../src/state-machine.ts#L139-L155) 亦未传入 `includeTokens`；同列混有已豁免词与占位词时审批仍会误洗豁免词，或扩展词条只报不洗。
-   - **独立残差证明层未并入真实编译主链**：`src/prove/`（`trialCandidate` / `computeResidual`）目前仅由 `golden/run.ts` 与单测调用，真实 CLI / Studio 编译只跑 [src/dsl.ts:326](../../src/dsl.ts#L326) 的 `previewRepairOpsWithSavepoint`；且 [src/prove/residual.ts:5,34,42](../../src/prove/residual.ts#L5) 仍缺 `暂无*` 前缀识别，也不允许删除非空 CDC 技术列。
-   - **CDC 删除/镜像标记列未校验值域**：[src/inspect/probes.ts:485-509](../../src/inspect/probes.ts#L485-L509) 对命中 `is_deleted`/`del_flag`/`更新前数据` 等列名直接自动删列，若遇到含 `'D'`/`'1'`/`'Y'` 逻辑删除行的表会直接抹掉过滤依据，且全空 CDC 列与 `nonai-empty-or-unnamed-cols` 重复上报。
-   - **时间倒挂探针未兼容 Epoch 时间戳且缺前缀约束**：[src/inspect/probes.ts:132-146,803-862](../../src/inspect/probes.ts#L132-L146) 不识别 10/13 位毫秒时间戳（执法处罚送达压测表未检出），且同组双重循环存在跨业务前缀错配风险。
-   - **Studio 试算 Diff 透传与去重回退口径**：[src/surfaces/cli.ts:528](../../src/surfaces/cli.ts#L528) 生成 `cases_manifest.json` 未将 `dryRun.opPreviews[].cellDiffSamples` 填入 `uiHints.trialDiffs`；[src/surfaces/studio/server.ts:2630-2652](../../src/surfaces/studio/server.ts#L2630-L2652) 未编译回退路径计算 `deduplicated` 时漏掉 `AUTO_APPROVED` 且误用全组总行数而非多余行数。
+2. **[仍待补齐 / 红白对抗审查新检出] 4 项代码与口径缺口**：
+   - **独立残差证明链未接入生产编译主链**：`src/prove/`（`trialCandidate` / `computeResidual` / `selectAndDecide` / `loadPlaybook`）目前仅由 `golden/run.ts` 与单测调用（仅 `searchRunbooks` 被 Studio 调用），真实 CLI / Studio / DuckDB 编译主链走 `src/dsl.ts` 的 `previewRepairOpsWithSavepoint` 与四元组行守恒检查。对外文案已统一改写，避免宣称生产编译必经 `src/prove/`。
+   - **`--mode local-llm` 端点限制未贯穿到底层校验**：[src/surfaces/cli.ts:482,528](../../src/surfaces/cli.ts#L482) 在 `local-llm` 下关闭了基础工具敏字脱敏，但 [src/inspect/agent-scan.ts:2379](../../src/inspect/agent-scan.ts#L2379) 调用 [src/llm.ts:95](../../src/llm.ts#L95) `assertCompliantLlmConfig` 时未传入 `privacyMode`，仍会放行白名单境内公网 HTTPS 端点。
+   - **`CAST / TRY_CAST` 自由文本转数值绕过 MCP 输出脱敏**：[src/gate/duckdb-compiler.ts:458,1425](../../src/gate/duckdb-compiler.ts#L458) 在视图中保留 `freeTextColumn`，[src/query-gate/allowlist.ts:260-281](../../src/query-gate/allowlist.ts#L260-L281) 禁用了自由文本字符切片与比较算子却仍允许 `OPERATOR_CAST`；实测 `SELECT CAST(note AS DOUBLE)` 返回 JS `number` 会跳过 [src/mcp/read-only-server.ts:930](../../src/mcp/read-only-server.ts#L930) 字符串脱敏，且 `WHERE TRY_CAST(note AS BIGINT) IS NOT NULL` 可绕过过滤禁令。
+   - **科学计数法探针误报含 `E` 的 18 位统一社会信用代码**：[src/inspect/probes.ts:96-109](../../src/inspect/probes.ts#L96-L109) 与 [src/surfaces/studio/server.ts:1459-1473](../../src/surfaces/studio/server.ts#L1459-L1473) 的 `buildSciNotationWhere` 会把“前 8 位数字 + 第 9 位 `E` + 后 9 位数字”的合法信用代码（如招投标三片共 235 格）误判为科学计数法截断；另 `gate_receipt.json`（[src/gate/receipt.ts:24-39](../../src/gate/receipt.ts#L24-L39)）仅含哈希与元数据而不含数字签名。
 
 ---
 

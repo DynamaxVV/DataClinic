@@ -18,7 +18,7 @@
 1. **脏数据与隐式语义混杂导致统计失真**：
    - 文件层：`GB18030` 乱码、`.xls` 二进制伪装为 `.csv`、未命名列 `Unnamed_*`、暴露数据库内部同步字段。
    - 值与口径层：“暂无* / 未知 / 无”等伪空值、整型 `.0` 漂移、Excel 科学计数法精度截断、同列混杂绝对数值与同比百分比（如 `第三产业行业分布信息` 10,599 行中同时存在多期累计户数与 5,286 行同比增幅，直接 `SUM` 既不报语法错又会把口径放大十几倍；16 行原表直喂模型甚至出现 12 个整数心算加错：`863,818` vs 真值 `751,716`）。
-   - 拓扑与跨列矛盾：主键重复或一实体多值冲突（如泊位数/坐标打架）、连续坐标列大量以字面量 `0`/`0.0` 充当缺失（如 `拱墅区城管局停车场基本信息` 2,479 行中 `高德经度坐标` 等 6 个坐标列各有 2,041–2,453 行零占位）、跨列算术不平（如 `上市企业科技投入信息` 6,067 行中有 **4,500 行（74.2%）** `有效发明专利数 = 0` 却有非零占比，叠加分母为 0 与算术偏差后全表合计 **4,962 行（81.8%）** 存在跨列算术矛盾，最大值达 `217,348%`）。
+   - 拓扑与跨列矛盾：主键重复或一实体多值冲突（如泊位数/坐标打架）、连续坐标列大量以字面量 `0`/`0.0` 充当缺失（如 `拱墅区城管局停车场基本信息` 2,479 行中 `高德经度坐标` 等 6 个坐标列各有 2,041–2,453 行零占位）、跨列算术不平（如 `上市企业科技投入信息` 6,067 行中有 **4,500 行（74.2%）** `有效发明专利数 = 0` 却有非零占比，叠加 ±0.5 百分点算术偏差与占比超 100% 后全表合计 **4,962 行（81.8%）** 存在跨列算术矛盾，最大值达 `217,348%`）。
 2. **个人敏感信息（PII）随整表出域**：部分开放或内部表格存在列级未打码、地址/备注等自由文本混入身份证号或人名电话的情况（如 `第二类医疗器械经营备案信息` 住所列混入有效校验位身份证号、`衢州市招投标招标公告信息` 自由文本出现无前缀联系人与电话），整表发往外部大模型会带来合规风险。
 3. **生成式模型直接改表不可控、不可审计**：让大模型直接重写 CSV 或在无护栏环境下执行自由 SQL/Python，容易覆盖真实业务值、丢失记录，且无法向审核人交代改动依据与完整度守恒。
 
@@ -29,19 +29,19 @@
 DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」的五阶段本地流水线（全部出入口共用 `src/engine.ts` TypeBox 统一契约）：
 
 1. **多格式只读接入与魔数/编码防护（Ingest）**：
-   - 支持 `.csv` / `.tsv` / `.jsonl` / 纯 Node 零依赖多工作表 `.xlsx`（`--sheet` 选表）与 `.parquet`；前置校验文件头魔数（直接拦截 OLE2 `.xls`、ZIP/XLSX、PDF、HTML 等伪装文件并记入审计链）；
-   - UTF-8 严格解码失败时自动回退 `GB18030`，畸形语法行隔离至 `_malformed_rows`，源表全程只读。
+   - 支持 `.csv` / `.tsv` / `.jsonl`（通过 `JSON.parse` 源文本保留 64 位超安全整数无损读取，防止大整数精度丢失与误去重）/ 纯 Node 零依赖多工作表 `.xlsx`（`--sheet` 选表）与 `.parquet`；前置校验文件头魔数（直接拦截 OLE2 `.xls`、ZIP/XLSX、PDF、HTML 等伪装文件并记入审计链）；
+   - UTF-8 严格解码失败时自动回退 `GB18030`，畸形语法行旁路隔离至缓存 `_malformed_rows` 并记入 `report.json`（交付 DuckDB 守恒四元组中的 `raw` 口径为成功解析入库的结构化记录数），源表全程只读。
 2. **分层诊断与四层隐私检测（Inspect & Privacy）**：
-   - **确定性探针**：覆盖全空/全伪空列、CDC 同步列、精确重复 vs 主键冲突拆分、伪空值、`.0` 漂移、科学计数法、时间倒挂与单列混指标自动识别（自动生成 `clinic.semantic.yaml`）。
+   - **确定性探针**：覆盖全空/全伪空列、CDC 同步列、精确重复 vs 主键冲突拆分、伪空值、`.0` 漂移、科学计数法、时间倒挂、多维混指标与不可加守卫自动识别（自动配对 `<stem>代码 -> <stem>名称` 等价组、按函数依赖裁剪冗余维度、自动将 `%`/`元/平方米`/`上期=100`/`累计值`/`同比增长` 等写入 `clinic.semantic.yaml` `nonAdditive`），并支持挂载最多 10 张只读参照表（`--ref` / 多选拖拽）运行同构分片重复、外键断链与二元状态矛盾等保守跨表探针（全量路由人工复核）。
    - **四层隐私链**：列级强校验位（身份证 Mod-11 / 银行卡 Luhn / 手机与座机号段）→ 值级上下文消歧（区分 11 位订单/证书编号与手机号）→ `<8B` 门槛已知值跨列传染追踪 → 纯离线 CPU 本地 NER（`AstrLink Guard` v0.1.3 int8 ONNX，0.17–0.22 ms/cell）。
-   - **受限单 Agent 语义探查（仅 `redacted` / `local-llm`）**：仅看通过 Fail-Closed 出域闸门脱敏后的列画像，提出跨列矛盾假设并由本地 SQL 选择器回算命中行数（0 行拒收）。
+   - **受限单 Agent 语义探查（仅 `redacted` / `local-llm`）**：仅看通过 Fail-Closed 出域闸门脱敏后的主表与参照表列画像，排查跨列单位/属性/量级冲突、分项加总、业务逻辑与跨表 `JOIN` 一致性，由本地校验过外层 `FROM` 主键的 SQL 选择器回算命中行数（0 行拒收，全部路由人工复核）。
 3. **案卷状态机、守恒试算与规则飞轮（Cases, Prove & Rules）**：
-   - 仅允许 5 类封闭算子（`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`DeduplicateExactRows`、`QuarantineRows`）在 SQLite `SAVEPOINT` 试算并过独立残差核验，严守 `raw == clean + quarantined + deduplicated`。
+   - 仅允许 5 类封闭算子（`DropRedundantColumns`、`NormalizeColumnFormat`、`MapDictionaryValue`、`DeduplicateExactRows`、`QuarantineRows`）先在 SQLite `SAVEPOINT` 试算（主链硬校验 `DropRedundantColumns` 仅允许空/全伪空/CDC 技术列）并严守 `raw == clean + quarantined + deduplicated`（`src/prove/` 中的内存独立残差、候选打平与 Playbook 证明能力已在 `golden/run.ts` 黄金总测与单测中验证，尚未全量并入大表编译主链）；Studio 与 `DataClinicEngine` 默认阻断未裁决案卷，CLI 生产/演示建议显式加 `--fail-on-pending` 并输出到全新目录整包验真后交付。
    - 主键打平冲突（`ambiguous_tie`）禁止猜值覆盖，强制物理隔离或交人工裁决。
-   - **规则飞轮（`distill -> backtest -> canary -> enforced`）**：审核员用一句中文说明驳回理由（例如「“无”在合同质量要求列代表未约定特殊条款，并非缺失值」），模型仅负责将人话转译为 5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`）草案，经当前快照与哈希链回归账本 `golden_regression.jsonl` 回测零矛盾后，凭一次性 `DC1.*` 能力令牌生效；次批同构分片可在 `--mode offline` 下零网零 Token 自动复诊。
+   - **规则飞轮（`distill -> backtest -> canary -> enforced`）**：审核员用一句中文说明驳回理由（例如「“无”在合同质量要求列代表未约定特殊条款，并非缺失值」），模型仅负责将人话转译为 5 类封闭规则（`sentinel_override` / `numeric_guard` / `column_privacy_policy` / `conflict_routing_policy` / `metric_mix_guard`）草案，经当前快照与哈希链回归账本 `golden_regression.jsonl` 回测零矛盾后，凭一次性 `DC1.*` 能力令牌生效；同构新批次分片可在 `--mode offline` 下零网零 Token 自动复诊。
 4. **哈希链 DuckDB 编译、AST 只读 MCP 与独立验真（Gate, Query-Gate & Verify）**：
    - 编译单文件 `verified_gate.duckdb`，包含 `raw_immutable_snapshot`、`quarantine_conflicts`（及去原值 `quarantine_summary_view`）、`audit_lineage_log`（三表流式内容 SHA-256 与守恒四元组上链）和 `clean_verified_view`（DuckDB 原生 `SELECT * EXCLUDE` 物理剥离敏感列与冗余列）。
-   - 下游 MCP 服务强制 `READ_ONLY` + `enable_external_access=false` + `lock_configuration=true` + DuckDB 原生 `extractStatements` / `json_serialize_sql` 五道关 AST 白名单 + 语义混指标护栏 + `MAX_ROWS=50` 硬截断，并输出含 `provenance` 与节省 Token 估算的计量回执。
+   - 下游 MCP 服务与 `deliver` 交付包导出均前置调用独立 `verifyGate`（验真失败即拒查/拒导）；MCP 强制 `READ_ONLY` + `enable_external_access=false` + `lock_configuration=true` + DuckDB 原生 `extractStatements` / `json_serialize_sql` 五道关 AST 白名单 + 多维混指标与不可加语义护栏（支持代码/名称等价组过滤，拦截未经加和过滤的 `SUM`/`TOTAL` 含窗口聚合，放行 `AVG`/`MIN`/`MAX`）+ 返回层污点追踪脱敏（防审计元数据列别名绕过）+ `MAX_ROWS=50` 硬截断，并输出含 `provenance` 与节省 Token 估算的计量回执。
    - `src/verify/` 与编译器物理零共享隔离，支持 `npm run verify`（库内校验）和 `npm run verify:export`（零 DuckDB 校验离线单文件 `replay.html`）。
 5. **原生桌面工作台、5 步「现场主舞台」与国产办公交付包（Desktop Workbench & Delivery Pack）**：
    - **原生桌面工作台**：提供 macOS 原生 Swift + `WKWebView` 应用（`dist/DataClinic.app`，经 `npm run desktop:build` / `npm run desktop:open` 一键构建启动）与 Windows 零依赖双击启动器（`desktop/windows/Launch-DataClinic.bat` / `launch-dataclinic.ps1`），全程回环隔离并在关闭窗口后自动清理后台进程。
@@ -77,7 +77,7 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
 
 ### 4.5 算法风险
 - **生成式模型幻觉与越权风险控制**：受限单 Agent 仅在显式开启 `--mode redacted | local-llm` 时介入语义探查与中文理由转译，**严禁直接修改原表、严禁绕过人工审核自动批准**；所有语义发现的受影响行数均由本地 SQL 选择器确定性回算（0 行自动拒收），模型自由文本说明单独隔离为参考假设，且所有单 Agent 提单及伪造 `nonai-*` 编号强制路由至 `AWAITING_HUMAN` 待人工复核。
-- **本地 NER 模型漏检与误报风险控制**：37MB 离线 CPU NER 模型采用强校验位、上下文消歧与 `<8B` 已知值追踪下限防误杀（实测 50,000 行专利阴性对照表 0 误杀），并将全表漏检边界明确前置提示，避免“过度依赖单一概率模型”。
+- **本地 NER 模型漏检与误报风险控制**：37MB 离线 CPU NER 模型采用强校验位、上下文消歧与 `<8B` 已知值追踪下限防误杀（`临平区知识产权专利` 阴性对照在 50 行 / 250 格全层演示与 300 行 / 1,200 格 ONNX NER 专项抽样中均保持 **0 误杀**，另在 50,000 行全表抽样 2,000 行四层检测中 **0 误报**），并将全表漏检边界明确前置提示，避免“过度依赖单一概率模型”。
 - **规则过拟合与漂移风险控制**：系统仅允许 5 类封闭声明式规则，物理杜绝模型生成任意 Python/SQL 代码；每条草案必须通过当前快照与哈希链回归账本 `golden_regression.jsonl` 的零隐性矛盾回测，并遵循 `draft -> backtested -> canary -> enforced` 灰度晋升；跨表/跨机构不强行自动套用，仅面向同一机构同构周期表或分片复用。
 
 ### 4.6 成果归属
@@ -109,13 +109,13 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
 
 ## 6. 当前实测可验证基线
 
-- **契约与测试**：`npm run contracts:check` 通过、`npm run typecheck` 0 错误、`npm test` **223/223** 通过（19 套件，0 跳过）、`npm run eval` **9/9** 黄金场景（含 54 条对抗 SQL）通过。
-- **桌面工作台与交付包实测**：macOS 原生 `dist/DataClinic.app`（Swift + `WKWebView`）与 Windows 零依赖 `Launch-DataClinic.bat` / `launch-dataclinic.ps1` 启动器均已过单测与构建校验；WPS/Excel 3 表 `.xlsx`（`洁净数据_已脱敏` / `隔离冲突核查表` / `体检与守恒验收单`）、公式转义 `UTF-8-BOM` `.csv` 与零外链离线签核单 `replay.html` 均支持一键导出并经独立验真。
+- **契约与测试**：`npm run contracts:check` 通过、`npm run typecheck` 与 `npm run build` 0 错误、**267/267** 单测（21 文件 / 22 套件，`--test-concurrency=4`，0 跳过；`npm test` 内置 `pretest` 自动构建 `dist/src/cli.js`）通过、`npm run eval` **9/9** 黄金场景（含 54 条正反 SQL 用例：35 条拒绝、19 条放行）通过。
+- **桌面工作台与交付包实测**：macOS 原生 `dist/DataClinic.app`（Swift + `WKWebView`）与 Windows 零依赖 `Launch-DataClinic.bat` / `launch-dataclinic.ps1` 启动器均已过单测与构建校验（均依赖本机 Node 与项目目录运行）；WPS/Excel 3 表 `.xlsx`（`洁净数据_已脱敏` / `隔离冲突核查表` / `体检与守恒验收单`）、公式转义 `UTF-8-BOM` `.csv`（前置强制 `verifyGate` 验真）与零外链离线签核单 `replay.html` 均支持一键导出并经独立验真。
 - **端到端实表 Demo**（位于 [demos/](../../demos/README.md)）：
-  - **Demo 1（混指标与 AI 对比 + 语义发现 + ONNX NER）**：`第三产业行业分布信息`（10,599 行）零手动规则护住 8 列并拦下未分组 `SUM`，16 行原表直喂模型误算 `863,818` vs 真值 `751,716`；`上市企业科技投入信息`（6,067 行，SQL 真值 `4,500` 行分子为 0 却有非零占比、总计 `4,962` 行算术矛盾）单 Agent 发现 5 项语义异常并经本地 SQL 选择器确定性回算命中行数；本地 CPU NER 0.17–0.22 ms/格，50,000 行专利阴性对照 0 误杀。
-  - **Demo 2（规则飞轮）**：`中外合作办学`（175 行）与 `招投标合同` 分片 01（50,000 行）经一句中文理由提炼规则并回测过审；同构分片 02（50,000 行）在 `--mode offline` 下 0 网络 0 Token 消除 2,817 行误报（耗时约 1.6 秒）。
-  - **Demo 3（魔数拦截与篡改验真）**：`镇海区公厕` OLE2 `.xls` 伪装拦截、`江山市公厕`（GB18030）56=56+0+0 编译过 6 项独立验真；篡改 1 格或删 1 行立即触发 `CHAIN_BROKEN` / `CONSERVATION_VIOLATED`；零外链 `replay.html` 单字节篡改即报错。
-  - **Local Studio 实表审查**：`拱墅区城管局停车场基本信息`（2,479 行 × 30 列，`data_health_index = 92.5`）自动剔除 5 个全伪空列与 24 条重复行（`2,479 = 2,455 + 0 + 24`），将 6 个经纬度坐标列的零占位（如 `高德经度坐标` 2,041 行 `0`/`0.0`）准确路由至人工待裁并同屏展示清洗前后直方图与病灶样本列，同时在攻防面板拦截直查原表 SQL。
+  - **Demo 1（混指标与 AI 对比 + 语义发现 + ONNX NER）**：`第三产业行业分布信息`（10,599 行）零手动规则护住 8 列并拦下未分组 `SUM`（分组查询 7 ms 返回、估算节省 `349,141` Token），16 行原表直喂模型误算 `863,818` vs 真值 `751,716`（偏高 14.9%）；`上市企业科技投入信息`（6,067 行，SQL 真值 `4,500` 行分子为 0 却有非零占比、±0.5 百分点容差合计 `4,962` 行算术矛盾）单 Agent 发现 5 项语义异常并经本地 SQL 选择器确定性回算命中行数；本地 CPU NER 在专项 1,200 格专利阴性样本与 50 行 / 250 格全层演示对照中均保持 **0 误杀**。
+  - **Demo 2（规则飞轮）**：`中外合作办学`（175 行）与 `招投标合同` 分片 01（50,000 行）经一句中文理由提炼规则并回测过审（10 项独立验真通过）；同构分片 02（50,000 行）在 `--mode offline` 下 0 网络 0 Token 离线复诊诊断消除 2,817 行误报（诊断耗时约 1.6 秒）。
+  - **Demo 3（魔数拦截与篡改验真）**：`镇海区公厕` OLE2 `.xls` 伪装拦截、`江山市公厕`（GB18030）56=56+0+0 编译过 **10 项独立验真**；篡改 1 格或删 1 行立即触发 `CHAIN_BROKEN` / `CONSERVATION_VIOLATED`；零外链 `replay.html`（46,800 bytes）单字节篡改即报错。
+  - **Local Studio 实表审查**：`拱墅区城管局停车场基本信息`（2,479 行 × 30 列，当前健康分口径实测 `data_health_index = 48.1` / D 级）自动剔除 5 个全伪空列与 24 条重复行（该默认配置将 0 占位路由至待裁时的守恒：`2,479 = 2,455 + 0 + 24`，10 项独立验真全绿），将 6 个经纬度坐标列的零占位（如 `高德经度坐标` 2,041 行 `0`/`0.0`）准确路由至人工待裁并同屏展示清洗前后直方图与病灶样本列，同时在攻防面板拦截直查原表 SQL。
 
 ### 界面与离线签核实拍
 

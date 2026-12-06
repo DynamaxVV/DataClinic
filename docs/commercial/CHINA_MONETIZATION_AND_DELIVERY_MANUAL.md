@@ -92,7 +92,7 @@ npm run diagnose -- /path/to/source.xlsx --sheet Sheet1 --mode offline --strateg
 
 ### Step 3｜人机协同裁决与 5 算子封闭规则飞轮（HITL & Rule Flywheel）
 
-1. **封闭算子试算**：系统严禁大模型直接改写原表或生成自由 Python/SQL，仅允许 5 类封闭算子在内存 SQLite `SAVEPOINT` 中试算并通过独立残差核验：
+1. **封闭算子试算**：系统严禁大模型直接改写原表或生成自由 Python/SQL，仅允许 5 类封闭算子在内存 SQLite `SAVEPOINT` 中试算，强制校验 `DropRedundantColumns` 仅允许空/全伪空/CDC 技术列并严守四元组行守恒（`src/prove/` 中的内存独立残差核验已在黄金总测与单测中验证）：
    - `DropRedundantColumns`（移除全空、全伪空或裸露 CDC 同步列）
    - `NormalizeColumnFormat`（整型 `.0` 漂移、空白与格式归一）
    - `MapDictionaryValue`（显式确认的伪空值或字典映射）
@@ -103,13 +103,13 @@ npm run diagnose -- /path/to/source.xlsx --sheet Sheet1 --mode offline --strateg
    - 临床科研：[examples/rules/presets/clinical-research.rules.json](../../examples/rules/presets/clinical-research.rules.json)
    - 招投标合规：[examples/rules/presets/bidding-compliance.rules.json](../../examples/rules/presets/bidding-compliance.rules.json)
    - 财务对账：[examples/rules/presets/finance-reconcile.rules.json](../../examples/rules/presets/finance-reconcile.rules.json)
-4. **回测与防漂移编译门禁**：所有新规则必须先在当前快照与哈希链回归账本 `golden_regression.jsonl` 上回测零隐性矛盾，再按 `draft -> backtested -> canary -> enforced` 晋升；编译时强制校验 `caseVersion` 乐观锁、源文件 SHA-256（变动即报 `SOURCE_HASH_DRIFT` 阻断编译）及一次性 `DC1.<payload>.<hmac>` 能力令牌。次月同构周期表到账后，带 `--rules <rules.json>` 在 `--mode offline` 下零网络零 Token 复诊。
+4. **回测与防漂移编译门禁**：所有新规则必须先在当前快照与哈希链回归账本 `golden_regression.jsonl` 上回测零隐性矛盾，再按 `draft -> backtested -> canary -> enforced` 晋升；编译时强制校验 `caseVersion` 乐观锁、源文件 SHA-256（变动即报 `SOURCE_HASH_DRIFT` 阻断编译）及一次性 `DC1.<payload>.<hmac>` 能力令牌。新批次同构分片或周期表到账后，带 `--rules <rules.json>` 在 `--mode offline` 下零网络零 Token 复诊。
 
 ### Step 4｜只读 DuckDB 闸门编译与 AST 查询防火墙
 
 ```bash
-# 编译可信数据闸门（支持挂载已生效规则集；试用灰度规则可加 --include-canary）
-npm run gate -- /path/to/source.xlsx --sheet Sheet1 --mode offline \
+# 编译可信数据闸门（生产/交付建议显式加 --fail-on-pending 并输出到全新目录；试用灰度规则可加 --include-canary）
+npm run gate -- /path/to/source.xlsx --sheet Sheet1 --mode offline --fail-on-pending \
   --rules examples/rules/presets/finance-reconcile.rules.json \
   --out runs/finance-gate
 
