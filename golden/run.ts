@@ -402,6 +402,8 @@ async function GC007(): Promise<string> {
         caseId,
         sourceSha256: ws1.profile.sourceHash,
         caseVersion: `sha256:${"e".repeat(64)}`,
+        ruleId,
+        stage: "enforced",
       };
       const token = authority.issue({ ...binding, purpose: "enforce_rule" }, "human-operator");
       store.transitionStage(ruleId, "enforced", {

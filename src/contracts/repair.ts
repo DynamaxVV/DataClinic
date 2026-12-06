@@ -5,7 +5,7 @@ const base={findingId:Type.String({minLength:1}),reason:Type.String({minLength:1
 const selector=Type.Object({sql:Type.String({minLength:1})},{additionalProperties:false});
 export const RepairOpSchema=Type.Union([
  Type.Object({...base,op:Type.Literal('DropRedundantColumns'),columns:Type.Array(Type.String(),{minItems:1})},{additionalProperties:false}),
- Type.Object({...base,op:Type.Literal('NormalizeColumnFormat'),column:Type.String(),rule:Type.Enum(['strip_dot_zero','trim_whitespace','sentinel_to_null']),sentinelValues:Type.Optional(Type.Array(Type.String()))},{additionalProperties:false}),
+ Type.Object({...base,op:Type.Literal('NormalizeColumnFormat'),column:Type.String(),rule:Type.Enum(['strip_dot_zero','trim_whitespace','sentinel_to_null']),sentinelValues:Type.Optional(Type.Array(Type.String())),excludeSentinels:Type.Optional(Type.Array(Type.String()))},{additionalProperties:false}),
  Type.Object({...base,op:Type.Literal('MapDictionaryValue'),column:Type.String(),mapping:Type.Record(Type.String(),Type.Union([Type.String(),Type.Null()])),whereSql:Type.Optional(Type.String())},{additionalProperties:false}),
  Type.Object({...base,op:Type.Literal('QuarantineRows'),conflictKind:Type.String(),selector},{additionalProperties:false}),
  Type.Object({...base,op:Type.Literal('DeduplicateExactRows'),columns:Type.Array(Type.String(),{minItems:1})},{additionalProperties:false}),

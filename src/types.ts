@@ -211,6 +211,10 @@ export interface DataHealthIndex {
     format_consistency: number;
     topology_integrity: number;
   };
+  after_governance_estimate?: {
+    score: number;
+    grade: "A" | "B" | "C" | "D";
+  };
   metadata_check?: {
     catalog_matched: boolean;
     declared_row_count?: number;
@@ -277,6 +281,7 @@ export type RepairOp =
       column: string;
       rule: NormalizeRule;
       sentinelValues?: string[];
+      excludeSentinels?: string[];
       reason: string;
     }
   | {

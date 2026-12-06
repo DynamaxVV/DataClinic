@@ -6,8 +6,8 @@ export type CaseStatus = Static<typeof CaseStatus>;
 export const ALLOWED_TRANSITIONS: Readonly<Record<CaseStatus, readonly CaseStatus[]>> = {
  DETECTED:['TRIALED','STALE'], TRIALED:['AUTO_APPROVED','AWAITING_HUMAN','STALE'],
  AWAITING_HUMAN:['APPROVED','QUARANTINED','REJECTED','STALE'], REJECTED:['RULE_DRAFTED','ARCHIVED','STALE'],
- RULE_DRAFTED:['ARCHIVED','STALE'], AUTO_APPROVED:['COMPILED','STALE'], APPROVED:['COMPILED','STALE'],
- QUARANTINED:['COMPILED','STALE'], ARCHIVED:[], COMPILED:[], STALE:[],
+ RULE_DRAFTED:['ARCHIVED','AWAITING_HUMAN','STALE'], AUTO_APPROVED:['REJECTED','COMPILED','STALE'], APPROVED:['REJECTED','COMPILED','STALE'],
+ QUARANTINED:['REJECTED','COMPILED','STALE'], ARCHIVED:[], COMPILED:[], STALE:[],
 };
 export const Sha256Schema = Type.String({pattern:'^[a-f0-9]{64}$'});
 export const CaseVersionSchema = Type.String({pattern:'^sha256:[a-f0-9]{64}$'});
@@ -27,9 +27,12 @@ export function isJsonInput(value: unknown, ancestors = new Set<object>()): bool
   if (Object.getOwnPropertySymbols(value).length) return false;
   ancestors.add(value);
   try {
-   const keys = Array.isArray(value) ? Array.from({length:value.length}, (_,i)=>String(i)) : Object.keys(value);
+   const descriptors = Object.getOwnPropertyDescriptors(value);
+   const keys = Array.isArray(value)
+     ? Object.keys(descriptors).filter((k) => k !== 'length')
+     : Object.keys(descriptors);
    return keys.every(key => {
-    const descriptor = Object.getOwnPropertyDescriptor(value,key);
+    const descriptor = descriptors[key];
     return descriptor !== undefined && 'value' in descriptor && isJsonInput(descriptor.value,ancestors);
    });
   } finally { ancestors.delete(value); }

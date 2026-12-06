@@ -55,7 +55,7 @@ test('one-time capabilities bind purpose, case, source and version, reject expir
  let invoked=0;const engine=new DataClinicEngine({authority,handlers:{decide:()=>{invoked++;return {status:'APPROVED',caseVersion:binding.caseVersion};},commit_rule:()=>({committed:true})}});
  const request={type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose'};
  assert.equal(errorCode(await engine.execute(request,'human-operator')),'CAPABILITY_REQUIRED');
- const token=authority.issue({...binding,purpose:'allow_expose'},'human-operator');
+ const token=authority.issue({...binding,purpose:'allow_expose',to:'APPROVED'},'human-operator');
  assert.equal(errorCode(await engine.execute({...request,caseId:'other',capabilityToken:token},'human-operator')),'CAPABILITY_REQUIRED');
  assert.equal(errorCode(await engine.execute({...request,sourceSha256:'c'.repeat(64),capabilityToken:token},'human-operator')),'CAPABILITY_REQUIRED');
  assert.equal(errorCode(await engine.execute({...request,caseVersion:'sha256:'+'d'.repeat(64),capabilityToken:token},'human-operator')),'CAPABILITY_REQUIRED');
@@ -63,7 +63,7 @@ test('one-time capabilities bind purpose, case, source and version, reject expir
  assert.equal((await engine.execute({...request,capabilityToken:token},'human-operator')).ok,true);
  assert.equal(engine.auditEntries.at(-1)?.jti!==undefined,true);
  assert.equal(errorCode(await engine.execute({...request,capabilityToken:token},'human-operator')),'CAPABILITY_REQUIRED');
- const expiring=authority.issue({...binding,purpose:'allow_expose'},'human-operator',1000);now+=1000;
+ const expiring=authority.issue({...binding,purpose:'allow_expose',to:'APPROVED'},'human-operator',1000);now+=1000;
  assert.equal(errorCode(await engine.execute({...request,capabilityToken:expiring},'human-operator')),'CAPABILITY_REQUIRED');
  const wrongPurpose=authority.issue({...binding,purpose:'force_commit'},'human-operator');
  assert.equal(errorCode(await engine.execute({...request,capabilityToken:wrongPurpose},'human-operator')),'CAPABILITY_REQUIRED');
@@ -84,7 +84,7 @@ test('consumed capability cannot be reused after restoring the audit chain with 
  try{
   const key=Buffer.alloc(32,9),auditPath=path.join(dir,'audit.jsonl');
   const authority=new CapabilityAuthority(key);
-  const token=authority.issue({...binding,purpose:'allow_expose'},'human-operator');
+  const token=authority.issue({...binding,purpose:'allow_expose',to:'APPROVED'},'human-operator');
   const command={type:'decide',...binding,to:'APPROVED',privacyDecision:'allow_expose',capabilityToken:token};
   const first=new DataClinicEngine({auditPath,authority,handlers:{decide:()=>({status:'APPROVED',caseVersion:binding.caseVersion})}});
   assert.equal((await first.execute(command,'human-operator')).ok,true);
@@ -163,12 +163,12 @@ test('five rule primitives match the design and reject retired branches',()=>{
 test('force commit and enforce require separate steps and capabilities',async()=>{
  const authority=new CapabilityAuthority();let calls=0;
  const engine=new DataClinicEngine({authority,handlers:{commit_rule:c=>{calls++;return {ruleId:'r',stage:c.type==='commit_rule'?c.stage:'draft'};}}});
- const force=authority.issue({...binding,purpose:'force_commit'},'human-operator');
+ const force=authority.issue({...binding,purpose:'force_commit',ruleId:'r',stage:'canary'},'human-operator');
  const request={type:'commit_rule',...binding,ruleId:'r',force:true,stage:'enforced',capabilityToken:force};
  assert.equal(errorCode(await engine.execute(request,'human-operator')),'ILLEGAL_TRANSITION');
  assert.equal(calls,0);
  assert.equal((await engine.execute({...request,stage:'canary'},'human-operator')).ok,true);
- const enforce=authority.issue({...binding,purpose:'enforce_rule'},'human-operator');
+ const enforce=authority.issue({...binding,purpose:'enforce_rule',ruleId:'r',stage:'enforced'},'human-operator');
  assert.equal((await engine.execute({...request,force:false,capabilityToken:enforce},'human-operator')).ok,true);
  assert.equal(calls,2);
 });

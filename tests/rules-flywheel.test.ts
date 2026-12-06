@@ -803,6 +803,8 @@ describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledg
         caseId: "case-001",
         sourceSha256: fakeSourceSha,
         caseVersion: fakeCaseVersion,
+        ruleId: "rule-num-01",
+        stage: "canary",
       },
       "human-operator",
     );
@@ -813,6 +815,8 @@ describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledg
         caseId: "case-001",
         sourceSha256: fakeSourceSha,
         caseVersion: fakeCaseVersion,
+        ruleId: "rule-num-01",
+        stage: "canary",
       },
     });
     assert.equal(store.getRule("rule-num-01")?.stage, "canary");
@@ -829,6 +833,8 @@ describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledg
             caseId: "case-001",
             sourceSha256: fakeSourceSha,
             caseVersion: fakeCaseVersion,
+            ruleId: "rule-num-01",
+            stage: "enforced",
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === "CAPABILITY_REQUIRED",
@@ -840,6 +846,8 @@ describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledg
         caseId: "case-001",
         sourceSha256: fakeSourceSha,
         caseVersion: fakeCaseVersion,
+        ruleId: "rule-num-01",
+        stage: "enforced",
       },
       "human-operator",
     );
@@ -849,6 +857,8 @@ describe("Rules schema, RuleStore lifecycle, M4/N7 gates, and M3 regression ledg
         caseId: "case-001",
         sourceSha256: fakeSourceSha,
         caseVersion: fakeCaseVersion,
+        ruleId: "rule-num-01",
+        stage: "enforced",
       },
     });
     assert.equal(enforced.rule.stage, "enforced");
@@ -1495,6 +1505,8 @@ describe("Golden scenarios: GC-001, GC-002 (N13), and GC-007 end-to-end with Duc
           caseId,
           sourceSha256: ws1.profile.sourceHash,
           caseVersion: `sha256:${"e".repeat(64)}`,
+          ruleId,
+          stage: "enforced",
         };
         const tok = authority.issue({ ...binding, purpose: "enforce_rule" }, "human-operator");
         store.transitionStage(ruleId, "enforced", {

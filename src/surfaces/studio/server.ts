@@ -4963,6 +4963,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               caseId,
               sourceSha256,
               caseVersion: expectedVersion,
+              to,
             },
             "human-operator",
           );
@@ -5356,6 +5357,8 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
               caseId,
               sourceSha256,
               caseVersion: expectedVersion,
+              ruleId,
+              stage,
             },
             "human-operator",
           );
@@ -5417,6 +5420,10 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           caseId: body.caseId as string,
           sourceSha256: body.sourceSha256 as string,
           caseVersion: body.caseVersion as string,
+          ...(typeof body.ruleId === "string" && body.ruleId.trim() ? { ruleId: body.ruleId.trim() } : {}),
+          ...(typeof body.stage === "string" && body.stage.trim() ? { stage: body.stage.trim() } : {}),
+          ...(typeof body.to === "string" && body.to.trim() ? { to: body.to.trim() } : {}),
+          ...(typeof body.column === "string" && body.column.trim() ? { column: body.column.trim() } : {}),
         };
         const token = authority.issue(binding, "human-operator");
         sendJson(res, 200, { ok: true, data: { capabilityToken: token } });

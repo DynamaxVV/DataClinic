@@ -841,6 +841,8 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
           caseId: "case-sentinel",
           sourceSha256: sourceSha,
           caseVersion: canaryBody.data.caseVersion,
+          ruleId: distillBody.data.ruleId,
+          stage: "enforced",
         }),
       });
       const capToken = ((await capRes.json()) as { data: { capabilityToken: string } }).data

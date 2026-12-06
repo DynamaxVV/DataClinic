@@ -397,6 +397,22 @@
       "type": "string",
       "pattern": "^sha256:[a-f0-9]{64}$"
     },
+    "ruleId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to": {
+      "type": "string",
+      "minLength": 1
+    },
+    "column": {
+      "type": "string",
+      "minLength": 1
+    },
     "exp": {
       "type": "integer"
     },
@@ -1116,6 +1132,12 @@
           ]
         },
         "sentinelValues": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excludeSentinels": {
           "type": "array",
           "items": {
             "type": "string"
@@ -2538,17 +2560,21 @@
   ],
   "RULE_DRAFTED": [
     "ARCHIVED",
+    "AWAITING_HUMAN",
     "STALE"
   ],
   "AUTO_APPROVED": [
+    "REJECTED",
     "COMPILED",
     "STALE"
   ],
   "APPROVED": [
+    "REJECTED",
     "COMPILED",
     "STALE"
   ],
   "QUARANTINED": [
+    "REJECTED",
     "COMPILED",
     "STALE"
   ],

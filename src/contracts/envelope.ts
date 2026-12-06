@@ -16,9 +16,11 @@ export type Envelope<T> = {ok:true;data:T;caseVersion?:string;audit:Static<typeo
 export const AuditEntrySchema = Type.Object({seq:Type.Integer({minimum:1}),previousHash:Sha256Schema,entryHash:Sha256Schema,timestamp:Type.String(),principal:Principal,command:Type.String(),requestHash:Sha256Schema,ok:Type.Boolean(),errorCode:Type.Optional(ErrorCode),jti:Type.Optional(Type.String())},{additionalProperties:false});
 export type AuditEntry = Static<typeof AuditEntrySchema>;
 export class ContractError extends Error { constructor(readonly code:ErrorCode,message:string,readonly detail?:unknown){super(message);} }
-export const CapabilityPayloadSchema = Type.Object({purpose:Type.Enum(['allow_expose','enforce_rule','force_commit']),caseId:Type.String({minLength:1}),sourceSha256:Sha256Schema,caseVersion:CaseVersionSchema,exp:Type.Integer(),jti:Type.String({minLength:1})},{additionalProperties:false});
+export const CapabilityPayloadSchema = Type.Object({purpose:Type.Enum(['allow_expose','enforce_rule','force_commit']),caseId:Type.String({minLength:1}),sourceSha256:Sha256Schema,caseVersion:CaseVersionSchema,ruleId:Type.Optional(Type.String({minLength:1})),stage:Type.Optional(Type.String({minLength:1})),to:Type.Optional(Type.String({minLength:1})),column:Type.Optional(Type.String({minLength:1})),exp:Type.Integer(),jti:Type.String({minLength:1})},{additionalProperties:false});
 export type CapabilityPayload = Static<typeof CapabilityPayloadSchema>;
-export type CapabilityBinding = Pick<CapabilityPayload,'purpose'|'caseId'|'sourceSha256'|'caseVersion'>;
+export type CapabilityBinding = Pick<CapabilityPayload,'purpose'|'caseId'|'sourceSha256'|'caseVersion'|'ruleId'|'stage'|'to'|'column'>;
+const REQUIRED_CAPABILITY_KEYS = ['purpose','caseId','sourceSha256','caseVersion'] as const;
+const SCOPED_CAPABILITY_KEYS = ['ruleId','stage','to','column'] as const;
 /** Authority belongs to a trusted CLI/Studio process, never request data. Keep the same authority for its session. */
 export class CapabilityAuthority {
  private readonly consumed = new Set<string>();
@@ -27,7 +29,10 @@ export class CapabilityAuthority {
  }
  issue(binding:CapabilityBinding, principal:Principal, ttlMs=60_000):string {
   if(principal!=='human-operator') throw new ContractError('CAPABILITY_REQUIRED','Only a human surface may issue capabilities');
-  const payload={...binding,exp:Math.floor((this.now()+ttlMs)/1000),jti:randomUUID()};
+  if(!Number.isFinite(ttlMs)||ttlMs<1_000||ttlMs>3_600_000) throw new ContractError('SCHEMA_INVALID','Capability TTL must be between 1000ms and 3600000ms');
+  const cleanBinding:Record<string,unknown>={purpose:binding.purpose,caseId:binding.caseId,sourceSha256:binding.sourceSha256,caseVersion:binding.caseVersion};
+  for(const k of SCOPED_CAPABILITY_KEYS){if(binding[k]!==undefined) cleanBinding[k]=binding[k];}
+  const payload={...cleanBinding,exp:Math.floor((this.now()+ttlMs)/1000),jti:randomUUID()};
   if(!Value.Check(CapabilityPayloadSchema,payload)) throw new ContractError('SCHEMA_INVALID','Invalid capability binding');
   const encoded=Buffer.from(canonicalJson(payload)).toString('base64url');
   return `DC1.${encoded}.${this.mac(encoded).toString('base64url')}`;
@@ -43,7 +48,9 @@ export class CapabilityAuthority {
   let p:unknown; try {p=JSON.parse(Buffer.from(parts[1],'base64url').toString());}catch{throw fail();}
   if(!Value.Check(CapabilityPayloadSchema,p)) throw fail();
   const payload=p as CapabilityPayload;
-  if(payload.exp<=Math.floor(this.now()/1000)||this.consumed.has(payload.jti)||Object.entries(binding).some(([k,v])=>payload[k as keyof CapabilityBinding]!==v)) throw fail();
+  if(payload.exp<=Math.floor(this.now()/1000)||this.consumed.has(payload.jti)) throw fail();
+  for(const k of REQUIRED_CAPABILITY_KEYS){if(payload[k]!==binding[k]) throw fail();}
+  for(const k of SCOPED_CAPABILITY_KEYS){if((payload[k]!==undefined||binding[k]!==undefined)&&payload[k]!==binding[k]) throw fail();}
   this.consumed.add(payload.jti); return payload;
  }
 }

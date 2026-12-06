@@ -277,6 +277,8 @@ async function runStudioGovernedFlywheel(params: {
         caseId: targetCase.caseId,
         sourceSha256: targetCase.sourceSha256,
         caseVersion: canaryRes.json.data.caseVersion,
+        ruleId,
+        stage: "enforced",
       },
     );
     if (!capRes.json.ok || !capRes.json.data?.capabilityToken) {

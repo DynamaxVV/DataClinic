@@ -393,6 +393,8 @@ export class RuleStore {
             authority.consume(options.capabilityToken, {
               ...options.capabilityBinding,
               purpose: "force_commit",
+              ruleId,
+              stage: "canary",
             });
           } else if (options.actor !== "human-operator" || options.confirmed !== true) {
             throw new ContractError(
@@ -426,6 +428,8 @@ export class RuleStore {
           authority.consume(options.capabilityToken, {
             ...options.capabilityBinding,
             purpose: "enforce_rule",
+            ruleId,
+            stage: "enforced",
           });
         } else if (options?.actor !== "human-operator" || options?.confirmed !== true) {
           throw new ContractError(

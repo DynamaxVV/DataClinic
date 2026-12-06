@@ -87,8 +87,8 @@ export class DataClinicEngine {
   return error?{ok:false,error,audit}:{ok:true,data,audit,...(Value.Check(CaseVersionSchema,version)?{caseVersion:version as string}:{})};
  }
  private capabilityBinding(c:Command):CapabilityBinding|undefined {
-  if(c.type==='decide'&&c.privacyDecision==='allow_expose') return {purpose:'allow_expose',caseId:c.caseId,sourceSha256:c.sourceSha256,caseVersion:c.caseVersion};
-  if(c.type==='commit_rule'&&(c.force||c.stage==='enforced')) return {purpose:c.force?'force_commit':'enforce_rule',caseId:c.caseId,sourceSha256:c.sourceSha256,caseVersion:c.caseVersion};
+  if(c.type==='decide'&&c.privacyDecision==='allow_expose') return {purpose:'allow_expose',caseId:c.caseId,sourceSha256:c.sourceSha256,caseVersion:c.caseVersion,to:c.to};
+  if(c.type==='commit_rule'&&(c.force||c.stage==='enforced')) return {purpose:c.force?'force_commit':'enforce_rule',caseId:c.caseId,sourceSha256:c.sourceSha256,caseVersion:c.caseVersion,ruleId:c.ruleId,stage:c.stage};
  }
 }
 async function defaultScan(command:Command):Promise<unknown>{
