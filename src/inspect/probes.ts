@@ -23,8 +23,22 @@ export const PROBE_SENTINEL_TOKENS: readonly string[] = [...DEFAULT_SENTINEL_TOK
 const UNIT_MIX_EXCLUDED_COL_RE =
   /(?:地址|坐落|位置|地点|门牌|日期|时间|年月|月份|印刷号|工作区|小班|林班|邮编|电话|手机|address|date|time)|(?:房号|幢号|栋号|楼号|单元号|室号|层号|车位|编号|代码|标识|名称|许可证号?)\d*$/i;
 
+const UNIT_MIX_DURATION_COL_RE = /(?:工期|期限|周期|时长|年限|duration|term)/i;
+
 const REAL_UNIT_VALUE_RE =
   /^[+-]?\d+(?:\.\d+)?\s*(?:%|‰|万?亿元?|千?万元?|元(?:人民币)?|美元|角|分|亿|万|平方公里|平方千米|平方米|平米|平方|㎡|m2|m²|公顷|亩|千米|公里|米|厘米|毫米|km2|km²|km|cm|mm|m|万吨|吨|千克|公斤|克|斤|两|kg|mg|g|t|万立方米|立方米|立方|方|m3|m³|升|毫升|ml|l|万千瓦时|千瓦时|万千瓦|千瓦|兆瓦|瓦|度|kwh|kw|mw|va|w|v|a|tb|gb|mb|kb|万户|户|家|万人次|人次|万人|人|名|位|个|台|套|辆|艘|架|座|处|间|床|张|条|件|项|笔|次|份|本|册|只|头|羽|尾|棵|株|根|片|块|箱|袋|瓶|盒|包|支|把|副|双|对|天|小时|分钟|秒|周|个月|岁|℃|°c)(?:\/(?:年|月|日|天|小时|次|人|户|㎡|平方米|平米|吨|公里|千米|km|m2|m²|kg))?$/i;
+
+const DURATION_UNIT_VALUE_RE =
+  /^[+-]?\d+(?:\.\d+)?\s*(?:年|个月|月|周|天|日|工作日|小时|分钟|秒)(?:[（(][+-]?\d+(?:\.\d+)?\s*(?:年|个月|月|周|天|日|小时)[）)])?$/i;
+
+const FLOAT_DRIFT_SKIP_COL_RE =
+  /(?:金额|价格|控制价|单价|预算|资本|费用|收入|产值|投资|面积|长度|宽度|高度|重量|体积|温度|经度|纬度|坐标|比例|占比|比率|率$|得分|分数|均价|均值|平均|lng|lat|lon|amount|price|cost|rate|ratio|score|avg)/i;
+
+const FLOAT_DRIFT_INT_COL_RE =
+  /(?:总数|数量|数$|个数|人数|床位|株数|座位|户数|家数|次数|批次|年份|楼层|^层$|编码|代码|编号|医院|卫生院|中心|门诊|机构|疗养院|护理院|areacode|code$|year$|count$|num$)/i;
+
+const PHYSICAL_UNIT_VALUE_RE =
+  /^(?:%|‰|万?亿元?|千?万元?|元(?:人民币)?|美元|角|分|平方公里|平方千米|平方米|平米|㎡|m2|m²|公顷|亩|千米|公里|米|厘米|毫米|km2|km²|km|cm|mm|m|万吨|吨|千克|公斤|克|斤|kg|mg|g|t|万立方米|立方米|方|m3|m³|升|毫升|ml|l|万千瓦时|千瓦时|万千瓦|千瓦|兆瓦|瓦|度|kwh|kw|mw|w|万户|户|家|万人次|人次|万人|人|名|位|个|台|套|辆|艘|架|座|处|间|床|张|条|件|项|笔|次|份|本|册|天|小时|分钟|秒|个月|℃|°c)(?:\/(?:年|月|日|天|小时|次|人|户|㎡|平方米|平米|吨|公里|千米|km|m2|m²|kg))?$/i;
 
 export type ConflictRoute = "quarantine" | "hold_for_human" | "deduplicate_exact" | "skip";
 
@@ -104,13 +118,28 @@ function trimWsExpr(colId: string): string {
   return `TRIM(${colId}, ' ' || char(9) || char(10) || char(13))`;
 }
 
+function buildSepDateBranches(t: string, sep: string): string {
+  const tail = (pos: number): string =>
+    `(length(${t}) = ${pos - 1} OR substr(${t}, ${pos}, 1) IN (' ', 'T', 't', 'Z', 'z'))`;
+  return (
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]${sep}[01][0-9]${sep}[0-3][0-9]*' AND ${tail(11)} THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]${sep}[01][0-9]${sep}[1-9]*' AND ${tail(10)} THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-0' || substr(${t}, 9, 1) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]${sep}[1-9]${sep}[0-3][0-9]*' AND ${tail(10)} THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-' || substr(${t}, 8, 2) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]${sep}[1-9]${sep}[1-9]*' AND ${tail(9)} THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-0' || substr(${t}, 8, 1) `
+  );
+}
+
 function buildNormalizedDateExpr(colId: string): string {
   const t = trimWsExpr(colId);
   return (
     `CASE ` +
-    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(${t}, 1, 10) ` +
-    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
-    `WHEN ${t} GLOB '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
+    buildSepDateBranches(t, "-") +
+    buildSepDateBranches(t, "/") +
+    buildSepDateBranches(t, ".") +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[01][0-9]月[0-3][0-9]日*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-' || substr(${t}, 9, 2) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[01][0-9]月[1-9]日*' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 6, 2) || '-0' || substr(${t}, 9, 1) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[1-9]月[0-3][0-9]日*' THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-' || substr(${t}, 8, 2) ` +
+    `WHEN ${t} GLOB '[12][0-9][0-9][0-9]年[1-9]月[1-9]日*' THEN substr(${t}, 1, 4) || '-0' || substr(${t}, 6, 1) || '-0' || substr(${t}, 8, 1) ` +
     `WHEN length(${t}) = 8 AND ${t} GLOB '[12][0-9][0-9][0-9][01][0-9][0-3][0-9]' THEN substr(${t}, 1, 4) || '-' || substr(${t}, 5, 2) || '-' || substr(${t}, 7, 2) ` +
     `ELSE NULL END`
   );
@@ -458,7 +487,7 @@ export async function runDeterministicProbes(
     (c) =>
       c.name !== pk &&
       c.name !== "_row_id" &&
-      /(?:^cdc_|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
+      /(?:^cdc_|^cd_(?:time|operation|batch|id)$|^sync_|^etl_|^binlog_|^_?op_type$|^is_deleted$|^del_flag$|^row_scn$|^数据入库时间$|^入库时间$|数据同步时间|源表数据同步|更新前数据|更新后数据|插入.*更新.*删除|自增序列号)/i.test(
         c.name,
       ),
   );
@@ -641,17 +670,38 @@ export async function runDeterministicProbes(
     const intBucket = col.patternSketch.find((b) => b.pattern === "<int>");
     const floatBucket = col.patternSketch.find((b) => b.pattern === "<float>");
 
-    // 7b. Integer `.0` floatification drift vs zero sentinel
-    if (col.inferredType === "float" && intBucket && floatBucket) {
-      const dotZeroWhere = `${colId} IS NOT NULL AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00')`;
-      const realFractionWhere = `(${buildPlainDecimalWhere(colId)}) AND TRIM(${colId}) GLOB '*[0-9].*[1-9]*'`;
-      const [dotZeroCnt, realFractionCnt] = await Promise.all([
+    // 7b. Integer `.0` / `.00` / `.000` floatification drift (float & text-mixed columns) vs zero sentinel
+    let floatDriftFired = false;
+    if ((col.inferredType === "float" || col.inferredType === "text") && floatBucket) {
+      const plainDec = buildPlainDecimalWhere(colId);
+      const dotZeroWhere = `(${plainDec}) AND (TRIM(${colId}) GLOB '*[0-9].0' OR TRIM(${colId}) GLOB '*[0-9].00' OR TRIM(${colId}) GLOB '*[0-9].000')`;
+      const dotOneZeroWhere = `(${plainDec}) AND TRIM(${colId}) GLOB '*[0-9].0'`;
+      const realFractionWhere = `(${plainDec}) AND TRIM(${colId}) GLOB '*[0-9].*[1-9]*'`;
+      const [dotZeroCnt, dotOneZeroCnt, realFractionCnt] = await Promise.all([
         ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotZeroWhere})`, 1)
+          .then((r) => Number(r.rows[0]?.cnt ?? 0)),
+        ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${dotOneZeroWhere})`, 1)
           .then((r) => Number(r.rows[0]?.cnt ?? 0)),
         ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${realFractionWhere})`, 1)
           .then((r) => Number(r.rows[0]?.cnt ?? 0)),
       ]);
-      if (realFractionCnt === 0 && dotZeroCnt > 0 && intBucket.ratio >= 0.5) {
+      const numericRatio = (intBucket?.ratio ?? 0) + floatBucket.ratio;
+      const mixedIntDrift = Boolean(
+        intBucket &&
+          (intBucket.ratio >= 0.5 ||
+            (col.inferredType === "text" && intBucket.count >= 5 && dotZeroCnt >= 2 && numericRatio >= 0.5)),
+      );
+      const pureDotOneZeroDrift =
+        !FLOAT_DRIFT_SKIP_COL_RE.test(col.name) &&
+        dotOneZeroCnt >= 2 &&
+        (col.inferredType === "float" || (dotOneZeroCnt >= 5 && floatBucket.ratio >= 0.03));
+      const pureMultiZeroIntDrift =
+        !FLOAT_DRIFT_SKIP_COL_RE.test(col.name) &&
+        FLOAT_DRIFT_INT_COL_RE.test(col.name) &&
+        dotZeroCnt >= 2 &&
+        (col.inferredType === "float" || (dotZeroCnt >= 5 && floatBucket.ratio >= 0.03));
+
+      if (realFractionCnt === 0 && dotZeroCnt > 0 && (mixedIntDrift || pureDotOneZeroDrift || pureMultiZeroIntDrift)) {
         const sliceNote = await findSliceConcentration(ws, dotZeroWhere, [col.name]);
         const draft: FindingDraft = {
           id: `nonai-float-drift-${col.name}`,
@@ -661,13 +711,14 @@ export async function runDeterministicProbes(
           columns: [col.name],
           title: `整型主导列「${col.name}」混入带 .0 的浮点格式字符串`,
           selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE ${dotZeroWhere}` },
-          rootCause: `同一列混用整数与 .0 浮点串（如 Excel/Pandas 隐式浮点化）。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
-          suggestion: "核验小数部分是否全为 .0 并统一还原为整型。",
+          rootCause: `整型列存在带 .0/.00/.000 的浮点格式串（如 Excel/Pandas 隐式浮点化）。${sliceNote ? `切片归因：${sliceNote}。` : ""}`,
+          suggestion: "核验小数部分是否全为 0 并统一还原为整型。",
         };
         const verified = await ws.verifyDraft(draft);
         verified.routingGate = "auto_recommend";
         findings.push(verified);
-      } else {
+        floatDriftFired = true;
+      } else if (col.inferredType === "float" && intBucket) {
         const zeroSpec = buildEffectiveSentinelSpec(col.name, colId, activeRules);
         const zeroLiterals = ["0", "0.0", "0.00"].filter(
           (lit) => !zeroSpec.excludedTokens.has(lit) && !zeroSpec.excludedTokens.has("0"),
@@ -701,20 +752,28 @@ export async function runDeterministicProbes(
           }
         }
       }
-    } else if (
+    }
+
+    if (
+      !floatDriftFired &&
       col.inferredType === "text" &&
       (intBucket || floatBucket) &&
       !UNIT_MIX_EXCLUDED_COL_RE.test(col.name)
     ) {
       // 7c. Unit mixing within the same numeric/text column
       const numericRatio = (intBucket?.ratio ?? 0) + (floatBucket?.ratio ?? 0);
+      const isDurationCol = UNIT_MIX_DURATION_COL_RE.test(col.name);
+      const unitValueOk = (ex: string): boolean => {
+        const trimmed = ex.trim();
+        return REAL_UNIT_VALUE_RE.test(trimmed) || (isDurationCol && DURATION_UNIT_VALUE_RE.test(trimmed));
+      };
       const unitBucket = col.patternSketch.find(
         (b) =>
           b.pattern !== "<int>" &&
           b.pattern !== "<float>" &&
           /^[+-]?\\d\+/.test(b.pattern) &&
           b.examples.length > 0 &&
-          b.examples.every((ex) => REAL_UNIT_VALUE_RE.test(ex.trim())) &&
+          b.examples.every(unitValueOk) &&
           (b.count >= 2 || b.ratio >= 0.03),
       );
       if (numericRatio >= 0.15 && unitBucket) {
@@ -756,40 +815,49 @@ export async function runDeterministicProbes(
   const timePairRules: [RegExp, RegExp][] = [
     [/(?:公示开始)/i, /(?:公示截止|公示结束)/i],
     [/(?:开始|起始|start|begin)/i, /(?:结束|终止|截止|完成|end|finish|close)/i],
-    [/(?:创建|立案|受理|签发|发证|发出|开标)/i, /(?:送达|办结|结案|到期|有效期)/i],
+    [/(?:签发|发证|批准|核准)/i, /(?:到期|有效期|终止|截止|失效|过期|废止|结束)/i],
+    [/(?:创建|立案|受理|发出|开标)/i, /(?:送达|办结|结案|到期|有效期)/i],
     [/起$/, /止$/],
   ];
   const checkedPairs = new Set<string>();
+  const usedTimeFindingIds = new Set<string>();
   for (const [startRe, endRe] of timePairRules) {
-    const startCol = dateCols.find((c) => startRe.test(c.name));
-    const endCol = dateCols.find((c) => c.name !== startCol?.name && endRe.test(c.name));
-    if (!startCol || !endCol) continue;
-    const pairKey = `${startCol.name}::${endCol.name}`;
-    if (checkedPairs.has(pairKey)) continue;
-    checkedPairs.add(pairKey);
+    const startCols = dateCols.filter((c) => startRe.test(c.name));
+    const endCols = dateCols.filter((c) => endRe.test(c.name));
+    for (const startCol of startCols) {
+      for (const endCol of endCols) {
+        if (startCol.name === endCol.name) continue;
+        const pairKey = `${startCol.name}::${endCol.name}`;
+        if (checkedPairs.has(pairKey)) continue;
+        checkedPairs.add(pairKey);
 
-    const sExpr = buildNormalizedDateExpr(quoteIdent(startCol.name));
-    const eExpr = buildNormalizedDateExpr(quoteIdent(endCol.name));
-    const whereSql = `(${sExpr}) IS NOT NULL AND (${eExpr}) IS NOT NULL AND (${sExpr}) > (${eExpr})`;
-    const cnt = Number(
-      (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
-        0,
-    );
-    if (cnt > 0) {
-      const draft: FindingDraft = {
-        id: `nonai-time-inversion-${startCol.name}`,
-        kind: "entity_topology",
-        tier: "deterministic",
-        severity: "high",
-        columns: [startCol.name, endCol.name],
-        title: `同记录时间逻辑倒挂：「${startCol.name}」晚于「${endCol.name}」`,
-        selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
-        rootCause: `存在 ${cnt} 条记录起始/发证时间晚于结束/到期时间，违背业务时序约束。`,
-        suggestion: "核查源系统时间戳字段映射或批量导入时起止列是否错位，隔离异常记录。",
-      };
-      const verified = await ws.verifyDraft(draft);
-      verified.routingGate = "hold_for_human";
-      findings.push(verified);
+        const sExpr = buildNormalizedDateExpr(quoteIdent(startCol.name));
+        const eExpr = buildNormalizedDateExpr(quoteIdent(endCol.name));
+        const whereSql = `(${sExpr}) IS NOT NULL AND (${eExpr}) IS NOT NULL AND (${sExpr}) > (${eExpr})`;
+        const cnt = Number(
+          (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ??
+            0,
+        );
+        if (cnt > 0) {
+          const baseId = `nonai-time-inversion-${startCol.name}`;
+          const findingId = usedTimeFindingIds.has(baseId) ? `${baseId}-${endCol.name}` : baseId;
+          usedTimeFindingIds.add(findingId);
+          const draft: FindingDraft = {
+            id: findingId,
+            kind: "entity_topology",
+            tier: "deterministic",
+            severity: "high",
+            columns: [startCol.name, endCol.name],
+            title: `同记录时间逻辑倒挂：「${startCol.name}」晚于「${endCol.name}」`,
+            selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+            rootCause: `存在 ${cnt} 条记录起始/发证时间晚于结束/到期时间，违背业务时序约束。`,
+            suggestion: "核查源系统时间戳字段映射或批量导入时起止列是否错位，隔离异常记录。",
+          };
+          const verified = await ws.verifyDraft(draft);
+          verified.routingGate = "hold_for_human";
+          findings.push(verified);
+        }
+      }
     }
   }
 
@@ -891,14 +959,89 @@ export async function runDeterministicProbes(
   // 10. Single-column mixed-metric detection (cross-unit values sharing one numeric column)
   const detectedMetricMixValCols = new Set<string>();
   if (profile.rowCount >= 2) {
+    const pickMetricValueCol = (dimColName: string, dimIdx: number) => {
+      const valCandidates = profile.columns
+        .map((c, idx) => ({ col: c, idx }))
+        .filter(
+          ({ col: c }) =>
+            c.name !== pk &&
+            c.name !== dimColName &&
+            !trulyEmptySet.has(c.name) &&
+            !detectedMetricMixValCols.has(c.name) &&
+            !/(?:序号|编号|年份|月份|日期|时间|主键|代码|id$|_id$|code$|year|month|date)/i.test(c.name) &&
+            (c.inferredType === "int" ||
+              c.inferredType === "float" ||
+              /(?:指标值|统计值|数值|值|金额|数量|value|val|num|amount|measure)/i.test(c.name)),
+        )
+        .sort((a, b) => {
+          const score = (item: { col: (typeof profile.columns)[number]; idx: number }): number => {
+            let s = 0;
+            if (/(?:指标值|统计值|数值|^值$|value|val|measure)/i.test(item.col.name)) s += 4;
+            if (Math.abs(item.idx - dimIdx) === 1) s += 3;
+            if (item.col.inferredType === "int" || item.col.inferredType === "float") s += 1;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+      return valCandidates[0]?.col;
+    };
+
+    // 10a. Explicit measurement-unit column holding >=2 distinct physical units (e.g. %, 元, 元/平方米, 万吨)
+    const unitDimCandidates = profile.columns.filter(
+      (c) =>
+        c.name !== pk &&
+        c.distinctCount >= 2 &&
+        c.distinctCount <= 30 &&
+        /(?:计量单位|统计单位|单位名称|^单位$|(?<![a-z])unit(?:_?name)?(?![a-z]))/i.test(c.name) &&
+        !/(?:发布|管理|提供|处罚|做地|承担|主持|建设|施工|所属|主管|收件|寄件|联系|所在|申报|审批|执法|监管|检测|检验|抽样|投标|招标|代理|业务|实施)单位/i.test(
+          c.name,
+        ),
+    );
+    for (const unitCol of unitDimCandidates) {
+      const unitId = quoteIdent(unitCol.name);
+      const distinctRes = await ws.query(
+        `SELECT DISTINCT ${unitId} AS v FROM dataset WHERE ${unitId} IS NOT NULL AND TRIM(${unitId}) <> '' LIMIT 50`,
+        50,
+      );
+      const vals = distinctRes.rows.map((r) => String(r.v ?? "").trim()).filter(Boolean);
+      const physUnits = vals.filter((v) => PHYSICAL_UNIT_VALUE_RE.test(v));
+      if (physUnits.length < 2 || physUnits.length / Math.max(1, vals.length) < 0.5) continue;
+      const unitIdx = profile.columns.findIndex((c) => c.name === unitCol.name);
+      const valCol = pickMetricValueCol(unitCol.name, unitIdx);
+      if (!valCol) continue;
+      const valId = quoteIdent(valCol.name);
+      const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;
+      const cnt = Number(
+        (await ws.query(`SELECT COUNT(*) AS cnt FROM dataset WHERE (${whereSql})`, 1)).rows[0]?.cnt ?? 0,
+      );
+      if (cnt > 0) {
+        detectedMetricMixValCols.add(valCol.name);
+        const draft: FindingDraft = {
+          id: `nonai-metric-mix-${valCol.name}`,
+          kind: "constraint_ref",
+          tier: "deterministic",
+          severity: "high",
+          columns: [unitCol.name, valCol.name],
+          title: `数值列「${valCol.name}」按「${unitCol.name}」混放多种物理量纲（${physUnits.slice(0, 4).join(" / ")}），禁止无维度过滤直接聚合`,
+          selector: { type: "sql", query: `SELECT ${pkId} FROM dataset WHERE (${whereSql})` },
+          rootCause: `计量单位列「${unitCol.name}」包含 ${physUnits.length} 种不同量纲，直接对「${valCol.name}」执行 SUM/AVG 会将不同单位数值错误相加。`,
+          suggestion: `配置 metric_mix_guard 规则并在下游查询强制按「${unitCol.name}」过滤或分组。`,
+        };
+        const verified = await ws.verifyDraft(draft);
+        verified.routingGate = "hold_for_human";
+        findings.push(verified);
+      }
+    }
+
     const dimCandidates = profile.columns.filter(
       (c) =>
         c.name !== pk &&
         c.distinctCount >= 2 &&
         c.distinctCount <= 50 &&
-        /(?:指标|项目|统计项|类型|口径|metric|indicator)/i.test(c.name),
+        /(?:指标|项目|统计项|类型|口径|属性|metric|indicator|stat_?type)/i.test(c.name),
     );
-    const absUnitRe = /(?:户数|人数|数量|金额|元|万元|亿元|产量|面积|次数|households|amount|count|revenue|total)/i;
+    const absUnitRe =
+      /(?:户数|人数|数量|金额|元|万元|亿元|产量|面积|次数|累计值|本期值|当期值|绝对值|总量|households|amount|count|revenue|total)/i;
     const rateUnitRe = /(?:同比|环比|占比|比重|百分比|增长率|增速|率|%|percent|ratio|rate|growth|yoy|mom)/i;
 
     for (const dimCol of dimCandidates) {
@@ -915,30 +1058,7 @@ export async function runDeterministicProbes(
 
       const dimIdx = profile.columns.findIndex((c) => c.name === dimCol.name);
       if (hasAbs) {
-        const valCandidates = profile.columns
-          .map((c, idx) => ({ col: c, idx }))
-          .filter(
-            ({ col: c }) =>
-              c.name !== pk &&
-              c.name !== dimCol.name &&
-              !trulyEmptySet.has(c.name) &&
-              !detectedMetricMixValCols.has(c.name) &&
-              !/(?:序号|编号|年份|月份|日期|时间|主键|id$|_id$|code$|year|month|date)/i.test(c.name) &&
-              (c.inferredType === "int" ||
-                c.inferredType === "float" ||
-                /(?:指标值|统计值|数值|值|金额|数量|value|val|num|amount|measure)/i.test(c.name)),
-          )
-          .sort((a, b) => {
-            const score = (item: { col: (typeof profile.columns)[number]; idx: number }): number => {
-              let s = 0;
-              if (/(?:指标值|统计值|数值|^值$|value|val|measure)/i.test(item.col.name)) s += 4;
-              if (Math.abs(item.idx - dimIdx) === 1) s += 3;
-              if (item.col.inferredType === "int" || item.col.inferredType === "float") s += 1;
-              return s;
-            };
-            return score(b) - score(a);
-          });
-        const valCol = valCandidates[0]?.col;
+        const valCol = pickMetricValueCol(dimCol.name, dimIdx);
         if (valCol) {
           const valId = quoteIdent(valCol.name);
           const whereSql = `${valId} IS NOT NULL AND TRIM(${valId}) <> ''`;

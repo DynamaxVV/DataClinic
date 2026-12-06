@@ -3,9 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { resolveCacheRoot } from "../src/cache.js";
+import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
+import { computeDataHealthIndex } from "../src/health-index.js";
+import { runDeterministicProbes } from "../src/inspect/probes.js";
 import { assertCompliantLlmConfig, createMagpieModel } from "../src/llm.js";
+import { createRuleDraft } from "../src/rules/schema.js";
+import { buildGateCaseFiles } from "../src/state-machine.js";
 import { formatProfileForPrompt } from "../src/strategies/shared.js";
 import { createNonAiStrategy } from "../src/strategies/non-ai.js";
+import { verifyGateSafe } from "../src/verify/index.js";
 import { createWorkspace } from "../src/workspace.js";
 
 const testRoot = path.join(
@@ -232,6 +238,189 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       assert.deepEqual(dupPkIds, ["nonai-dup-pk-合同编号"]);
     } finally {
       await ws.close();
+    }
+  });
+
+  it("recall hardening: sentinels (无记录/-//), .0/.000 float drift, unpadded time inversion, physical-unit metric-mix, duration unit-mix, and 入库时间 CDC", async () => {
+    const csv = path.join(testRoot, "recall-hardening.csv");
+    fs.writeFileSync(
+      csv,
+      [
+        "id,全无记录列,床位数,科室地址,医院总数,AREACODE,电脑数量,控制价,签发时间,采伐期限终止时间,公告结束时间,开标时间,预定工期,数据入库时间",
+        "1,无记录,-,/,101.000,331022.0,2,500000.00,2020/4/10 15:27:18,2020-03-30,2026-05-18,2026-05-19,180,2026-01-01",
+        "2,无记录,120,A/B,81.000,331022.0,4,300000.00,2020.4.10,2020.3.30,2026-05-18,2026-05-19,8个月,2026-01-02",
+        "3,无记录,80,/,171.000,331022.0,2.0,800000.00,2020年4月22日,2020年3月1日,2026-05-18,2026-05-19,10月,2026-01-03",
+        "4,无记录,-5,正常地址,82.000,331022.0,3.0,600000.00,2020-01-05,2020-06-30,2026-05-18,2026-05-19,12个月,2026-01-04",
+        "5,无记录,-,正常地址2,145.000,331022.0,5,900000.00,2020-02-01,2020-08-30,2026-05-18,2026-05-19,90,2026-01-05",
+        "6,无记录,60,正常地址3,90.000,331022.0,6,200000.00,2020-02-10,2020-09-30,2026-05-18,2026-05-19,6个月,2026-01-06",
+        "7,无记录,70,正常地址4,95.000,331022.0,v1.0,100000.00,2020-02-15,2020-10-30,2026-05-18,2026-05-19,30,2026-01-07",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ws = await createWorkspace({
+      sourcePath: csv,
+      cacheDir: path.join(testRoot, "c-recall"),
+    });
+    try {
+      const result = await createNonAiStrategy().run({
+        ws,
+        tools: [],
+        pluginTools: [],
+        budget: { maxTurnsPerAgent: 1 },
+      });
+      const byId = new Map(result.findings.map((f) => [f.id, f]));
+
+      assert.ok(byId.get("nonai-all-sentinel-empty-col")?.columns.includes("全无记录列"));
+      assert.equal(byId.get("nonai-sentinel-床位数")?.affectedCount, 2, "must match '-' without matching '-5'");
+      assert.equal(byId.get("nonai-sentinel-科室地址")?.affectedCount, 2, "must match '/' without matching 'A/B'");
+
+      assert.ok(byId.has("nonai-float-drift-医院总数"), "should catch .000 on integer count column");
+      assert.ok(byId.has("nonai-float-drift-AREACODE"), "should catch pure .0 code column");
+      assert.equal(byId.get("nonai-float-drift-电脑数量")?.affectedCount, 2, "should catch .0 in text-mixed column without matching v1.0");
+      assert.ok(!byId.has("nonai-float-drift-控制价"), "must NOT flag 2-decimal currency column 控制价");
+
+      assert.equal(byId.get("nonai-time-inversion-签发时间")?.affectedCount, 3, "should catch unpadded '/', '.', and Chinese date inversions");
+      assert.ok(!byId.has("nonai-time-inversion-开标时间"), "must NOT flag normal 开标时间 > 公告结束时间");
+
+      assert.ok(byId.has("nonai-unit-mix-预定工期"), "should catch duration unit mixing");
+      assert.ok(byId.get("nonai-exposed-cdc-cols")?.columns.includes("数据入库时间"));
+    } finally {
+      await ws.close();
+    }
+
+    // Physical measurement-unit metric-mix vs organization-unit negative control
+    const metricCsv = path.join(testRoot, "recall-metric-mix.csv");
+    fs.writeFileSync(
+      metricCsv,
+      [
+        "id,发布单位,计量单位名称,指标值",
+        "1,杭州市发改委,%,8.9",
+        "2,宁波市统计局,元,54000",
+        "3,温州市住建局,元/平方米,18200",
+        "4,湖州市经信局,万吨,320.5",
+      ].join("\n"),
+      "utf8",
+    );
+    const wsMetric = await createWorkspace({
+      sourcePath: metricCsv,
+      cacheDir: path.join(testRoot, "c-recall-metric"),
+    });
+    try {
+      const res = await createNonAiStrategy().run({
+        ws: wsMetric,
+        tools: [],
+        pluginTools: [],
+        budget: { maxTurnsPerAgent: 1 },
+      });
+      const mm = res.findings.find((f) => f.id === "nonai-metric-mix-指标值");
+      assert.ok(mm, "should detect physical measurement-unit mixing on 指标值");
+      assert.deepEqual(mm.columns, ["计量单位名称", "指标值"]);
+      assert.ok(!res.findings.some((f) => f.columns.includes("发布单位")), "must NOT treat organization column 发布单位 as physical unit");
+    } finally {
+      await wsMetric.close();
+    }
+  });
+
+  it("never auto-quarantines metric-mix columns with blank cells and honors explicit route:hold_for_human", async () => {
+    // 1. Mixed-metric table with blank cells (affectedCount < rowCount) must keep all rows in clean_verified_view
+    // while still emitting clinic.semantic.yaml and passing independent verification.
+    const mixCsv = path.join(testRoot, "metric-mix-with-blanks.csv");
+    fs.writeFileSync(
+      mixCsv,
+      [
+        "id,统计类型,行业累计,金融业",
+        "1,月度累计,1000,200",
+        "2,同比增幅,8.5%,3.2%",
+        "3,月度累计,1200,250",
+        "4,同比增幅,6.1%,",
+        "5,月度累计,1500,310",
+      ].join("\n"),
+      "utf8",
+    );
+    const wsMix = await createWorkspace({
+      sourcePath: mixCsv,
+      cacheDir: path.join(testRoot, "c-mix-blanks"),
+    });
+    try {
+      const probes = await runDeterministicProbes(wsMix);
+      const cases = buildGateCaseFiles(wsMix.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+      });
+      const finCase = cases.find((c) => c.findingId === "nonai-metric-mix-金融业");
+      assert.ok(finCase, "expected nonai-metric-mix-金融业 finding");
+      assert.equal(finCase.affectedCount, 4);
+      assert.equal(finCase.status, "pending_review", "metric-mix must NOT auto-quarantine rows when blanks exist");
+      assert.deepEqual(finCase.approvedOps, []);
+      assert.equal(
+        finCase.options.some((o) => o.ops.some((op) => op.op === "QuarantineRows")),
+        false,
+        "metric-mix should not offer QuarantineRows unless explicitly routed",
+      );
+
+      const duckdbPath = path.join(testRoot, "mix-blanks.duckdb");
+      const receiptPath = path.join(testRoot, "mix-blanks.receipt.json");
+      const compiled = await compileVerifiedDuckDbGate({
+        sqlitePath: wsMix.sqlitePath,
+        profile: wsMix.profile,
+        healthIndex: computeDataHealthIndex(wsMix.profile, probes.findings),
+        cases,
+        findings: probes.findings,
+        policyOverlays: probes.policyOverlays,
+        privacyMode: "offline",
+        duckdbPath,
+        receiptPath,
+      });
+      assert.equal(compiled.meta.clean_row_count, 5);
+      assert.equal(compiled.meta.quarantined_conflict_rows, 0);
+      assert.ok(fs.existsSync(path.join(testRoot, "clinic.semantic.yaml")));
+      const verified = await verifyGateSafe({ duckdbPath, receiptPath });
+      assert.equal(verified.ok, true);
+    } finally {
+      await wsMix.close();
+    }
+
+    // 2. Explicit conflict_routing_policy with route='hold_for_human' must prevent autoQuarantine on dup-pk.
+    const fkCsv = path.join(testRoot, "fk-hold-human.csv");
+    fs.writeFileSync(
+      fkCsv,
+      [
+        "行号,事件编号,涉事对象",
+        "1,E001,对象A",
+        "2,E001,对象B",
+        "3,E002,对象C",
+        "4,E003,对象D",
+      ].join("\n"),
+      "utf8",
+    );
+    const wsFk = await createWorkspace({
+      sourcePath: fkCsv,
+      cacheDir: path.join(testRoot, "c-fk-hold"),
+    });
+    try {
+      const holdRule = {
+        ...createRuleDraft({
+          id: "hold-event-fk",
+          type: "conflict_routing_policy",
+          findingPattern: "nonai-dup-pk-事件编号",
+          route: "hold_for_human",
+          rationale: "事件编号是一对多外键，不得自动隔离",
+        }),
+        stage: "enforced" as const,
+      };
+      const probes = await runDeterministicProbes(wsFk, { rules: [holdRule] });
+      const cases = buildGateCaseFiles(wsFk.profile, probes.findings, {
+        autoApproveDeterministic: true,
+        autoQuarantineConflicts: true,
+        rules: [holdRule],
+      });
+      const pkCase = cases.find((c) => c.findingId === "nonai-dup-pk-事件编号");
+      assert.ok(pkCase);
+      assert.equal(pkCase.status, "pending_review", "route:hold_for_human must block autoQuarantine");
+      assert.deepEqual(pkCase.approvedOps, []);
+    } finally {
+      await wsFk.close();
     }
   });
 });

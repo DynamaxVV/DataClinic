@@ -777,3 +777,83 @@ test('real-world false-positive guards: sentinel/masked KnownValues isolation & 
   assert.equal(columnRules('057188886666', '联系电话')[0]?.kind, 'PHONE');
   assert.equal(valueRules('330726197808164922', '食堂食品经营许可证编号')[0]?.kind, 'ID_CARD');
 });
+
+test('recall hardening: registry personal/contact column names and exact Pinyin PII headers', () => {
+  assert.equal(columnKind('联系方式'), 'PHONE');
+  assert.equal(columnKind('主任'), 'NAME');
+  assert.equal(columnKind('首席代表名称'), 'NAME');
+  assert.equal(columnKind('contact_person'), 'NAME');
+  assert.equal(columnKind('填报数据创建的操作人(浙政钉人员code)'), 'NAME');
+  assert.equal(columnKind('xm'), 'NAME');
+  assert.equal(columnKind('lxr'), 'NAME');
+  assert.equal(columnKind('fddbr'), 'NAME');
+  assert.equal(columnKind('sfzh'), 'ID_CARD');
+  assert.equal(columnKind('zjhm'), 'ID_CARD');
+  assert.equal(columnKind('sjhm'), 'PHONE');
+  assert.equal(columnKind('lxdh'), 'PHONE');
+  assert.equal(columnKind('jtzz'), 'ADDRESS');
+
+  // Negative controls: corporate entities, metadata suffixes, and non-PII abbreviations stay unflagged.
+  for (const safe of [
+    '联系方式类型',
+    '申请人数量',
+    '操作人数量',
+    '法人和其他组织名称',
+    '当前法人数据',
+    '招标人名称',
+    '中标候选人名称',
+    'xml',
+    'idx',
+  ]) {
+    assert.equal(columnKind(safe), undefined, `unexpected PII classification for ${safe}`);
+  }
+});
+
+test('decimal floats and UUID segments do not false-positive as PHONE while preserving real phones', async () => {
+  // High-precision decimal fractions, WKT coordinates, multi-decimal floats, and UUIDs must stay clean.
+  for (const [val, col] of [
+    ['0.13800138000', '氮氧化物'],
+    ['119.13800138000', '经度'],
+    ['POINT(120.13800138000 30.25123)', '空间字段'],
+    ['13800138000.00', '总价'],
+    ['13800138000.57', '预算'],
+    ['13800138000.000000', '估值'],
+    ['73d6f829-dbf5-44b6-a40f-061234567890', '业务库表id'],
+    ['tel_id: 73d6f829-dbf5-44b6-a40f-061234567890', '备注'],
+  ] as const) {
+    assert.deepEqual(valueRules(val, col), [], `${col}=${val}`);
+  }
+
+  // Positive controls: sentence-ending periods, Excel `.0` floatified phones, numbered lists,
+  // explicit PII prefixes, and hyphenated landlines must STILL be detected.
+  for (const [val, col] of [
+    ['联系电话请拨 13800138000.', '备注'],
+    ['13800138000.0', '备注'],
+    ['1. 13800138000', '备注'],
+    ['tel.13800138000', '备注'],
+    ['电话：13800138000.00', '备注'],
+    ['1.0571-88886666', '备注'],
+  ] as const) {
+    assert.equal(valueRules(val, col)[0]?.kind, 'PHONE', `must still catch ${col}=${val}`);
+  }
+
+  const dir = await temp();
+  const res = await buildRedactedOutboundPayload(
+    {
+      氮氧化物: '0.13800138000',
+      经度: '119.13800138000',
+      空间字段: 'POINT(120.13800138000 30.25123)',
+      总价: '13800138000.00',
+      业务库表id: '73d6f829-dbf5-44b6-a40f-061234567890',
+      备注: '请联系13900139000.',
+    },
+    { key, outDir: dir },
+  );
+  const parsed = JSON.parse(res.json) as Record<string, string>;
+  assert.equal(parsed['氮氧化物'], '0.13800138000');
+  assert.equal(parsed['经度'], '119.13800138000');
+  assert.equal(parsed['空间字段'], 'POINT(120.13800138000 30.25123)');
+  assert.equal(parsed['总价'], '13800138000.00');
+  assert.equal(parsed['业务库表id'], '73d6f829-dbf5-44b6-a40f-061234567890');
+  assert.ok(!res.json.includes('13900139000'));
+});

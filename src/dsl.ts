@@ -14,6 +14,12 @@ export const DEFAULT_SENTINEL_TOKENS = [
   "暂无收费标准",
   "暂无配建类型",
   "暂无数据",
+  "无记录",
+  "无数据",
+  "无信息",
+  "未填写",
+  "未提供",
+  "空值",
   "未知",
   "不详",
   "佚名",
@@ -23,7 +29,9 @@ export const DEFAULT_SENTINEL_TOKENS = [
   "nil",
   "n/a",
   "na",
+  "-",
   "--",
+  "/",
 ];
 
 let dryRunSpCounter = 0;
@@ -261,21 +269,25 @@ export function buildNormalizeSqlExpr(
 
   if (rule === "strip_dot_zero") {
     const t = `TRIM(${colExpr})`;
+    const isPureInt = (prefix: string): string =>
+      `LENGTH(LTRIM(${prefix}, '+-')) >= 1 AND INSTR(SUBSTR(${prefix}, 2), '+') = 0 AND INSTR(SUBSTR(${prefix}, 2), '-') = 0 AND RTRIM(LTRIM(${prefix}, '+-'), '0123456789') = ''`;
+    const intPrefix000 = `SUBSTR(${t}, 1, LENGTH(${t}) - 4)`;
     const intPrefix00 = `SUBSTR(${t}, 1, LENGTH(${t}) - 3)`;
     const intPrefix0 = `SUBSTR(${t}, 1, LENGTH(${t}) - 2)`;
-    // Ensure prefix contains digits and no extra decimal point so '1.2.0' is never mangled
-    const validInt00 = `LENGTH(${intPrefix00}) >= 1 AND INSTR(${intPrefix00}, '.') = 0`;
-    const validInt0 = `LENGTH(${intPrefix0}) >= 1 AND INSTR(${intPrefix0}, '.') = 0`;
+    // Ensure prefix is a pure optional-sign integer so strings like 'v1.0' or '1.2.0' are never mangled
+    const condDot000 =
+      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 5 AND SUBSTR(${t}, LENGTH(${t}) - 3, 4) = '.000' AND ${isPureInt(intPrefix000)}`;
     const condDot00 =
-      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 4 AND SUBSTR(${t}, LENGTH(${t}) - 2, 3) = '.00' AND ${validInt00}`;
+      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 4 AND SUBSTR(${t}, LENGTH(${t}) - 2, 3) = '.00' AND ${isPureInt(intPrefix00)}`;
     const condDot0 =
-      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 3 AND SUBSTR(${t}, LENGTH(${t}) - 1, 2) = '.0' AND ${validInt0}`;
+      `${colExpr} IS NOT NULL AND LENGTH(${t}) >= 3 AND SUBSTR(${t}, LENGTH(${t}) - 1, 2) = '.0' AND ${isPureInt(intPrefix0)}`;
     const nextExpr =
       `CASE ` +
+      `WHEN ${condDot000} THEN ${intPrefix000} ` +
       `WHEN ${condDot00} THEN ${intPrefix00} ` +
       `WHEN ${condDot0} THEN ${intPrefix0} ` +
       `ELSE ${colExpr} END`;
-    const changedPredicate = `(${condDot00}) OR (${condDot0})`;
+    const changedPredicate = `(${condDot000}) OR (${condDot00}) OR (${condDot0})`;
     return { nextExpr, changedPredicate };
   }
 

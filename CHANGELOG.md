@@ -2,6 +2,10 @@
 
 ## 待定版本
 
+- **Improvement / Fix**：针对 141 张去重真实省/市开放表（覆盖 `data_b_to_a`、`data_incremental`、`data_extra`、`data_poster`、`data`）开展专项漏检审计并补齐 6 类召回盲区：
+  - 隐私列名召回（[column-rules.ts](src/privacy/detectors/column-rules.ts)）：豁免 `联系方式` 免受通用 `方式` 非敏感后缀吞并，补齐 `主任`、`首席代表名称`、`contact_person`、`操作/审核/审批/申请/签发人` 及精确拼音列名（`xm`/`sfzh`/`sjhm`/`lxdh`/`lxfs`/`lxr`/`fddbr`/`jtzz` 等），保持企业主体与统计后缀零误杀。
+  - 伪空值与 `.000` 浮点漂移（[dsl.ts](src/dsl.ts)、[probes.ts](src/inspect/probes.ts)）：`DEFAULT_SENTINEL_TOKENS` 补齐 `无记录`/`无数据`/`无信息`/`未填写`/`未提供`/`空值`/`-`/`/`（伪空值漏检 25 → 2）；`strip_dot_zero` 与 `nonai-float-drift` 同步支持 `.0`/`.00`/`.000` 及混入文本列的整型浮点漂移并收紧纯整型前缀校验（避免误伤 `v1.0` 与两位小数金额/坐标列，漂移漏检 45 → 6 且独立残差为 0）。
+  - 时序、跨量纲混指标与 CDC 召回（[probes.ts](src/inspect/probes.ts)）：`buildNormalizedDateExpr` 升级支持非补零月/日（`2020/4/10`、`2018.3.20`、`2020年4月22日`）并补齐 `签发/发证/批准/核准` 与 `终止/截止/失效/到期` 多对配对（时间倒挂漏检清零）；`nonai-metric-mix` 新增显式物理计量单位列（按单位白名单校验防误命中机构名）与 `属性` 口径列检测，实测自动在 DuckDB 查询闸门拦住《统计指标数据信息》跨量纲 `SUM("指标值")`；`nonai-unit-mix` 放开显式工期/期限列的 `月`/`年` 单位，`nonai-exposed-cdc-cols` 补齐 `入库时间`/`数据入库时间`/`cd_*`（单测 157/157、黄金 9/9、141/141 真表独立验真全绿）。
 - **Fix**：根据真实未见开放数据实测（双 Sheet `.xlsx` 狗食录屏 + 108 张去重省/市真表全链路压测）闭环修复 9 项产品、探针与验真缺陷：
   - Studio 规则飞轮与工作台可用性（[server.ts](src/surfaces/studio/server.ts)、[template.ts](src/surfaces/studio/template.ts)、[distill.ts](src/rules/distill.ts)、[backtest.ts](src/rules/backtest.ts)）：`POST /api/rules/distill`（`rejectFirst: true`）预检提炼与去重后再落盘驳回，避免报错时案卷半提交；`nonai-zero-sentinel-*` 接入 `sentinel_override(excludeTokens)` 并在无引号 `0`/`零` 理由下自动识别与回测消除；`/api/state` 显式透出 `includeCanary` 区分 `enforced` 与待晋升 `canary` 计数；`/api/runs` 补充 `sheetName` / `sourceFormat` 并在最近任务列表展示 `Sheet:` 标签。
   - 隐私精确率与防污染（[column-rules.ts](src/privacy/detectors/column-rules.ts)、[known-values.ts](src/privacy/detectors/known-values.ts)、[value-rules.ts](src/privacy/detectors/value-rules.ts)）：`KnownValues.add()` 与 `columnRules()` 过滤空值哨兵（如 `无记录`、`暂无数据`）及已掩码值（如 `张*川`、`***`），杜绝跨列污染公开字段（如 `统一社会信用代码`）；非电话列的裸 0 开头 10–12 位数字（如印刷号、设备标识）需连字符或显式电话前缀才按固话匹配，同时保持带连字符座机与证照列中真实身份证号（Mod-11）的 fail-closed 拦截。
