@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { quoteIdent } from "../csv-loader.js";
 import { DEFAULT_SENTINEL_TOKENS } from "../dsl.js";
 import type { PrivacyDecision } from "../contracts/privacy.js";
@@ -9,6 +10,7 @@ import type {
   FindingDraft,
   StrategyContext,
   StrategyResult,
+  TableProfile,
   VerifiedFinding,
   Workspace,
 } from "../types.js";
@@ -248,6 +250,31 @@ export async function queryActiveCdcRiskRowIds(ws: Workspace): Promise<number[]>
   return res.rows
     .map((r) => Number(r._row_id))
     .filter((id) => Number.isInteger(id) && id > 0);
+}
+
+/**
+ * Synchronous read-only SQLite sibling of `queryActiveCdcRiskRowIds` for shared compiler gates
+ * (CLI, Studio, and Engine) before Phase 2 gate creation.
+ */
+export function queryActiveCdcRiskRowIdsFromSqlite(
+  sqlitePath: string,
+  profile: TableProfile,
+): number[] {
+  if (profile.rowCount <= 0) return [];
+  const predicates = profile.columns.flatMap((col) => buildColumnActiveCdcPredicates(col.name));
+  if (predicates.length === 0) return [];
+  const tableName = quoteIdent(profile.tableName || "dataset");
+  const db = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const rows = db
+      .prepare(`SELECT _row_id FROM ${tableName} WHERE ${predicates.join(" OR ")} ORDER BY _row_id ASC`)
+      .all() as Array<{ _row_id?: unknown }>;
+    return rows
+      .map((r) => Number(r._row_id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+  } finally {
+    db.close();
+  }
 }
 
 function buildEffectiveSentinelSpec(

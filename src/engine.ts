@@ -316,5 +316,7 @@ async function defaultCompile(command:Command):Promise<unknown>{
  const actual=createHash('sha256').update(fs.readFileSync(command.sourcePath)).digest('hex');
  if(actual!==command.sourceSha256) throw new ContractError('SOURCE_HASH_DRIFT','Source file changed');
  const {runCompile}=await import('./surfaces/cli.js');
- return runCompile([command.sourcePath,...(command.args??[])],true);
+ const extraArgs=[...(command.args??[])];
+ if(command.allowPending!==true && !extraArgs.includes('--fail-on-pending')) extraArgs.push('--fail-on-pending');
+ return runCompile([command.sourcePath,...extraArgs],true);
 }

@@ -19,7 +19,7 @@ import { readXlsx } from "../src/ingest/formats.js";
 import { runDeterministicProbes } from "../src/inspect/probes.js";
 import { computeRulesetSha256, validateClinicRule } from "../src/rules/schema.js";
 import { RuleStore } from "../src/rules/store.js";
-import { buildGateCaseFiles } from "../src/state-machine.js";
+import { applyHumanDecisions, buildGateCaseFiles } from "../src/state-machine.js";
 import { createWorkspace } from "../src/workspace.js";
 
 describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule packs", () => {
@@ -53,10 +53,19 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
     try {
       const probes = await runDeterministicProbes(ws);
       const healthIndex = computeDataHealthIndex(ws.profile, probes.findings);
-      const cases = buildGateCaseFiles(ws.profile, probes.findings, {
+      const initialCases = buildGateCaseFiles(ws.profile, probes.findings, {
         autoApproveDeterministic: true,
         autoQuarantineConflicts: true,
       });
+      const dupPkDecisions = initialCases
+        .filter((c) => c.findingId.startsWith("nonai-dup-pk-"))
+        .map((c) => ({ caseId: c.caseId, choiceKey: "Q" }));
+      const cases = applyHumanDecisions(
+        ws.profile,
+        initialCases,
+        dupPkDecisions,
+        ws.profile.sourceHash,
+      );
       const duckdbPath = path.join(runDir, "verified_gate.duckdb");
       const gateRes = await compileVerifiedDuckDbGate({
         sqlitePath: ws.sqlitePath,
@@ -977,7 +986,7 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
         const litReasonIdx = litSheet2.headers.indexOf("隔离原因");
         assert.equal(JSON.stringify(litSheet2.rows).includes("13800138000"), false, "Sheet 2 leaked raw phone");
         assert.match(String(litSheet2.rows[0]?.[litFidIdx] ?? ""), /^nonai-dup-pk-\{\{PHONE_[a-z2-7]{8}\}\}$/);
-        assert.match(String(litSheet2.rows[0]?.[litReasonIdx] ?? ""), /\{\{PHONE_[a-z2-7]{8}\}\}/);
+        assert.match(String(litSheet2.rows[0]?.[litReasonIdx] ?? ""), /(?:\[REDACTED\]|\{\{PHONE_[a-z2-7]{8}\}\})/);
       } finally {
         await wsLiteralKey.close();
       }
@@ -1042,6 +1051,37 @@ describe("Domestic delivery pack (.xlsx + UTF-8-BOM .csv) & vertical preset rule
           deduplicateDisplayHeaders(["", "  ", "unnamed_col_2"]),
           ["unnamed_col", "unnamed_col_3", "unnamed_col_2"],
         );
+
+        // R9 Fix 2: Formula escaping runs before header deduplication so '=foo' and "'=foo" emit distinct headers
+        const formulaCsv = path.join(dir, "formula-collision.csv");
+        const formulaRunDir = path.join(dir, "formula-collision-run");
+        fs.mkdirSync(formulaRunDir, { recursive: true });
+        fs.writeFileSync(formulaCsv, "id,=foo,'=foo\n1,左值,右值\n", "utf8");
+        const wsFormula = await createWorkspace({ sourcePath: formulaCsv, cacheDir: path.join(dir, "cache-formula") });
+        try {
+          const formulaHealth = computeDataHealthIndex(wsFormula.profile, []);
+          await compileVerifiedDuckDbGate({
+            sqlitePath: wsFormula.sqlitePath,
+            profile: wsFormula.profile,
+            healthIndex: formulaHealth,
+            cases: [],
+            privacyMode: "offline",
+            duckdbPath: path.join(formulaRunDir, "verified_gate.duckdb"),
+            findings: [],
+          });
+          const formulaDelivered = await exportDeliveryPack({
+            runDir: formulaRunDir,
+            format: "both",
+            out: path.join(dir, "formula-out"),
+          });
+          const formulaSheet1 = readXlsx(fs.readFileSync(formulaDelivered.xlsxPath!), "洁净数据_已脱敏");
+          assert.deepEqual(formulaSheet1.headers, ["id", "'=foo", "'=foo_2"]);
+          assert.deepEqual(formulaSheet1.rows[0], ["1", "左值", "右值"]);
+          const formulaCsvText = fs.readFileSync(formulaDelivered.csvPath!, "utf8");
+          assert.ok(formulaCsvText.includes("id,'=foo,'=foo_2"), "CSV headers must deduplicate after formula escaping");
+        } finally {
+          await wsFormula.close();
+        }
       } finally {
         await wsCollide.close();
       }

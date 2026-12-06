@@ -762,12 +762,14 @@ export async function runCompile(argv: string[], quiet=false): Promise<unknown> 
           actualSourceSha256: ws.profile.sourceHash,
         });
       }
-      cases = parsedDec.studioCases ? reconcileStudioCases(parsedDec.studioCases, cases).cases : applyHumanDecisions(
-        ws.profile,
-        cases,
-        parsedDec.decisions,
-        parsedDec.pinnedSha256,
-      );
+      cases = parsedDec.studioCases
+        ? reconcileStudioCases(parsedDec.studioCases, cases, { activeRules: rules }).cases
+        : applyHumanDecisions(
+            ws.profile,
+            cases,
+            parsedDec.decisions,
+            parsedDec.pinnedSha256,
+          );
       deferredRegressionTarget = values["regression-out"]
         ? path.resolve(values["regression-out"])
         : path.join(outDir, "golden_regression.jsonl");

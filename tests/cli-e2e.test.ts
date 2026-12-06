@@ -954,7 +954,7 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
       c.findingId === 'nonai-exposed-cdc-cols'
         ? {
             ...c,
-            status: 'SKIPPED' as const,
+            status: 'ARCHIVED' as const,
             uiHints: {
               ...(c.uiHints ?? {}),
               actor: 'human-operator',
@@ -972,6 +972,7 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
       { cwd: process.cwd(), encoding: 'utf8' },
     );
     assert.notEqual(corruptRegRun.status, 0);
+    assert.match(corruptRegRun.stderr + corruptRegRun.stdout, /Invalid|JSON|corrupt|Unexpected|regression/i);
     assert.equal(Buffer.compare(fs.readFileSync(path.join(corruptRegOut, 'verified_gate.duckdb')), snapDuckdb), 0);
     assert.equal(fs.readFileSync(path.join(corruptRegOut, 'gate_receipt.json'), 'utf8'), snapReceipt);
     assert.equal(fs.readFileSync(path.join(corruptRegOut, 'report.json'), 'utf8'), snapReport);

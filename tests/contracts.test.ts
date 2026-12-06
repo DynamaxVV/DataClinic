@@ -334,3 +334,41 @@ test('concurrent DataClinicEngine instances lock and tail-reload engine_audit.js
   assert.ok(postRecEngine.auditEntries.length>=8);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('DataClinicEngine default compile forwards --fail-on-pending unless allowPending=true',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dc-engine-allow-pending-'));
+ try {
+  const { createHash } = await import('node:crypto');
+  const csvPath=path.join(dir,'pending.csv');
+  fs.writeFileSync(csvPath,'id,is_deleted,val\n1,0,ok\n2,0,ok\n','utf8');
+  const sourceSha256=createHash('sha256').update(fs.readFileSync(csvPath)).digest('hex');
+  const compileVersion=caseVersion({sourceSha256});
+  const engine=new DataClinicEngine();
+  const blocked=await engine.execute({
+   type:'compile',
+   sourcePath:csvPath,
+   caseId:'engine-pending-default',
+   sourceSha256,
+   caseVersion:compileVersion,
+   args:['--mode','offline','--no-auto-approve','--out',path.join(dir,'blocked-out')],
+  },'human-operator');
+  assert.equal(blocked.ok,false);
+  if(!blocked.ok) {
+   assert.equal(blocked.error.code,'ILLEGAL_TRANSITION');
+   assert.match(blocked.error.message,/PENDING_REVIEWS|--fail-on-pending/);
+  }
+  assert.equal(fs.existsSync(path.join(dir,'blocked-out','verified_gate.duckdb')),false);
+
+  const allowed=await engine.execute({
+   type:'compile',
+   sourcePath:csvPath,
+   caseId:'engine-pending-allowed',
+   sourceSha256,
+   caseVersion:compileVersion,
+   allowPending:true,
+   args:['--mode','offline','--no-auto-approve','--out',path.join(dir,'allowed-out')],
+  },'human-operator');
+  assert.equal(allowed.ok,true);
+  assert.equal(fs.existsSync(path.join(dir,'allowed-out','verified_gate.duckdb')),true);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

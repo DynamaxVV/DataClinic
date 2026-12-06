@@ -15,7 +15,10 @@ import {
 import { columnKind, columnRules, isPrivacySentinel } from "../privacy/detectors/column-rules.js";
 import { valueRules } from "../privacy/detectors/value-rules.js";
 import { KnownValues } from "../privacy/detectors/known-values.js";
-import type { ProbePolicyOverlays } from "../inspect/probes.js";
+import {
+  queryActiveCdcRiskRowIdsFromSqlite,
+  type ProbePolicyOverlays,
+} from "../inspect/probes.js";
 import { loadSemanticConfig } from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
 import { collectApprovedRepairOps } from "../state-machine.js";
@@ -611,6 +614,24 @@ export async function compileVerifiedDuckDbGate(
       "CONSERVATION_VIOLATED",
       `raw ${profile.rowCount} != clean ${dryRun.cleanRowCount} + quarantined ${dryRun.quarantinedRowCount} + deduplicated ${deduplicatedRows}`,
     );
+  }
+
+  // Enforce global active soft-deleted/mirror CDC row isolation before creating any DuckDB/receipt artifacts
+  // so CLI, Studio, and Engine all fail closed consistently.
+  const activeCdcRiskRowIds = queryActiveCdcRiskRowIdsFromSqlite(sqlitePath, profile);
+  if (activeCdcRiskRowIds.length > 0) {
+    const isolatedRowIds = new Set<number>([
+      ...dryRun.quarantineEntries.map((entry) => entry.rowId),
+      ...dryRun.deduplicatedRowIds,
+    ]);
+    const escapedRowIds = activeCdcRiskRowIds.filter((rowId) => !isolatedRowIds.has(rowId));
+    if (escapedRowIds.length > 0) {
+      throw new ContractError(
+        "ILLEGAL_TRANSITION",
+        `Active soft-deleted/mirror CDC rows cannot enter clean_verified_view unquarantined (${escapedRowIds.length} row(s) escaped).`,
+        { escapedRowCount: escapedRowIds.length },
+      );
+    }
   }
 
   // Step 2: Seed sensitive columns & KnownValues from schema, sampled values, policy overlays, and explicit CLI overrides.

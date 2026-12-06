@@ -2374,6 +2374,67 @@ describe("HITL Repair DSL, Verified DuckDB 4-table contract, and Read-Only Meter
         assert.equal(resMalformed.reconciledStudioCases.length, 1);
         assert.equal(resMalformed.reconciledStudioCases[0].status, "AWAITING_HUMAN");
       }
+
+      // R9 Fix 1: Malformed COMPILED cases reopen in BOTH orders even when an older non-drifted ARCHIVED entry exists
+      const archivedBaseline: import("../src/contracts/case.js").Case = {
+        caseId: "case-r9-archived",
+        findingId: multiOptionBaseline.findingId,
+        sourceSha256: sha,
+        status: "ARCHIVED",
+        updatedAt: "2026-12-06T00:00:00Z",
+        uiHints: {
+          affectedCount: multiOptionBaseline.affectedCount,
+          findingFingerprint: multiOptionBaseline.findingFingerprint,
+          actor: "human-operator",
+          selectedOptionKey: "SKIP",
+          approvedOps: [],
+        },
+      };
+      for (const malformedItem of nonDriftedMalformedCases.slice(0, 4).map((x) => x.item)) {
+        for (const ordered of [
+          [archivedBaseline, malformedItem],
+          [malformedItem, archivedBaseline],
+        ]) {
+          const mixedRes = reconcileStudioCases(ordered, [multiOptionBaseline]);
+          assert.equal(mixedRes.cases.length, 1, `malformed+archived order must yield single case (${malformedItem.caseId})`);
+          assert.equal(mixedRes.cases[0].status, "pending_review");
+          assert.equal(mixedRes.newCases.length, 1);
+          assert.equal(mixedRes.reconciledStudioCases[0].status, "AWAITING_HUMAN");
+        }
+      }
+    }
+
+    // Glue (b): Direct compileVerifiedDuckDbGate (Studio/Engine path) fails closed before gate creation if active CDC rows escape
+    {
+      const cdcDirectCsv = path.join(testRoot, "r9-direct-cdc.csv");
+      fs.writeFileSync(cdcDirectCsv, "id,is_deleted,val\n1,0,ok\n2,1,deleted\n", "utf8");
+      const wsCdcDirect = await createWorkspace({
+        sourcePath: cdcDirectCsv,
+        cacheDir: path.join(testRoot, "cache-r9-direct-cdc"),
+      });
+      const directOutDir = path.join(testRoot, "out-r9-direct-cdc");
+      fs.mkdirSync(directOutDir, { recursive: true });
+      try {
+        const directHealth = computeDataHealthIndex(wsCdcDirect.profile, []);
+        await assert.rejects(
+          () =>
+            compileVerifiedDuckDbGate({
+              sqlitePath: wsCdcDirect.sqlitePath,
+              profile: wsCdcDirect.profile,
+              healthIndex: directHealth,
+              cases: [],
+              privacyMode: "offline",
+              duckdbPath: path.join(directOutDir, "verified_gate.duckdb"),
+              findings: [],
+            }),
+          (err: unknown) => err instanceof ContractError && err.code === "ILLEGAL_TRANSITION",
+        );
+        assert.equal(fs.existsSync(path.join(directOutDir, "verified_gate.duckdb")), false);
+        assert.equal(fs.existsSync(path.join(directOutDir, "gate_receipt.json")), false);
+        assert.equal(fs.existsSync(path.join(directOutDir, "clinic.semantic.yaml")), false);
+      } finally {
+        await wsCdcDirect.close();
+      }
     }
 
     // 2. R4 Minor #5: Exact DESCRIBE clean_verified_view column parity catches silent column drops even on 0-row clean_verified_view

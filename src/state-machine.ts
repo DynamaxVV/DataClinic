@@ -853,7 +853,9 @@ export function reconcileStudioCases(
   // Pre-scan per findingId so:
   // 1) A valid (non-drifted) non-ARCHIVED case supersedes any stale ARCHIVED or stale decision records.
   // 2) Multiple ARCHIVED records for the same findingId deduplicate cleanly (preferring a non-drifted match).
+  // 3) Malformed COMPILED cases (invalid approvedOps) always surface for human review rather than being masked by an older ARCHIVED entry.
   const validNonArchivedFindings = new Set<string>();
+  const malformedCompiledFindings = new Set<string>();
   const preferredArchivedByFinding = new Map<string, Case>();
   for (const c of cases) {
     if (!c.findingId) continue;
@@ -873,7 +875,9 @@ export function reconcileStudioCases(
       c.status === "QUARANTINED" ||
       c.status === "COMPILED"
     ) {
-      if (!isAutoApprovedInvalidated(c, base) && !isMalformedCompiledDisposition(c) && !drifted) {
+      if (isMalformedCompiledDisposition(c)) {
+        malformedCompiledFindings.add(c.findingId);
+      } else if (!isAutoApprovedInvalidated(c, base) && !drifted) {
         validNonArchivedFindings.add(c.findingId);
       }
     } else {
@@ -921,8 +925,8 @@ export function reconcileStudioCases(
     if (!base) continue;
 
     if (c.status === "ARCHIVED") {
-      if (validNonArchivedFindings.has(c.findingId)) {
-        // Superseded by a valid non-ARCHIVED case for the same finding; omit stale ARCHIVED record.
+      if (validNonArchivedFindings.has(c.findingId) || malformedCompiledFindings.has(c.findingId)) {
+        // Superseded by a valid non-ARCHIVED case or a malformed COMPILED case that requires human re-triage.
         continue;
       }
       const preferred = preferredArchivedByFinding.get(c.findingId);
@@ -947,12 +951,11 @@ export function reconcileStudioCases(
     ) {
       // Stale decision (or AUTO_APPROVED whose baseline now requires human review / drifted,
       // or COMPILED with missing/malformed disposition): never silently reuse stale or ambiguous
-      // ops; exclude stale record and reopen once unless superseded by a valid non-ARCHIVED
-      // decision or a matching non-drifted ARCHIVED record.
-      if (
-        !validNonArchivedFindings.has(c.findingId) &&
-        !preferredArchivedByFinding.has(c.findingId)
-      ) {
+      // ops. Malformed COMPILED cases always reopen unless superseded by a valid non-ARCHIVED
+      // record (never masked by an older ARCHIVED entry).
+      const suppressedByArchive =
+        !isMalformedCompiledDisposition(c) && preferredArchivedByFinding.has(c.findingId);
+      if (!validNonArchivedFindings.has(c.findingId) && !suppressedByArchive) {
         reopenOnce(base);
       }
       continue;

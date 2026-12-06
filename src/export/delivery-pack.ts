@@ -794,7 +794,10 @@ export async function exportDeliveryPack(
       }),
     );
   }
-  const safeCleanHeaders = deduplicateDisplayHeaders(rawSafeCleanHeaders);
+  const preparedHeaders = escapeFormulas
+    ? rawSafeCleanHeaders.map((h) => escapeFormulaCell(h))
+    : rawSafeCleanHeaders;
+  const safeCleanHeaders = deduplicateDisplayHeaders(preparedHeaders);
 
   // Redact Sheet 1 clean cells positionally per (row, origCol) so every column preserves its exact 1-to-1 values
   // even when two distinct raw headers redact or NER-mask to colliding display strings.
