@@ -22,6 +22,11 @@ import { ContractError } from "./contracts/envelope.js";
 import type { PrivacyDecision } from "./contracts/privacy.js";
 import type { ClinicRule } from "./contracts/rule.js";
 import { isDeterministicProbeFinding } from "./inspect/agent-scan.js";
+import type { ProbePolicyOverlays } from "./inspect/probes.js";
+import {
+  isPremaskedPrivacyReviewFindingId,
+} from "./privacy/premasked-review.js";
+import { columnKind } from "./privacy/detectors/column-rules.js";
 import { appendRegressionLocked } from "./rules/store.js";
 
 const AMBIGUOUS_SENTINEL_LOWER = new Set(
@@ -275,14 +280,63 @@ export function buildGateCaseFiles(
     const candidateOptions: CaseCandidateOption[] = [];
     let routingGate: GateCaseFile["routingGate"] = "hold_for_human";
 
-    const isUnverifiedCritic =
-      f.criticAction === "UNVERIFIED" || f.criticAction === "DOWNGRADE";
     const isDeterministicProbe = isDeterministicProbeFinding(f);
+
+    // Whole-column pre-masked PII headers are deliberately not auto-released.
+    // They become a human-only privacy case; approving the case can only happen
+    // through an explicit privacy decision.
+    if (isPremaskedPrivacyReviewFindingId(f.id) && f.columns.length === 1) {
+      const column = f.columns[0];
+      const kind = columnKind(column) ?? "NAME";
+      const distinctNonEmpty =
+        f.premaskedReview?.distinctNonEmpty ?? Math.max(1, f.affectedCount);
+      const weakMaskCount = f.premaskedReview?.weakMaskCount ?? 0;
+      return {
+        caseId,
+        findingId: f.id,
+        sourceSha256: profile.sourceHash,
+        kind: f.kind,
+        severity: f.severity,
+        routingGate: "hold_for_human",
+        status: "pending_review",
+        title: f.title,
+        columns: f.columns,
+        affectedCount: f.affectedCount,
+        findingFingerprint: computeFindingFingerprint(f),
+        options: [
+          {
+            key: "A",
+            label: `确认放行：保留「${column}」整列${weakMaskCount > 0 ? "（当前掩码偏弱）" : ""}`,
+            ops: [],
+            privacyColumn: column,
+            privacyDecision: "allow_expose",
+          },
+          {
+            key: "B",
+            label: `保持剥离：最终视图删除「${column}」整列（更安全）`,
+            ops: [],
+            privacyColumn: column,
+            privacyDecision: "force_exclude",
+          },
+        ],
+        selectedOptionKey: null,
+        approvedOps: [],
+        actor: "unassigned",
+        privacyReview: {
+          column,
+          kind,
+          distinctNonEmpty,
+          weakMaskCount,
+          sampleValues: f.premaskedReview?.sampleValues ?? [],
+          recommendedDecision: "force_exclude",
+        },
+        updatedAt: ts,
+      };
+    }
 
     // Tier 1A: Empty / Unnamed redundant columns or exposed CDC columns
     if (
       isDeterministicProbe &&
-      !isUnverifiedCritic &&
       (f.id === "nonai-empty-or-unnamed-cols" || f.id === "nonai-all-sentinel-empty-col" || f.id === "nonai-exposed-cdc-cols") &&
       f.columns.length > 0
     ) {
@@ -318,7 +372,6 @@ export function buildGateCaseFiles(
     if (
       candidateOptions.length === 0 &&
       isDeterministicProbe &&
-      !isUnverifiedCritic &&
       f.id.startsWith("nonai-float-drift-") &&
       f.columns.length === 1 &&
       f.columns[0] !== profile.primaryKey
@@ -343,7 +396,6 @@ export function buildGateCaseFiles(
     if (
       candidateOptions.length === 0 &&
       isDeterministicProbe &&
-      !isUnverifiedCritic &&
       f.id.startsWith("nonai-sentinel-") &&
       f.columns.length === 1 &&
       f.columns[0] !== profile.primaryKey
@@ -438,7 +490,7 @@ export function buildGateCaseFiles(
       }
     }
 
-    if (isDeterministicProbe && f.id === "nonai-exact-dup-rows" && !isUnverifiedCritic) {
+    if (isDeterministicProbe && f.id === "nonai-exact-dup-rows") {
       routingGate = "auto_recommend";
       candidateOptions.push({ key: "A", label: "精确去重，保留每组最早记录", ops: [{op: "DeduplicateExactRows", findingId: f.id, columns: profile.columns.map((c) => c.name).filter((c) => c !== "_row_id"), reason: f.title}] });
     }
@@ -537,7 +589,9 @@ export function buildGateCaseFiles(
 
     candidateOptions.push({
       key: "SKIP",
-      label: "仅写入审计日志留痕，不改动视图行与列",
+      label: isMetricMix
+        ? "保留原行并启用查询语义护栏（按口径维度拆维，禁止对不可加口径直接 SUM）"
+        : "仅写入审计日志留痕，不改动视图行与列",
       ops: [],
     });
 
@@ -673,6 +727,30 @@ export function studioCasesToGate(cases: readonly Case[], baseline: readonly Gat
     }
     if (status === "APPROVED" || status === "QUARANTINED") {
       const selectedKey = typeof c.uiHints?.selectedOptionKey === "string" ? c.uiHints.selectedOptionKey : undefined;
+      const privacySelection = original.options.find(
+        (option) =>
+          option.privacyColumn &&
+          option.privacyDecision &&
+          option.key === selectedKey,
+      );
+      const inferredPrivacySelection =
+        privacySelection ??
+        original.options.find(
+          (option) =>
+            option.privacyColumn &&
+            option.privacyDecision === (status === "QUARANTINED" ? "force_exclude" : "allow_expose"),
+        );
+      if (inferredPrivacySelection) {
+        return {
+          ...original,
+          status: "approved_human",
+          actor: "human-operator",
+          selectedOptionKey: inferredPrivacySelection.key,
+          approvedOps: [],
+          ...(note ? { note } : {}),
+          updatedAt: c.updatedAt,
+        };
+      }
       if (selectedKey === 'CUSTOM') {
         const ops = c.uiHints?.approvedOps;
         if (!Array.isArray(ops) || !ops.length || ops.some((op) => !op || typeof op !== 'object' || op.findingId !== c.findingId)) throw new Error(`Case ${c.caseId} has invalid custom operations`);
@@ -1090,6 +1168,59 @@ export function collectApprovedRepairOps(cases: GateCaseFile[]): RepairOp[] {
     }
   }
   return ops;
+}
+
+export function collectApprovedPrivacyDecisions(
+  cases: readonly GateCaseFile[],
+): Record<string, PrivacyDecision> {
+  const decisions: Record<string, PrivacyDecision> = {};
+  for (const c of cases) {
+    if (
+      c.status !== "approved_auto" &&
+      c.status !== "approved_human" &&
+      c.status !== "quarantined"
+    ) {
+      continue;
+    }
+    const selected = c.selectedOptionKey
+      ? c.options.find((option) => option.key === c.selectedOptionKey)
+      : undefined;
+    if (!selected?.privacyColumn || !selected.privacyDecision) continue;
+    decisions[selected.privacyColumn] = selected.privacyDecision;
+  }
+  return decisions;
+}
+
+export function withCasePrivacyOverlays(
+  overlays: ProbePolicyOverlays | undefined,
+  cases: readonly GateCaseFile[],
+): ProbePolicyOverlays {
+  const base: ProbePolicyOverlays = {
+    columnPrivacy: { ...(overlays?.columnPrivacy ?? {}) },
+    conflictRouting: { ...(overlays?.conflictRouting ?? {}) },
+    metricMixGuards: [...(overlays?.metricMixGuards ?? [])],
+    appliedRuleIds: [...(overlays?.appliedRuleIds ?? [])],
+  };
+  for (const c of cases) {
+    if (
+      c.status !== "approved_auto" &&
+      c.status !== "approved_human" &&
+      c.status !== "quarantined"
+    ) {
+      continue;
+    }
+    const selected = c.options.find(
+      (option) => option.key === c.selectedOptionKey && option.privacyColumn && option.privacyDecision,
+    );
+    if (!selected?.privacyColumn || !selected.privacyDecision) continue;
+    base.columnPrivacy[selected.privacyColumn] = {
+      ruleId: `case:${c.caseId}`,
+      decision: selected.privacyDecision,
+      stage: "enforced",
+      rationale: c.note ?? selected.label,
+    };
+  }
+  return base;
 }
 
 /**

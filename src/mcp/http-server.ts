@@ -236,6 +236,10 @@ export async function startGateHttpMcpServer(
       const pathname = parsedUrl.pathname;
 
       if (method === "GET" && pathname === "/healthz") {
+        if (allowRemote) {
+          sendJsonResponse(res, 200, { ok: true });
+          return;
+        }
         sendJsonResponse(res, 200, {
           ok: true,
           profile,

@@ -1,8 +1,41 @@
+import { randomUUID } from "node:crypto";
 import { Agent } from "@mariozechner/pi-agent-core";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { createAssistantMessageEventStream, streamSimple } from "@mariozechner/pi-ai";
 import type { AssistantMessage, Model } from "@mariozechner/pi-ai";
+import { ContractError } from "./contracts/envelope.js";
 import type { RoleMetrics, TraceWriter } from "./types.js";
+
+export const DATACLINIC_USER_AGENT = "DataClinic/0.4.0";
+
+export function isOpenCodeEndpoint(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "opencode.ai" || host.endsWith(".opencode.ai");
+  } catch {
+    return false;
+  }
+}
+
+export function makeLlmSessionId(): string {
+  return `ses_${randomUUID().replace(/-/g, "")}`;
+}
+
+/**
+ * Build client HTTP headers for OpenAI-compatible gateways.
+ * Identifies DataClinic honestly via `User-Agent` and attaches a stable
+ * `x-opencode-session` header when communicating with OpenCode endpoints.
+ */
+export function buildLlmRequestHeaders(baseUrl: string, sessionId?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "User-Agent": DATACLINIC_USER_AGENT,
+  };
+  if (isOpenCodeEndpoint(baseUrl)) {
+    const trimmed = sessionId?.trim();
+    headers["x-opencode-session"] = trimmed || makeLlmSessionId();
+  }
+  return headers;
+}
 
 export function resolveBaseUrl(): string {
   return process.env.DATACLINIC_BASE_URL?.trim() || "";
@@ -67,7 +100,7 @@ function isLoopbackOrPrivateIpv4(octets: [number, number, number, number]): bool
   return false;
 }
 
-function isLoopbackOrPrivateHost(hostname: string): boolean {
+export function isLoopbackOrPrivateHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
   if (host === "::" || host === "0.0.0.0") return false;
@@ -89,6 +122,33 @@ function isLoopbackOrPrivateHost(hostname: string): boolean {
   return false;
 }
 
+export interface LlmComplianceOptions {
+  /** Opt-in to allow non-domestic public HTTPS OpenAI-compatible gateways and custom model IDs in redacted mode. */
+  allowCustomEndpoint?: boolean;
+}
+
+/**
+ * Validate model identifier against overseas/proxy model restrictions (safe in offline mode too).
+ */
+export function assertCompliantModelName(
+  modelId: string,
+  opts?: LlmComplianceOptions,
+): void {
+  const trimmedModel = modelId.trim();
+  if (!trimmedModel || trimmedModel.length > 128) {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      `Disallowed empty or oversized model '${modelId}': specify a valid model identifier.`,
+    );
+  }
+  if (!opts?.allowCustomEndpoint && DISALLOWED_MODEL_RE.test(trimmedModel)) {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. deepseek-flash or qwen2.5:14b).`,
+    );
+  }
+}
+
 /**
  * Enforce local/domestic endpoint and model compliance before constructing an LLM client.
  */
@@ -96,14 +156,17 @@ export function assertCompliantLlmConfig(
   baseUrl: string,
   modelId: string,
   privacyMode?: "offline" | "redacted" | "local-llm",
+  opts?: LlmComplianceOptions,
 ): void {
   if (privacyMode === "offline") {
-    throw new Error(
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
       "LLM endpoint usage is forbidden in 'offline' mode.",
     );
   }
   if (!baseUrl || !baseUrl.trim()) {
-    throw new Error(
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
       "LLM endpoint is not configured: set DATACLINIC_BASE_URL (or configure it in Studio Settings), e.g. http://127.0.0.1:11434/v1 or https://api.deepseek.com/v1.",
     );
   }
@@ -111,39 +174,45 @@ export function assertCompliantLlmConfig(
   try {
     parsed = new URL(baseUrl);
   } catch {
-    throw new Error(`Invalid DATACLINIC_BASE_URL: ${baseUrl}`);
+    throw new ContractError("OUTBOUND_BLOCKED", `Invalid DATACLINIC_BASE_URL: ${baseUrl}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(
-      `Disallowed LLM protocol '${parsed.protocol}': only http: (loopback/private) or https: (domestic compliant APIs) are permitted.`,
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      `Disallowed LLM protocol '${parsed.protocol}': only http: (loopback/private) or https: (remote gateways) are permitted.`,
     );
   }
   const hostname = parsed.hostname.toLowerCase();
+  const bareHost = hostname.replace(/^\[|\]$/g, "");
+  if (bareHost === "0.0.0.0" || bareHost === "::" || bareHost === "0:0:0:0:0:0:0:0") {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      `Disallowed LLM endpoint '${hostname}': unspecified wildcard host is not permitted.`,
+    );
+  }
   const isLocal = isLoopbackOrPrivateHost(hostname);
   const isDomestic = ALLOWED_DOMESTIC_HOST_SUFFIXES.some(
     (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`),
   );
   if (privacyMode === "local-llm" && !isLocal) {
-    throw new Error(
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
       `Disallowed LLM endpoint '${hostname}' for local-llm mode: only localhost or private intranet hosts are permitted.`,
     );
   }
-  if (!isLocal && !isDomestic) {
-    throw new Error(
+  if (!isLocal && !isDomestic && !opts?.allowCustomEndpoint) {
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
       `Disallowed LLM endpoint '${hostname}': only localhost/private gateways or domestic compliant APIs are permitted.`,
     );
   }
   if (!isLocal && parsed.protocol !== "https:") {
-    throw new Error(
-      `Insecure LLM endpoint '${baseUrl}': remote domestic APIs must use https:.`,
+    throw new ContractError(
+      "OUTBOUND_BLOCKED",
+      `Insecure LLM endpoint '${baseUrl}': remote APIs must use https:.`,
     );
   }
-  const trimmedModel = modelId.trim();
-  if (!trimmedModel || DISALLOWED_MODEL_RE.test(trimmedModel)) {
-    throw new Error(
-      `Disallowed overseas/proxy model '${modelId}': use local or domestic compliant models (e.g. deepseek-chat or qwen2.5:14b).`,
-    );
-  }
+  assertCompliantModelName(modelId, opts);
 }
 
 export function createOpenAiCompatModel(
@@ -151,16 +220,22 @@ export function createOpenAiCompatModel(
   opts?: {
     baseUrl?: string;
     privacyMode?: "offline" | "redacted" | "local-llm";
+    allowCustomEndpoint?: boolean;
+    sessionId?: string;
   },
 ): Model<"openai-completions"> {
   const baseUrl = opts?.baseUrl?.trim() || resolveBaseUrl();
-  assertCompliantLlmConfig(baseUrl, modelId, opts?.privacyMode);
+  assertCompliantLlmConfig(baseUrl, modelId, opts?.privacyMode, {
+    allowCustomEndpoint: opts?.allowCustomEndpoint,
+  });
+  const headers = buildLlmRequestHeaders(baseUrl, opts?.sessionId);
   return {
     id: modelId,
     name: modelId,
     api: "openai-completions",
     provider: "openai-compat",
     baseUrl,
+    headers,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -177,8 +252,6 @@ export function createOpenAiCompatModel(
   };
 }
 
-export const createMagpieModel = createOpenAiCompatModel;
-
 export interface RunBoundedAgentOptions {
   roleName: string;
   systemPrompt: string;
@@ -187,12 +260,16 @@ export interface RunBoundedAgentOptions {
   tools: AgentTool<any>[];
   maxTurns: number;
   wallClockTimeoutMs?: number;
+  perCallTimeoutMs?: number;
   maxToolCallsPerTurn?: number;
   streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
   trace?: TraceWriter;
   endpoint?: string;
   apiKey?: string;
   privacyMode?: "offline" | "redacted" | "local-llm";
+  allowCustomEndpoint?: boolean;
+  sessionId?: string;
+  signal?: AbortSignal;
 }
 
 export interface BoundedAgentResult {
@@ -204,10 +281,14 @@ export interface BoundedAgentResult {
 export async function runBoundedAgent(
   opts: RunBoundedAgentOptions,
 ): Promise<BoundedAgentResult> {
+  opts.signal?.throwIfAborted();
   const started = Date.now();
+  const agentSessionId = opts.sessionId?.trim() || makeLlmSessionId();
   const model = createOpenAiCompatModel(opts.modelId, {
     baseUrl: opts.endpoint,
     privacyMode: opts.privacyMode,
+    allowCustomEndpoint: opts.allowCustomEndpoint,
+    sessionId: agentSessionId,
   });
   let turns = 0;
   let llmCalls = 0;
@@ -226,6 +307,8 @@ export async function runBoundedAgent(
   const hardMaxTurns = Math.max(1, opts.maxTurns) + 2;
   const maxToolCallsPerTurn = Math.max(1, opts.maxToolCallsPerTurn ?? 8);
   const wallClockTimeoutMs = Math.max(50, opts.wallClockTimeoutMs ?? 120_000);
+  const wallDeadlineAt = started + wallClockTimeoutMs;
+  const wallController = new AbortController();
   const isSubmitTool = (name: string): boolean =>
     name === "submit_finding" || name === "submit_verdict";
 
@@ -239,6 +322,7 @@ export async function runBoundedAgent(
       terminatedByTurnLimit ||
       terminatedByWallClock ||
       turns > hardMaxTurns ||
+      wallController.signal.aborted ||
       streamOpts?.signal?.aborted
     ) {
       const stream = createAssistantMessageEventStream();
@@ -266,10 +350,24 @@ export async function runBoundedAgent(
       });
       return stream;
     }
-    return baseStreamFn(m, ctx, streamOpts);
+    const remainingWallMs = Math.max(50, wallDeadlineAt - Date.now());
+    const defaultPerCallMs = Math.min(wallClockTimeoutMs, opts.perCallTimeoutMs ?? 60_000);
+    const perCallMs = Math.max(50, Math.min(remainingWallMs, defaultPerCallMs));
+    const signals = [wallController.signal, streamOpts?.signal, opts.signal].filter(
+      (signal): signal is AbortSignal => Boolean(signal),
+    );
+    const mergedSignal = AbortSignal.any(signals);
+    const baseOptsObj = (streamOpts ?? {}) as Record<string, unknown>;
+    return baseStreamFn(m, ctx, {
+      ...baseOptsObj,
+      signal: mergedSignal,
+      timeoutMs: (typeof baseOptsObj.timeoutMs === "number" ? baseOptsObj.timeoutMs : undefined) ?? perCallMs,
+      maxRetries: (typeof baseOptsObj.maxRetries === "number" ? baseOptsObj.maxRetries : undefined) ?? 1,
+    } as typeof streamOpts);
   };
 
   const agent = new Agent({
+    sessionId: agentSessionId,
     initialState: {
       systemPrompt: opts.systemPrompt,
       model,
@@ -403,6 +501,9 @@ export async function runBoundedAgent(
       });
     }
   });
+  const abortAgent = () => agent.abort();
+  opts.signal?.addEventListener("abort", abortAgent, { once: true });
+  if (opts.signal?.aborted) abortAgent();
 
   const isRetryableError = (text: string | undefined): boolean =>
     Boolean(
@@ -413,10 +514,9 @@ export async function runBoundedAgent(
         ),
     );
 
-  const wallController = new AbortController();
   const makeWallTimeoutError = (): Error =>
     new Error(
-      `[${opts.roleName}] LLM wall-clock timeout exceeded (${wallClockTimeoutMs}ms, model=${opts.modelId})`,
+      `[${opts.roleName}] LLM wall-clock timeout exceeded (${wallClockTimeoutMs}ms, model=${opts.modelId}, turns=${turns}, llmCalls=${llmCalls}, toolCalls=${toolCalls})`,
     );
 
   let rejectWallDeadline: ((err: Error) => void) | undefined;
@@ -428,20 +528,32 @@ export async function runBoundedAgent(
 
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve, reject) => {
+      if (opts.signal?.aborted) {
+        reject(opts.signal.reason);
+        return;
+      }
       if (wallController.signal.aborted || terminatedByWallClock) {
         reject(makeWallTimeoutError());
         return;
       }
       const onAbort = () => {
         clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onExternalAbort);
         reject(makeWallTimeoutError());
+      };
+      const onExternalAbort = () => {
+        clearTimeout(timer);
+        wallController.signal.removeEventListener("abort", onAbort);
+        reject(opts.signal?.reason);
       };
       const timer = setTimeout(() => {
         wallController.signal.removeEventListener("abort", onAbort);
+        opts.signal?.removeEventListener("abort", onExternalAbort);
         resolve();
       }, ms);
       timer.unref?.();
       wallController.signal.addEventListener("abort", onAbort, { once: true });
+      opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
     });
 
   const raceWall = <T>(promise: Promise<T>): Promise<T> => {
@@ -500,8 +612,11 @@ export async function runBoundedAgent(
     }
   } finally {
     clearTimeout(wallTimer);
+    opts.signal?.removeEventListener("abort", abortAgent);
     unsub();
   }
+
+  opts.signal?.throwIfAborted();
 
   if (terminatedByWallClock) {
     throw makeWallTimeoutError();

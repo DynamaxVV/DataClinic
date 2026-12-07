@@ -11,6 +11,21 @@ export interface McpConfigSnippet {
   mcpServers: Record<string, McpServerEntry>;
 }
 
+export type McpClientFormatId =
+  | "cherry-studio"
+  | "claude-cursor-windsurf"
+  | "codex"
+  | "vscode";
+
+export interface McpClientConfigFormat {
+  id: McpClientFormatId;
+  label: string;
+  fileName: string;
+  language: "json" | "toml";
+  hint: string;
+  content: string;
+}
+
 export interface HttpMcpServerEntry {
   type: "streamable-http";
   url: string;
@@ -90,6 +105,87 @@ export function buildReadyMcpConfigSnippet(options: {
       },
     },
   };
+}
+
+/**
+ * Render the same ready stdio server for clients that use different config schemas.
+ * Cherry Studio's import UI is especially sensitive to `command` and `args` being
+ * copied as separate fields, so every format states that boundary explicitly.
+ */
+export function buildReadyMcpClientFormats(options: {
+  sourceFile: string;
+  duckdbPath: string;
+  repoRoot?: string;
+}): McpClientConfigFormat[] {
+  const snippet = buildReadyMcpConfigSnippet(options);
+  const [serverKey, server] = Object.entries(snippet.mcpServers)[0] ?? [];
+  if (!serverKey || !server) return [];
+
+  return [
+    {
+      id: "cherry-studio",
+      label: "Cherry Studio",
+      fileName: "mcp.cherry-studio.json",
+      language: "json",
+      hint: "若手动添加，command 只填命令，args 的四项分别填入；不要把整段 JSON 粘贴到参数框。",
+      content: JSON.stringify(
+        {
+          mcpServers: {
+            [serverKey]: {
+              name: serverKey,
+              type: "stdio",
+              isActive: true,
+              command: server.command,
+              args: server.args,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    },
+    {
+      id: "claude-cursor-windsurf",
+      label: "Claude / Cursor / Windsurf",
+      fileName: "mcp.claude-cursor.json",
+      language: "json",
+      hint: "粘贴到客户端的 mcpServers JSON 配置；命令、参数和数据库均使用绝对路径。",
+      content: JSON.stringify(snippet, null, 2),
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      fileName: "mcp.codex.toml",
+      language: "toml",
+      hint: "写入 Codex 的 config.toml；stdio 服务由 Codex 独立拉起和关闭。",
+      content: [
+        `[mcp_servers.${serverKey}]`,
+        `command = ${JSON.stringify(server.command)}`,
+        `args = ${JSON.stringify(server.args, null, 2)}`,
+        "",
+      ].join("\n"),
+    },
+    {
+      id: "vscode",
+      label: "VS Code",
+      fileName: "mcp.vscode.json",
+      language: "json",
+      hint: "写入工作区 .vscode/mcp.json；这份配置使用 VS Code 的 servers 结构。",
+      content: JSON.stringify(
+        {
+          servers: {
+            [serverKey]: {
+              type: "stdio",
+              command: server.command,
+              args: server.args,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    },
+  ];
 }
 
 /**

@@ -31,7 +31,6 @@ import {
   isNonPiiColumn,
   isPrivacySentinel,
   isValidTransformedValue,
-  mergeSpans,
   pseudonymWithDigest,
   redactWithBoundedConvergence,
   valueRules,
@@ -1332,11 +1331,14 @@ export class GateReadOnlyEngine {
       typeof request === "string" ? "free_sql" : "template" in request ? "verified" : "metric";
     const toolName = typeof request === "string" ? "query_verified_sql" : "query_verified_metric";
     const sql = typeof request === "string" ? request : JSON.stringify(request);
+    const baseMaxRows = Math.min(this.maxRows, rowCap(requestedLimit ?? this.maxRows));
+    let budgetReservation: { effectiveMaxRows: number; settle: () => void } | undefined;
     try {
-      callCtx?.guard?.assertDailyBudget({
+      budgetReservation = callCtx?.guard?.reserveDailyBudget({
         callerId: callCtx.callerId ?? "local",
         ledger: this.metering,
         isBillable: true,
+        requestedMaxRows: baseMaxRows,
         quotaOverride: callCtx.quotaOverride,
       });
       let mcpFreeTextCols: ReadonlySet<string> | undefined;
@@ -1367,7 +1369,7 @@ export class GateReadOnlyEngine {
       }
       const result = await runQueryGate(this.conn, request, {
         semantic: this.semantic,
-        maxRows: Math.min(this.maxRows, rowCap(requestedLimit ?? this.maxRows)),
+        maxRows: budgetReservation ? budgetReservation.effectiveMaxRows : baseMaxRows,
         maxOffset: callCtx?.maxOffset,
         timeoutMs: this.queryTimeoutMs,
         freeTextColumns: mcpFreeTextCols,
@@ -1425,6 +1427,8 @@ export class GateReadOnlyEngine {
       });
       this.notifyExporter(callCtx, rejReceipt, "rejected");
       throw error;
+    } finally {
+      budgetReservation?.settle();
     }
   }
 

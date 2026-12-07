@@ -11,10 +11,13 @@ import { resolveCacheRoot } from "../src/cache.js";
 import { ContractError } from "../src/contracts/index.js";
 import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../src/llm.js";
 import { hashCallerKey, type AccessAuthorizer, type MeteringExportEvent } from "../src/mcp/billing.js";
-import { buildHttpMcpConfigSnippet, buildReadyMcpConfigSnippet } from "../src/mcp/config-snippet.js";
+import {
+  buildHttpMcpConfigSnippet,
+  buildReadyMcpClientFormats,
+  buildReadyMcpConfigSnippet,
+} from "../src/mcp/config-snippet.js";
 import { GateAccessGuard } from "../src/mcp/guard.js";
 import { startGateHttpMcpServer } from "../src/mcp/http-server.js";
-import { GateMeteringLedger } from "../src/mcp/metering.js";
 import { GateReadOnlyEngine, createGateMcpServer } from "../src/mcp/read-only-server.js";
 import { lockQueryConnection, runQueryGate } from "../src/query-gate/index.js";
 import { runCompile } from "../src/surfaces/cli.js";
@@ -80,6 +83,36 @@ describe("Packaging, Hardened Sandbox, 2+1 MCP Tools & Streamable HTTP Commerce 
     assert.equal(entry.command, process.execPath);
     assert.equal(entry.args[0], distCli);
     assert.equal(entry.args[1], "mcp");
+
+    const clientFormats = buildReadyMcpClientFormats({
+      sourceFile: "clinic_minimal_demo.csv",
+      duckdbPath: path.join(testRoot, "verified_gate.duckdb"),
+    });
+    assert.deepEqual(
+      clientFormats.map((format) => format.id),
+      ["cherry-studio", "claude-cursor-windsurf", "codex", "vscode"],
+    );
+    const cherry = clientFormats.find((format) => format.id === "cherry-studio");
+    assert.ok(cherry);
+    const cherryConfig = JSON.parse(cherry.content) as {
+      mcpServers: Record<string, { type: string; command: string; args: string[] }>;
+    };
+    const cherryEntry = Object.values(cherryConfig.mcpServers)[0]!;
+    assert.equal(cherryEntry.type, "stdio");
+    assert.equal(cherryEntry.command, process.execPath);
+    assert.equal(cherryEntry.args.length, 4);
+    assert.deepEqual(cherryEntry.args.slice(1), [
+      "mcp",
+      "--db",
+      path.join(testRoot, "verified_gate.duckdb"),
+    ]);
+    const codex = clientFormats.find((format) => format.id === "codex");
+    assert.ok(codex);
+    assert.equal(codex.language, "toml");
+    assert.match(codex.content, /^\[mcp_servers\.dataclinic-clinic_minimal_demo\]/);
+    const vscode = clientFormats.find((format) => format.id === "vscode");
+    assert.ok(vscode);
+    assert.ok(Object.keys((JSON.parse(vscode.content) as { servers: object }).servers).length === 1);
 
     const httpSnippet = buildHttpMcpConfigSnippet({
       datasetId: "ds_1",
@@ -721,8 +754,294 @@ describe("Packaging, Hardened Sandbox, 2+1 MCP Tools & Streamable HTTP Commerce 
       assert.equal(stateText.includes(metSecret), false);
       const stateJson = JSON.parse(stateText) as { gatewayConfig?: { billingSecretMasked: string } };
       assert.equal(stateJson.gatewayConfig?.billingSecretMasked, "gw-***9988");
+
+      // Saving gateway settings without re-entering secrets keeps existing secrets intact; clearBillingSecret removes only billing secret
+      const keepSecretRes = await fetch(`${studio.url}/api/settings/gateway`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": studio.sessionToken,
+        },
+        body: JSON.stringify({ maxOffset: 48 }),
+      });
+      assert.equal(keepSecretRes.status, 200);
+      const keptJson = (await keepSecretRes.json()) as {
+        data: { maxOffset: number; hasBillingSecret: boolean; billingSecretMasked: string; hasMeteringSecret: boolean };
+      };
+      assert.equal(keptJson.data.maxOffset, 48);
+      assert.equal(keptJson.data.hasBillingSecret, true);
+      assert.equal(keptJson.data.billingSecretMasked, "gw-***9988");
+      assert.equal(keptJson.data.hasMeteringSecret, true);
+
+      const clearBillRes = await fetch(`${studio.url}/api/settings/gateway`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": studio.sessionToken,
+        },
+        body: JSON.stringify({ clearBillingSecret: true }),
+      });
+      assert.equal(clearBillRes.status, 200);
+      const clearedJson = (await clearBillRes.json()) as {
+        data: { hasBillingSecret: boolean; billingSecretMasked: string; hasMeteringSecret: boolean };
+      };
+      assert.equal(clearedJson.data.hasBillingSecret, false);
+      assert.equal(clearedJson.data.billingSecretMasked, "");
+      assert.equal(clearedJson.data.hasMeteringSecret, true);
+
+      // Evil Origin must be blocked on gateway settings routes
+      const evilOriginRes = await fetch(`${studio.url}/api/settings/gateway`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": studio.sessionToken,
+          Origin: "https://evil.example.com",
+        },
+        body: JSON.stringify({ maxRows: 10 }),
+      });
+      assert.equal(evilOriginRes.status, 403);
+
+      // Studio offline LLM save with empty endpoint succeeds; overseas model name in offline mode fails 422 OUTBOUND_BLOCKED
+      const prevUrl = process.env.DATACLINIC_BASE_URL;
+      delete process.env.DATACLINIC_BASE_URL;
+      try {
+        const offlineSaveOk = await fetch(`${studio.url}/api/settings/llm`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": studio.sessionToken,
+          },
+          body: JSON.stringify({
+            distillMode: "offline",
+            defaultPrivacyMode: "offline",
+            modelId: "deepseek-chat",
+          }),
+        });
+        assert.equal(offlineSaveOk.status, 200);
+
+        const overseasOfflineRes = await fetch(`${studio.url}/api/settings/llm`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": studio.sessionToken,
+          },
+          body: JSON.stringify({
+            distillMode: "offline",
+            defaultPrivacyMode: "offline",
+            modelId: "openai/gpt-4o",
+          }),
+        });
+        assert.equal(overseasOfflineRes.status, 422);
+      } finally {
+        if (prevUrl === undefined) delete process.env.DATACLINIC_BASE_URL;
+        else process.env.DATACLINIC_BASE_URL = prevUrl;
+      }
     } finally {
       await studio?.close();
+    }
+  });
+
+  it("closes Fail-Open empty allowedDatasets, clamps daily row budget without TOCTOU race, and hardens HTTP errors & /healthz", async () => {
+    const { LocalKeyQuotaAuthorizer } = await import("../src/mcp/billing.js");
+    const auth = new LocalKeyQuotaAuthorizer([
+      { token: "empty-ds-token", callerId: "empty-caller", allowedDatasets: [] },
+    ]);
+    const deniedEmpty = auth.authorize({
+      datasetId: "ds1",
+      toolName: "query_verified_sql",
+      isBillableTool: true,
+      bearerToken: "empty-ds-token",
+    });
+    assert.equal(deniedEmpty.allowed, false);
+    if (!deniedEmpty.allowed) {
+      assert.equal(deniedEmpty.httpStatus, 403);
+    }
+
+    const csvA = path.join(testRoot, "race-a.csv");
+    const csvB = path.join(testRoot, "race-b.csv");
+    const rowsA = ["id,v", ...Array.from({ length: 10 }, (_, i) => `${i + 1},${i * 10}`)].join("\n") + "\n";
+    const rowsB = ["id,v", ...Array.from({ length: 10 }, (_, i) => `${i + 101},${i * 20}`)].join("\n") + "\n";
+    fs.writeFileSync(csvA, rowsA, "utf8");
+    fs.writeFileSync(csvB, rowsB, "utf8");
+    const gateA = path.join(testRoot, "race-gate-a");
+    const gateB = path.join(testRoot, "race-gate-b");
+    await runCompile([csvA, "--mode", "offline", "--out", gateA], true);
+    await runCompile([csvB, "--mode", "offline", "--out", gateB], true);
+
+    const sharedMeter = path.join(testRoot, "race-meter.sqlite");
+    const dbA = path.join(gateA, "verified_gate.duckdb");
+    const dbB = path.join(gateB, "verified_gate.duckdb");
+
+    // 1. Single-call clamping: maxDailyRows=6 -> LIMIT 4 (returns 4), LIMIT 10 (clamped to 2, truncated=true), 3rd blocked
+    const guardClamp = new GateAccessGuard({ maxDailyCalls: 10, maxDailyRows: 6 });
+    const engSingle = await GateReadOnlyEngine.open({ duckdbPath: dbA, meteringPath: sharedMeter });
+    try {
+      const r1 = await engSingle.queryVerifiedSql("SELECT id, v FROM clean_verified_view ORDER BY id LIMIT 4", undefined, {
+        callerId: "clamp-buyer",
+        guard: guardClamp,
+      });
+      assert.equal(r1.returned_rows, 4);
+      const r2 = await engSingle.queryVerifiedSql("SELECT id, v FROM clean_verified_view ORDER BY id LIMIT 10", undefined, {
+        callerId: "clamp-buyer",
+        guard: guardClamp,
+      });
+      assert.equal(r2.returned_rows, 2);
+      assert.equal(r2.truncated, true);
+      await assert.rejects(
+        () =>
+          engSingle.queryVerifiedSql("SELECT id FROM clean_verified_view LIMIT 1", undefined, {
+            callerId: "clamp-buyer",
+            guard: guardClamp,
+          }),
+        /Daily returned-row budget exceeded/,
+      );
+    } finally {
+      await engSingle.close();
+    }
+
+    // 2. Concurrent multi-dataset HTTP calls share guard reservation without TOCTOU overshoot
+    const tokenRace = "race-token-123";
+    const remoteHttp = await startGateHttpMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      allowRemote: true,
+      maxConcurrentPerCaller: 2,
+      maxDailyCalls: 10,
+      maxDailyRows: 6,
+      datasets: [
+        { id: "ds_a", duckdbPath: dbA, meteringPath: sharedMeter },
+        { id: "ds_b", duckdbPath: dbB, meteringPath: sharedMeter },
+      ],
+      keys: [{ token: tokenRace, callerId: "race-buyer", allowedDatasets: ["ds_a", "ds_b"] }],
+    });
+    try {
+      // allowRemote /healthz must not expose dataset inventory
+      const healthRemote = await fetch(`${remoteHttp.url}/healthz`);
+      assert.equal(healthRemote.status, 200);
+      const healthRemoteJson = (await healthRemote.json()) as Record<string, unknown>;
+      assert.deepEqual(healthRemoteJson, { ok: true });
+
+      // Protocol error codes: 405 on GET/DELETE, 404 on invalid path, 400 on bad JSON, 413 on oversized body
+      const getMethod = await fetch(`${remoteHttp.url}/mcp/ds_a`, { method: "GET" });
+      assert.equal(getMethod.status, 405);
+      assert.equal(getMethod.headers.get("allow"), "POST");
+      const delMethod = await fetch(`${remoteHttp.url}/mcp/ds_a`, { method: "DELETE" });
+      assert.equal(delMethod.status, 405);
+      const badPath = await fetch(`${remoteHttp.url}/mcp/bad%2Fpath`, { method: "POST" });
+      assert.equal(badPath.status, 404);
+      const badJson = await fetch(`${remoteHttp.url}/mcp/ds_a`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${tokenRace}`,
+        },
+        body: "{broken-json",
+      });
+      assert.equal(badJson.status, 400);
+      const hugeRes = await fetch(`${remoteHttp.url}/mcp/ds_a`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: `Bearer ${tokenRace}`,
+        },
+        body: "x".repeat(1024 * 1024 + 64),
+      });
+      assert.equal(hugeRes.status, 413);
+
+      // Parallel calls to ds_a & ds_b requesting 4 rows each under maxDailyRows=6 -> combined returned <= 6
+      const cA = new Client({ name: "race-a", version: "1" });
+      const cB = new Client({ name: "race-b", version: "1" });
+      await cA.connect(
+        new StreamableHTTPClientTransport(new URL(`${remoteHttp.url}/mcp/ds_a`), {
+          requestInit: { headers: { Authorization: `Bearer ${tokenRace}` } },
+        }),
+      );
+      await cB.connect(
+        new StreamableHTTPClientTransport(new URL(`${remoteHttp.url}/mcp/ds_b`), {
+          requestInit: { headers: { Authorization: `Bearer ${tokenRace}` } },
+        }),
+      );
+      try {
+        const [resA, resB] = await Promise.all([
+          cA.callTool({
+            name: "query_verified_sql",
+            arguments: { sql: "SELECT id, v FROM clean_verified_view ORDER BY id LIMIT 4" },
+          }),
+          cB.callTool({
+            name: "query_verified_sql",
+            arguments: { sql: "SELECT id, v FROM clean_verified_view ORDER BY id LIMIT 4" },
+          }),
+        ]);
+        const envA = parseMcpEnvelope(resA);
+        const envB = parseMcpEnvelope(resB);
+        const countA = envA.ok ? ((envA.data?.rows as unknown[])?.length ?? 0) : 0;
+        const countB = envB.ok ? ((envB.data?.rows as unknown[])?.length ?? 0) : 0;
+        assert.ok(countA + countB <= 6, `Concurrent calls overshot daily row budget: ${countA} + ${countB}`);
+      } finally {
+        await cA.close();
+        await cB.close();
+      }
+    } finally {
+      await remoteHttp.close();
+    }
+
+    // DATACLINIC_CACHE_DIR resolves cache directory cleanly
+    const explicitCacheDir = path.join(testRoot, "explicit-cache");
+    const prevCacheEnv = process.env.DATACLINIC_CACHE_DIR;
+    process.env.DATACLINIC_CACHE_DIR = explicitCacheDir;
+    try {
+      assert.equal(resolveCacheRoot(), explicitCacheDir);
+      assert.equal(fs.existsSync(explicitCacheDir), true);
+    } finally {
+      if (prevCacheEnv === undefined) delete process.env.DATACLINIC_CACHE_DIR;
+      else process.env.DATACLINIC_CACHE_DIR = prevCacheEnv;
+    }
+
+    // Studio /api/rules/distill maps missing LLM endpoint in redacted mode to 422 OUTBOUND_BLOCKED
+    const distillCsv = path.resolve("examples/sample-data/clinic_minimal_demo.csv");
+    const distillOut = path.join(testRoot, "distill-422-out");
+    await runCompile([distillCsv, "--mode", "offline", "--no-auto-approve", "--out", distillOut], true);
+    const { createWorkspace } = await import("../src/workspace.js");
+    const distillWs = await createWorkspace({ sourcePath: distillCsv });
+    let distillStudio: StudioServerHandle | null = null;
+    const prevDistillUrl = process.env.DATACLINIC_BASE_URL;
+    delete process.env.DATACLINIC_BASE_URL;
+    try {
+      distillStudio = await startStudioServer({
+        manifestPath: path.join(distillOut, "cases_manifest.json"),
+        rulesDirOrPath: distillOut,
+        runsDir: distillOut,
+        sourcePath: distillCsv,
+        outDir: distillOut,
+        ws: distillWs,
+        distillMode: "redacted",
+      });
+      const firstCase = distillStudio.caseStore.read().find((c) => c.status === "AWAITING_HUMAN");
+      assert.ok(firstCase);
+      const distillRes = await fetch(`${distillStudio.url}/api/rules/distill`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": distillStudio.sessionToken,
+        },
+        body: JSON.stringify({
+          caseId: firstCase.caseId,
+          reason: "'暂无信息' 是有效标识",
+          rejectFirst: true,
+          sourceSha256: firstCase.sourceSha256,
+          caseVersion: (await (await fetch(`${distillStudio.url}/api/cases/${encodeURIComponent(firstCase.caseId)}/evidence`, {
+            headers: { "X-Studio-Token": distillStudio.sessionToken },
+          })).json() as { data: { view: { caseVersion: string } } }).data.view.caseVersion,
+        }),
+      });
+      assert.equal(distillRes.status, 422);
+      const distillBody = (await distillRes.json()) as { error?: { code?: string } };
+      assert.equal(distillBody.error?.code, "OUTBOUND_BLOCKED");
+    } finally {
+      if (prevDistillUrl === undefined) delete process.env.DATACLINIC_BASE_URL;
+      else process.env.DATACLINIC_BASE_URL = prevDistillUrl;
+      await distillStudio?.close();
+      await distillWs.close();
     }
   });
 });

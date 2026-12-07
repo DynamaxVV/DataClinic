@@ -1,12 +1,44 @@
-node_modules/
-dist/
+# 依赖与构建缓存
+**/node_modules/
+/dist/
+/studio-next/dist/
+!/studio-next/web/dist/
+/docs/showcase/pitch-deck/dist/
+docs/showcase/pitch-deck/.verify-shots/
+
+# 运行产物与本地归档（仅保留于本地磁盘，不入 Git 索引）
 runs/
 archive/
 reference/
-ui/.observablehq
-plugins/yamibo/data/*.sqlite
-plugins/yamibo/data/*.sqlite-*
+demo-tables/
+output/
+tmp/
+ui/
+.agents/
+
+# 内部协作、赛务策略底稿与重型媒体原片（保留本地文件，对外仓库隔离）
+/AGENTS.md
+/HANDOFF.md
+/DECISIONS.md
+/PROJECTS.md
+/plugins/yamibo/
+/docs/competition/
+/docs/architecture/EXTERNAL_PROJECTS_ANALYSIS.md
+/docs/architecture/REFERENCE_AND_ENHANCEMENTS.md
+/docs/showcase/NARRATIVE_AND_OPC_STRATEGY.md
+/docs/showcase/READINESS_AUDIT.md
+/docs/showcase/demo-script.md
+/docs/showcase/mockups/
+/docs/showcase/video/
+/docs/showcase/pitch-deck-3d/
+/docs/showcase/pitch-deck-editorial/
+/docs/showcase/media/src/
+/docs/showcase/media/preview/
+
+# 系统与临时文件
 .DS_Store
+**/.DS_Store
 *.log
 *.tmp
-docs/showcase/pitch-deck/.verify-shots/
+plugins/yamibo/data/*.sqlite
+plugins/yamibo/data/*.sqlite-*

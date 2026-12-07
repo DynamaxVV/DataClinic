@@ -6,7 +6,7 @@ import WebKit
 // MARK: - Loopback URL Parsing & Containment
 
 private enum StudioOriginGuard {
-    static let listeningPattern = #"DataClinic Local Studio listening on (http://127\.0\.0\.1:\d+)"#
+    static let listeningPattern = #"DataClinic Studio Next listening on (http://127\.0\.0\.1:\d+)"#
 
     static func parseListeningURL(from line: String) -> URL? {
         guard let regex = try? NSRegularExpression(pattern: listeningPattern) else {
@@ -65,14 +65,36 @@ private enum RepoDiscovery {
         let fm = FileManager.default
         let pkgURL = url.appendingPathComponent("package.json")
         let cliURL = url.appendingPathComponent("src/cli.ts")
+        let nextEntryURL = url.appendingPathComponent("studio-next/server/index.ts")
         guard fm.fileExists(atPath: pkgURL.path),
               fm.fileExists(atPath: cliURL.path),
+              fm.fileExists(atPath: nextEntryURL.path),
               let data = try? Data(contentsOf: pkgURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let name = json["name"] as? String else {
             return false
         }
         return name == "dataclinic"
+    }
+
+    static func ancestorDirectories(startingFrom bundleURL: URL) -> [URL] {
+        let resolvedPath = (bundleURL.resolvingSymlinksInPath().path as NSString).standardizingPath
+        var currentPath = (resolvedPath as NSString).deletingLastPathComponent
+        var dirs: [URL] = []
+        var visited = Set<String>()
+        while !currentPath.isEmpty && !visited.contains(currentPath) && dirs.count < 64 {
+            visited.insert(currentPath)
+            dirs.append(URL(fileURLWithPath: currentPath, isDirectory: true).standardizedFileURL)
+            if currentPath == "/" {
+                break
+            }
+            let parentPath = (currentPath as NSString).deletingLastPathComponent
+            if parentPath == currentPath {
+                break
+            }
+            currentPath = parentPath
+        }
+        return dirs
     }
 
     static func discoverRepoRoot() -> URL? {
@@ -86,18 +108,10 @@ private enum RepoDiscovery {
         }
 
         // 2. Walk upward from the .app bundle location (e.g. dist/DataClinic.app -> repo root)
-        var cursor = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
-        var visited = Set<String>()
-        while !visited.contains(cursor.path) {
-            visited.insert(cursor.path)
-            if isValidRepoRoot(cursor) {
-                return cursor
+        for candidate in ancestorDirectories(startingFrom: Bundle.main.bundleURL) {
+            if isValidRepoRoot(candidate) {
+                return candidate
             }
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path {
-                break
-            }
-            cursor = parent
         }
 
         // 3. Optional Info.plist build-time key (only inside local dist/ bundle)
@@ -473,6 +487,54 @@ private enum NodeDiscovery {
     }
 }
 
+// MARK: - External MCP Process Monitoring
+
+private enum McpProcessMonitor {
+    static func matchingProcessCount(psOutput: String, repoRoot: URL) -> Int {
+        let root = repoRoot.resolvingSymlinksInPath().path
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !root.isEmpty else { return 0 }
+        let markers = [
+            "/\(root)/dist/src/cli.js mcp --db ",
+            "/\(root)/src/cli.ts mcp --db ",
+        ]
+        return psOutput
+            .split(whereSeparator: \.isNewline)
+            .reduce(into: 0) { count, rawLine in
+                let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+                guard let firstSpace = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else {
+                    return
+                }
+                let command = String(line[line.index(after: firstSpace)...])
+                if markers.contains(where: { command.contains($0) }) {
+                    count += 1
+                }
+            }
+    }
+
+    static func activeCount(repoRoot: URL) -> Int {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-axo", "pid=,command="]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return 0 }
+            return matchingProcessCount(
+                psOutput: String(decoding: data, as: UTF8.self),
+                repoRoot: repoRoot
+            )
+        } catch {
+            return 0
+        }
+    }
+}
+
 // MARK: - Studio Process Lifecycle Manager (Isolated Process Group)
 
 private final class StudioProcessManager {
@@ -560,8 +622,7 @@ private final class StudioProcessManager {
             "--no-warnings",
             "--import",
             "tsx/esm",
-            "src/cli.ts",
-            "studio",
+            "studio-next/server/index.ts",
             "--port",
             "0",
             "--host",
@@ -954,46 +1015,46 @@ private enum ClinicalPalette {
     }
 
     static let background = adaptive(
-        light: NSColor(srgbRed: 247 / 255, green: 248 / 255, blue: 250 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 11 / 255, green: 15 / 255, blue: 20 / 255, alpha: 1)
+        light: NSColor(srgbRed: 244 / 255, green: 241 / 255, blue: 234 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 21 / 255, green: 20 / 255, blue: 18 / 255, alpha: 1)
     )
     static let surface = adaptive(
-        light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
-        dark: NSColor(srgbRed: 18 / 255, green: 24 / 255, blue: 32 / 255, alpha: 1)
+        light: NSColor(srgbRed: 251 / 255, green: 250 / 255, blue: 246 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 30 / 255, green: 28 / 255, blue: 25 / 255, alpha: 1)
     )
     static let surfaceAlt = adaptive(
-        light: NSColor(srgbRed: 241 / 255, green: 244 / 255, blue: 247 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 26 / 255, green: 34 / 255, blue: 45 / 255, alpha: 1)
+        light: NSColor(srgbRed: 238 / 255, green: 234 / 255, blue: 225 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 38 / 255, green: 35 / 255, blue: 31 / 255, alpha: 1)
     )
     static let border = adaptive(
-        light: NSColor(srgbRed: 217 / 255, green: 224 / 255, blue: 232 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 40 / 255, green: 51 / 255, blue: 66 / 255, alpha: 1)
+        light: NSColor(srgbRed: 228 / 255, green: 223 / 255, blue: 211 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 50 / 255, green: 46 / 255, blue: 41 / 255, alpha: 1)
     )
     static let foreground = adaptive(
-        light: NSColor(srgbRed: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 236 / 255, green: 241 / 255, blue: 246 / 255, alpha: 1)
+        light: NSColor(srgbRed: 28 / 255, green: 26 / 255, blue: 23 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 240 / 255, green: 237 / 255, blue: 230 / 255, alpha: 1)
     )
     static let muted = adaptive(
-        light: NSColor(srgbRed: 71 / 255, green: 85 / 255, blue: 105 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 154 / 255, green: 168 / 255, blue: 186 / 255, alpha: 1)
+        light: NSColor(srgbRed: 114 / 255, green: 108 / 255, blue: 97 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 168 / 255, green: 161 / 255, blue: 149 / 255, alpha: 1)
     )
     static let primary = adaptive(
-        light: NSColor(srgbRed: 13 / 255, green: 115 / 255, blue: 119 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 14 / 255, green: 138 / 255, blue: 142 / 255, alpha: 1)
+        light: NSColor(srgbRed: 38 / 255, green: 132 / 255, blue: 120 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 56 / 255, green: 168 / 255, blue: 154 / 255, alpha: 1)
     )
     static let danger = adaptive(
-        light: NSColor(srgbRed: 185 / 255, green: 28 / 255, blue: 28 / 255, alpha: 1),
-        dark: NSColor(srgbRed: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 1)
+        light: NSColor(srgbRed: 201 / 255, green: 70 / 255, blue: 61 / 255, alpha: 1),
+        dark: NSColor(srgbRed: 240 / 255, green: 112 / 255, blue: 102 / 255, alpha: 1)
     )
 }
 
-// MARK: - Native Swiss-Clinical Splash View
+// MARK: - Native Archival Splash View
 
 private final class SplashView: NSView {
     private let cardView = NSView()
     private let iconView = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "DataClinic 数诊")
-    private let subtitleLabel = NSTextField(labelWithString: "本地可信数据闸门工作台")
+    private let titleLabel = NSTextField(labelWithString: "DataClinic 数诊 · Next")
+    private let subtitleLabel = NSTextField(labelWithString: "本地可信数据闸门工作台 · SolidJS + L1 缓存引擎")
     private let spinner = NSProgressIndicator()
     private let statusLabel = NSTextField(labelWithString: "正在启动本地 Studio 引擎…")
 
@@ -1184,6 +1245,8 @@ private final class SaveToastView: NSView {
 
         messageLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         messageLabel.lineBreakMode = .byTruncatingMiddle
+        messageLabel.maximumNumberOfLines = 2
+        messageLabel.preferredMaxLayoutWidth = 420
 
         revealButton.bezelStyle = .rounded
         revealButton.controlSize = .small
@@ -1208,7 +1271,7 @@ private final class SaveToastView: NSView {
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            messageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
+            messageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
         ])
 
         applyColors()
@@ -1234,17 +1297,27 @@ private final class SaveToastView: NSView {
     }
 
     func showSavedFile(_ url: URL) {
-        hideWorkItem?.cancel()
         savedURL = url
-        messageLabel.stringValue = "已保存 \(url.lastPathComponent)"
+        revealButton.isHidden = false
+        show(message: "已保存 \(url.lastPathComponent)", duration: 6)
+    }
+
+    func showStatus(_ message: String, duration: TimeInterval = 9) {
+        savedURL = nil
+        revealButton.isHidden = true
+        show(message: message, duration: duration)
+    }
+
+    private func show(message: String, duration: TimeInterval) {
+        hideWorkItem?.cancel()
+        messageLabel.stringValue = message
         alphaValue = 1.0
         isHidden = false
-
         let item = DispatchWorkItem { [weak self] in
             self?.dismiss()
         }
         hideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(6), execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 
     func dismiss() {
@@ -1384,33 +1457,26 @@ private final class DataClinicAppDelegate: NSObject,
         );
       }
 
-      function saveBlobUrl(href, filename) {
-        retainBlobUrl(href);
-        var fetchedBlob = fetch(href)
-          .then(function(res) {
-            if (!res || res.ok === false) {
-              throw new Error("FETCH_FAILED_" + (res && typeof res.status === "number" ? res.status : "UNKNOWN"));
-            }
-            return res.blob();
-          });
-
-        var encodedPromise = fetchedBlob.then(
-          function(blob) {
-            releaseBlobUrl(href);
-            if (!blob || typeof blob.size !== "number") {
-              throw new Error("READ_INVALID_BLOB");
-            }
-            if (blob.size > MAX_DOWNLOAD_BYTES) {
-              throw new Error("FILE_TOO_LARGE");
-            }
-            return readBlobAsBase64(blob);
-          },
-          function(err) {
-            releaseBlobUrl(href);
-            throw err;
-          }
-        );
-
+      function saveBlob(blob, filename, notifyNativeError) {
+        if (!blob || typeof blob.size !== "number") {
+          var invalidBlobErr = { status: "error", filename: filename, error: "READ_INVALID_BLOB" };
+          dispatchSaveEvent(invalidBlobErr);
+          if (!notifyNativeError) return Promise.resolve(invalidBlobErr);
+          return postSaveMessage({ filename: filename, error: "READ_INVALID_BLOB" }).then(
+            function() { return invalidBlobErr; },
+            function() { return invalidBlobErr; }
+          );
+        }
+        if (blob.size > MAX_DOWNLOAD_BYTES) {
+          var tooLargeErr = { status: "error", filename: filename, error: "FILE_TOO_LARGE" };
+          dispatchSaveEvent(tooLargeErr);
+          if (!notifyNativeError) return Promise.resolve(tooLargeErr);
+          return postSaveMessage({ filename: filename, error: "FILE_TOO_LARGE" }).then(
+            function() { return tooLargeErr; },
+            function() { return tooLargeErr; }
+          );
+        }
+        var encodedPromise = readBlobAsBase64(blob);
         return encodedPromise.then(
           function(encoded) {
             return postSaveMessage({
@@ -1437,6 +1503,7 @@ private final class DataClinicAppDelegate: NSObject,
             var code = String(readErr && readErr.message ? readErr.message : readErr || "READ_FAILED");
             var errDetail = { status: "error", filename: filename, error: code };
             dispatchSaveEvent(errDetail);
+            if (!notifyNativeError) return Promise.resolve(errDetail);
             return postSaveMessage({
               filename: filename,
               error: code
@@ -1448,7 +1515,40 @@ private final class DataClinicAppDelegate: NSObject,
         );
       }
 
+      function saveBlobUrl(href, filename) {
+        retainBlobUrl(href);
+        return fetch(href)
+          .then(function(res) {
+            if (!res || res.ok === false) {
+              throw new Error("FETCH_FAILED_" + (res && typeof res.status === "number" ? res.status : "UNKNOWN"));
+            }
+            return res.blob();
+          })
+          .then(
+            function(blob) {
+              releaseBlobUrl(href);
+              return saveBlob(blob, filename, true);
+            },
+            function(err) {
+              releaseBlobUrl(href);
+              var code = String(err && err.message ? err.message : err || "READ_FAILED");
+              var errDetail = { status: "error", filename: filename, error: code };
+              dispatchSaveEvent(errDetail);
+              return postSaveMessage({
+                filename: filename,
+                error: code
+              }).then(
+                function() { return errDetail; },
+                function() { return errDetail; }
+              );
+            }
+          );
+      }
+
       window.__dataclinicSaveBlobUrl = saveBlobUrl;
+      window.__dataclinicSaveBlob = function(blob, filename) {
+        return saveBlob(blob, filename, false);
+      };
 
       var origClick = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function() {
@@ -1488,11 +1588,18 @@ private final class DataClinicAppDelegate: NSObject,
     private var initialPageLoaded = false
     private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
     private var signalSources: [DispatchSourceSignal] = []
+    private var mcpMonitorTimer: Timer?
+    private var mcpProbeInFlight = false
+    private var activeMcpCount = 0
+    private var completedInitialMcpProbe = false
+    private var terminationPromptInFlight = false
+    private var allowTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenuBar()
         buildMainWindow()
         installSignalHandlers()
+        startMcpProcessMonitor()
 
         processManager.onReady = { [weak self] url in
             self?.handleStudioReady(url)
@@ -1515,7 +1622,37 @@ private final class DataClinicAppDelegate: NSObject,
         true
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if allowTermination {
+            return true
+        }
+        presentTerminationConfirmation { [weak self, weak sender] confirmed in
+            guard let self, let sender, confirmed else { return }
+            self.allowTermination = true
+            sender.performClose(nil)
+        }
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowTermination {
+            return .terminateNow
+        }
+        if terminationPromptInFlight {
+            return .terminateCancel
+        }
+        presentTerminationConfirmation { [weak self] confirmed in
+            if confirmed {
+                self?.allowTermination = true
+            }
+            sender.reply(toApplicationShouldTerminate: confirmed)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        mcpMonitorTimer?.invalidate()
+        mcpMonitorTimer = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(
             forName: "dataclinicSaveFile",
             contentWorld: .page
@@ -1524,11 +1661,88 @@ private final class DataClinicAppDelegate: NSObject,
         processManager.stop()
     }
 
+    private func startMcpProcessMonitor() {
+        mcpMonitorTimer?.invalidate()
+        pollMcpProcesses()
+        let timer = Timer(timeInterval: 4.0, repeats: true) { [weak self] _ in
+            self?.pollMcpProcesses()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        mcpMonitorTimer = timer
+    }
+
+    private func resetMcpProcessMonitor() {
+        activeMcpCount = 0
+        completedInitialMcpProbe = false
+        pollMcpProcesses()
+    }
+
+    private func pollMcpProcesses() {
+        guard !mcpProbeInFlight, let root = repoRoot else { return }
+        mcpProbeInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let count = McpProcessMonitor.activeCount(repoRoot: root)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.mcpProbeInFlight = false
+                let previous = self.activeMcpCount
+                let wasInitialProbe = self.completedInitialMcpProbe
+                self.activeMcpCount = count
+                self.completedInitialMcpProbe = true
+                guard count != previous || !wasInitialProbe else { return }
+                if count > previous {
+                    let started = count - previous
+                    self.toastView.showStatus(
+                        "检测到 \(started) 个外部 MCP 服务已拉起；连接由 AI 客户端管理。"
+                    )
+                } else if count < previous {
+                    self.toastView.showStatus("检测到外部 MCP 服务已停止，当前剩余 \(count) 个。")
+                }
+            }
+        }
+    }
+
+    private func presentTerminationConfirmation(
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard !terminationPromptInFlight else {
+            completion(false)
+            return
+        }
+        terminationPromptInFlight = true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "关闭 DataClinic 数诊？"
+        let mcpStatus = activeMcpCount > 0
+            ? "当前检测到 \(activeMcpCount) 个外部 MCP 服务正在运行。"
+            : "当前未检测到外部 MCP 进程。"
+        alert.informativeText = """
+        \(mcpStatus)
+
+        关闭应用会停止本地 Studio 工作台。MCP 由 AI 客户端独立拉起和关闭；若客户端仍保持连接，关闭本应用不会替你断开或终止该连接。
+        """
+        alert.addButton(withTitle: "关闭工作台")
+        alert.addButton(withTitle: "取消")
+        if #available(macOS 11.0, *), let destructiveButton = alert.buttons.first {
+            destructiveButton.hasDestructiveAction = true
+        }
+        let handler: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.terminationPromptInFlight = false
+            completion(response == .alertFirstButtonReturn)
+        }
+        if window.isVisible {
+            alert.beginSheetModal(for: window, completionHandler: handler)
+        } else {
+            handler(alert.runModal())
+        }
+    }
+
     private func installSignalHandlers() {
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler {
+            src.setEventHandler { [weak self] in
+                self?.allowTermination = true
                 NSApp.terminate(nil)
             }
             src.resume()
@@ -1539,7 +1753,10 @@ private final class DataClinicAppDelegate: NSObject,
     // MARK: Window & Menu Construction
 
     private func buildMainWindow() {
-        let initialRect = NSRect(x: 0, y: 0, width: 1360, height: 880)
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1360, height: 840)
+        let initialWidth = min(1360, max(960, floor(visible.width - 24)))
+        let initialHeight = min(840, max(640, floor(visible.height - 24)))
+        let initialRect = NSRect(x: 0, y: 0, width: initialWidth, height: initialHeight)
         window = NSWindow(
             contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1736,6 +1953,7 @@ private final class DataClinicAppDelegate: NSObject,
     }
 
     private func startBackend(in root: URL) {
+        resetMcpProcessMonitor()
         let nodeModulesDir = root.appendingPathComponent("node_modules")
         if !FileManager.default.fileExists(atPath: nodeModulesDir.path) {
             splashView.showError(
@@ -1790,7 +2008,7 @@ private final class DataClinicAppDelegate: NSObject,
     // MARK: Menu Actions
 
     @objc private func showAboutPanel() {
-        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.3.0"
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.4.0"
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "DataClinic 数诊 v\(version)"

@@ -223,73 +223,87 @@ function constrainedValue(n:Ast,dimension:string,values:Record<string,DuckDBValu
   if(column(n.right)===dimension) return literal(n.left);
   return undefined;
 }
+type LiteralMatch = { exact: string; norm: string };
+
 type DimensionConstraint =
-  | { kind:'eq'; value:string }
-  | { kind:'in'; values:string[] }
-  | { kind:'excluded'; values:string[] }
+  | { kind:'eq'; value:LiteralMatch }
+  | { kind:'in'; values:LiteralMatch[] }
+  | { kind:'excluded'; values:LiteralMatch[] }
   | { kind:'none' };
 
-function extractRawLiteral(e:Ast,values:Record<string,DuckDBValue>):string|undefined {
+function extractRawLiteral(e:Ast,values:Record<string,DuckDBValue>):LiteralMatch|undefined {
   if(e?.class==='PARAMETER') {
     const value=Object.hasOwn(values,e.identifier)?values[e.identifier]:undefined;
-    if(value!==null && value!==undefined) return String(value).trim().toLowerCase();
+    if(value!==null && value!==undefined) {
+      const exact=String(value);
+      return {exact,norm:exact.trim().toLowerCase()};
+    }
   }
   if(e?.class==='CONSTANT' && e.literal && e.literal.kind!=='NULL' && e.literal.kind!=='NULL_LITERAL') {
-    return String(e.literal.text??'').trim().toLowerCase();
+    const exact=String(e.literal.text??'');
+    return {exact,norm:exact.trim().toLowerCase()};
   }
   return undefined;
+}
+
+function dedupLiteralsByExact(items:readonly LiteralMatch[]):LiteralMatch[] {
+  const byExact=new Map<string,LiteralMatch>();
+  for(const item of items) {
+    if(!byExact.has(item.exact)) byExact.set(item.exact,item);
+  }
+  return [...byExact.values()];
 }
 
 function analyzeDimensionConstraint(whereNode:Ast,dimLower:string,values:Record<string,DuckDBValue>):DimensionConstraint {
   if(!whereNode) return {kind:'none'};
   if(whereNode.type==='CONJUNCTION_AND') {
-    const eqValues:string[]=[];
-    const inLists:string[][]=[];
-    const excluded=new Set<string>();
+    const eqValues:LiteralMatch[]=[];
+    const inLists:LiteralMatch[][]=[];
+    const excluded=new Map<string,LiteralMatch>();
     for(const child of whereNode.children??[]) {
       const sub=analyzeDimensionConstraint(child,dimLower,values);
       if(sub.kind==='eq') eqValues.push(sub.value);
       else if(sub.kind==='in') inLists.push(sub.values);
-      else if(sub.kind==='excluded') for(const v of sub.values) excluded.add(v);
+      else if(sub.kind==='excluded') for(const v of sub.values) excluded.set(v.exact,v);
     }
     if(eqValues.length>0) {
-      const uniqueEq=[...new Set(eqValues)];
+      const uniqueEq=dedupLiteralsByExact(eqValues);
       if(uniqueEq.length>1) return {kind:'in',values:[]};
       const v=uniqueEq[0];
-      if(excluded.has(v) || inLists.some(list=>!list.includes(v))) return {kind:'in',values:[]};
+      if(excluded.has(v.exact) || inLists.some(list=>!list.some(item=>item.exact===v.exact))) return {kind:'in',values:[]};
       return {kind:'eq',value:v};
     }
     if(inLists.length>0) {
-      let allowed=[...new Set(inLists[0])];
+      let allowed=dedupLiteralsByExact(inLists[0]);
       for(const list of inLists.slice(1)) {
-        const s=new Set(list);
-        allowed=allowed.filter(v=>s.has(v));
+        const s=new Set(list.map(v=>v.exact));
+        allowed=allowed.filter(v=>s.has(v.exact));
       }
-      allowed=allowed.filter(v=>!excluded.has(v));
+      allowed=allowed.filter(v=>!excluded.has(v.exact));
       return {kind:'in',values:allowed};
     }
-    if(excluded.size>0) return {kind:'excluded',values:[...excluded]};
+    if(excluded.size>0) return {kind:'excluded',values:[...excluded.values()]};
     return {kind:'none'};
   }
   if(whereNode.type==='CONJUNCTION_OR') {
     const branches=(whereNode.children??[]).map((c:Ast)=>analyzeDimensionConstraint(c,dimLower,values));
     if(!branches.length) return {kind:'none'};
     if(branches.every((b:DimensionConstraint)=>b.kind==='eq' || b.kind==='in')) {
-      const union=new Set<string>();
+      const union=new Map<string,LiteralMatch>();
       for(const b of branches) {
-        if(b.kind==='eq') union.add(b.value);
-        else if(b.kind==='in') for(const v of b.values) union.add(v);
+        if(b.kind==='eq') union.set(b.value.exact,b.value);
+        else if(b.kind==='in') for(const v of b.values) union.set(v.exact,v);
       }
-      const list=[...union];
+      const list=[...union.values()];
       return list.length===1?{kind:'eq',value:list[0]}:{kind:'in',values:list};
     }
     if(branches.every((b:DimensionConstraint)=>b.kind==='excluded')) {
-      let inter=new Set<string>(branches[0].values);
+      let inter=new Map<string,LiteralMatch>(branches[0].values.map((v:LiteralMatch)=>[v.exact,v]));
       for(const b of branches.slice(1)) {
-        const s=new Set(b.values);
-        inter=new Set([...inter].filter(v=>s.has(v)));
+        const s=new Set(b.values.map((v:LiteralMatch)=>v.exact));
+        inter=new Map([...inter.entries()].filter(([exact])=>s.has(exact)));
       }
-      return inter.size>0?{kind:'excluded',values:[...inter]}:{kind:'none'};
+      return inter.size>0?{kind:'excluded',values:[...inter.values()]}:{kind:'none'};
     }
     return {kind:'none'};
   }
@@ -319,13 +333,13 @@ function analyzeDimensionConstraint(whereNode:Ast,dimLower:string,values:Record<
   if(whereNode.type==='COMPARE_IN' || whereNode.type==='COMPARE_NOT_IN') {
     const children=(whereNode.children??[]) as Ast[];
     if(children.length<2 || column(children[0])!==dimLower) return {kind:'none'};
-    const lits:string[]=[];
+    const lits:LiteralMatch[]=[];
     for(const item of children.slice(1)) {
       const lit=extractRawLiteral(item,values);
       if(lit===undefined) return {kind:'none'};
       lits.push(lit);
     }
-    const dedup=[...new Set(lits)];
+    const dedup=dedupLiteralsByExact(lits);
     return whereNode.type==='COMPARE_IN'?{kind:'in',values:dedup}:{kind:'excluded',values:dedup};
   }
   return {kind:'none'};
@@ -356,68 +370,83 @@ export function checkMetricMix(ast:Ast,config?:SemanticConfig,values:Record<stri
     if(n.type!=='SELECT_NODE' || !accessesClean(n)) return;
     for(const m of Object.values(config.metrics)) {
       let aggregates=false;
-      const usedAggFns=new Set<string>();
+      const usedNonAdditiveAggFns=new Set<string>();
       const windows:Ast[]=[];
       for(const expression of [...n.select_list,n.having,n.qualify,...n.modifiers]) walkExpression(expression,e=>{
         const fn=String(e.function_name??'').toLowerCase();
-        if(e.class==='FUNCTION' && AGGREGATE_FUNCTIONS.has(fn)) {
-          // Guard aggregates conservatively: STAR/COLUMNS must not hide protected columns.
-          aggregates=true;
-          usedAggFns.add(fn);
+        if(e.class==='FUNCTION' && NON_ADDITIVE_KNOWN_AGGREGATES.has(fn)) {
+          usedNonAdditiveAggFns.add(fn);
+          if(AGGREGATE_FUNCTIONS.has(fn)) {
+            // Guard aggregates conservatively: STAR/COLUMNS must not hide protected columns.
+            aggregates=true;
+          }
         }
         if(String(e.type).startsWith('WINDOW_')) {
           windows.push(e);
-          if(e.type==='WINDOW_AGGREGATE' && AGGREGATE_FUNCTIONS.has(fn)) {
-            usedAggFns.add(fn);
+          if(e.type==='WINDOW_AGGREGATE' && NON_ADDITIVE_KNOWN_AGGREGATES.has(fn)) {
+            usedNonAdditiveAggFns.add(fn);
           }
         }
       });
-      if(!aggregates && !windows.length) continue;
-      for(const dimSpec of m.dimensions) {
-        const group=(Array.isArray(dimSpec)?dimSpec:[dimSpec]).map(d=>d.toLowerCase());
-        const constrained=group.some(dim=>constrainedValue(n.where_clause,dim,values)!==undefined);
-        const grouped=group.some(dim=>{
-          const indexes=n.group_expressions.map((e:Ast,i:number)=>column(e)===dim?i:-1).filter((i:number)=>i>=0);
-          return indexes.length>0 && n.group_sets.length>0 && n.group_sets.every((s:number[])=>indexes.some((i:number)=>s.includes(i)));
-        });
-        if(aggregates && !grouped && !constrained)
-          reject('semantic','metric_mix_guard: filter or GROUP BY the required dimension',{column:m.column,dimension:group.join(' | ')});
-        // GROUP BY protects the input aggregates, but windows can recombine their groups.
-        if(!constrained && windows.some(w=>!group.some(dim=>w.partitions?.some((p:Ast)=>column(p)===dim))))
-          reject('semantic','metric_mix_guard: filter or PARTITION BY the required dimension for every window',{column:m.column,dimension:group.join(' | ')});
-      }
-      for(const rule of m.nonAdditive??[]) {
-        const forbidden=new Set((rule.forbiddenAggregates??['sum','total']).map(s=>s.toLowerCase()));
-        const hitFn=[...usedAggFns].find(fn=>forbidden.has(fn));
-        if(!hitFn) continue;
-        const checks:Array<[string,Set<string>]>=[
-          [rule.dimension.toLowerCase(),new Set(rule.values.map(v=>v.trim().toLowerCase()))],
-          ...Object.entries(rule.equivalentValues??{}).map(
-            ([col,vals]):[string,Set<string>]=>[col.toLowerCase(),new Set(vals.map(v=>v.trim().toLowerCase()))],
-          ),
-        ];
-        let explicitlyBad=false;
-        let safelyFiltered=false;
-        for(const [colLower,badSet] of checks) {
-          const constraint=analyzeDimensionConstraint(n.where_clause,colLower,values);
-          if(constraint.kind==='eq') {
-            if(badSet.has(constraint.value)) explicitlyBad=true;
-            else safelyFiltered=true;
-          } else if(constraint.kind==='in') {
-            if(constraint.values.some(v=>badSet.has(v))) explicitlyBad=true;
-            else if(constraint.values.length>0 && constraint.values.every(v=>!badSet.has(v))) safelyFiltered=true;
-          } else if(constraint.kind==='excluded') {
-            if([...badSet].every(bad=>constraint.values.includes(bad))) safelyFiltered=true;
-          }
-        }
-        if(explicitlyBad || !safelyFiltered) {
-          reject('semantic',`metric_mix_guard: non-additive values on '${rule.dimension}' forbid ${hitFn.toUpperCase()}(); filter to an additive value or use AVG/MIN/MAX`,{
-            column:m.column,
-            dimension:rule.dimension,
-            aggregate:hitFn,
-            nonAdditiveValues:rule.values.slice(0,6),
-            ...(rule.reason?{reason:rule.reason}:{}),
+      if(!aggregates && !windows.length && usedNonAdditiveAggFns.size===0) continue;
+      if(aggregates || windows.length>0) {
+        for(const dimSpec of m.dimensions) {
+          const group=(Array.isArray(dimSpec)?dimSpec:[dimSpec]).map(d=>d.toLowerCase());
+          const constrained=group.some(dim=>constrainedValue(n.where_clause,dim,values)!==undefined);
+          const grouped=group.some(dim=>{
+            const indexes=n.group_expressions.map((e:Ast,i:number)=>column(e)===dim?i:-1).filter((i:number)=>i>=0);
+            return indexes.length>0 && n.group_sets.length>0 && n.group_sets.every((s:number[])=>indexes.some((i:number)=>s.includes(i)));
           });
+          if(aggregates && !grouped && !constrained)
+            reject('semantic','metric_mix_guard: filter or GROUP BY the required dimension',{column:m.column,dimension:group.join(' | ')});
+          // GROUP BY protects the input aggregates, but windows can recombine their groups.
+          if(!constrained && windows.some(w=>!group.some(dim=>w.partitions?.some((p:Ast)=>column(p)===dim))))
+            reject('semantic','metric_mix_guard: filter or PARTITION BY the required dimension for every window',{column:m.column,dimension:group.join(' | ')});
+        }
+      }
+      if(usedNonAdditiveAggFns.size>0) {
+        for(const rule of m.nonAdditive??[]) {
+          const forbidden=new Set((rule.forbiddenAggregates??['sum','total']).map(s=>s.trim().toLowerCase()));
+          const hitFn=[...usedNonAdditiveAggFns].find(fn=>forbidden.has(fn));
+          if(!hitFn) continue;
+          const checks:Array<{colLower:string;badNormSet:Set<string>;badExactSet:Set<string>}>=[
+            {
+              colLower:rule.dimension.toLowerCase(),
+              badNormSet:new Set(rule.values.map(v=>v.trim().toLowerCase())),
+              badExactSet:new Set(rule.values),
+            },
+            ...Object.entries(rule.equivalentValues??{}).map(
+              ([col,vals])=>({
+                colLower:col.toLowerCase(),
+                badNormSet:new Set(vals.map(v=>v.trim().toLowerCase())),
+                badExactSet:new Set(vals),
+              }),
+            ),
+          ];
+          let explicitlyBad=false;
+          let safelyFiltered=false;
+          for(const {colLower,badNormSet,badExactSet} of checks) {
+            const constraint=analyzeDimensionConstraint(n.where_clause,colLower,values);
+            if(constraint.kind==='eq') {
+              if(badNormSet.has(constraint.value.norm)) explicitlyBad=true;
+              else safelyFiltered=true;
+            } else if(constraint.kind==='in') {
+              if(constraint.values.some(v=>badNormSet.has(v.norm))) explicitlyBad=true;
+              else if(constraint.values.length>0 && constraint.values.every(v=>!badNormSet.has(v.norm))) safelyFiltered=true;
+            } else if(constraint.kind==='excluded') {
+              // Negation pass-through must match exact configured string case and whitespace because DuckDB <>/NOT IN is strict.
+              if([...badExactSet].every(badExact=>constraint.values.some(v=>v.exact===badExact))) safelyFiltered=true;
+            }
+          }
+          if(explicitlyBad || !safelyFiltered) {
+            reject('semantic',`metric_mix_guard: non-additive values on '${rule.dimension}' forbid ${hitFn.toUpperCase()}(); filter to an additive value or use AVG/MIN/MAX`,{
+              column:m.column,
+              dimension:rule.dimension,
+              aggregate:hitFn,
+              nonAdditiveValues:rule.values.slice(0,6),
+              ...(rule.reason?{reason:rule.reason}:{}),
+            });
+          }
         }
       }
     }

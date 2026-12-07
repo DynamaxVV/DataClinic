@@ -67,9 +67,14 @@ export interface VerifiedFinding extends FindingDraft {
   counterExampleRows?: Record<string, unknown>[];
   baselineDelta?: BaselineDelta;
   sourceRoles?: string[];
-  criticAction?: "PASS" | "NARROW" | "DOWNGRADE" | "UNVERIFIED";
-  criticNote?: string;
   routingGate?: RoutingGate;
+  premaskedReview?: {
+    column: string;
+    kind: PiiKind;
+    distinctNonEmpty: number;
+    weakMaskCount: number;
+    sampleValues: string[];
+  };
 }
 
 export interface PatternBucket {
@@ -368,6 +373,15 @@ export type RepairOp =
       reason: string;
     };
 
+export interface CasePrivacyReview {
+  column: string;
+  kind: PiiKind;
+  distinctNonEmpty: number;
+  weakMaskCount?: number;
+  sampleValues?: string[];
+  recommendedDecision?: "allow_expose" | "force_exclude";
+}
+
 export type CaseDispositionStatus =
   | "pending_review"
   | "approved_auto"
@@ -379,6 +393,8 @@ export interface CaseCandidateOption {
   key: string;
   label: string;
   ops: RepairOp[];
+  privacyColumn?: string;
+  privacyDecision?: "allow_expose" | "force_exclude";
 }
 
 export interface GateCaseFile {
@@ -397,6 +413,7 @@ export interface GateCaseFile {
   selectedOptionKey: string | null;
   approvedOps: RepairOp[];
   actor: "deterministic-auto" | "human-operator" | "unassigned";
+  privacyReview?: CasePrivacyReview;
   note?: string;
   updatedAt: string;
 }

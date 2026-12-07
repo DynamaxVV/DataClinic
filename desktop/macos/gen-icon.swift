@@ -6,19 +6,20 @@ import UniformTypeIdentifiers
 struct IconVariant {
     let filename: String
     let pixelSize: Int
+    let icnsOSType: String
 }
 
 let iconVariants: [IconVariant] = [
-    IconVariant(filename: "icon_16x16.png", pixelSize: 16),
-    IconVariant(filename: "icon_16x16@2x.png", pixelSize: 32),
-    IconVariant(filename: "icon_32x32.png", pixelSize: 32),
-    IconVariant(filename: "icon_32x32@2x.png", pixelSize: 64),
-    IconVariant(filename: "icon_128x128.png", pixelSize: 128),
-    IconVariant(filename: "icon_128x128@2x.png", pixelSize: 256),
-    IconVariant(filename: "icon_256x256.png", pixelSize: 256),
-    IconVariant(filename: "icon_256x256@2x.png", pixelSize: 512),
-    IconVariant(filename: "icon_512x512.png", pixelSize: 512),
-    IconVariant(filename: "icon_512x512@2x.png", pixelSize: 1024),
+    IconVariant(filename: "icon_16x16.png", pixelSize: 16, icnsOSType: "icp4"),
+    IconVariant(filename: "icon_16x16@2x.png", pixelSize: 32, icnsOSType: "ic11"),
+    IconVariant(filename: "icon_32x32.png", pixelSize: 32, icnsOSType: "icp5"),
+    IconVariant(filename: "icon_32x32@2x.png", pixelSize: 64, icnsOSType: "ic12"),
+    IconVariant(filename: "icon_128x128.png", pixelSize: 128, icnsOSType: "ic07"),
+    IconVariant(filename: "icon_128x128@2x.png", pixelSize: 256, icnsOSType: "ic13"),
+    IconVariant(filename: "icon_256x256.png", pixelSize: 256, icnsOSType: "ic08"),
+    IconVariant(filename: "icon_256x256@2x.png", pixelSize: 512, icnsOSType: "ic14"),
+    IconVariant(filename: "icon_512x512.png", pixelSize: 512, icnsOSType: "ic09"),
+    IconVariant(filename: "icon_512x512@2x.png", pixelSize: 1024, icnsOSType: "ic10"),
 ]
 
 func srgbColor(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
@@ -264,21 +265,110 @@ func writePNG(_ image: CGImage, to url: URL) throws {
     }
 }
 
+func loadSourceImage(fromPath path: String) -> CGImage? {
+    let url = URL(fileURLWithPath: path)
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        return nil
+    }
+    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+}
+
+func renderLogoFromSource(_ sourceImage: CGImage, pixelSize: Int) -> CGImage? {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+    guard let ctx = CGContext(
+        data: nil,
+        width: pixelSize,
+        height: pixelSize,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo.rawValue
+    ) else {
+        return nil
+    }
+
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+
+    let size = CGFloat(pixelSize)
+    let inset = size * 0.08
+    let side = size - inset * 2.0
+    let tileRect = CGRect(x: inset, y: inset, width: side, height: side)
+    let radius = side * 0.2237
+    let tilePath = makeSquirclePath(in: tileRect, radius: radius)
+
+    if pixelSize >= 64 {
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -(size * 0.018)),
+            blur: size * 0.032,
+            color: srgbColor(15, 23, 42, 0.22)
+        )
+        ctx.setFillColor(srgbColor(24, 24, 23, 1.0))
+        ctx.addPath(tilePath)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    ctx.saveGState()
+    ctx.addPath(tilePath)
+    ctx.clip()
+    ctx.draw(sourceImage, in: tileRect)
+    ctx.restoreGState()
+
+    return ctx.makeImage()
+}
+
+func packICNSContainer(from iconsetDir: URL, to icnsURL: URL) throws {
+    var chunks = Data()
+    for variant in iconVariants {
+        let pngURL = iconsetDir.appendingPathComponent(variant.filename)
+        let pngData = try Data(contentsOf: pngURL)
+        guard let tagData = variant.icnsOSType.data(using: .ascii), tagData.count == 4 else {
+            continue
+        }
+        var chunkLen = UInt32(8 + pngData.count).bigEndian
+        chunks.append(tagData)
+        withUnsafeBytes(of: &chunkLen) { chunks.append(contentsOf: $0) }
+        chunks.append(pngData)
+    }
+    var out = Data("icns".utf8)
+    var totalLen = UInt32(8 + chunks.count).bigEndian
+    withUnsafeBytes(of: &totalLen) { out.append(contentsOf: $0) }
+    out.append(chunks)
+    try out.write(to: icnsURL, options: .atomic)
+}
+
 guard CommandLine.arguments.count >= 2 else {
-    fputs("Usage: swift gen-icon.swift <output.iconset>\n", stderr)
+    fputs("Usage: swift gen-icon.swift <output.iconset> [source-logo.png] [fallback.icns]\n", stderr)
     exit(2)
 }
 
 let outputDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let sourcePathArg = (CommandLine.arguments.count >= 3 && !CommandLine.arguments[2].isEmpty)
+    ? CommandLine.arguments[2]
+    : nil
+let directIcnsURL: URL? = (CommandLine.arguments.count >= 4 && !CommandLine.arguments[3].isEmpty)
+    ? URL(fileURLWithPath: CommandLine.arguments[3])
+    : nil
+let sourceLogoImage: CGImage? = sourcePathArg.flatMap { loadSourceImage(fromPath: $0) }
+
 do {
     try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
     for variant in iconVariants {
-        guard let image = renderIconImage(pixelSize: variant.pixelSize) else {
+        let maybeImage = sourceLogoImage.flatMap { renderLogoFromSource($0, pixelSize: variant.pixelSize) }
+            ?? renderIconImage(pixelSize: variant.pixelSize)
+        guard let image = maybeImage else {
             fputs("Failed to render \(variant.filename)\n", stderr)
             exit(1)
         }
         let targetURL = outputDir.appendingPathComponent(variant.filename)
         try writePNG(image, to: targetURL)
+    }
+    if let icnsURL = directIcnsURL {
+        try packICNSContainer(from: outputDir, to: icnsURL)
     }
 } catch {
     fputs("Error generating iconset: \(error.localizedDescription)\n", stderr)

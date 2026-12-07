@@ -16,7 +16,7 @@ const RUN_ROOT = path.join(REPO_ROOT, "runs/demos/ai-failure-vs-mcp");
 
 const DATA_DIR =
   process.env.DATACLINIC_COMPETITION_DATA_DIR || path.resolve(REPO_ROOT, "../第五元素创新赛");
-const MODEL_FAST = process.env.DATACLINIC_DEMO_MODEL || "auto/deepseek-v4.1-flash";
+const MODEL_FAST = process.env.DATACLINIC_DEMO_MODEL || "deepseek-flash";
 const MODEL_AGENT = process.env.DATACLINIC_DEMO_AGENT_MODEL || MODEL_FAST;
 const NER_MODEL_DIR =
   process.env.DATACLINIC_NER_MODEL_DIR ||
@@ -580,7 +580,17 @@ function renderResultsMarkdown(data: {
   lines.push("");
   lines.push(`- 复现命令：\`source /Volumes/E/cache-env.sh && npx tsx demos/ai-failure-vs-mcp/run.ts\``);
   lines.push(`- 实测时间：\`${data.generatedAt}\``);
-  lines.push(`- 国产合规模型网关：Magpie 本地网关（\`http://127.0.0.1:3425/v1\`）`);
+  const baseUrlDisplay = (() => {
+    const raw = resolveBaseUrl();
+    if (!raw) return "未配置（通过 DATACLINIC_BASE_URL 指定）";
+    try {
+      const u = new URL(raw);
+      return `${u.protocol}//${u.host}`;
+    } catch {
+      return raw;
+    }
+  })();
+  lines.push(`- 国产/本地合规模型网关：\`${baseUrlDisplay}\`（模型 \`${MODEL_FAST}\`）`);
   lines.push("");
 
   lines.push("## Part A：单列混指标自动识别与语义拦截（第三产业行业分布信息）");

@@ -4,15 +4,17 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ListeningRegex = 'DataClinic Local Studio listening on (http://127\.0\.0\.1:\d+)'
+$ListeningRegex = 'DataClinic Studio Next listening on (http://127\.0\.0\.1:\d+)'
 
 function Test-ValidRepoRoot {
     param([string]$Candidate)
     if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
     $pkgPath = Join-Path $Candidate "package.json"
     $cliPath = Join-Path $Candidate "src\cli.ts"
+    $nextEntryPath = Join-Path $Candidate "studio-next\server\index.ts"
     if (-not (Test-Path -LiteralPath $pkgPath -PathType Leaf)) { return $false }
     if (-not (Test-Path -LiteralPath $cliPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $nextEntryPath -PathType Leaf)) { return $false }
     try {
         $pkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
         return ($pkg.name -eq "dataclinic")
@@ -29,7 +31,7 @@ function Resolve-RepoRoot {
     if (Test-ValidRepoRoot $relativeRoot) {
         return $relativeRoot
     }
-    throw "Unable to locate a valid DataClinic repository root (expected package.json and src\cli.ts)."
+    throw "Unable to locate a valid DataClinic repository root (expected package.json, src\cli.ts, and studio-next\server\index.ts)."
 }
 
 function Format-WindowsArgument {
@@ -193,11 +195,11 @@ try {
         }
     }
 
-    Write-Host "Starting DataClinic Local Studio..."
+    Write-Host "Starting DataClinic Studio Next..."
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $nodeBin
-    $psi.Arguments = "--no-warnings --import tsx/esm src/cli.ts studio --port 0 --host 127.0.0.1"
+    $psi.Arguments = "--no-warnings --import tsx/esm studio-next/server/index.ts --port 0 --host 127.0.0.1"
     $psi.WorkingDirectory = $repoRoot
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true

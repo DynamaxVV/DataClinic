@@ -56,6 +56,27 @@ export function isMaskedValue(value: string): boolean {
   return Boolean(v) && maskedValueRe.test(v);
 }
 
+/**
+ * Conservative mask check for human-review routing.
+ *
+ * Unlike `isMaskedValue`, this rejects very short masks such as `李*` and
+ * partially masked identifiers such as `138****5678`: at least two characters
+ * must be hidden, and hidden characters must be no fewer than visible ones.
+ * It accepts common prefix/suffix styles (`杭州********`, `陈**`, `****1234`
+ * only when the hidden portion dominates).
+ */
+export function isStrongMaskedValue(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  const match = v.match(/^([^*\s]{0,8})(\*+)([^*\s]{0,8})$/);
+  if (!match) return false;
+  const hidden = match[2].length;
+  const visible = match[1].length + match[3].length;
+  if (hidden < 2 || hidden < visible) return false;
+  if (/\d{6,}/.test(v)) return false;
+  return true;
+}
+
 export function validPhone(s: string): boolean {
   const norm = normalizeFullwidthPii(s);
   const stripped = norm.replace(/^(?:(?:\+|00)86[ -]?|86[ -])/, '');
@@ -117,7 +138,7 @@ export function columnKind(column: string): PiiKind | undefined {
   }
   if (/邮箱|e-?mail/i.test(c)) return 'EMAIL';
   if (
-    /姓名|联系人|负责人|法定代表人|法人代表|经办人|监护人|首席代表(?:名称)?|^主任$|主任姓名|收件人|收货人|寄件人|发货人|买受人|出卖人|当事人|被执行人|被处罚人|申请人|投诉人|举报人|患者姓名|病人姓名|学生姓名|家长姓名|员工姓名|职工姓名|户主|持卡人|收款人|付款人|领款人|(?:操作|创建|审核|审批|填报|录入|登记|受理|办理|举报|投诉|申请|签发)人(?:姓名|名称|\([^)]*\)|（[^）]*）)?|consignee|recipient|receiver|sender|shipper|payee|payer|beneficiary|claimant|applicant|guardian|holder|contact_?person|(?:owner|buyer|seller|customer|client|patient|employee|staff|student)_?name|^(?:user_?|contact_?|full_?)?name$|^(?:xm|lxr|fddbr|frdb)$/i.test(
+    /姓名|联系人|负责人|法定代表人|法人代表|经办人|监护人|首席代表(?:名称)?|^主任$|主任姓名|收件人|收货人|寄件人|发货人|买受人|出卖人|当事人|被执行人|被处罚人|申请人|发明人|设计人|创作者|著者|撰稿人|编者|译者|投诉人|举报人|患者姓名|病人姓名|学生姓名|家长姓名|员工姓名|职工姓名|户主|持卡人|收款人|付款人|领款人|(?:操作|创建|审核|审批|填报|录入|登记|受理|办理|举报|投诉|申请|签发)人(?:姓名|名称|\([^)]*\)|（[^）]*）)?|consignee|recipient|receiver|sender|shipper|payee|payer|beneficiary|claimant|applicant|inventor|guardian|holder|contact_?person|(?:owner|buyer|seller|customer|client|patient|employee|staff|student)_?name|^(?:user_?|contact_?|full_?)?name$|^(?:xm|lxr|fddbr|frdb)$/i.test(
       c,
     )
   ) {

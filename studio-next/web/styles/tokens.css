@@ -1,0 +1,101 @@
+:root {
+  --bg: #f4f1ea;
+  --surface: #fbfaf6;
+  --face: #ffffff;
+  --surface-2: #ede9df;
+  --surface-3: #e3ded1;
+
+  --ink: #1c1a17;
+  --ink-2: #4c4840;
+  --muted: #726c61;
+
+  --line: #e4dfd3;
+  --line-2: #d3cdc0;
+
+  --accent: #e06844;
+  --accent-hover: #ca5532;
+  --accent-soft: #fce8e0;
+  --accent-ink: #ab4021;
+
+  --teal: #268478;
+  --teal-hover: #1d6d63;
+  --teal-soft: #d9efec;
+  --teal-ink: #185c54;
+
+  --amber: #c98a1e;
+  --amber-soft: #f9eed4;
+  --amber-ink: #8a5a08;
+
+  --danger: #c9463d;
+  --danger-soft: #fbe5e3;
+  --danger-ink: #992c24;
+
+  --ok: #2e8b57;
+  --ok-soft: #def3e6;
+  --ok-ink: #1e663d;
+
+  --code-bg: #22201d;
+  --code-ink: #f1ece2;
+
+  --shadow-sm: 0 1px 2px rgba(28, 26, 23, 0.05);
+  --shadow-md: 0 6px 20px rgba(28, 26, 23, 0.08);
+  --shadow-lg: 0 18px 44px rgba(28, 26, 23, 0.14);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --topbar-h: 56px;
+}
+
+[data-theme="dark"] {
+  --bg: #151412;
+  --surface: #1e1c19;
+  --face: #262320;
+  --surface-2: #2c2925;
+  --surface-3: #36322d;
+
+  --ink: #f2eee5;
+  --ink-2: #c5bfb4;
+  --muted: #938c80;
+
+  --line: #322e29;
+  --line-2: #443f38;
+
+  --accent: #ea7b59;
+  --accent-hover: #f28e6f;
+  --accent-soft: rgba(234, 123, 89, 0.16);
+  --accent-ink: #f6a288;
+
+  --teal: #3db3a4;
+  --teal-hover: #52c6b7;
+  --teal-soft: rgba(61, 179, 164, 0.16);
+  --teal-ink: #72d4c7;
+
+  --amber: #e2a43b;
+  --amber-soft: rgba(226, 164, 59, 0.16);
+  --amber-ink: #f0bf67;
+
+  --danger: #e4635a;
+  --danger-soft: rgba(228, 99, 90, 0.16);
+  --danger-ink: #f3938c;
+
+  --ok: #4cb979;
+  --ok-soft: rgba(76, 185, 121, 0.16);
+  --ok-ink: #7ed6a2;
+
+  --code-bg: #11100e;
+  --code-ink: #eae4d9;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.5);
+}
+
+[data-presenter="1"] {
+  font-size: 17px;
+}

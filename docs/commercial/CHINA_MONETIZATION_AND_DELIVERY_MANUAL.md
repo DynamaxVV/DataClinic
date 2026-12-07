@@ -1,6 +1,6 @@
 # DataClinic（数诊）中国政企商业化包装与物理断网交付手册
 
-> **适用版本**：DataClinic `v0.3.0`  
+> **适用版本**：DataClinic `v0.4.0`  
 > **文档性质**：中国本土商业化分层、示意性报价结构与政企私有化交付实施手册。  
 > **价格口径提示**：本文中全部套餐切分、人日估算与价格区间均属**示意性商业包装（Illustrative Commercial Packaging）**，用于售前核算、项目试点报价与商务结构设计，不代表既定中标价或挂网目录价。  
 > **合规口径声明**：DataClinic 输出的 `data_health_index`（0–100 分及 A–D 分级）属于本地确定性前置数据质量指标，其元数据一致性检查逻辑参考对齐 GB/T 48562-2026（2027-05-01 实施），**非 CNAS/CMA 持牌机构官方测评结论，不构成合规过审、数据交易挂牌或资产入表背书**。
@@ -33,15 +33,16 @@
 | 层级 | 产品与服务形态 | 目标买单方 | 核心交付内容 | 示意性定价区间 | 商业定位 |
 |---|---|---|---|---|---|
 | **Tier 1**<br>开源 CLI 内核 | 开源本地内核与验真工具链 | 开发者、政企安全评估人员、交付接收方 | 完整 CLI（`diagnose` / `gate` / `deliver` / `verify` / `verify-export` / `mcp` / `studio`）、全套确定性探针、完整四层隐私链（含 Apache-2.0 许可的 37MB `AstrLink Guard` 本地 CPU ONNX NER 运行时）、5 类封闭算子与规则飞轮、DuckDB AST 五道关查询闸门、物理隔离独立验真器 | **¥0（永久免费）** | 解决隐私工具“敢不敢装进本地/内网”的信任门槛；确保任何验收方都能零成本离线验真 |
-| **Tier 2**<br>单机原生桌面工作台 | `DataClinic.app`（macOS）+ Windows 零依赖启动器 | 科研课题组、业务分析师、合规顾问、独立交付人员 | 原生 Swift AppKit + `WKWebView` 应用（`dist/DataClinic.app`，无 Electron 体积膨胀）、Windows 零依赖启动器（`Launch-DataClinic.bat` + `launch-dataclinic.ps1`）、零命令行拖表与多 Sheet 切换、「一键载入现场演示病例」、5 步「现场主舞台」对照视图、WPS/Excel 三表 `.xlsx` + `UTF-8-BOM .csv` + 离线 `replay.html` 一键导出 | **¥399 – ¥999 / 席位**<br>（单机一次性买断，含 12 个月版本更新）<br>5 席团队包 **¥1,800 – ¥4,500** | 消除终端命令行门槛，适配课题经费报销与标准化桌面采购；并为海外 Local-First 买断版统一封装形态 |
-| **Tier 3**<br>政企离线规则包与签核交付套件 | 行业离线规则集 + 签核归档套件 + 迷你 FDE 配置 | 国企财务/内审/招投标部门、临床科研项目、垂类 AI 应用团队 | 面向招投标合规、财务对账、临床科研等场景的签名离线规则模板包（基于 `examples/rules/presets/` 扩展）、离线模型校验介质包、周期表批量复诊脚本、标准签核归档模板（三表 `.xlsx` + `UTF-8-BOM .csv` + `replay.html` + `gate_receipt.json`）、2–4 人日“迷你 FDE”驻场或远程口径对齐与 MCP 联调 | 迷你 FDE 单次配置交付：**¥8,000 – ¥35,000 / 项目**<br>部门级年度套件与规则维护：**¥28,000 – ¥80,000 / 年** | 国内近景现金流主力：把传统 2–3 周手工洗表与对接压到 2–4 天，按明确验收结果收费 |
+| **Tier 2**<br>单机原生桌面工作台 | `DataClinic Next`（macOS `DataClinic.app` + Windows 启动器） | 科研课题组、业务分析师、合规顾问、独立交付人员 | 默认 `DataClinic Next`（`studio-next/` SolidJS + L1 缓存本地网关）+ 原生 Swift AppKit + `WKWebView` 应用（`dist/DataClinic.app`，内置 `blob:` 面板保存与打印桥，无 Electron 体积膨胀）、Windows 零依赖启动器（`Launch-DataClinic.bat`）、最多 11 张表平等队列与多 Sheet 切换、5 客户端 MCP 配置生成、WPS/Excel 三表 `.xlsx` + `UTF-8-BOM .csv` + 离线 `replay.html` 一键导出 | **¥399 – ¥999 / 席位**<br>（单机一次性买断，含 12 个月版本更新）<br>5 席团队包 **¥1,800 – ¥4,500** | 消除终端命令行门槛，适配课题经费报销与标准化桌面采购；并为海外 Local-First 买断版统一封装形态 |
+| **Tier 3**<br>政企离线规则包、可计量 HTTP MCP 网关与迷你 FDE | 行业离线规则集 + `dataclinic mcp-http` 供数网关 + 迷你 FDE 配置 | 国企财务/内审/招投标部门、临床科研项目、中小数商与垂类 AI 团队 | 面向招投标合规、财务对账、临床科研的离线规则模板包（`examples/rules/presets/`）、多数据集可计量 Streamable HTTP MCP 供数网关（`dataclinic mcp-http`，含 `/mcp/:datasetId` 路由、`2+1` 动态工具、Bearer 鉴权、`GateAccessGuard` 单 Key 并发/RPM/日行配额与 `maxOffset` 防拖库熔断，可对接魔搭/支付宝 A402、百炼按次计费生态）、标准签核归档模板与 2–4 人日“迷你 FDE”口径对齐联调 | 迷你 FDE 单次配置交付：**¥8,000 – ¥35,000 / 项目**<br>部门级年度套件 / 商业 HTTP MCP 网关授权：**¥28,000 – ¥80,000 / 年** | 国内近景现金流与生态连接主力：2–4 天完成工具进场交付，并支持数商按次合规对外供数 |
 | **Tier 4**<br>私有化驻场集成与行业规则库定制 | 物理隔离内网集成 + 定制插件与专有文书适配器 | 省/市政务数据运营方、大型国企数据平台、集团内审与风控条线 | 客户物理隔离内网驻场部署与终端适配、定制 `DiagnosticPlugin` 领域诊断插件（挂载企业自有主数据或离线字典库）、按需研发输出侧 `ExportAdapter` 专有文书适配器（如内部预检底稿、审计工作底稿）、对接客户内网私有模型网关（vLLM / Ollama / 私有 DeepSeek 或 Qwen 节点）、二期定制外部时间戳/只追加账本对 `chain_head_hash` 的锚定集成 | **¥80,000 – ¥250,000+ / 项目**<br>（按插件数、驻场人日与内网安全评测工作量核算） | 高客单私有化专案：在现有通用内核外通过插件边界解耦行业定制，避免核心代码分叉 |
 
-### 商业推进先后顺序（务实路线）
+### 商业推进先后顺序（四步务实路线）
 
-1. **先建信任（Day 0）**：不阉割开源权重（37MB 本地离线 ONNX NER 留在免费层），任何客户和评审方均可离线复核源码与 `replay.html` 验真逻辑。
-2. **先拿现金流（Month 1–3）**：以 Tier 3「迷你 FDE」切入决策链短的临床课题组、中小垂类 AI 团队与高频财务/招投标对账部门，在客户本机完成 2–4 天交付，同时沉淀真实脏表规则经验。
-3. **再破单人上限（Month 3–12）**：将高频刚需沉淀为 Tier 2 标准化零命令行桌面工作台与行业规则包，并在补齐外部时间戳锚定与多语种支持后拓展海外买断市场；待具备充足交付案例后，再以合作/联采方式承接 Tier 4 政企驻场集成。
+1. **第一步 · 开源建信任（Day 0）**：不阉割开源权重（37MB 本地离线 ONNX NER 留在免费层），任何客户和评审方均可离线复核源码与 `replay.html` 验真逻辑。
+2. **第二步 · 迷你 FDE 先拿现金流（Month 1–3）**：以 Tier 3「迷你 FDE」切入决策链短的临床课题组、中小垂类 AI 团队与高频财务/招投标对账部门，工具进场、原始数据 0 离机，2–4 天完成交付并沉淀一线规则经验。
+3. **第三步 · 可计量 HTTP MCP 对外供数出口（Month 2–6）**：依托 `dataclinic mcp-http` 多数据集网关与单 Key 配额防拖库机制，对接魔搭/支付宝 A402、百炼等按次计费生态，以商业网关授权或轻托管帮助中小数商合规变现。
+4. **第四步 · 桌面买断破单人上限（Month 3–12）**：将高频刚需沉淀为 Tier 2 零命令行 `DataClinic Next` 原生桌面工作台并拓展海外 Local-First 买断市场（附 90 天真实付费验证止损线）；待案例成熟后再以合作方式承接 Tier 4 政企驻场集成。
 
 ---
 
@@ -113,8 +114,11 @@ npm run gate -- /path/to/source.xlsx --sheet Sheet1 --mode offline --fail-on-pen
   --rules examples/rules/presets/finance-reconcile.rules.json \
   --out runs/finance-gate
 
-# 为下游 AI Agent / ChatBI 启动只读受控 stdio MCP 服务
+# 为本地 AI Agent / ChatBI 启动只读受控 stdio MCP 服务
 npm run mcp -- --db runs/finance-gate/verified_gate.duckdb
+
+# 或启动多数据集可计量 Streamable HTTP MCP 供数网关（含 Bearer 鉴权、配额与防拖库熔断）
+npm run mcp:http -- --dataset finance=runs/finance-gate/verified_gate.duckdb
 ```
 
 编译产物与隔离保障：

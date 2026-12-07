@@ -422,3 +422,80 @@ test('multi-dimension equivalence groups and nonAdditive rules block unsafe SUM/
     fs.rmSync(dir,{recursive:true,force:true});
   }
 });
+
+test('security regression: strict exclusion matching, nonAdditive count, and maxOffset window/QUALIFY guards',async()=>{
+  const {resolveCacheRoot}=await import('../src/cache.js');
+  const path=await import('node:path');
+  const dir=fs.mkdtempSync(path.join(resolveCacheRoot(),'qg-sec-reg-'));
+  const semanticPath=path.join(dir,'clinic.semantic.yaml');
+  const inst=await DuckDBInstance.create(':memory:');
+  const conn=await inst.connect();
+  try {
+    fs.writeFileSync(semanticPath,JSON.stringify({
+      metrics:{
+        stat_val:{
+          column:'val',
+          dimensions:['stat_type'],
+          nonAdditive:[
+            {dimension:'stat_type',values:['YoY','同比增幅'],forbiddenAggregates:['sum','total','count','count_star']},
+          ],
+        },
+      },
+      templates:{},
+    }));
+    const semantic=loadSemanticConfig(semanticPath);
+    await conn.run('CREATE TABLE clean_verified_view(id INTEGER, stat_type VARCHAR, val DOUBLE)');
+    await conn.run("INSERT INTO clean_verified_view VALUES (1,'Count',100),(2,'YoY',25.5),(3,'同比增幅',12.5),(4,'Count',50),(5,'Count',25),(6,'Count',10),(7,'Count',5),(8,'Count',2)");
+    await lockQueryConnection(conn);
+
+    // 1. Whitespace/case-mismatched negation predicates must NOT pass nonAdditive SUM/COUNT guard
+    for (const bypassSql of [
+      "SELECT stat_type, SUM(val) AS s FROM clean_verified_view WHERE stat_type <> 'yoy' AND stat_type <> ' 同比增幅 ' GROUP BY stat_type",
+      "SELECT stat_type, SUM(val) AS s FROM clean_verified_view WHERE stat_type NOT IN ('yoy', '同比增幅') GROUP BY stat_type",
+      'SELECT COUNT(*) AS cnt FROM clean_verified_view',
+      "SELECT stat_type, COUNT(*) AS cnt FROM clean_verified_view WHERE stat_type <> 'yoy' AND stat_type <> '同比增幅' GROUP BY stat_type",
+    ]) {
+      await assert.rejects(
+        ()=>runQueryGate(conn,bypassSql,{semantic}),
+        (e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage?:string})?.stage==='semantic',
+        `Expected nonAdditive rejection for bypass SQL: ${bypassSql}`,
+      );
+    }
+
+    // Exact exclusion matches DuckDB literal comparison and passes
+    const exactOk=await runQueryGate(
+      conn,
+      "SELECT stat_type, SUM(val) AS s, COUNT(*) AS cnt FROM clean_verified_view WHERE stat_type <> 'YoY' AND stat_type <> '同比增幅' GROUP BY stat_type",
+      {semantic},
+    );
+    assert.equal(exactOk.rows.length,1);
+    assert.equal(exactOk.rows[0]?.s,192);
+    assert.equal(Number(exactOk.rows[0]?.cnt),6);
+
+    // 2. ROW_NUMBER / QUALIFY / derived window pagination cannot bypass maxOffset
+    for (const windowScrape of [
+      'SELECT * FROM clean_verified_view QUALIFY row_number() OVER () > 2',
+      'SELECT * FROM (SELECT *, row_number() OVER () AS rn FROM clean_verified_view) t WHERE rn > 2',
+      'SELECT * FROM (SELECT *, rank() OVER (ORDER BY id) AS r FROM clean_verified_view) t WHERE r > 2',
+      'WITH t AS (SELECT *, count(*) OVER (ORDER BY id) AS rn FROM clean_verified_view) SELECT * FROM t WHERE rn > 2',
+    ]) {
+      await assert.rejects(
+        ()=>runQueryGate(conn,windowScrape,{maxOffset:2}),
+        (e:unknown)=>rejected(e) && ((e as ContractError).detail as {stage?:string})?.stage==='allowlist',
+        `Expected maxOffset window guard rejection: ${windowScrape}`,
+      );
+    }
+
+    // Top-level partition aggregate window remains allowed when maxOffset is active
+    const topWinOk=await runQueryGate(
+      conn,
+      'SELECT stat_type, AVG(val) OVER (PARTITION BY stat_type) AS avg_v FROM clean_verified_view WHERE id <= 3 ORDER BY id LIMIT 3',
+      {semantic,maxOffset:2},
+    );
+    assert.equal(topWinOk.rows.length,3);
+  } finally {
+    conn.closeSync();
+    inst.closeSync();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});

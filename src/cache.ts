@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { TableProfile } from "./types.js";
 
@@ -11,20 +12,35 @@ export function resolveCacheRoot(overrideDir?: string): string {
     fs.mkdirSync(overrideDir, { recursive: true });
     return overrideDir;
   }
-  const envRoot = process.env.CRAFT_CACHE_ROOT;
+  const explicitDir = process.env.DATACLINIC_CACHE_DIR?.trim();
+  if (explicitDir) {
+    fs.mkdirSync(explicitDir, { recursive: true });
+    return explicitDir;
+  }
+  const envRoot = process.env.CRAFT_CACHE_ROOT?.trim();
   if (envRoot) {
     const projectDir = path.join(envRoot, "DataClinic");
     fs.mkdirSync(projectDir, { recursive: true });
     return projectDir;
   }
-  if (!fs.existsSync(DEFAULT_ECACHE_MOUNT) || !fs.existsSync(DEFAULT_ECACHE_SYMLINK)) {
-    throw new Error(
-      "Shared cache is unavailable: run `source /Volumes/E/cache-env.sh` first so /Volumes/ECache and /Volumes/E/cache are mounted.",
-    );
+  if (fs.existsSync(DEFAULT_ECACHE_MOUNT) && fs.existsSync(DEFAULT_ECACHE_SYMLINK)) {
+    try {
+      const projectDir = path.join(DEFAULT_ECACHE_SYMLINK, "DataClinic");
+      fs.mkdirSync(projectDir, { recursive: true });
+      return projectDir;
+    } catch {
+      // Fall through to standard XDG / local user cache directory when mount is not writable
+    }
   }
-  const projectDir = path.join(DEFAULT_ECACHE_SYMLINK, "DataClinic");
-  fs.mkdirSync(projectDir, { recursive: true });
-  return projectDir;
+  const localAppData = process.env.LOCALAPPDATA?.trim();
+  const baseCache = localAppData
+    ? path.join(localAppData, "DataClinic", "cache")
+    : path.join(
+        process.env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache"),
+        "dataclinic",
+      );
+  fs.mkdirSync(baseCache, { recursive: true });
+  return baseCache;
 }
 
 export function computeSnapshotKey(

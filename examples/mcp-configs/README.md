@@ -9,6 +9,21 @@
 | Cursor | [`cursor.mcp.json`](./cursor.mcp.json) | 项目根 `.cursor/mcp.json` 或全局 `~/.cursor/mcp.json` |
 | Claude Desktop | [`claude-desktop.mcp.json`](./claude-desktop.mcp.json) | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json` |
 | Cherry Studio | [`cherry-studio.mcp.json`](./cherry-studio.mcp.json) | 设置 → MCP 服务器 → 从 JSON 导入 |
+| Codex | [`codex.config.toml`](./codex.config.toml) | 合并到 `~/.codex/config.toml` 的 `mcp_servers` 表 |
+| VS Code | [`vscode.mcp.json`](./vscode.mcp.json) | 工作区 `.vscode/mcp.json` |
+
+Local Studio 的“查询与交付 → 交付输出”会根据当前已编译闸门直接生成以上格式，可在页面内切换后预览、复制，不需要手工替换路径。
+
+Cherry Studio 若采用手动填写，`command` 只放 Node 可执行文件，`args` 必须保持四个独立项：
+
+```text
+/ABS/PATH/TO/DataClinic/dist/src/cli.js
+mcp
+--db
+/ABS/PATH/TO/verified_gate.duckdb
+```
+
+不要把包含 `"mcpServers"` 的整段 JSON 粘贴到参数框，否则 Node 会把 `{` 当成脚本路径并立即退出。
 
 ## 运行时安全与计量行为
 

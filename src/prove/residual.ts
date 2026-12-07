@@ -53,7 +53,7 @@ export function computeResidual(op: RepairOp, before: Row[], after: Row[], quara
     for(const h of a) if(!b.has(h)) fail('Lost content hash '+h);
     for(const h of b) if(!a.has(h)) fail('Invented content hash '+h);
     for(let i=0;i<Math.abs(after.length-a.size);i++) fail('Removed count does not equal duplicate count');
-    for(const row of quarantined) fail('Deduplication must not quarantine rows');
+    for(let i=0;i<quarantined.length;i++) fail('Deduplication must not quarantine rows');
   } else if(op.op==='QuarantineRows') {
     const counts=new Map<string,number>();
     for(const r of before) { const h=canonicalJson(r);counts.set(h,(counts.get(h)??0)+1); }

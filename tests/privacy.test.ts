@@ -24,6 +24,7 @@ import {
   columnKind,
   columnRules,
   createAstrLinkRuntime,
+  detectAutoFreeTextColumns,
   isMintedPlaceholderNerHit,
   isNonPiiColumn,
   KnownValues,
@@ -1447,6 +1448,35 @@ test('redaction unification, fullwidth pattern normalization, global SQL encodin
     assert.equal(capturedPrompt.includes('120.13800138001'), true);
     assert.equal(aliasedQueryOutput.includes('韩墨轩'), false);
     assert.equal(aliasedQueryOutput.includes('13800138001'), true);
+  } finally {
+    await ws.close();
+  }
+});
+
+test('pre-masked open-data person columns route to review while company names stay safe', async () => {
+  const dir = await temp();
+  const csvPath = join(dir, 'pre_masked_patent.csv');
+  await writeFile(
+    csvPath,
+    [
+      'id,公司名称,发明人,申请人,混合证件列,扩展信息',
+      '1,浙江**********,陈**,杭州********,330106********1234,普通研发专利归档说明',
+      '2,杭州************,王**,浙江**********,330106********5678,联系人** 13800138000 回访',
+      '3,杭州****************,李**,宁波**********,330106199205122214,产品研发阶段完成',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const ws = await createWorkspace({ sourcePath: csvPath, cacheDir: join(dir, 'cache') });
+  try {
+    const sens = detectSensitiveColumns(ws.profile);
+    assert.equal(sens.has('公司名称'), false, 'Pre-masked 公司名称 without unmasked PII must not be falsely flagged');
+    assert.equal(sens.has('发明人'), true, '发明人 is NAME PII and stays fail-closed until human review');
+    assert.equal(sens.has('申请人'), true, 'columnKind(申请人=NAME) remains Fail-Closed excluded');
+    assert.equal(sens.has('混合证件列'), true, 'Column mixing pre-masked IDs with real Mod-11 ID card must stay blocked');
+
+    const autoFree = detectAutoFreeTextColumns(ws.profile);
+    assert.equal(autoFree.has('公司名称'), false, 'Long pre-masked 杭州**************** must not trigger free_text_ner');
+    assert.equal(autoFree.has('扩展信息'), true, 'Real free-text column with contact cue must remain protected');
   } finally {
     await ws.close();
   }

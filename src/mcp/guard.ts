@@ -34,6 +34,8 @@ export class GateAccessGuard {
   private readonly now: () => number;
   private readonly inFlight = new Map<string, number>();
   private readonly rpmTimestamps = new Map<string, number[]>();
+  private readonly reservedCalls = new Map<string, number>();
+  private readonly reservedRows = new Map<string, number>();
 
   constructor(options: GateAccessGuardOptions = {}) {
     this.maxConcurrentPerCaller = Math.max(1, Math.floor(options.maxConcurrentPerCaller ?? 2));
@@ -123,7 +125,80 @@ export class GateAccessGuard {
   }
 
   /**
-   * Assert persistent daily billable call & cumulative returned-row budgets.
+   * Reserve persistent + in-flight daily billable call/row budgets before query execution
+   * and clamp the query row cap to the remaining daily row budget to eliminate overshoot
+   * and cross-dataset TOCTOU races.
+   */
+  reserveDailyBudget(params: {
+    callerId: string;
+    ledger: GateMeteringLedger;
+    isBillable: boolean;
+    requestedMaxRows: number;
+    quotaOverride?: CallerQuotaPolicy;
+  }): { effectiveMaxRows: number; settle: () => void } {
+    const reqMax = Math.max(1, Math.floor(params.requestedMaxRows));
+    if (!params.isBillable) {
+      return { effectiveMaxRows: reqMax, settle: () => {} };
+    }
+    const policy = this.resolvePolicy(params.quotaOverride);
+    const dayPrefix = new Date(this.now()).toISOString().slice(0, 10);
+    const usage = params.ledger.getCallerDailyUsage(params.callerId, dayPrefix);
+    const pendingCalls = this.reservedCalls.get(params.callerId) ?? 0;
+    const pendingRows = this.reservedRows.get(params.callerId) ?? 0;
+    const totalCalls = usage.billableCalls + pendingCalls;
+    const totalRows = usage.rowsReturned + pendingRows;
+
+    if (totalCalls >= policy.maxDailyCalls) {
+      throw new ContractError(
+        "QUERY_REJECTED",
+        `Daily billable query limit exceeded for caller '${params.callerId}' (${totalCalls}/${policy.maxDailyCalls})`,
+        {
+          stage: "quota",
+          httpStatus: 429,
+          reason: "daily_call_quota",
+          callerId: params.callerId,
+          limit: policy.maxDailyCalls,
+          current: totalCalls,
+        },
+      );
+    }
+    const remainingRows = policy.maxDailyRows - totalRows;
+    if (remainingRows <= 0) {
+      throw new ContractError(
+        "QUERY_REJECTED",
+        `Daily returned-row budget exceeded for caller '${params.callerId}' (${totalRows}/${policy.maxDailyRows})`,
+        {
+          stage: "quota",
+          httpStatus: 429,
+          reason: "daily_row_quota",
+          callerId: params.callerId,
+          limit: policy.maxDailyRows,
+          current: totalRows,
+        },
+      );
+    }
+    const effectiveMaxRows = Math.min(reqMax, remainingRows);
+    this.reservedCalls.set(params.callerId, pendingCalls + 1);
+    this.reservedRows.set(params.callerId, pendingRows + effectiveMaxRows);
+
+    let settled = false;
+    return {
+      effectiveMaxRows,
+      settle: () => {
+        if (settled) return;
+        settled = true;
+        const curCalls = this.reservedCalls.get(params.callerId) ?? 0;
+        if (curCalls <= 1) this.reservedCalls.delete(params.callerId);
+        else this.reservedCalls.set(params.callerId, curCalls - 1);
+        const curRows = this.reservedRows.get(params.callerId) ?? 0;
+        if (curRows <= effectiveMaxRows) this.reservedRows.delete(params.callerId);
+        else this.reservedRows.set(params.callerId, curRows - effectiveMaxRows);
+      },
+    };
+  }
+
+  /**
+   * Assert persistent + in-flight daily billable call & cumulative returned-row budgets.
    * Free tools (e.g. `inspect_data_contract`) skip this check.
    */
   assertDailyBudget(params: {
@@ -136,32 +211,34 @@ export class GateAccessGuard {
     const policy = this.resolvePolicy(params.quotaOverride);
     const dayPrefix = new Date(this.now()).toISOString().slice(0, 10);
     const usage = params.ledger.getCallerDailyUsage(params.callerId, dayPrefix);
+    const totalCalls = usage.billableCalls + (this.reservedCalls.get(params.callerId) ?? 0);
+    const totalRows = usage.rowsReturned + (this.reservedRows.get(params.callerId) ?? 0);
 
-    if (usage.billableCalls >= policy.maxDailyCalls) {
+    if (totalCalls >= policy.maxDailyCalls) {
       throw new ContractError(
         "QUERY_REJECTED",
-        `Daily billable query limit exceeded for caller '${params.callerId}' (${usage.billableCalls}/${policy.maxDailyCalls})`,
+        `Daily billable query limit exceeded for caller '${params.callerId}' (${totalCalls}/${policy.maxDailyCalls})`,
         {
           stage: "quota",
           httpStatus: 429,
           reason: "daily_call_quota",
           callerId: params.callerId,
           limit: policy.maxDailyCalls,
-          current: usage.billableCalls,
+          current: totalCalls,
         },
       );
     }
-    if (usage.rowsReturned >= policy.maxDailyRows) {
+    if (totalRows >= policy.maxDailyRows) {
       throw new ContractError(
         "QUERY_REJECTED",
-        `Daily returned-row budget exceeded for caller '${params.callerId}' (${usage.rowsReturned}/${policy.maxDailyRows})`,
+        `Daily returned-row budget exceeded for caller '${params.callerId}' (${totalRows}/${policy.maxDailyRows})`,
         {
           stage: "quota",
           httpStatus: 429,
           reason: "daily_row_quota",
           callerId: params.callerId,
           limit: policy.maxDailyRows,
-          current: usage.rowsReturned,
+          current: totalRows,
         },
       );
     }
@@ -197,16 +274,18 @@ export class GateAccessGuard {
     const policy = this.resolvePolicy(quotaOverride);
     const dayPrefix = new Date(this.now()).toISOString().slice(0, 10);
     const usage = ledger.getCallerDailyUsage(callerId, dayPrefix);
+    const usedCalls = usage.billableCalls + (this.reservedCalls.get(callerId) ?? 0);
+    const usedRows = usage.rowsReturned + (this.reservedRows.get(callerId) ?? 0);
     return {
       caller_id: callerId,
       max_concurrent: policy.maxConcurrent,
       max_requests_per_minute: policy.maxRpm,
-      daily_calls_used: usage.billableCalls,
+      daily_calls_used: usedCalls,
       daily_calls_limit: policy.maxDailyCalls,
-      remaining_daily_calls: Math.max(0, policy.maxDailyCalls - usage.billableCalls),
-      daily_rows_used: usage.rowsReturned,
+      remaining_daily_calls: Math.max(0, policy.maxDailyCalls - usedCalls),
+      daily_rows_used: usedRows,
       daily_rows_limit: policy.maxDailyRows,
-      remaining_daily_rows: Math.max(0, policy.maxDailyRows - usage.rowsReturned),
+      remaining_daily_rows: Math.max(0, policy.maxDailyRows - usedRows),
     };
   }
 }

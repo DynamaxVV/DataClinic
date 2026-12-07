@@ -222,7 +222,7 @@ test('MCP, bench and invalid CLI commands do not create runs in a read-only CWD'
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dc-readonly-'));
  try {
   fs.chmodSync(dir,0o555);
-  for(const [args,message] of [[['mcp'],'Usage: mcp'],[['bench'],'Usage: bench'],[['unknown'],'Usage: tsx']] as const) {
+  for(const [args,message] of [[['mcp'],'Usage: mcp'],[['bench'],'Usage: bench'],[['unknown'],'Usage: dataclinic']] as const) {
    const result=runCli(dir,[...args]);assert.equal(result.status,1,result.stderr);
    assert.ok(result.stderr.includes(message),result.stderr);
    assert.equal(fs.existsSync(path.join(dir,'runs')),false);
@@ -245,8 +245,10 @@ test('CLI handles flags before the source, directory inputs, and malformed execu
    assert.equal(errorCode(JSON.parse(result.stdout)),'SCHEMA_INVALID');
    assert.equal(result.stderr,'');
   }
-  const entries=new DataClinicEngine({auditPath:path.join(dir,'runs','engine_audit.jsonl')}).auditEntries;
-  assert.equal(entries.length,4);assert.equal(entries.filter(e=>!e.ok).length,3);
+  const outEntries=new DataClinicEngine({auditPath:path.join(dir,'output','engine_audit.jsonl')}).auditEntries;
+  assert.equal(outEntries.length,1);assert.equal(outEntries[0]?.ok,true);
+  const runEntries=new DataClinicEngine({auditPath:path.join(dir,'runs','engine_audit.jsonl')}).auditEntries;
+  assert.equal(runEntries.length,3);assert.equal(runEntries.filter(e=>!e.ok).length,3);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 test('concurrent DataClinicEngine instances lock and tail-reload engine_audit.jsonl without seq collisions or replay',async()=>{

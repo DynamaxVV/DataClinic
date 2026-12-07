@@ -11,7 +11,6 @@ import {
 import type { ColumnStats, TableProfile } from "./types.js";
 
 const NON_PII_COL_SUFFIX_RE = /(?:数|量|率|类型|类别|状态|方式|标准|时间|日期)$/;
-const PARTIAL_MASK_VALUE_RE = /^[A-Za-z0-9\u4e00-\u9fff]{1,4}\*{2,}[A-Za-z0-9\u4e00-\u9fff]{0,4}$/;
 
 /**
  * Scrub inline PII spans (mobile/landline phone, Mod-11 ID card, Luhn bank card, email)
@@ -66,11 +65,7 @@ export function detectSensitiveColumns(
     const colIsFreeText = freeTextColumn.test(col.name);
     if (
       !colIsFreeText &&
-      candidates.some(
-        (v) =>
-          valueRules(v, col.name).length > 0 ||
-          (!colIsNonPii && PARTIAL_MASK_VALUE_RE.test(v.trim())),
-      )
+      candidates.some((v) => valueRules(v, col.name).length > 0)
     ) {
       sensitive.add(col.name);
       continue;

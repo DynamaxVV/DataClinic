@@ -1,8 +1,7 @@
 # DataClinic 黄金骨架设计
 
-> 状态：设计稿，未进入代码。文中凡标「已实现」的，都能在 `src/` 和 `tests/` 找到对应；其余都是目标形态。
-> 定位：这是 DataClinic 的目标骨架，规定模块边界、统一契约、状态机、证明机制和评测方式。[DESIGN.md](./DESIGN.md) 里的规则原语、哈希链字段等细节仍然有效；两份文档冲突时，以本文的模块划分和契约为准。
-> 参考来源：四个开源仓库的源码（2026-12-04 浅克隆核对），见第 9 节。
+> **历史设计基线说明（2026-12-07 冻结注记）**：本文档为 v0.3.0 早期架构骨架设计稿；文中规划的 S0–S8 核心模块及新一代 `DataClinic Next`（`studio-next/`）工作台、分级特征保留脱敏（`pseudonymize` / `mask_partial`）、平等表集跨表联查与可计量 Streamable HTTP MCP 均已在主干落地。当前最新代码结构、命令入口与自动生成契约请以 [README.md](../../README.md)、[docs/contracts.md](../contracts.md) 与 [studio-next/README.md](../../studio-next/README.md) 为准。
+> 定位：规定 DataClinic 模块边界、统一契约、状态机、证明机制和评测方式。[DESIGN.md](./DESIGN.md) 里的规则原语、哈希链字段等细节仍然有效；两份设计稿冲突时，以本文的模块划分和契约为准。
 
 ---
 

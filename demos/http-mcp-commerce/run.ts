@@ -20,7 +20,7 @@ function parseEnvelope(result: unknown) {
 }
 
 async function connectHttpMcpClient(url: string, bearerToken: string): Promise<Client> {
-  const client = new Client({ name: "dataclinic-commerce-demo", version: "0.3.0" });
+  const client = new Client({ name: "dataclinic-commerce-demo", version: "0.4.0" });
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: {
       headers: {
@@ -183,6 +183,12 @@ async function main(): Promise<void> {
         }),
       );
       assert.equal(q2.ok, true);
+      assert.equal(
+        (q2.data?.rows as unknown[]).length,
+        2,
+        "Second query must be capped at the remaining 2 rows of the 6-row daily budget",
+      );
+      assert.equal(q2.data?.truncated, true);
 
       const q3 = parseEnvelope(
         await alphaPlain.callTool({

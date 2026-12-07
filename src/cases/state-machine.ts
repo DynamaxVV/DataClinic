@@ -2,7 +2,13 @@ import { Value } from 'typebox/value';
 import { ALLOWED_TRANSITIONS, Sha256Schema, caseVersion, type Case, type CaseStatus } from '../contracts/case.js';
 import { ContractError } from '../contracts/envelope.js';
 /** actualSourceSha256 must be computed by the trusted server, never copied from a client request. */
-export interface TransitionInput { actualSourceSha256: string; expectedSourceSha256: string; expectedCaseVersion: string; reason?: string }
+export interface TransitionInput {
+  actualSourceSha256: string;
+  expectedSourceSha256: string;
+  expectedCaseVersion: string;
+  reason?: string;
+  uiHintsPatch?: Record<string, unknown>;
+}
 export function transitionCase(current: Case, to: CaseStatus, input: TransitionInput): Case {
   if (!Value.Check(Sha256Schema,input.actualSourceSha256) || !Value.Check(Sha256Schema,input.expectedSourceSha256)) throw new ContractError('SCHEMA_INVALID','Invalid source hash');
   const allowed=ALLOWED_TRANSITIONS[current.status];
@@ -17,6 +23,7 @@ export function transitionCase(current: Case, to: CaseStatus, input: TransitionI
   if (to === 'REJECTED' && !input.reason?.trim()) throw new ContractError('ILLEGAL_TRANSITION', 'Rejection requires a reason');
   if (to === 'COMPILED') current.evidence = [...(current.evidence ?? []), {transition: 'COMPILED', from: current.status}];
   if (input.reason?.trim()) current.evidence = [...(current.evidence ?? []), { transition: to, reason: input.reason.trim() }];
+  if (input.uiHintsPatch) current.uiHints = { ...(current.uiHints ?? {}), ...input.uiHintsPatch };
   current.status = to; current.updatedAt = new Date().toISOString();
   return current;
 }

@@ -26,6 +26,7 @@ const FREE_TEXT_SLICING_MUTATING_FNS=new Set([
   '~~','!~~','~~*','!~~*','regexp_matches','like_escape','ilike_escape','not_like_escape','not_ilike_escape',
 ]);
 const TWO_ARG_TRIM_FNS=new Set(['trim','ltrim','rtrim']);
+const RANKING_WINDOW_TYPES=new Set(['WINDOW_ROW_NUMBER','WINDOW_RANK','WINDOW_DENSE_RANK']);
 
 function isEmptyStringLiteralNode(node:unknown):boolean {
   if(!node || typeof node!=='object') return false;
@@ -237,9 +238,9 @@ export function validateAst(ast:Ast, options?:{freeTextColumns?:ReadonlySet<stri
   const initialFreeText=new Set(
     Array.from(options?.freeTextColumns??[], c=>String(c).toLowerCase()).filter(Boolean),
   );
-  function visit(value:unknown, inherited:Set<string>, inheritedFreeText:Set<string>):void {
+  function visit(value:unknown, inherited:Set<string>, inheritedFreeText:Set<string>, insideDerived=false):void {
     if(!value || typeof value!=='object') return;
-    if(Array.isArray(value)) {for(const child of value) visit(child,inherited,inheritedFreeText);return;}
+    if(Array.isArray(value)) {for(const child of value) visit(child,inherited,inheritedFreeText,insideDerived);return;}
     const n=value as Ast;
     const ctes=new Set(inherited);
     const scopeFreeText=new Set(inheritedFreeText);
@@ -249,13 +250,16 @@ export function validateAst(ast:Ast, options?:{freeTextColumns?:ReadonlySet<stri
       const name=String(entry.key).toLowerCase();
       const definitionScope=new Set(ctes);
       definitionScope.delete(name);
-      visit(entry.value,definitionScope,scopeFreeText);
+      visit(entry.value,definitionScope,scopeFreeText,true);
       ctes.add(name);
       for(const col of collectQueryFreeTextOutputs(entry.value,scopeFreeText)) {
         scopeFreeText.add(col);
       }
     }
     if(n.type==='SELECT_NODE') {
+      if(options?.maxOffset!==undefined && n.qualify!==null && n.qualify!==undefined) {
+        reject('allowlist','QUALIFY clause is forbidden when maxOffset is enforced',{maxOffset:options.maxOffset});
+      }
       if(n.from_table) collectFromTableFreeTextAliases(n.from_table,scopeFreeText,scopeFreeText);
       if(Array.isArray(n.select_list)) {
         while(collectSelectListFreeTextAliases(n.select_list as Ast[],scopeFreeText)) {}
@@ -321,6 +325,14 @@ export function validateAst(ast:Ast, options?:{freeTextColumns?:ReadonlySet<stri
       }
     }
     if(n.type && !nodes.has(n.type)) reject('allowlist','Unsupported AST node',{type:n.type});
+    if(options?.maxOffset!==undefined) {
+      if(n.type && RANKING_WINDOW_TYPES.has(n.type)) {
+        reject('allowlist','Row-numbering/ranking window functions are forbidden when maxOffset is enforced',{type:n.type,maxOffset:options.maxOffset});
+      }
+      if(insideDerived && (n.class==='WINDOW' || (typeof n.type==='string' && n.type.startsWith('WINDOW_')))) {
+        reject('allowlist','Window functions inside derived subqueries or CTEs are forbidden when maxOffset is enforced',{type:n.type,maxOffset:options.maxOffset});
+      }
+    }
     if((n.type==='LIMIT_MODIFIER' || n.type==='LIMIT_PERCENT_MODIFIER') && options?.maxOffset!==undefined && n.offset!==null && n.offset!==undefined) {
       const offNode=n.offset as Ast;
       if(offNode.type!=='VALUE_CONSTANT') {
@@ -386,14 +398,15 @@ export function validateAst(ast:Ast, options?:{freeTextColumns?:ReadonlySet<stri
         }
       }
     }
+    const childInsideDerived=insideDerived || n.type==='SUBQUERY' || n.type==='RECURSIVE_CTE_NODE';
     for(const [key,child] of Object.entries(n)) {
       if(key==='cte_map') continue;
       if(n.type==='RECURSIVE_CTE_NODE' && key==='right') {
         const recursiveScope=new Set(ctes);
         recursiveScope.add(String(n.cte_name).toLowerCase());
-        visit(child,recursiveScope,scopeFreeText);
-      } else visit(child,ctes,scopeFreeText);
+        visit(child,recursiveScope,scopeFreeText,childInsideDerived);
+      } else visit(child,ctes,scopeFreeText,childInsideDerived);
     }
   }
-  visit(ast,new Set(),initialFreeText);
+  visit(ast,new Set(),initialFreeText,false);
 }

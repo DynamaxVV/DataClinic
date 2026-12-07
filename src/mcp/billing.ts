@@ -135,7 +135,6 @@ export class LocalKeyQuotaAuthorizer implements AccessAuthorizer {
 
     if (
       Array.isArray(matched.allowedDatasets) &&
-      matched.allowedDatasets.length > 0 &&
       !matched.allowedDatasets.includes("*") &&
       !matched.allowedDatasets.includes(ctx.datasetId)
     ) {

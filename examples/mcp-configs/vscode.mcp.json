@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "dataclinic-gate": {
+      "type": "stdio",
+      "command": "/ABS/PATH/TO/DataClinic/node_modules/.bin/tsx",
+      "args": [
+        "/ABS/PATH/TO/DataClinic/src/cli.ts",
+        "mcp",
+        "--db",
+        "/ABS/PATH/TO/verified_gate.duckdb"
+      ]
+    }
+  }
+}

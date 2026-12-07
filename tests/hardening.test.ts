@@ -7,7 +7,11 @@ import { compileVerifiedDuckDbGate } from "../src/gate/duckdb-compiler.js";
 import { computeDataHealthIndex } from "../src/health-index.js";
 import { runDeterministicProbes } from "../src/inspect/probes.js";
 import { runAgentScan } from "../src/inspect/agent-scan.js";
-import { assertCompliantLlmConfig, createMagpieModel } from "../src/llm.js";
+import {
+  assertCompliantLlmConfig,
+  buildLlmRequestHeaders,
+  createOpenAiCompatModel,
+} from "../src/llm.js";
 import { distillRule } from "../src/rules/distill.js";
 import { createRuleDraft } from "../src/rules/schema.js";
 import { buildGateCaseFiles } from "../src/state-machine.js";
@@ -181,7 +185,7 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       /Disallowed LLM endpoint/,
     );
     assert.throws(
-      () => createMagpieModel("antigravity/gemini-3.8-flash", { baseUrl: "https://api.deepseek.com/v1" }),
+      () => createOpenAiCompatModel("antigravity/gemini-3.8-flash", { baseUrl: "https://api.deepseek.com/v1" }),
       /Disallowed overseas\/proxy model/,
     );
   });
@@ -448,6 +452,106 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
     }
     assert.doesNotThrow(() => assertCompliantLlmConfig("http://127.0.0.2:3425/v1", "deepseek-chat"));
     assert.doesNotThrow(() => assertCompliantLlmConfig("https://api.deepseek.com/v1", "deepseek-chat"));
+    assert.throws(
+      () => assertCompliantLlmConfig("https://opencode.ai/zen/go/v1", "deepseek-v4.1-flash", "redacted"),
+      /Disallowed LLM endpoint/,
+    );
+    assert.doesNotThrow(() =>
+      assertCompliantLlmConfig("https://opencode.ai/zen/go/v1", "deepseek-v4.1-flash", "redacted", {
+        allowCustomEndpoint: true,
+      }),
+    );
+    assert.throws(
+      () =>
+        assertCompliantLlmConfig("http://opencode.ai/zen/go/v1", "deepseek-v4.1-flash", "redacted", {
+          allowCustomEndpoint: true,
+        }),
+      /Insecure LLM endpoint/,
+    );
+    assert.throws(
+      () =>
+        assertCompliantLlmConfig("https://0.0.0.0/v1", "deepseek-v4.1-flash", "redacted", {
+          allowCustomEndpoint: true,
+        }),
+      /Disallowed LLM endpoint/,
+    );
+    assert.throws(
+      () =>
+        assertCompliantLlmConfig("https://opencode.ai/zen/go/v1", "deepseek-v4.1-flash", "local-llm", {
+          allowCustomEndpoint: true,
+        }),
+      /Disallowed LLM endpoint/,
+    );
+    assert.throws(
+      () =>
+        assertCompliantLlmConfig("https://opencode.ai/zen/go/v1", "deepseek-v4.1-flash", "offline", {
+          allowCustomEndpoint: true,
+        }),
+      /forbidden in 'offline' mode/i,
+    );
+
+    // 1b. OpenCode endpoints receive honest app User-Agent and stable x-opencode-session across turns
+    const deepseekHdrs = buildLlmRequestHeaders("https://api.deepseek.com/v1");
+    assert.match(deepseekHdrs["User-Agent"] ?? "", /^DataClinic\//);
+    assert.equal(deepseekHdrs["x-opencode-session"], undefined);
+
+    const openCodeModel = createOpenAiCompatModel("deepseek-v4.1-flash", {
+      baseUrl: "https://opencode.ai/zen/go/v1",
+      privacyMode: "redacted",
+      allowCustomEndpoint: true,
+    });
+    assert.match(openCodeModel.headers?.["User-Agent"] ?? "", /^DataClinic\//);
+    assert.match(openCodeModel.headers?.["x-opencode-session"] ?? "", /^ses_[0-9a-f]{32}$/);
+
+    const seenSessions: string[] = [];
+    const multiTurnHeaderStream = (model: any) => {
+      seenSessions.push(String(model.headers?.["x-opencode-session"] ?? ""));
+      const callIdx = seenSessions.length;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = {
+          role: "assistant" as const,
+          content:
+            callIdx === 1
+              ? [{ type: "toolCall" as const, id: "tc-hdr-1", name: "query_sql", arguments: { q: "SELECT 1" } }]
+              : [{ type: "text" as const, text: "done" }],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: callIdx === 1 ? ("toolUse" as const) : ("stop" as const),
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "done", reason: msg.stopReason, message: msg });
+        stream.end();
+      });
+      return stream;
+    };
+    await runBoundedAgent({
+      roleName: "test-opencode-session",
+      systemPrompt: "test",
+      userPrompt: "check headers",
+      modelId: "deepseek-v4.1-flash",
+      endpoint: "https://opencode.ai/zen/go/v1",
+      privacyMode: "redacted",
+      allowCustomEndpoint: true,
+      tools: [
+        {
+          name: "query_sql",
+          label: "query_sql",
+          description: "dummy",
+          parameters: Type.Object({ q: Type.String() }),
+          execute: async () => ({ content: [{ type: "text" as const, text: "ok" }], details: {} }),
+        },
+      ],
+      maxTurns: 3,
+      wallClockTimeoutMs: 5_000,
+      streamFn: multiTurnHeaderStream,
+    });
+    assert.equal(seenSessions.length, 2);
+    assert.match(seenSessions[0], /^ses_[0-9a-f]{32}$/);
+    assert.equal(seenSessions[0], seenSessions[1], "All turns in one runBoundedAgent call must share one x-opencode-session");
 
     // 2. runBoundedAgent terminates cleanly at hardMaxTurns even when model endlessly calls blocked exploratory tools
     let callCounter = 0;
@@ -513,14 +617,18 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
           tools: [],
           maxTurns: 2,
           wallClockTimeoutMs: 80,
+          perCallTimeoutMs: 40,
           streamFn: (_model, _ctx, opts) => {
+            assert.ok(opts?.signal, "runBoundedAgent must wire AbortSignal into streamFn");
+            assert.equal(opts?.timeoutMs, 40, "perCallTimeoutMs must bound individual stream calls");
+            assert.equal(opts?.maxRetries, 1);
             const stream = createAssistantMessageEventStream();
             opts?.signal?.addEventListener("abort", () => {
               const msg = {
                 role: "assistant" as const,
                 content: [],
                 api: "openai-completions",
-                provider: "magpie",
+                provider: "openai-compat",
                 model: "deepseek-chat",
                 usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
                 stopReason: "aborted" as const,
@@ -533,8 +641,48 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
             return stream;
           },
         }),
-      /wall-clock timeout/i,
+      /wall-clock timeout.*turns=\d+,\s*llmCalls=0,\s*toolCalls=0/i,
     );
+
+    // External cancellation aborts a streaming model call and preserves the cancellation reason.
+    const externalAbort = new AbortController();
+    const externalCancelStart = Date.now();
+    setTimeout(() => externalAbort.abort(new Error("operator cancelled scan")), 40);
+    await assert.rejects(
+      () =>
+        runBoundedAgent({
+          roleName: "test-external-cancel",
+          systemPrompt: "test",
+          userPrompt: "wait until cancelled",
+          modelId: "deepseek-chat",
+          endpoint: "http://127.0.0.1:11434/v1",
+          tools: [],
+          maxTurns: 2,
+          wallClockTimeoutMs: 5_000,
+          signal: externalAbort.signal,
+          streamFn: (_model, _ctx, opts) => {
+            const stream = createAssistantMessageEventStream();
+            opts?.signal?.addEventListener("abort", () => {
+              const msg = {
+                role: "assistant" as const,
+                content: [],
+                api: "openai-completions",
+                provider: "openai-compat",
+                model: "deepseek-chat",
+                usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "aborted" as const,
+                errorMessage: "aborted",
+                timestamp: Date.now(),
+              };
+              stream.push({ type: "error", reason: "aborted", error: msg });
+              stream.end();
+            });
+            return stream;
+          },
+        }),
+      /operator cancelled scan/i,
+    );
+    assert.ok(Date.now() - externalCancelStart < 2_000, "external cancellation should unblock promptly");
 
     // R1 M15: Wall-clock hard deadline (Promise.race) terminates promptly even when a tool execution ignores abort and never resolves
     const hangingTool = {
@@ -702,14 +850,14 @@ describe("Encoding, disguised binary guards, small-table checks, PII redaction, 
       assertCompliantLlmConfig("http://10.20.1.8:8000/v1", "Qwen/Qwen2.5-14B-Instruct", "local-llm"),
     );
 
-    const model = createMagpieModel("qwen2.5:14b", {
+    const model = createOpenAiCompatModel("qwen2.5:14b", {
       baseUrl: "http://127.0.0.1:11434/v1",
       privacyMode: "local-llm",
     });
     assert.equal(model.baseUrl, "http://127.0.0.1:11434/v1");
     assert.throws(
       () =>
-        createMagpieModel("deepseek-chat", {
+        createOpenAiCompatModel("deepseek-chat", {
           baseUrl: "https://api.deepseek.com/v1",
           privacyMode: "local-llm",
         }),

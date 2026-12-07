@@ -1,228 +1,149 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { MAIN_SLIDES, SLIDES, type SlideDef } from './data/slidesData';
+import { SlideTopBar } from './components/paper/PaperElements';
+import { PresenterDrawer } from './components/PresenterDrawer';
+import { QAPalette } from './components/QAPalette';
 import {
-  ChevronLeft,
-  ChevronRight,
-  Maximize2,
-  Minimize2,
-  Pause,
-  Play,
-  RotateCcw,
-  Search,
-} from 'lucide-react';
-import { CommandPalette } from './components/CommandPalette';
-import { Scene1Failure } from './components/scenes/Scene1Failure';
-import { Scene2TriagePrivacy } from './components/scenes/Scene2TriagePrivacy';
-import { Scene3AstMcp } from './components/scenes/Scene3AstMcp';
-import { Scene4RuleFlywheel } from './components/scenes/Scene4RuleFlywheel';
-import { Scene5TamperVerify } from './components/scenes/Scene5TamperVerify';
-import { Scene6BoundariesOpc } from './components/scenes/Scene6BoundariesOpc';
-import { PDF_EXPORT_FRAMES, SCENES } from './data/deckData';
+  Slide01Cover,
+  Slide02Pain,
+  Slide03AiBoundary,
+  Slide04PrivacyUsability,
+  Slide05AstShield,
+} from './components/slides/MainSlides';
+import {
+  Slide06RuleFlywheel,
+  Slide07TamperVerify,
+  Slide08AblationProof,
+  Slide09BoundariesOpc,
+  Slide10Closing,
+} from './components/slides/ClosingSlides';
+import { SlideQABackup } from './components/slides/QASlides';
 
 declare global {
   interface Window {
     __DATACLINIC_DECK__?: {
-      goTo: (sceneIdx: number, stepIdx: number) => void;
-      totalScenes: number;
-      pdfFrames: typeof PDF_EXPORT_FRAMES;
+      goTo: (slideIdx: number) => void;
+      totalSlides: number;
+      mainSlideCount: number;
+      setTheme: (theme: 'light' | 'dark') => void;
+      setPlanB: (v: boolean) => void;
+      setNotesOpen: (v: boolean) => void;
     };
   }
 }
 
-function parseHashState(): { sceneIdx: number; stepIdx: number } {
-  const raw = window.location.hash.replace(/^#\/?/, '');
-  const parts = raw.split('/').map((n) => Number.parseInt(n, 10));
-  if (parts.length === 2 && !Number.isNaN(parts[0]) && !Number.isNaN(parts[1])) {
-    const sceneIdx = Math.max(0, Math.min(SCENES.length - 1, parts[0] - 1));
-    const maxStep = SCENES[sceneIdx].steps.length - 1;
-    const stepIdx = Math.max(0, Math.min(maxStep, parts[1] - 1));
-    return { sceneIdx, stepIdx };
+function parseHashSlideIdx(): number {
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isNaN(n) && n >= 1 && n <= SLIDES.length) {
+    return n - 1;
   }
-  return { sceneIdx: 0, stepIdx: 0 };
+  return 0;
 }
 
-function renderSceneBody(sceneId: string, stepIdx: number, printMode: boolean) {
-  switch (sceneId) {
-    case 'failure':
-      return <Scene1Failure stepIdx={stepIdx} printMode={printMode} />;
-    case 'triage':
-      return <Scene2TriagePrivacy stepIdx={stepIdx} printMode={printMode} />;
-    case 'ast-mcp':
-      return <Scene3AstMcp stepIdx={stepIdx} printMode={printMode} />;
-    case 'flywheel':
-      return <Scene4RuleFlywheel stepIdx={stepIdx} printMode={printMode} />;
-    case 'verify':
-      return <Scene5TamperVerify stepIdx={stepIdx} printMode={printMode} />;
-    case 'opc-close':
-      return <Scene6BoundariesOpc stepIdx={stepIdx} printMode={printMode} />;
+function renderSlideBody(slide: SlideDef, printMode: boolean): React.ReactNode {
+  switch (slide.id) {
+    case 'cover':
+      return <Slide01Cover />;
+    case 'pain':
+      return <Slide02Pain />;
+    case 'ai-boundary':
+      return <Slide03AiBoundary />;
+    case 'privacy-usability':
+      return <Slide04PrivacyUsability />;
+    case 'ast-shield':
+      return <Slide05AstShield printMode={printMode} />;
+    case 'rule-flywheel':
+      return <Slide06RuleFlywheel />;
+    case 'tamper-verify':
+      return <Slide07TamperVerify printMode={printMode} />;
+    case 'ablation-proof':
+      return <Slide08AblationProof />;
+    case 'boundaries-opc':
+      return <Slide09BoundariesOpc />;
+    case 'closing':
+      return <Slide10Closing />;
     default:
-      return null;
+      return <SlideQABackup slideId={slide.id} />;
   }
 }
 
-interface StageSlideProps {
-  sceneIdx: number;
-  stepIdx: number;
-  replayNonce: number;
+const SlideCanvas: React.FC<{
+  slideIdx: number;
+  planB: boolean;
   printMode: boolean;
-  autoplay?: boolean;
-  isFullscreen?: boolean;
-  onSelectScene?: (idx: number) => void;
-  onSelectStep?: (idx: number) => void;
-  onPrev?: () => void;
-  onNext?: () => void;
-  onReplay?: () => void;
-  onToggleAutoplay?: () => void;
-  onToggleFullscreen?: () => void;
-  onOpenPalette?: () => void;
-  canPrev?: boolean;
-  canNext?: boolean;
-  pageBadge?: string;
-}
-
-const StageSlide: React.FC<StageSlideProps> = ({
-  sceneIdx,
-  stepIdx,
-  replayNonce,
-  printMode,
-  autoplay = false,
-  isFullscreen = false,
-  onSelectScene,
-  onSelectStep,
-  onPrev,
-  onNext,
-  onReplay,
-  onToggleAutoplay,
-  onToggleFullscreen,
-  onOpenPalette,
-  canPrev = false,
-  canNext = false,
-  pageBadge,
-}) => {
-  const scene = SCENES[sceneIdx];
-  const step = scene.steps[stepIdx];
+  onJumpSlide?: (idx: number) => void;
+  onOpenNotes?: () => void;
+}> = ({ slideIdx, planB, printMode, onJumpSlide, onOpenNotes }) => {
+  const slide = SLIDES[slideIdx];
+  const isCover = slide.id === 'cover';
 
   return (
-    <div className="stage-frame">
-      {/* Topbar */}
-      <header className="topbar">
-        <div className="brand-mark">
-          <span className="brand-badge">49 号 · 雾之湖湖畔工坊</span>
-          <span className="brand-name">DataClinic</span>
+    <section className="ppt-slide" aria-label={`第 ${slide.num} 页：${slide.title}`}>
+      <SlideTopBar
+        tone={slide.tone}
+        slideNum={slide.num}
+        kicker={slide.kicker}
+        inPlanB={slide.inPlanB}
+        planBActive={planB}
+        isQA={slide.isQA}
+      />
+
+      <main className="ppt-body">
+        {!isCover && (
+          <div className="ppt-header">
+            <h1 className="ppt-title">{slide.title}</h1>
+            <p className="ppt-subtitle">{slide.subtitle}</p>
+          </div>
+        )}
+
+        <div key={slide.id} className="ppt-stage">
+          {renderSlideBody(slide, printMode)}
         </div>
-
-        <nav className="scene-tabs" aria-label="演示章节">
-          {SCENES.map((s, idx) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`scene-tab ${idx === sceneIdx ? 'active' : ''}`}
-              onClick={() => onSelectScene?.(idx)}
-            >
-              <span className="scene-tab-num">0{s.index}</span>
-              <span>{s.shortLabel}</span>
-            </button>
-          ))}
-        </nav>
-
-        <div className="topbar-tools">
-          {!printMode ? (
-            <>
-              <button type="button" className="tool-btn" onClick={onOpenPalette} title="搜索跳转 (⌘K / /)">
-                <Search size={13} />
-                <span>跳转</span>
-                <span className="kbd">⌘K</span>
-              </button>
-              <button type="button" className="tool-btn" onClick={onReplay} title="重播当前步动画 (R)">
-                <RotateCcw size={13} />
-                <span>重播</span>
-              </button>
-              <button
-                type="button"
-                className={`tool-btn ${autoplay ? 'active' : ''}`}
-                onClick={onToggleAutoplay}
-                title="自动推进 (P)"
-              >
-                {autoplay ? <Pause size={13} /> : <Play size={13} />}
-                <span>{autoplay ? '暂停' : '自动'}</span>
-              </button>
-              <button type="button" className="tool-btn" onClick={onToggleFullscreen} title="全屏演示 (F)">
-                {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              </button>
-            </>
-          ) : (
-            <span className="status-pill neutral">{pageBadge ?? `Step ${step.id}`}</span>
-          )}
-        </div>
-      </header>
-
-      {/* Scene Title Header */}
-      <div className="scene-header">
-        <h1 className="scene-title">{scene.title}</h1>
-        <p className="scene-subtitle">{scene.subtitle}</p>
-      </div>
-
-      {/* Center Interactive Canvas */}
-      <main className="canvas-stage" key={`${scene.id}-${replayNonce}`}>
-        {renderSceneBody(scene.id, stepIdx, printMode)}
       </main>
 
-      {/* Bottom Synchronized Inspector */}
-      <footer className="inspector-bar">
-        <div className="step-card">
-          <div className="step-header-row">
-            <h2 className="step-title">
-              <span className="step-counter">STEP {step.id}</span>
-              <span>{step.title}</span>
-            </h2>
-          </div>
-
-          <p className="step-desc">{step.description}</p>
-
-          <div className="step-controls">
-            <div className="step-dots" role="tablist" aria-label="步骤进度">
-              {scene.steps.map((st, idx) => (
-                <button
-                  key={st.id}
-                  type="button"
-                  className={`step-dot ${idx === stepIdx ? 'active' : ''}`}
-                  onClick={() => onSelectStep?.(idx)}
-                  aria-label={`跳到步骤 ${st.id}`}
-                />
-              ))}
-            </div>
-
-            {!printMode ? (
-              <div className="nav-btn-group">
-                <button type="button" className="nav-btn" onClick={onPrev} disabled={!canPrev}>
-                  <ChevronLeft size={14} />
-                  <span>上一步</span>
-                </button>
-                <button type="button" className="nav-btn primary" onClick={onNext} disabled={!canNext}>
-                  <span>下一步</span>
-                  <ChevronRight size={14} />
-                </button>
-              </div>
-            ) : (
-              <span className="col-label-meta">DataClinic · Local Trusted Data Gate</span>
-            )}
-          </div>
+      <footer className="ppt-footer">
+        <div className="ppt-progress-dots">
+          {MAIN_SLIDES.map((s, idx) => {
+            const isActive = idx === slideIdx;
+            const dimmed = planB && !s.inPlanB;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                className={`ppt-dot-btn ${isActive ? 'active' : ''} ${dimmed ? 'dimmed' : ''}`}
+                onClick={() => onJumpSlide?.(idx)}
+                title={`${s.num} · ${s.kicker}`}
+                aria-label={`跳至第 ${s.num} 页`}
+              />
+            );
+          })}
         </div>
 
-        <div className="code-card">
-          <div className="code-card-head">
-            <span>{step.codeTitle}</span>
-            <span className={`status-pill ${step.codeBadgeTone}`}>{step.codeBadge}</span>
-          </div>
-          <div className="code-lines">
-            {step.codeLines.map((line, i) => (
-              <div key={i} className={`code-line ${line.hl && line.hl !== 'none' ? `hl-${line.hl}` : ''}`}>
-                {line.text}
-              </div>
-            ))}
-          </div>
-        </div>
+        {!printMode ? (
+          <span className="ppt-nav-whisper">
+            ← / → 翻页 · 1–9/0 直跳 · N 备忘 · ⌘K Q&amp;A
+          </span>
+        ) : (
+          <span className="ppt-nav-whisper">DataClinic 可信数据闸门 · 路演文稿</span>
+        )}
+
+        <span className="ppt-page-stamp">
+          {slide.isQA ? `Q&A ${slide.num}` : `${slideIdx + 1} / ${MAIN_SLIDES.length}`}
+        </span>
       </footer>
-    </div>
+
+      {!printMode && onOpenNotes && (
+        <button
+          type="button"
+          className="ppt-edge-tab"
+          onClick={onOpenNotes}
+          title="展开讲者备忘与计时器 (N)"
+        >
+          备忘
+        </button>
+      )}
+    </section>
   );
 };
 
@@ -232,60 +153,83 @@ export const App: React.FC = () => {
   const isPrintAll = printParam === 'all';
   const isPrintSingle = printParam === '1';
 
-  const initial = useMemo(() => parseHashState(), []);
-  const [sceneIdx, setSceneIdx] = useState(initial.sceneIdx);
-  const [stepIdx, setStepIdx] = useState(initial.stepIdx);
-  const [replayNonce, setReplayNonce] = useState(0);
+  const [slideIdx, setSlideIdx] = useState<number>(() => parseHashSlideIdx());
+  const [planB, setPlanB] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [autoplay, setAutoplay] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [scale, setScale] = useState(1);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+  );
+  const [timerSeconds, setTimerSeconds] = useState(300);
+  const [timerRunning, setTimerRunning] = useState(false);
 
-  const goTo = useCallback((nextScene: number, nextStep: number) => {
-    const clampedScene = Math.max(0, Math.min(SCENES.length - 1, nextScene));
-    const maxStep = SCENES[clampedScene].steps.length - 1;
-    const clampedStep = Math.max(0, Math.min(maxStep, nextStep));
-    setSceneIdx(clampedScene);
-    setStepIdx(clampedStep);
-    window.history.replaceState(null, '', `#${clampedScene + 1}/${clampedStep + 1}`);
+  const applyTheme = useCallback((next: 'light' | 'dark') => {
+    setTheme(next);
+    if (next === 'dark') {
+      document.documentElement.dataset.theme = 'dark';
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    try {
+      localStorage.setItem('dataclinic:deck-theme', next);
+    } catch {
+      // ignore storage errors in strict file:// context
+    }
   }, []);
 
-  const canPrev = sceneIdx > 0 || stepIdx > 0;
-  const canNext =
-    sceneIdx < SCENES.length - 1 || stepIdx < SCENES[sceneIdx].steps.length - 1;
+  const goTo = useCallback((idx: number) => {
+    const clamped = Math.max(0, Math.min(SLIDES.length - 1, idx));
+    setSlideIdx(clamped);
+    window.history.replaceState(null, '', `#${clamped + 1}`);
+  }, []);
+
+  const navSequence = useMemo(() => {
+    return SLIDES.map((s, idx) => ({ s, idx }))
+      .filter(({ s }) => !s.isQA && (!planB || s.inPlanB))
+      .map(({ idx }) => idx);
+  }, [planB]);
 
   const handleNext = useCallback(() => {
-    if (stepIdx < SCENES[sceneIdx].steps.length - 1) {
-      goTo(sceneIdx, stepIdx + 1);
-    } else if (sceneIdx < SCENES.length - 1) {
-      goTo(sceneIdx + 1, 0);
+    const pos = navSequence.indexOf(slideIdx);
+    if (pos >= 0) {
+      if (pos < navSequence.length - 1) goTo(navSequence[pos + 1]);
+      return;
     }
-  }, [sceneIdx, stepIdx, goTo]);
+    if (slideIdx < SLIDES.length - 1) goTo(slideIdx + 1);
+  }, [navSequence, slideIdx, goTo]);
 
   const handlePrev = useCallback(() => {
-    if (stepIdx > 0) {
-      goTo(sceneIdx, stepIdx - 1);
-    } else if (sceneIdx > 0) {
-      const prevScene = sceneIdx - 1;
-      goTo(prevScene, SCENES[prevScene].steps.length - 1);
+    const pos = navSequence.indexOf(slideIdx);
+    if (pos > 0) {
+      goTo(navSequence[pos - 1]);
+      return;
     }
-  }, [sceneIdx, stepIdx, goTo]);
+    if (slideIdx > 0) goTo(slideIdx - 1);
+  }, [navSequence, slideIdx, goTo]);
 
-  const toggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => undefined);
-    } else {
-      document.exitFullscreen?.().catch(() => undefined);
-    }
-  }, []);
+  const togglePlanB = useCallback(() => {
+    setPlanB((prev) => {
+      const next = !prev;
+      setTimerRunning(false);
+      setTimerSeconds(next ? 180 : 300);
+      if (next && !SLIDES[slideIdx].inPlanB) {
+        goTo(0);
+      }
+      return next;
+    });
+  }, [slideIdx, goTo]);
 
   useEffect(() => {
     window.__DATACLINIC_DECK__ = {
       goTo,
-      totalScenes: SCENES.length,
-      pdfFrames: PDF_EXPORT_FRAMES,
+      totalSlides: SLIDES.length,
+      mainSlideCount: MAIN_SLIDES.length,
+      setTheme: applyTheme,
+      setPlanB,
+      setNotesOpen,
     };
-  }, [goTo]);
+  }, [goTo, applyTheme]);
 
   useEffect(() => {
     if (isPrintAll || isPrintSingle) {
@@ -293,9 +237,7 @@ export const App: React.FC = () => {
       return;
     }
     const updateScale = () => {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      setScale(Math.min(vw / 1440, vh / 810));
+      setScale(Math.min(window.innerWidth / 1440, window.innerHeight / 810));
     };
     updateScale();
     window.addEventListener('resize', updateScale);
@@ -303,32 +245,18 @@ export const App: React.FC = () => {
   }, [isPrintAll, isPrintSingle]);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
-
-  useEffect(() => {
-    const onHashChange = () => {
-      const parsed = parseHashState();
-      setSceneIdx(parsed.sceneIdx);
-      setStepIdx(parsed.stepIdx);
-    };
+    const onHashChange = () => setSlideIdx(parseHashSlideIdx());
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
   useEffect(() => {
-    if (!autoplay) return;
-    const timer = window.setInterval(() => {
-      if (canNext) {
-        handleNext();
-      } else {
-        setAutoplay(false);
-      }
-    }, 4500);
-    return () => window.clearInterval(timer);
-  }, [autoplay, canNext, handleNext]);
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setTimerSeconds((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
 
   useEffect(() => {
     if (isPrintAll) return;
@@ -349,44 +277,44 @@ export const App: React.FC = () => {
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
         handlePrev();
-      } else if (e.key.toLowerCase() === 'r') {
+      } else if (e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        setReplayNonce((n) => n + 1);
+        setNotesOpen((v) => !v);
       } else if (e.key.toLowerCase() === 'p') {
         e.preventDefault();
-        setAutoplay((a) => !a);
-      } else if (e.key.toLowerCase() === 'f') {
+        togglePlanB();
+      } else if (e.key.toLowerCase() === 't') {
         e.preventDefault();
-        toggleFullscreen();
-      } else if (e.key >= '1' && e.key <= String(SCENES.length)) {
+        setTimerRunning((r) => !r);
+      } else if (e.key.toLowerCase() === 'd') {
         e.preventDefault();
-        goTo(Number(e.key) - 1, 0);
+        applyTheme(theme === 'dark' ? 'light' : 'dark');
+      } else if (e.key >= '1' && e.key <= '9') {
+        e.preventDefault();
+        goTo(Number(e.key) - 1);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        goTo(9);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPrintAll, paletteOpen, handleNext, handlePrev, toggleFullscreen, goTo]);
+  }, [isPrintAll, paletteOpen, handleNext, handlePrev, togglePlanB, applyTheme, theme, goTo]);
 
   if (isPrintAll) {
     return (
       <div className="print-all-stack print-mode">
-        {PDF_EXPORT_FRAMES.map((frame, i) => (
-          <section key={`${frame.sceneIdx}-${frame.stepIdx}`} className="print-page">
-            <StageSlide
-              sceneIdx={frame.sceneIdx}
-              stepIdx={frame.stepIdx}
-              replayNonce={0}
-              printMode
-              pageBadge={`${i + 1} / ${PDF_EXPORT_FRAMES.length}`}
-            />
-          </section>
+        {SLIDES.map((s, idx) => (
+          <div key={s.id} className="print-page">
+            <SlideCanvas slideIdx={idx} planB={false} printMode />
+          </div>
         ))}
       </div>
     );
   }
 
   return (
-    <div className={`viewport-shell ${isPrintSingle ? 'print-mode' : ''}`}>
+    <div className={`ppt-viewport ${isPrintSingle ? 'print-mode' : ''}`}>
       <div
         style={{
           transform: `scale(${scale})`,
@@ -394,29 +322,38 @@ export const App: React.FC = () => {
           position: 'relative',
         }}
       >
-        <StageSlide
-          sceneIdx={sceneIdx}
-          stepIdx={stepIdx}
-          replayNonce={replayNonce}
+        <SlideCanvas
+          slideIdx={slideIdx}
+          planB={planB}
           printMode={isPrintSingle}
-          autoplay={autoplay}
-          isFullscreen={isFullscreen}
-          onSelectScene={(idx) => goTo(idx, 0)}
-          onSelectStep={(idx) => goTo(sceneIdx, idx)}
-          onPrev={handlePrev}
-          onNext={handleNext}
-          onReplay={() => setReplayNonce((n) => n + 1)}
-          onToggleAutoplay={() => setAutoplay((a) => !a)}
-          onToggleFullscreen={toggleFullscreen}
-          onOpenPalette={() => setPaletteOpen(true)}
-          canPrev={canPrev}
-          canNext={canNext}
+          onJumpSlide={goTo}
+          onOpenNotes={() => setNotesOpen((v) => !v)}
         />
 
-        <CommandPalette
+        {!isPrintSingle && (
+          <PresenterDrawer
+            open={notesOpen}
+            slide={SLIDES[slideIdx]}
+            slideIdx={slideIdx}
+            totalSlides={SLIDES.length}
+            planB={planB}
+            timerSeconds={timerSeconds}
+            timerRunning={timerRunning}
+            theme={theme}
+            onClose={() => setNotesOpen(false)}
+            onTogglePlanB={togglePlanB}
+            onToggleTimer={() => setTimerRunning((r) => !r)}
+            onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onPrev={handlePrev}
+            onNext={handleNext}
+          />
+        )}
+
+        <QAPalette
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
-          onSelect={(s, st) => goTo(s, st)}
+          onSelect={(idx) => goTo(idx)}
         />
       </div>
     </div>

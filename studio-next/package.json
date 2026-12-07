@@ -1,0 +1,27 @@
+{
+  "name": "dataclinic-studio-next",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "DataClinic Next-Gen Local Visual Data Governance Workbench (SolidJS + Vite + Modular Fast Gateway)",
+  "scripts": {
+    "build:web": "node scripts/build-web.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && npm run build:web",
+    "start": "node --import tsx/esm server/index.ts",
+    "start:demo": "node --import tsx/esm server/index.ts --input ../examples/sample-data/clinic_minimal_demo.csv --rules ../examples/rules/clinic.rules.json",
+    "desktop:build": "npm run build && bash scripts/build-macos-app.sh --no-install",
+    "desktop:install": "npm run build && bash scripts/build-macos-app.sh --install",
+    "desktop:open": "npm run build && bash scripts/build-macos-app.sh --no-install --open"
+  },
+  "dependencies": {
+    "solid-js": "^1.9.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vite-plugin-solid": "^2.11.2"
+  }
+}

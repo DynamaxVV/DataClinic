@@ -1,7 +1,7 @@
 # 演示样本定稿、AI 边界与「补全版赛方数据 MCP 集」设计
 
 > 状态：实测定稿（2026-12-04）  
-> 关联文档：[DATASETS.md](../DATASETS.md) · [GOLDEN_SKELETON.md](../architecture/GOLDEN_SKELETON.md) · [KEY_TAKEAWAYS.md](../competition/KEY_TAKEAWAYS.md)  
+> 关联文档：[DATASETS.md](../DATASETS.md) · [GOLDEN_SKELETON.md](../architecture/GOLDEN_SKELETON.md) · [submission-brief.md](./submission-brief.md)  
 > 隐私声明：本文档所有摘录样例均已严格脱敏掩码，不含任何真实手机号、身份证号、邮箱或完整自然人姓名明文。
 
 ---

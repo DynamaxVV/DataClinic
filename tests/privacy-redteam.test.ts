@@ -18,7 +18,7 @@ import {
   runAgentScan,
 } from "../src/inspect/agent-scan.js";
 import { runDeterministicProbes } from "../src/inspect/probes.js";
-import { createMagpieModel } from "../src/llm.js";
+import { createOpenAiCompatModel } from "../src/llm.js";
 import { GateReadOnlyEngine } from "../src/mcp/read-only-server.js";
 import {
   PrivacyChain,
@@ -377,7 +377,7 @@ describe("P1 Privacy, Static Delivery, MCP Return Layer & Red-Team Regressions",
     assert.equal(isLikelyNerFalsePositive("id=B1", { kind: "NAME", start: 3, end: 5 }), true);
   });
 
-  it("P1-2, P1-3 & P1-4A: SQL free-text slicing guard, createMagpieModel maxTokens=32768, and summarizePrivacyAudit attribution", async () => {
+  it("P1-2, P1-3 & P1-4A: SQL free-text slicing guard, createOpenAiCompatModel maxTokens=32768, and summarizePrivacyAudit attribution", async () => {
     // P1-2: Free-text slicing blocked while legitimate queries stay allowed
     const sens = new Set(["联系电话"]);
     const freeText = new Set(["备注", "扩展信息"]);
@@ -431,7 +431,7 @@ describe("P1 Privacy, Static Delivery, MCP Return Layer & Red-Team Regressions",
     );
 
     // P1-3: Reasoning-friendly maxTokens
-    assert.equal(createMagpieModel("deepseek-chat", { baseUrl: "https://api.deepseek.com/v1" }).maxTokens, 32_768);
+    assert.equal(createOpenAiCompatModel("deepseek-chat", { baseUrl: "https://api.deepseek.com/v1" }).maxTokens, 32_768);
 
     // P1-4A: Layered audit attribution
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dc-p1-auditsum-"));

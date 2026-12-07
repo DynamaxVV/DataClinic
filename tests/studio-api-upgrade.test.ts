@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { writeManifest } from "../src/cases/store.js";
 import type { Case } from "../src/contracts/case.js";
 import type { ClinicRule } from "../src/contracts/rule.js";
@@ -2910,18 +2912,25 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
       }
       assert.ok(st.deliveryReadiness && typeof st.deliveryReadiness.escapeFormulasDefault === "boolean");
 
-      // P1-1: unit-mix quarantine-only case exposes canApprove=false & canQuarantine=true and rejects APPROVED
-      const unitCase = st.cases.find((c) => (c.findingId ?? "").includes("unit-mix"));
-      assert.ok(unitCase, "expected unit-mix finding on 指标值");
-      assert.equal((unitCase as StudioCaseSummary & { canApprove?: boolean }).canApprove, false);
-      assert.equal((unitCase as StudioCaseSummary & { canQuarantine?: boolean }).canQuarantine, true);
-      const illegalApproveRes = await fetch(`${studio.url}/api/cases/${encodeURIComponent(unitCase.caseId)}/decide`, {
+      // P1-1: redundant unit-mix is deduplicated into metric-mix, and quarantine-only dup-pk case exposes canApprove=false & canQuarantine=true and rejects APPROVED
+      const metricMixCase = st.cases.find((c) => c.findingId === "nonai-metric-mix-指标值");
+      assert.ok(metricMixCase, "expected metric-mix finding on 指标值");
+      assert.equal(
+        st.cases.some((c) => (c.findingId ?? "").includes("unit-mix")),
+        false,
+        "redundant unit-mix finding must be suppressed when metric-mix covers 指标值",
+      );
+      const quarantineOnlyCase = st.cases.find((c) => (c.findingId ?? "").startsWith("nonai-dup-pk-"));
+      assert.ok(quarantineOnlyCase, "expected quarantine-only dup-pk finding on record_id");
+      assert.equal((quarantineOnlyCase as StudioCaseSummary & { canApprove?: boolean }).canApprove, false);
+      assert.equal((quarantineOnlyCase as StudioCaseSummary & { canQuarantine?: boolean }).canQuarantine, true);
+      const illegalApproveRes = await fetch(`${studio.url}/api/cases/${encodeURIComponent(quarantineOnlyCase.caseId)}/decide`, {
         method: "POST",
         headers: sessHeaders,
         body: JSON.stringify({
           to: "APPROVED",
           sourceSha256: st.sourceSha256,
-          caseVersion: unitCase.caseVersion,
+          caseVersion: quarantineOnlyCase.caseVersion,
         }),
       });
       assert.equal(illegalApproveRes.status, 400);
@@ -3230,13 +3239,27 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
       assert.equal(initRes.status, 200);
       const initJson = (await initRes.json()) as {
         ok: boolean;
-        data: { mode: string; hasApiKey: boolean; apiKeyMasked: string; presets: Array<{ id: string }> };
+        data: {
+          mode: string;
+          modelId: string;
+          hasApiKey: boolean;
+          apiKeyMasked: string;
+          presets: Array<{ id: string; label: string; endpoint: string; modelId: string }>;
+        };
       };
       assert.equal(initJson.ok, true);
       assert.equal(initJson.data.mode, "offline");
+      assert.equal(initJson.data.modelId, "deepseek-flash");
       assert.equal(initJson.data.hasApiKey, false);
       assert.equal(initJson.data.apiKeyMasked, "");
       assert.ok(initJson.data.presets.length >= 4);
+      const deepseekPreset = initJson.data.presets.find((p) => p.id === "deepseek-api");
+      assert.ok(deepseekPreset, "deepseek-api preset must exist");
+      assert.equal(deepseekPreset.modelId, "deepseek-flash");
+      assert.ok(deepseekPreset.label.includes("V4.1-Flash-1017"));
+      const localCompatPreset = initJson.data.presets.find((p) => p.id === "local-openai-compat");
+      assert.ok(localCompatPreset, "local-openai-compat preset must exist");
+      assert.equal(localCompatPreset.modelId, "deepseek-flash");
 
       // 2. Connectivity test in offline mode MUST fail closed before probing
       const offlineTestRes = await fetch(`${studio.url}/api/settings/llm/test`, {
@@ -3361,6 +3384,1495 @@ describe("Studio W2-A backend upgrades & deferred Wave 1 fixes", () => {
       if (!process.env.DATACLINIC_API_KEY?.trim()) {
         assert.equal(clearJson.data.hasApiKey, false);
       }
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists Studio settings (.studio-settings.json 0600), supports allowCustomEndpoint opt-in, rejects cross-mode conflicts, and probes scanMode", async () => {
+    const dir = makeTempDir("studio-settings-persist-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const probeCalls: Array<{
+      endpoint: string;
+      modelId: string;
+      mode: string;
+      allowCustomEndpoint?: boolean;
+    }> = [];
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({
+        runsDir,
+        llmConnectivityProbe: async (input) => {
+          probeCalls.push(input);
+          return { reachable: true, status: 200, latencyMs: 9, discoveredModels: [input.modelId] };
+        },
+      });
+      const hdrs = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+      };
+
+      // 1. Cross-mode mismatch (distill=redacted, scan=local-llm, public endpoint) must be rejected on save
+      const crossBad = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          mode: "redacted",
+          defaultPrivacyMode: "local-llm",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-flash",
+        }),
+      });
+      assert.equal(crossBad.status, 422);
+
+      // 2. Custom non-domestic gateway rejected without opt-in, allowed with allowCustomEndpoint: true
+      const deniedCustom = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          mode: "redacted",
+          defaultPrivacyMode: "redacted",
+          allowCustomEndpoint: false,
+          endpoint: "https://opencode.ai/zen/go/v1",
+          modelId: "deepseek-v4.1-flash",
+        }),
+      });
+      assert.equal(deniedCustom.status, 422);
+
+      // 3. Probe with distill offline + scan redacted succeeds and passes allowCustomEndpoint
+      const scanOnlyProbe = await fetch(`${studio.url}/api/settings/llm/test`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          mode: "offline",
+          defaultPrivacyMode: "redacted",
+          allowCustomEndpoint: true,
+          endpoint: "https://opencode.ai/zen/go/v1",
+          modelId: "deepseek-v4.1-flash",
+        }),
+      });
+      assert.equal(scanOnlyProbe.status, 200);
+      assert.equal(probeCalls.length, 1);
+      assert.equal(probeCalls[0]?.mode, "redacted");
+      assert.equal(probeCalls[0]?.allowCustomEndpoint, true);
+
+      // 4. Save both LLM + gateway settings -> persisted in .studio-settings.json (0600)
+      const saveLlm = await fetch(`${studio.url}/api/settings/llm`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          mode: "redacted",
+          defaultPrivacyMode: "redacted",
+          allowCustomEndpoint: true,
+          endpoint: "https://opencode.ai/zen/go/v1",
+          modelId: "deepseek-v4.1-flash",
+          apiKey: "sk-custom-opencode-1234",
+        }),
+      });
+      assert.equal(saveLlm.status, 200);
+      const saveGw = await fetch(`${studio.url}/api/settings/gateway`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ maxRows: 35, maxOffset: 80 }),
+      });
+      assert.equal(saveGw.status, 200);
+
+      const settingsFile = path.join(runsDir, ".studio-settings.json");
+      assert.ok(fs.existsSync(settingsFile), ".studio-settings.json must be written to runsDir");
+      assert.equal(fs.statSync(settingsFile).mode & 0o777, 0o600);
+
+      await studio.close();
+      studio = null;
+
+      // 5. Fresh Studio server hydrates settings from disk without leaking plaintext secret
+      studio = await startStudioServer({ runsDir });
+      const hydratedLlm = (await (
+        await fetch(`${studio.url}/api/settings/llm`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).json()) as {
+        data: {
+          mode: string;
+          defaultPrivacyMode: string;
+          allowCustomEndpoint: boolean;
+          endpoint: string;
+          modelId: string;
+          hasApiKey: boolean;
+          apiKeyMasked: string;
+          complianceValid: boolean;
+        };
+      };
+      assert.equal(hydratedLlm.data.mode, "redacted");
+      assert.equal(hydratedLlm.data.defaultPrivacyMode, "redacted");
+      assert.equal(hydratedLlm.data.allowCustomEndpoint, true);
+      assert.equal(hydratedLlm.data.endpoint, "https://opencode.ai/zen/go/v1");
+      assert.equal(hydratedLlm.data.modelId, "deepseek-v4.1-flash");
+      assert.equal(hydratedLlm.data.hasApiKey, true);
+      assert.equal(hydratedLlm.data.apiKeyMasked, "sk-***1234");
+      assert.equal(hydratedLlm.data.complianceValid, true);
+
+      const hydratedStateText = await (
+        await fetch(`${studio.url}/api/state`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).text();
+      assert.equal(hydratedStateText.includes("sk-custom-opencode-1234"), false);
+      const hydratedState = JSON.parse(hydratedStateText) as {
+        gatewayConfig?: { maxRows: number; maxOffset: number };
+      };
+      assert.equal(hydratedState.gatewayConfig?.maxRows, 35);
+      assert.equal(hydratedState.gatewayConfig?.maxOffset, 80);
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports equal multi-table upload staging (X-Upload-Role: table), peer cross-table diagnosis, grouped /api/runs, and POST /api/session/switch-table", async () => {
+    const dir = makeTempDir("studio-equal-multitable-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({ runsDir });
+      const tokHdr = { "X-Studio-Token": studio.sessionToken };
+
+      const stationsCsv = "station_id,city\nS1,杭州\nS2,宁波\nS3,温州\n";
+      const ordersCsv = "order_id,station_id,amount\nO1,S1,100\nO2,S999,200\n";
+
+      const up1 = (await (
+        await fetch(`${studio.url}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            ...tokHdr,
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Role": "table",
+            "X-Filename": encodeURIComponent("stations.csv"),
+          },
+          body: stationsCsv,
+        })
+      ).json()) as { ok: boolean; data: { runId: string; storedName: string; filename: string } };
+      assert.equal(up1.ok, true);
+
+      const up2 = (await (
+        await fetch(`${studio.url}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            ...tokHdr,
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Role": "table",
+            "X-Run-Id": up1.data.runId,
+            "X-Filename": encodeURIComponent("orders.csv"),
+          },
+          body: ordersCsv,
+        })
+      ).json()) as { ok: boolean; data: { runId: string; storedName: string; filename: string } };
+      assert.equal(up2.ok, true);
+      assert.equal(up2.data.runId, up1.data.runId);
+
+      const openRes = (await (
+        await fetch(`${studio.url}/api/session/open`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "upload",
+            runId: up1.data.runId,
+            tables: [
+              { storedName: up1.data.storedName, filename: up1.data.filename },
+              { storedName: up2.data.storedName, filename: up2.data.filename },
+            ],
+            privacyMode: "offline",
+            strategy: "non-ai",
+          }),
+        })
+      ).json()) as {
+        ok: boolean;
+        data: {
+          runId: string;
+          sourceFile: string;
+          tableGroup: {
+            groupId: string;
+            activeRunId: string;
+            tables: Array<{ runId: string; fileName: string; relationCount: number }>;
+          };
+        };
+      };
+      assert.equal(openRes.ok, true);
+      assert.equal(openRes.data.sourceFile, "stations.csv");
+      assert.equal(openRes.data.tableGroup.tables.length, 2);
+      const t1RunId = openRes.data.tableGroup.tables[0].runId;
+      const t2RunId = openRes.data.tableGroup.tables[1].runId;
+      assert.notEqual(t1RunId, t2RunId);
+
+      const s1 = (await (await fetch(`${studio.url}/api/state`, { headers: tokHdr })).json()) as {
+        sourceFile: string;
+        referenceTables: Array<{ sourceFile: string }>;
+        tableGroup: { activeRunId: string; tables: Array<{ runId: string; fileName: string }> };
+      };
+      assert.equal(s1.sourceFile, "stations.csv");
+      assert.equal(s1.referenceTables[0]?.sourceFile, "orders.csv");
+      assert.equal(s1.tableGroup.activeRunId, t1RunId);
+
+      // Switch to orders.csv and verify its own findings, peer ref, and compiled gate
+      const swRes = (await (
+        await fetch(`${studio.url}/api/session/switch-table`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({ runId: t2RunId }),
+        })
+      ).json()) as { ok: boolean; data: { sourceFile: string; runId: string } };
+      assert.equal(swRes.ok, true);
+      assert.equal(swRes.data.sourceFile, "orders.csv");
+      assert.equal(swRes.data.runId, t2RunId);
+
+      const s2 = (await (await fetch(`${studio.url}/api/state`, { headers: tokHdr })).json()) as {
+        sourceFile: string;
+        gateAvailable: boolean;
+        referenceTables: Array<{ sourceFile: string }>;
+        cases: Array<{ findingId?: string }>;
+        tableGroup: { activeRunId: string; tables: Array<{ runId: string; fileName: string }> };
+      };
+      assert.equal(s2.sourceFile, "orders.csv");
+      assert.equal(s2.gateAvailable, true);
+      assert.equal(s2.referenceTables[0]?.sourceFile, "stations.csv");
+      assert.ok(s2.cases.some((c) => String(c.findingId || "").includes("nonai-xtab-")));
+      assert.equal(s2.tableGroup.activeRunId, t2RunId);
+
+      // GET /api/runs collapses group members into 1 summary entry
+      const runsRes = (await (
+        await fetch(`${studio.url}/api/runs`, { headers: tokHdr })
+      ).json()) as {
+        data: { runs: Array<{ runId: string; groupSize?: number; groupFiles?: string[] }> };
+      };
+      assert.equal(runsRes.data.runs.length, 1);
+      assert.equal(runsRes.data.runs[0]?.groupSize, 2);
+      assert.deepEqual(runsRes.data.runs[0]?.groupFiles, ["stations.csv", "orders.csv"]);
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies /chat/completions during POST /api/settings/llm/test even when GET /models returns 200", async () => {
+    const dir = makeTempDir("studio-probe-completions-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    let rejectCompletions = true;
+    let lastChatUserAgent = "";
+    const mockGateway = http.createServer((req, res) => {
+      if (req.url === "/v1/models" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }] }));
+        return;
+      }
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        lastChatUserAgent = String(req.headers["user-agent"] ?? "");
+        if (rejectCompletions) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Request is missing x-opencode-session" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "cmpl-1", choices: [{ message: { role: "assistant", content: "ok" } }] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockGateway.listen(0, "127.0.0.1", resolve));
+    const addr = mockGateway.address();
+    assert.ok(addr && typeof addr === "object");
+    const mockEndpoint = `http://127.0.0.1:${addr.port}/v1`;
+
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({ runsDir });
+      const hdrs = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+      };
+
+      // When /models returns 200 but /chat/completions returns 400, connectivity probe must report NOT reachable
+      const failProbe = (await (
+        await fetch(`${studio.url}/api/settings/llm/test`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({
+            mode: "redacted",
+            defaultPrivacyMode: "redacted",
+            endpoint: mockEndpoint,
+            modelId: "deepseek-v4.1-flash",
+            apiKey: "sk-local-mock",
+          }),
+        })
+      ).json()) as { data: { reachable: boolean; status: number; message: string; discoveredModels?: string[] } };
+      assert.equal(failProbe.data.reachable, false);
+      assert.equal(failProbe.data.status, 400);
+      assert.ok(failProbe.data.message.includes("x-opencode-session"));
+      assert.deepEqual(failProbe.data.discoveredModels, ["deepseek-v4.1-flash"]);
+      assert.match(lastChatUserAgent, /^DataClinic\//);
+
+      // Once /chat/completions succeeds, connectivity probe succeeds and carries discoveredModels
+      rejectCompletions = false;
+      const okProbe = (await (
+        await fetch(`${studio.url}/api/settings/llm/test`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({
+            mode: "redacted",
+            defaultPrivacyMode: "redacted",
+            endpoint: mockEndpoint,
+            modelId: "deepseek-v4.1-flash",
+            apiKey: "sk-local-mock",
+          }),
+        })
+      ).json()) as { data: { reachable: boolean; status: number; message: string; discoveredModels?: string[] } };
+      assert.equal(okProbe.data.reachable, true);
+      assert.equal(okProbe.data.status, 200);
+      assert.ok(okProbe.data.message.includes("/chat/completions"));
+      assert.deepEqual(okProbe.data.discoveredModels, ["deepseek-v4.1-flash"]);
+    } finally {
+      await studio?.close();
+      await new Promise<void>((resolve) => mockGateway.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams and inspects >80MB tables via X-Upload-Role: table and /api/sources/inspect-path cleanly without hitting 50MB limit", async () => {
+    const dir = makeTempDir("studio-80mb-upload-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const bigCsvPath = path.join(dir, "wide_82mb.csv");
+    const linePayload = `1,${"A".repeat(8188)}\n`;
+    const repeatChunk = Buffer.from(linePayload.repeat(128), "utf8"); // ~1 MiB chunk
+    const fd = fs.openSync(bigCsvPath, "w");
+    try {
+      fs.writeSync(fd, "id,payload\n");
+      for (let i = 0; i < 82; i += 1) {
+        fs.writeSync(fd, repeatChunk);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    const stat = fs.statSync(bigCsvPath);
+    assert.ok(stat.size > 80 * 1024 * 1024, `Expected >80MB fixture, got ${stat.size} bytes`);
+
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({ runsDir });
+      const tokHdr = { "X-Studio-Token": studio.sessionToken };
+
+      // 1. /api/sources/inspect-path validates 82MB CSV header via 4KB head read quickly
+      const inspectRes = (await (
+        await fetch(`${studio.url}/api/sources/inspect-path`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({ path: bigCsvPath }),
+        })
+      ).json()) as { ok: boolean; data: { filename: string; format: string; sizeBytes: number } };
+      assert.equal(inspectRes.ok, true);
+      assert.equal(inspectRes.data.filename, "wide_82mb.csv");
+      assert.equal(inspectRes.data.format, "csv");
+      assert.equal(inspectRes.data.sizeBytes, stat.size);
+
+      // 2. Streaming octet-stream upload >80MB succeeds with default limit
+      const streamReqInit = {
+        method: "POST",
+        headers: {
+          ...tokHdr,
+          "Content-Type": "application/octet-stream",
+          "X-Upload-Role": "table",
+          "X-Filename": encodeURIComponent("wide_82mb.csv"),
+          "Content-Length": String(stat.size),
+        },
+        duplex: "half",
+        body: Readable.toWeb(fs.createReadStream(bigCsvPath)),
+      } as unknown as RequestInit;
+      const streamRes = await fetch(`${studio.url}/api/sources/upload`, streamReqInit);
+      assert.equal(streamRes.status, 200, "Default studio upload limit must allow >80MB tables");
+      const upJson = (await streamRes.json()) as {
+        ok: boolean;
+        data: { runId: string; storedName: string; sizeBytes: number; format: string };
+      };
+      assert.equal(upJson.ok, true);
+      assert.equal(upJson.data.format, "csv");
+      assert.equal(upJson.data.sizeBytes, stat.size);
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes X-Studio-Token gated /api/session/raw-rows, /raw-source download, and /open-source while keeping /api/state redacted", async () => {
+    const dir = makeTempDir("studio-raw-viewer-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const rawCsvPath = path.join(dir, "contacts_full.csv");
+    const csvLines = [
+      "id,姓名,手机号,部门,状态",
+      "R1,张三,13812345678,研发部,正常",
+      "R2,李四,13900001111,财务部,待核",
+      "R3,王五,13788889999,市场部,正常",
+      "R4,赵六,13655556666,运营部,停用",
+    ];
+    fs.writeFileSync(rawCsvPath, csvLines.join("\n") + "\n", "utf8");
+
+    const openCalls: Array<{ filePath: string; action: string }> = [];
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({
+        runsDir,
+        openLocalFileImpl: (filePath, action) => {
+          openCalls.push({ filePath, action });
+        },
+      });
+      const tokHdr = { "X-Studio-Token": studio.sessionToken };
+
+      const openRes = (await (
+        await fetch(`${studio.url}/api/session/open`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "path",
+            path: rawCsvPath,
+            privacyMode: "offline",
+            strategy: "non-ai",
+          }),
+        })
+      ).json()) as { ok: boolean; data: { runId: string } };
+      assert.equal(openRes.ok, true);
+
+      // 1. /api/state stays strictly PII-redacted
+      const stateRaw = await (await fetch(`${studio.url}/api/state`, { headers: tokHdr })).text();
+      assert.equal(stateRaw.includes("13812345678"), false, "/api/state must remain redacted");
+
+      // 2. Unauthenticated raw-rows request must be rejected with 403
+      const noAuth = await fetch(`${studio.url}/api/session/raw-rows`);
+      assert.equal(noAuth.status, 403);
+
+      // 3. Authenticated /api/session/raw-rows paginates, filters by keyword q, and supports rowId jump
+      const page1 = (await (
+        await fetch(`${studio.url}/api/session/raw-rows?offset=0&limit=2`, { headers: tokHdr })
+      ).json()) as {
+        ok: boolean;
+        data: {
+          totalRows: number;
+          filteredRows: number;
+          columns: string[];
+          excludedColumns: string[];
+          hasLocalFile: boolean;
+          rows: Array<Record<string, unknown>>;
+        };
+      };
+      assert.equal(page1.ok, true);
+      assert.equal(page1.data.totalRows, 4);
+      assert.equal(page1.data.rows.length, 2);
+      assert.equal(page1.data.rows[0]?.["手机号"], "13812345678");
+      assert.ok(page1.data.columns.includes("状态"));
+      assert.equal(page1.data.hasLocalFile, true);
+
+      const searchRes = (await (
+        await fetch(`${studio.url}/api/session/raw-rows?q=${encodeURIComponent("市场部")}`, { headers: tokHdr })
+      ).json()) as { ok: boolean; data: { filteredRows: number; rows: Array<Record<string, unknown>> } };
+      assert.equal(searchRes.ok, true);
+      assert.equal(searchRes.data.filteredRows, 1);
+      assert.equal(searchRes.data.rows[0]?.["姓名"], "王五");
+
+      const jumpRes = (await (
+        await fetch(`${studio.url}/api/session/raw-rows?rowId=4&limit=2`, { headers: tokHdr })
+      ).json()) as { ok: boolean; data: { offset: number; rows: Array<Record<string, unknown>> } };
+      assert.equal(jumpRes.data.offset, 3);
+      assert.equal(jumpRes.data.rows[0]?.id, "R4");
+
+      // 4. /api/session/raw-source streams exact original bytes
+      const dlRes = await fetch(`${studio.url}/api/session/raw-source`, { headers: tokHdr });
+      assert.equal(dlRes.status, 200);
+      assert.equal(await dlRes.text(), fs.readFileSync(rawCsvPath, "utf8"));
+
+      // 5. /api/session/open-source dispatches local open & reveal hooks safely
+      const openFileRes = (await (
+        await fetch(`${studio.url}/api/session/open-source`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "open" }),
+        })
+      ).json()) as { ok: boolean; data: { action: string; filename: string } };
+      assert.equal(openFileRes.ok, true);
+      assert.equal(openCalls.length, 1);
+      assert.equal(openCalls[0]?.action, "open");
+      assert.equal(path.basename(openCalls[0]?.filePath ?? ""), "contacts_full.csv");
+
+      // 6. DuckDB raw_immutable_snapshot fallback works when ws is omitted in manifestPath mode
+      await studio.close();
+      studio = await startStudioServer({
+        manifestPath: path.join(runsDir, openRes.data.runId, "cases_manifest.json"),
+        outDir: path.join(runsDir, openRes.data.runId),
+        runsDir: path.join(runsDir, openRes.data.runId),
+      });
+      const fallbackRaw = (await (
+        await fetch(`${studio.url}/api/session/raw-rows?offset=1&limit=2`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).json()) as { ok: boolean; data: { totalRows: number; rows: Array<Record<string, unknown>> } };
+      assert.equal(fallbackRaw.ok, true);
+      assert.equal(fallbackRaw.data.totalRows, 4);
+      assert.equal(fallbackRaw.data.rows[0]?.["姓名"], "李四");
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps persisted custom modelId and distillMode across CLI startup, historical run loading, and switch-table", async () => {
+    const dir = makeTempDir("studio-model-persist-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvA = path.join(dir, "orders_a.csv");
+    const csvB = path.join(dir, "orders_b.csv");
+    fs.writeFileSync(csvA, "order_id,amount\nA1,10\nA2,20\n", "utf8");
+    fs.writeFileSync(csvB, "order_id,status\nA1,ok\nA2,hold\n", "utf8");
+
+    // Seed a historical offline/deepseek-flash run and persisted custom settings
+    const preStudio = await startStudioServer({
+      runsDir,
+      distillMode: "offline",
+      modelId: "deepseek-flash",
+    });
+    let histRunId = "";
+    try {
+      const preOpen = (await (
+        await fetch(`${preStudio.url}/api/session/open`, {
+          method: "POST",
+          headers: { "X-Studio-Token": preStudio.sessionToken, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "path",
+            path: csvA,
+            privacyMode: "offline",
+            strategy: "non-ai",
+          }),
+        })
+      ).json()) as { ok: boolean; data: { runId: string } };
+      assert.equal(preOpen.ok, true);
+      histRunId = preOpen.data.runId;
+    } finally {
+      await preStudio.close();
+    }
+
+    const settingsFile = path.join(runsDir, ".studio-settings.json");
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        schema: "dataclinic.studio-settings/v1",
+        llm: {
+          defaultPrivacyMode: "redacted",
+          defaultDistillMode: "redacted",
+          defaultModelId: "custom-model-v4",
+          endpointOverride: "https://opencode.ai/zen/go/v1",
+          allowCustomEndpoint: true,
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. Real CLI startup without --model/--distill-mode must honor .studio-settings.json
+    const cliChild = spawn(
+      process.execPath,
+      ["--no-warnings", "--import", "tsx/esm", "src/cli.ts", "studio", "--runs-dir", runsDir, "--port", "0"],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, DATACLINIC_BASE_URL: "", DATACLINIC_API_KEY: "" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let cliUrl = "";
+    let cliStderr = "";
+    try {
+      cliUrl = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`CLI studio startup timeout; stderr=${cliStderr}`)), 15_000);
+        let buf = "";
+        cliChild.stdout?.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const m = buf.match(/https?:\/\/127\.0\.0\.1:\d+/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(m[0]);
+          }
+        });
+        cliChild.stderr?.on("data", (chunk: Buffer) => {
+          cliStderr += chunk.toString("utf8");
+        });
+        cliChild.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`CLI studio exited early (${code}): ${cliStderr}`));
+        });
+      });
+
+      const cliHtml = await (await fetch(`${cliUrl}/`)).text();
+      const cliTokenMatch = cliHtml.match(/"sessionToken"\s*:\s*"([^"]+)"/);
+      assert.ok(cliTokenMatch?.[1], "CLI Studio HTML must embed sessionToken");
+      const cliHeaders = { "X-Studio-Token": cliTokenMatch[1] };
+
+      const cliSettingsRes = (await (await fetch(`${cliUrl}/api/settings/llm`, { headers: cliHeaders })).json()) as {
+        ok: boolean;
+        data: { modelId: string; distillMode: string; defaultPrivacyMode: string; allowCustomEndpoint: boolean };
+      };
+      assert.equal(cliSettingsRes.ok, true);
+      assert.equal(cliSettingsRes.data.modelId, "custom-model-v4");
+      assert.equal(cliSettingsRes.data.distillMode, "redacted");
+      assert.equal(cliSettingsRes.data.defaultPrivacyMode, "redacted");
+      assert.equal(cliSettingsRes.data.allowCustomEndpoint, true);
+    } finally {
+      cliChild.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          cliChild.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        cliChild.once("exit", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+
+    // 2. Opening a historical offline/deepseek-flash run and switching multi-table runs must not degrade saved settings
+    const studio = await startStudioServer({ runsDir });
+    const tokHdr = { "X-Studio-Token": studio.sessionToken };
+    try {
+      const openHist = (await (
+        await fetch(`${studio.url}/api/session/open`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "run", runId: histRunId }),
+        })
+      ).json()) as { ok: boolean };
+      assert.equal(openHist.ok, true);
+
+      const afterHistLlm = (await (await fetch(`${studio.url}/api/settings/llm`, { headers: tokHdr })).json()) as {
+        ok: boolean;
+        data: { modelId: string; distillMode: string };
+      };
+      assert.equal(afterHistLlm.data.modelId, "custom-model-v4");
+      assert.equal(afterHistLlm.data.distillMode, "redacted");
+
+      const upA = (await (
+        await fetch(`${studio.url}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            ...tokHdr,
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Role": "table",
+            "X-Filename": encodeURIComponent("orders_a.csv"),
+          },
+          body: fs.readFileSync(csvA),
+        })
+      ).json()) as { ok: boolean; data: { runId: string; storedName: string; filename: string } };
+      assert.equal(upA.ok, true);
+
+      const upB = (await (
+        await fetch(`${studio.url}/api/sources/upload`, {
+          method: "POST",
+          headers: {
+            ...tokHdr,
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Role": "table",
+            "X-Run-Id": upA.data.runId,
+            "X-Filename": encodeURIComponent("orders_b.csv"),
+          },
+          body: fs.readFileSync(csvB),
+        })
+      ).json()) as { ok: boolean; data: { runId: string; storedName: string; filename: string } };
+      assert.equal(upB.ok, true);
+
+      const openMulti = (await (
+        await fetch(`${studio.url}/api/session/open`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "upload",
+            runId: upA.data.runId,
+            tables: [
+              { storedName: upA.data.storedName, filename: upA.data.filename },
+              { storedName: upB.data.storedName, filename: upB.data.filename },
+            ],
+            privacyMode: "offline",
+            strategy: "non-ai",
+          }),
+        })
+      ).json()) as { ok: boolean; data: { tableGroup?: { tables: Array<{ runId: string }> } } };
+      assert.equal(openMulti.ok, true);
+      const secondRunId = openMulti.data.tableGroup?.tables?.[1]?.runId;
+      assert.ok(secondRunId);
+
+      const switchRes = (await (
+        await fetch(`${studio.url}/api/session/switch-table`, {
+          method: "POST",
+          headers: { ...tokHdr, "Content-Type": "application/json" },
+          body: JSON.stringify({ runId: secondRunId }),
+        })
+      ).json()) as { ok: boolean; data: { llmConfig?: { modelId: string; distillMode: string } } };
+      assert.equal(switchRes.ok, true);
+      const afterSwitchLlm = (await (await fetch(`${studio.url}/api/settings/llm`, { headers: tokHdr })).json()) as {
+        ok: boolean;
+        data: { modelId: string; distillMode: string };
+      };
+      assert.equal(afterSwitchLlm.data.modelId, "custom-model-v4");
+      assert.equal(afterSwitchLlm.data.distillMode, "redacted");
+      if (switchRes.data.llmConfig) {
+        assert.equal(switchRes.data.llmConfig.modelId, "custom-model-v4");
+        assert.equal(switchRes.data.llmConfig.distillMode, "redacted");
+      }
+
+      const persisted = JSON.parse(fs.readFileSync(settingsFile, "utf8")) as {
+        llm: { defaultModelId: string; defaultDistillMode: string };
+      };
+      assert.equal(persisted.llm.defaultModelId, "custom-model-v4");
+      assert.equal(persisted.llm.defaultDistillMode, "redacted");
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports POST /api/settings/llm/models discovery (>12 deduped/sorted models) and retains discoveredModels when /chat/completions fails", async () => {
+    const dir = makeTempDir("studio-llm-models-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const gateway = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        const rawModels = [
+          "zeta-model",
+          "alpha-model",
+          "alpha-model",
+          "",
+          "deepseek-v4.1-flash",
+          ...Array.from({ length: 13 }, (_, idx) => `m-${String(idx + 1).padStart(2, "0")}`),
+        ];
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: rawModels.map((id) => ({ id })) }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let rawBody = "";
+        req.on("data", (c: Buffer) => {
+          rawBody += c.toString("utf8");
+        });
+        req.on("end", () => {
+          const parsed = JSON.parse(rawBody || "{}") as { model?: string };
+          if (parsed.model === "deepseek-v4.1-flash") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "cmpl_ok", choices: [{ message: { content: "ok" } }] }));
+            return;
+          }
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: `unknown model ${parsed.model ?? ""}` } }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => gateway.listen(0, "127.0.0.1", () => resolve()));
+    const addr = gateway.address();
+    assert.ok(addr && typeof addr === "object");
+    const endpoint = `http://127.0.0.1:${addr.port}/v1`;
+
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({ runsDir });
+      const tokHdr = { "X-Studio-Token": studio.sessionToken };
+      const jsonHeaders = { ...tokHdr, "Content-Type": "application/json" };
+
+      // Offline mode blocks outbound model discovery
+      const offlineRes = await fetch(`${studio.url}/api/settings/llm/models`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ mode: "offline", endpoint }),
+      });
+      assert.equal(offlineRes.status, 422);
+      const offlineJson = (await offlineRes.json()) as { ok: boolean; error: { code: string } };
+      assert.equal(offlineJson.error.code, "OUTBOUND_BLOCKED");
+
+      // Valid local-llm gateway fetches all 16 unique sorted models even without pre-filled modelId
+      const modelsRes = (await (
+        await fetch(`${studio.url}/api/settings/llm/models`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ mode: "local-llm", endpoint, apiKey: "sk-local-probe", modelId: "" }),
+        })
+      ).json()) as {
+        ok: boolean;
+        data: { reachable: boolean; models: string[]; status: number };
+      };
+      assert.equal(modelsRes.ok, true);
+      assert.equal(modelsRes.data.reachable, true);
+      assert.equal(modelsRes.data.status, 200);
+      assert.equal(modelsRes.data.models.length, 16);
+      assert.equal(modelsRes.data.models[0], "alpha-model");
+      assert.equal(modelsRes.data.models[15], "zeta-model");
+      assert.ok(modelsRes.data.models.includes("deepseek-v4.1-flash"));
+
+      // When /models succeeds but /chat/completions rejects bad modelId, discoveredModels are preserved
+      const failTestRes = (await (
+        await fetch(`${studio.url}/api/settings/llm/test`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            mode: "local-llm",
+            endpoint,
+            apiKey: "sk-local-probe",
+            modelId: "bad-model",
+          }),
+        })
+      ).json()) as {
+        ok: boolean;
+        data: { reachable: boolean; status: number; discoveredModels?: string[]; message?: string };
+      };
+      assert.equal(failTestRes.ok, true);
+      assert.equal(failTestRes.data.reachable, false);
+      assert.equal(failTestRes.data.status, 400);
+      assert.equal(failTestRes.data.discoveredModels?.length, 16);
+      assert.ok(failTestRes.data.discoveredModels?.includes("deepseek-v4.1-flash"));
+
+      // Selecting discovered model and saving persists across server restart
+      const saveRes = (await (
+        await fetch(`${studio.url}/api/settings/llm`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            mode: "local-llm",
+            defaultPrivacyMode: "local-llm",
+            endpoint,
+            apiKey: "sk-local-probe",
+            modelId: "deepseek-v4.1-flash",
+          }),
+        })
+      ).json()) as { ok: boolean; data: { modelId: string } };
+      assert.equal(saveRes.ok, true);
+      assert.equal(saveRes.data.modelId, "deepseek-v4.1-flash");
+
+      await studio.close();
+      studio = await startStudioServer({ runsDir });
+      const reloaded = (await (
+        await fetch(`${studio.url}/api/settings/llm`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).json()) as {
+        ok: boolean;
+        data: { modelId: string; distillMode: string };
+      };
+      assert.equal(reloaded.ok, true);
+      assert.equal(reloaded.data.modelId, "deepseek-v4.1-flash");
+      assert.equal(reloaded.data.distillMode, "local-llm");
+    } finally {
+      await studio?.close();
+      await new Promise<void>((resolve) => gateway.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("populates multi-column rowCells from finding columns in trialDiffs while excluding sensitive columns", async () => {
+    const dir = makeTempDir("studio-rowcells-diff-");
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "patent_check.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,手机号,申请号,申请日",
+        "P1,13911112222,CN201210457743.2,2011-05-12",
+        "P2,13933334444,CN202010000001.1,2020-03-01",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: csvPath });
+    const outDir = path.join(runsDir, "run_patent");
+    const manifestPath = path.join(outDir, "cases_manifest.json");
+    fs.mkdirSync(outDir, { recursive: true });
+    let studio: StudioServerHandle | null = null;
+    try {
+      const finding = await ws.verifyDraft({
+        id: "ai-appno-vs-filing-date",
+        kind: "constraint_ref",
+        tier: "hypothesis",
+        severity: "high",
+        columns: ["申请号", "申请日"],
+        title: "申请号内嵌年份与申请日矛盾",
+        selector: { type: "sql", query: "SELECT id FROM dataset WHERE 申请号 = 'CN201210457743.2'" },
+        rootCause: "申请号编码年份（2012）晚于申请日年份（2011）。",
+        suggestion: "移入隔离表待核。",
+      });
+      const gateCases = buildGateCaseFiles(ws.profile, [finding], {
+        autoApproveDeterministic: false,
+        autoQuarantineConflicts: false,
+      });
+      const studioCases = toStudioCases(gateCases);
+      writeManifest(manifestPath, studioCases);
+
+      studio = await startStudioServer({
+        runsDir,
+        outDir,
+        manifestPath,
+        sourcePath: csvPath,
+        ws,
+        findings: [finding],
+        port: 0,
+      });
+      const ev = (await (
+        await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).json()) as {
+        ok: boolean;
+        data: {
+          view: {
+            trialDiffs?: Array<{
+              column?: string;
+              rowCells?: Record<string, unknown>;
+            }>;
+          };
+        };
+      };
+      assert.equal(ev.ok, true);
+      const td = ev.data.view.trialDiffs?.[0];
+      assert.ok(td?.rowCells, "Quarantine trialDiffs must carry structured rowCells");
+      assert.equal(td.column, "申请号 / 申请日");
+      assert.equal(td.rowCells?.["申请号"], "CN201210457743.2");
+      assert.equal(td.rowCells?.["申请日"], "2011-05-12");
+      assert.equal("手机号" in (td.rowCells ?? {}), false, "Sensitive phone column must stay excluded from rowCells");
+      assert.equal(JSON.stringify(ev).includes("13911112222"), false);
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes lock-free GET /api/progress with sanitized scan/compile logs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-studio-progress-"));
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "progress_sample.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "id,score,note",
+        "1,10,ok",
+        "2,20.0,ok",
+        "3,30,暂无信息",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let studio: StudioServerHandle | null = null;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0 });
+      const initRes = await fetch(`${studio.url}/api/progress`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      assert.equal(initRes.status, 200);
+      const initJson = (await initRes.json()) as {
+        ok: boolean;
+        data: { active: boolean; status: string; percent: number; logs: unknown[] };
+      };
+      assert.equal(initJson.ok, true);
+      assert.equal(initJson.data.status, "idle");
+      assert.equal(initJson.data.active, false);
+      assert.equal(initJson.data.percent, 0);
+
+      const openRes = await fetch(`${studio.url}/api/session/open`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": studio.sessionToken,
+        },
+        body: JSON.stringify({ mode: "path", path: csvPath, strategy: "non-ai", privacyMode: "offline" }),
+      });
+      assert.equal(openRes.status, 200);
+      const openJson = (await openRes.json()) as {
+        ok: boolean;
+        data: { sessionId: string };
+      };
+      const sessHeaders = {
+        "Content-Type": "application/json",
+        "X-Studio-Token": studio.sessionToken,
+        "X-Studio-Session-Id": openJson.data.sessionId,
+      };
+
+      const afterScanRes = await fetch(`${studio.url}/api/progress`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const afterScanJson = (await afterScanRes.json()) as {
+        ok: boolean;
+        data: {
+          active: boolean;
+          kind?: string;
+          status: string;
+          percent: number;
+          detailLabel: string;
+          logs: Array<{ seq: number; time: string; message: string }>;
+        };
+      };
+      assert.equal(afterScanJson.data.status, "done");
+      assert.equal(afterScanJson.data.active, false);
+      assert.equal(afterScanJson.data.kind, "scan");
+      assert.equal(afterScanJson.data.percent, 100);
+      assert.ok(afterScanJson.data.logs.length >= 2);
+      const scanDump = JSON.stringify(afterScanJson.data);
+      assert.equal(scanDump.includes(dir), false, "Progress logs must scrub local directory paths");
+      assert.equal(scanDump.includes(os.homedir()), false, "Progress logs must scrub user home directory");
+
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: sessHeaders,
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(compileRes.status, 200);
+
+      const afterCompileRes = await fetch(`${studio.url}/api/progress`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const afterCompileJson = (await afterCompileRes.json()) as {
+        ok: boolean;
+        data: {
+          kind?: string;
+          status: string;
+          percent: number;
+          stepTotal: number;
+          logs: Array<{ message: string }>;
+        };
+      };
+      assert.equal(afterCompileJson.data.status, "done");
+      assert.equal(afterCompileJson.data.kind, "compile");
+      assert.equal(afterCompileJson.data.percent, 100);
+      assert.equal(afterCompileJson.data.stepTotal, 4);
+      assert.ok(
+        afterCompileJson.data.logs.some((l) => l.message.includes("DuckDB") || l.message.includes("编译")),
+      );
+      assert.ok(afterCompileJson.data.logs.some((l) => l.message.includes("行守恒通过")));
+    } finally {
+      await studio?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns numeric rawRowId and scrubbed normalSamples in case evidence while omitting them from /api/state", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-studio-normal-rows-"));
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "patent_pubno.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "数据主键,联系人手机,公司序号,公开公告号",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0001,13800000001,bbbbbbbbbbbbbbbbbbbbbbbbbbbb0001,CN112345678A",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0002,13800000002,bbbbbbbbbbbbbbbbbbbbbbbbbbbb0002,CN300809847",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0003,13800000003,bbbbbbbbbbbbbbbbbbbbbbbbbbbb0003,CN101109339",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0004,13800000004,bbbbbbbbbbbbbbbbbbbbbbbbbbbb0004,CN213456789U",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0005,13800000005,bbbbbbbbbbbbbbbbbbbbbbbbbbbb0005,CN109876543B",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: csvPath });
+    const outDir = path.join(runsDir, "run_patent_pubno");
+    const manifestPath = path.join(outDir, "cases_manifest.json");
+    fs.mkdirSync(outDir, { recursive: true });
+    let studio: StudioServerHandle | null = null;
+    try {
+      const finding = await ws.verifyDraft({
+        id: "ai-patent-pubno-kind",
+        kind: "constraint_ref",
+        tier: "hypothesis",
+        severity: "high",
+        columns: ["公开公告号"],
+        title: "公开公告号缺失公开种类代码",
+        selector: {
+          type: "sql",
+          query: "SELECT 数据主键 FROM dataset WHERE 公开公告号 IN ('CN300809847', 'CN101109339')",
+        },
+        rootCause: "公开公告号缺少末尾公开种类字母。",
+        suggestion: "移入隔离表待核。",
+      });
+      const gateCases = buildGateCaseFiles(ws.profile, [finding], {
+        autoApproveDeterministic: false,
+        autoQuarantineConflicts: false,
+      });
+      const studioCases = toStudioCases(gateCases);
+      writeManifest(manifestPath, studioCases);
+
+      studio = await startStudioServer({
+        runsDir,
+        outDir,
+        manifestPath,
+        sourcePath: csvPath,
+        ws,
+        findings: [finding],
+        port: 0,
+      });
+
+      const stateRes = await fetch(`${studio.url}/api/state`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const stateJson = (await stateRes.json()) as {
+        hasSession: boolean;
+        cases: Array<Record<string, unknown>>;
+      };
+      assert.equal(stateJson.hasSession, true);
+      assert.equal(stateJson.cases[0]?.normalSamples, undefined, "/api/state must omit normalSamples");
+      assert.equal(stateJson.cases[0]?.conflictSamples, undefined, "/api/state must omit conflictSamples");
+      assert.equal(JSON.stringify(stateJson).includes("1380000000"), false, "/api/state must not leak plaintext phones");
+
+      const evRes = await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const evJson = (await evRes.json()) as {
+        ok: boolean;
+        data: {
+          view: {
+            trialDiffs?: Array<{ rowId?: unknown; rawRowId?: number; rowCells?: Record<string, unknown> }>;
+            normalSamples?: Array<Record<string, unknown>>;
+          };
+        };
+      };
+      assert.equal(evJson.ok, true);
+      const td0 = evJson.data.view.trialDiffs?.[0];
+      assert.equal(td0?.rawRowId, 2);
+      assert.equal(td0?.rowCells?.["公开公告号"], "CN300809847");
+      const normals = evJson.data.view.normalSamples ?? [];
+      assert.equal(normals.length, 3);
+      assert.deepEqual(
+        normals.map((r) => r._row_id),
+        [1, 4, 5],
+      );
+      assert.equal(normals[0]?.["公开公告号"], "CN112345678A");
+      assert.equal(normals[0]?.["联系人手机"], "[REDACTED]");
+      const serialized = JSON.stringify(evJson);
+      for (const phone of ["13800000001", "13800000002", "13800000003", "13800000004", "13800000005"]) {
+        assert.equal(serialized.includes(phone), false, `Plaintext phone ${phone} must never leak`);
+      }
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes pre-masked person columns to fail-closed exclusion while keeping company names visible in Studio", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-studio-premasked-"));
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "patent_open_masked.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "数据主键,公司名称,发明人,申请人,公开公告号",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0001,浙江**********,陈**,杭州********,CN112345678A",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0002,杭州************,王**,浙江**********,CN300809847",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaa0003,杭州****************,李**,宁波**********,CN213456789U",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: csvPath });
+    const outDir = path.join(runsDir, "run_premasked");
+    const manifestPath = path.join(outDir, "cases_manifest.json");
+    fs.mkdirSync(outDir, { recursive: true });
+    let studio: StudioServerHandle | null = null;
+    try {
+      const finding = await ws.verifyDraft({
+        id: "pat-pubno-kind-2",
+        kind: "constraint_ref",
+        tier: "hypothesis",
+        severity: "high",
+        columns: ["公开公告号"],
+        title: "公开公告号缺失公开种类代码",
+        selector: {
+          type: "sql",
+          query: "SELECT 数据主键 FROM dataset WHERE 公开公告号 = 'CN300809847'",
+        },
+        rootCause: "公开公告号缺少末尾种类字母。",
+        suggestion: "移入隔离表待核。",
+      });
+      const gateCases = buildGateCaseFiles(ws.profile, [finding], {
+        autoApproveDeterministic: false,
+        autoQuarantineConflicts: false,
+      });
+      const studioCases = toStudioCases(gateCases);
+      writeManifest(manifestPath, studioCases);
+
+      studio = await startStudioServer({
+        runsDir,
+        outDir,
+        manifestPath,
+        sourcePath: csvPath,
+        ws,
+        findings: [finding],
+        port: 0,
+      });
+
+      const preStateRes = await fetch(`${studio.url}/api/state`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const preState = (await preStateRes.json()) as { sessionId?: string };
+      const compileRes = await fetch(`${studio.url}/api/compile`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": studio.sessionToken,
+          ...(preState.sessionId ? { "X-Studio-Session-Id": preState.sessionId } : {}),
+        },
+        body: JSON.stringify({ allowPending: true }),
+      });
+      assert.equal(compileRes.status, 200);
+
+      const stateRes = await fetch(`${studio.url}/api/state`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const stateJson = (await stateRes.json()) as {
+        excludedColumns?: string[];
+        tablePreview?: {
+          excludedColumns?: string[];
+          rawRedactedRows?: Array<Record<string, unknown>>;
+        };
+        columnSummaries?: Array<{
+          name: string;
+          privacyDisposition: string;
+          privacyReasons: string[];
+        }>;
+      };
+      assert.deepEqual(stateJson.excludedColumns, ["发明人", "申请人"]);
+      assert.deepEqual(stateJson.tablePreview?.excludedColumns, ["发明人", "申请人"]);
+      assert.equal(stateJson.tablePreview?.rawRedactedRows?.[0]?.["公司名称"], "浙江**********");
+      assert.equal(stateJson.tablePreview?.rawRedactedRows?.[0]?.["发明人"], "[物理剥离]");
+
+      const byCol = new Map((stateJson.columnSummaries ?? []).map((c) => [c.name, c]));
+      assert.equal(byCol.get("公司名称")?.privacyDisposition, "safe");
+      assert.ok(byCol.get("公司名称")?.privacyReasons[0]?.includes("源表已前置星号脱敏"));
+      assert.equal(byCol.get("发明人")?.privacyDisposition, "excluded");
+      assert.ok(byCol.get("发明人")?.privacyReasons[0]?.includes("列规则命中 (NAME)"));
+      assert.equal(byCol.get("申请人")?.privacyDisposition, "excluded");
+
+      const evRes = await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      const evJson = (await evRes.json()) as {
+        ok: boolean;
+        data: {
+          view: {
+            conflictSamples?: Array<Record<string, unknown>>;
+            normalSamples?: Array<Record<string, unknown>>;
+          };
+        };
+      };
+      assert.equal(evJson.ok, true);
+      assert.equal(evJson.data.view.conflictSamples?.[0]?.["公司名称"], "杭州************");
+      assert.equal(evJson.data.view.normalSamples?.[0]?.["公司名称"], "浙江**********");
+    } finally {
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves non-PII 订单号 in redacted trialDiffs without <PHONE> false-positive and gates ?revealRaw=1 strictly to local loopback", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dataclinic-studio-reveal-raw-"));
+    const runsDir = path.join(dir, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const csvPath = path.join(dir, "orders_notes.csv");
+    fs.writeFileSync(
+      csvPath,
+      [
+        "record_id,订单号,指标名称,联系电话,备注",
+        "R101,13800238001,营收(万元),13900002001,常规巡检通过",
+        "R102,13800238002,增长率(%),13900002002,常规巡检通过",
+        "R118,13800238018,营收(万元),13900002018,复核联系赵明轩 13900008888",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ws = await createWorkspace({ sourcePath: csvPath });
+    const outDir = path.join(runsDir, "run_reveal_raw");
+    const manifestPath = path.join(outDir, "cases_manifest.json");
+    fs.mkdirSync(outDir, { recursive: true });
+    let studio: StudioServerHandle | null = null;
+    let remoteStudio: StudioServerHandle | null = null;
+    try {
+      const finding = await ws.verifyDraft({
+        id: "ai-note-phone-leak",
+        kind: "field_pollution",
+        tier: "hypothesis",
+        severity: "high",
+        columns: ["备注", "联系电话", "订单号"],
+        title: "备注列残留联系电话等手机号PII",
+        selector: {
+          type: "sql",
+          query: "SELECT record_id FROM dataset WHERE record_id = 'R118'",
+        },
+        rootCause: "备注列出现手机号文本，建议隔离。",
+        suggestion: "移入隔离表待核。",
+      });
+      const gateCases = buildGateCaseFiles(ws.profile, [finding], {
+        autoApproveDeterministic: false,
+        autoQuarantineConflicts: false,
+      });
+      const studioCases = toStudioCases(gateCases);
+      writeManifest(manifestPath, studioCases);
+
+      studio = await startStudioServer({
+        runsDir,
+        outDir,
+        manifestPath,
+        sourcePath: csvPath,
+        ws,
+        findings: [finding],
+        port: 0,
+      });
+
+      // 1. Default redacted evidence keeps 订单号 untouched (no <PHONE> false positive) and strips 备注/联系电话
+      const redactedRes = await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      assert.equal(redactedRes.status, 200);
+      const redactedJson = (await redactedRes.json()) as {
+        ok: boolean;
+        data: {
+          view: {
+            rawUnmasked?: boolean;
+            trialDiffs?: Array<{ rawRowId?: number; rowCells?: Record<string, unknown> }>;
+            normalSamples?: Array<Record<string, unknown>>;
+          };
+        };
+      };
+      assert.equal(redactedJson.ok, true);
+      assert.equal(redactedJson.data.view.rawUnmasked, undefined);
+      const redTd0 = redactedJson.data.view.trialDiffs?.[0];
+      assert.equal(redTd0?.rawRowId, 3);
+      assert.equal(redTd0?.rowCells?.["订单号"], "13800238018", "isNonPiiColumn 订单号 must not turn into <PHONE>");
+      assert.equal("备注" in (redTd0?.rowCells ?? {}), false);
+      assert.equal("联系电话" in (redTd0?.rowCells ?? {}), false);
+      assert.equal(redactedJson.data.view.normalSamples?.[0]?.["备注"], "[REDACTED]");
+      const redRaw = JSON.stringify(redactedJson);
+      for (const secret of ["赵明轩", "13900008888", "13900002018", "13900002001", "常规巡检通过"]) {
+        assert.equal(redRaw.includes(secret), false, `Default redacted view leaked ${secret}`);
+      }
+
+      // 2. Local loopback ?revealRaw=1 reveals full unmasked 备注/联系电话/订单号 for the operator
+      const rawRes = await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence?revealRaw=1`, {
+        headers: { "X-Studio-Token": studio.sessionToken },
+      });
+      assert.equal(rawRes.status, 200);
+      const rawJson = (await rawRes.json()) as {
+        ok: boolean;
+        data: {
+          view: {
+            rawUnmasked?: boolean;
+            trialDiffs?: Array<{ rawRowId?: number; rowCells?: Record<string, unknown> }>;
+            normalSamples?: Array<Record<string, unknown>>;
+          };
+        };
+      };
+      assert.equal(rawJson.ok, true);
+      assert.equal(rawJson.data.view.rawUnmasked, true);
+      const rawTd0 = rawJson.data.view.trialDiffs?.[0];
+      assert.equal(rawTd0?.rowCells?.["备注"], "复核联系赵明轩 13900008888");
+      assert.equal(rawTd0?.rowCells?.["联系电话"], "13900002018");
+      assert.equal(rawTd0?.rowCells?.["订单号"], "13800238018");
+      assert.equal(rawJson.data.view.normalSamples?.[0]?.["备注"], "常规巡检通过");
+
+      // 3. Redacted cache must remain unaffected even after ?revealRaw=1 was called
+      const redactedAgainJson = (await (
+        await fetch(`${studio.url}/api/cases/${studioCases[0].caseId}/evidence`, {
+          headers: { "X-Studio-Token": studio.sessionToken },
+        })
+      ).json()) as { ok: boolean; data: { view: { rawUnmasked?: boolean } } };
+      assert.equal(redactedAgainJson.data.view.rawUnmasked, undefined);
+      assert.equal(JSON.stringify(redactedAgainJson).includes("13900008888"), false);
+
+      // 4. allowNonLoopback: true blocks ?revealRaw=1 fail-closed
+      remoteStudio = await startStudioServer({
+        runsDir,
+        outDir,
+        manifestPath,
+        sourcePath: csvPath,
+        ws,
+        findings: [finding],
+        allowNonLoopback: true,
+        port: 0,
+      });
+      const blockedRes = await fetch(`${remoteStudio.url}/api/cases/${studioCases[0].caseId}/evidence?revealRaw=1`, {
+        headers: { "X-Studio-Token": remoteStudio.sessionToken },
+      });
+      assert.equal(blockedRes.status, 403);
+      const blockedJson = (await blockedRes.json()) as { ok: boolean; error: { code: string } };
+      assert.equal(blockedJson.ok, false);
+      assert.equal(blockedJson.error.code, "CAPABILITY_REQUIRED");
+      assert.equal(JSON.stringify(blockedJson).includes("13900008888"), false);
+    } finally {
+      await remoteStudio?.close();
+      await studio?.close();
+      await ws.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes token-protected task diagnostics and structured progress/event logs for local testing", async () => {
+    const dir = makeTempDir("dataclinic-studio-debug-api-");
+    const runsDir = path.join(dir, "runs");
+    let studio: StudioServerHandle | undefined;
+    try {
+      studio = await startStudioServer({ runsDir, port: 0, disableAutoNer: true });
+      const authHeaders = { "X-Studio-Token": studio.sessionToken };
+
+      const unauthorized = await fetch(`${studio.url}/api/debug/status`);
+      assert.equal(unauthorized.status, 403, "debug endpoints must remain behind the Studio token");
+
+      const statusRes = await fetch(`${studio.url}/api/debug/status`, { headers: authHeaders });
+      assert.equal(statusRes.status, 200);
+      const statusBody = (await statusRes.json()) as {
+        ok: boolean;
+        data: {
+          schema: string;
+          task: { status: string; diagnostic: unknown };
+          endpoints: string[];
+        };
+      };
+      assert.equal(statusBody.ok, true);
+      assert.equal(statusBody.data.schema, "dataclinic.studio.debug-status/v1");
+      assert.equal(statusBody.data.task.status, "idle");
+      assert.equal(statusBody.data.task.diagnostic, null);
+      assert.ok(statusBody.data.endpoints.includes("GET /api/debug/progress"));
+      assert.ok(statusBody.data.endpoints.includes("GET /api/logs?scope=events&limit=100"));
+
+      const progressRes = await fetch(`${studio.url}/api/debug/progress`, { headers: authHeaders });
+      const progressBody = (await progressRes.json()) as {
+        ok: boolean;
+        data: { schema: string; progress: { taskId: string | null; logs: unknown[] } };
+      };
+      assert.equal(progressRes.status, 200);
+      assert.equal(progressBody.data.schema, "dataclinic.studio.debug-progress/v1");
+      assert.equal(progressBody.data.progress.taskId, null);
+
+      const logsRes = await fetch(`${studio.url}/api/logs?scope=progress&limit=20`, { headers: authHeaders });
+      const logsBody = (await logsRes.json()) as {
+        ok: boolean;
+        data: { schema: string; scope: string; logs: unknown[]; diagnostic: unknown };
+      };
+      assert.equal(logsRes.status, 200);
+      assert.equal(logsBody.data.schema, "dataclinic.studio.logs/v1");
+      assert.equal(logsBody.data.scope, "progress");
+      assert.deepEqual(logsBody.data.logs, []);
+      assert.equal(logsBody.data.diagnostic, null);
+
+      const invalidScope = await fetch(`${studio.url}/api/logs?scope=unknown`, { headers: authHeaders });
+      assert.equal(invalidScope.status, 400);
     } finally {
       await studio?.close();
       fs.rmSync(dir, { recursive: true, force: true });

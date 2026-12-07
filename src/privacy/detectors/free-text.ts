@@ -5,6 +5,7 @@ import {
   PLACEHOLDER_EXACT_RE,
   columnKind,
   freeTextColumn,
+  isMaskedValue,
   isNonPiiColumn,
   isNonPiiScalarValue,
   isPrivacySentinel,
@@ -39,6 +40,7 @@ function isTechnicalOrScalarSample(sample: string): boolean {
   const s = sample.trim();
   if (!s) return true;
   if (isNonPiiScalarValue(s)) return true;
+  if (/\*{2,}/.test(s) && isMaskedValue(s) && !PERSONAL_CONTEXT_CUE_RE.test(s)) return true;
   if (ISO_OR_CN_DATE_RE.test(s)) return true;
   if (URL_SCALAR_RE.test(s)) return true;
   if (WKT_GEOM_RE.test(s)) return true;

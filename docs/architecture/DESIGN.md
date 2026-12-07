@@ -1,7 +1,7 @@
 # DataClinic 架构与实现设计文档（v0.3 重构方案）
 
-> 状态：设计定稿（待执行）  
-> 模块划分与契约已由 [GOLDEN_SKELETON.md](./GOLDEN_SKELETON.md) 接管；本文的规则原语、哈希链字段和 Studio 接口细节仍然有效，两者冲突时以黄金骨架为准。  
+> 状态：**v0.3 历史重构基线设计稿（已冻结归档）**  
+> 现行 `v0.4.0` 架构唯一事实源已由 [GOLDEN_SKELETON.md](./GOLDEN_SKELETON.md) 与 [contracts.md](../contracts.md) 全面接管（包括默认 `DataClinic Next` / `studio-next` 工作台、`dataclinic mcp-http` 可计量网关、三档字段级脱敏策略与 27 测试文件 / 318 项测试基线）；本文仅作为早期架构演进参考保留。  
 > 适用仓库：`https://github.com/DynamaxVV/DataClinic.git`（当前主仓目录 `DataClinic/`）  
 > 目标：在保留既有可靠底座的前提下，剥离低收益多 Agent 诊断与双前端包袱，落地「本地只读数据编译闸门 + 受限规则回测飞轮 + 哈希链防篡改凭证 + 伴生本地审查台」。
 
@@ -77,7 +77,7 @@ flowchart TB
 - `@mariozechner/pi-agent-core`、`@mariozechner/pi-ai`、`typebox`（仅服务单 Agent 诊断的有界工具调用循环与 `submit_finding` 参数校验；`--mode offline` 下不加载网络调用）
 - Node 24 内置模块（`node:sqlite`、`node:http`、`node:crypto`、`fetch`）
 
-**为什么只留单 Agent**：Yamibo 100 题黄金集实测，`single:deepseek` 召回 53.3%、`non-ai` 33.3%，两者精确率均为 100%、干净样本误报率均为 0；`lenses+critic` 消耗约 124 万输入 Token、耗时 659s，召回仍停在 33.3%，`single+critic` 反而把召回压回 33.3%。多视角与 Critic 是负收益，单 Agent 是唯一有实测增益的 AI 环节。
+**为什么只留单 Agent**：早期 100 题领域黄金集消融实测，`single:deepseek` 召回 53.3%、`non-ai` 33.3%，两者精确率均为 100%、干净样本误报率均为 0；`lenses+critic` 消耗约 124 万输入 Token、耗时 659s，召回仍停在 33.3%，`single+critic` 反而把召回压回 33.3%。多视角与 Critic 是负收益，单 Agent 是唯一有实测增益的 AI 环节。
 
 ---
 
@@ -118,7 +118,7 @@ DataClinic/
 │   │   ├── read-only-server.ts   # 升级：透出 chain_head_hash / rules_version / 混指标护栏
 │   │   └── metering.ts           # 复用：调用计量账本
 │   └── studio/
-│       ├── server.ts             # 新增（参考 Yamibo server.ts）：零依赖 HTTP API + SSE
+│       ├── server.ts             # 新增：零依赖 HTTP API + SSE
 │       └── index.html            # 新增：极简单页交互审查台
 └── tests/
     ├── ingest-checks.test.ts     # 魔数/编码/全空列/全行重复/时间倒挂/科学计数法/混指标
@@ -134,7 +134,7 @@ DataClinic/
 - 旧静态前端：`ui/`、`observablehq.config.js`、`src/ui-data.ts`、`scripts/prepare-ui-cache.ts`
 - 多视角与对抗复核实验：`src/strategies/ma-lenses.ts`、`with-critic.ts`、`tests/critic.test.ts`，以及 `bench.ts` 中 `lenses` / `+critic` 分支（实测结论保留在 README 与 2.3 节）
 - **保留不归档**：`src/strategies/single-agent.ts`（迁至 `src/inspect/agent-scan.ts`）、`src/llm.ts`、`src/merger.ts`、`src/trace.ts`
-- 历史特定领域与本地杂项：`plugins/yamibo/`、`runs/`、误放在仓库根目录的 `92cdaf49-2573-4a95-a783-3f01c9de889b.pbtxt` 与 `antigravity_brain_92cdaf49/`
+- 历史特定领域与本地杂项：`runs/` 与早期实验插件目录
 
 ### 3.3 跨工作目录职责边界
 
@@ -142,8 +142,7 @@ DataClinic/
 |---|---|---|
 | `./`（`DataClinic/`） | 唯一主开发仓（推送 `DynamaxVV/DataClinic.git`） | 核心开发与测试 |
 | `../第五元素创新赛` | 赛事资料与 31 套真实 CSV 样本（`data_poster/`、`data_extra/`） | **绝对只读**，严禁改写源表 |
-| `../Yamibo数据清理` | 参考资产（复用 `src/ui/server.ts` HTTP+SSE 架构模式） | 只读参考，不产生跨仓代码依赖 |
-| `../Yamibo` | 原始历史目录 | 不涉及、不修改 |
+| 本地缓存与运行产物（`runs/`） | 单次接诊快照与编译输出 | Git 忽略，不进入代码仓 |
 
 ---
 
@@ -354,7 +353,7 @@ export type ClinicRule =
 
 ### 5.6 Local Studio 本地交互台与前后端契约（`src/studio/`）
 
-复用 `../Yamibo数据清理/src/ui/server.ts` 的零依赖 `node:http` + JSON + SSE 骨架，保证前后端彻底解耦——前端队友可直接消费以下稳定接口，无需修改引擎内核：
+采用零依赖 `node:http` + JSON + SSE 骨架，保证前后端彻底解耦——前端队友可直接消费以下稳定接口，无需修改引擎内核：
 
 | 方法与路径 | 请求体 / 参数 | 核心返回 |
 |---|---|---|
@@ -414,5 +413,5 @@ flowchart LR
 ## 7. 开工前待最终确认项
 
 1. **归档分支策略**：是否确认先将当前工作区完整保存至本地分支 `archive/v0.2-legacy`（不推送远端），再在 `master` 执行瘦身重构并推送 `https://github.com/DynamaxVV/DataClinic.git`？
-2. **默认境内 LLM 端点**：实测规则提炼时，优先默认走现有本地转发 `http://127.0.0.1:3425/v1`，还是优先预置阿里云百炼 / 火山方舟端点配置模板（均通过环境变量切换，未配置时自动走离线模板兜底）？
+2. **默认境内 LLM 端点**：实测规则提炼时，优先支持本地回环私有模型网关与阿里云百炼 / 火山方舟 / DeepSeek 等境内合规端点配置模板（均通过环境变量切换，未配置时自动走离线模板兜底）？
 3. **赛场快照对齐（12 月 4 日执行）**：开赛拿到组委会 2026-10-06 官方快照与封装 API 文档后，第一时间填入 `src/ingest/api-fetcher.ts` 并全量重算所有演示表数字。

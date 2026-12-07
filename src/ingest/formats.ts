@@ -62,10 +62,15 @@ export interface ParsedTable {
   availableSheets?: string[];
 }
 
-const ZIP_ENTRY_LIMIT = 64 * 1024 * 1024;
-const ZIP_TOTAL_LIMIT = 128 * 1024 * 1024;
+const ZIP_META_ENTRY_LIMIT = 64 * 1024 * 1024;
+const ZIP_DATA_ENTRY_LIMIT = 256 * 1024 * 1024;
+const ZIP_TOTAL_LIMIT = 512 * 1024 * 1024;
 const ZIP_COUNT_LIMIT = 10_000;
 interface ZipEntry { flags: number; method: number; compressed: number; size: number; offset: number; crc: number }
+
+function isXlsxDataXmlEntry(name: string): boolean {
+  return /^xl\/(?:worksheets\/[^/]+\.xml|sharedStrings\.xml)$/i.test(name);
+}
 
 class XlsxArchive {
   private readonly entries = new Map<string, ZipEntry>();
@@ -108,7 +113,8 @@ class XlsxArchive {
       }
       if (this.entries.has(name)) throw new Error(`Invalid XLSX ZIP: duplicate entry ${name}`);
       total += size;
-      if (total > ZIP_TOTAL_LIMIT || (/\.xml(?:\.rels)?$/i.test(name) && size > ZIP_ENTRY_LIMIT)) {
+      const entryCap = isXlsxDataXmlEntry(name) ? ZIP_DATA_ENTRY_LIMIT : ZIP_META_ENTRY_LIMIT;
+      if (total > ZIP_TOTAL_LIMIT || (/\.xml(?:\.rels)?$/i.test(name) && size > entryCap)) {
         throw new Error("XLSX ZIP decompressed size exceeds limit");
       }
       if ((flags & 1) !== 0 || (method !== 0 && method !== 8)) throw new Error("Invalid XLSX ZIP: encrypted or unsupported compression");
@@ -134,7 +140,8 @@ class XlsxArchive {
     const start = p + 30 + nameLength + extraLength, end = start + entry.compressed;
     if (end > this.centralOffset || this.raw.subarray(p + 30, p + 30 + nameLength).toString("utf8") !== name ||
         this.raw.readUInt16LE(p + 6) !== entry.flags || this.raw.readUInt16LE(p + 8) !== entry.method) throw new Error("Invalid XLSX ZIP entry bounds or header");
-    const cap = Math.min(ZIP_ENTRY_LIMIT, ZIP_TOTAL_LIMIT - this.expanded);
+    const entryCap = isXlsxDataXmlEntry(name) ? ZIP_DATA_ENTRY_LIMIT : ZIP_META_ENTRY_LIMIT;
+    const cap = Math.min(entryCap, ZIP_TOTAL_LIMIT - this.expanded);
     if (entry.size > cap) throw new Error("XLSX ZIP decompressed size exceeds limit");
     let data: Buffer;
     try {
@@ -595,13 +602,70 @@ export function readRegularFile(sourcePath: string): Buffer {
   } finally { fs.closeSync(fd); }
 }
 
+function readFileHeadBytes(sourcePath: string, maxBytes: number): { head: Buffer; fileSize: number } {
+  if (!fs.statSync(sourcePath).isFile()) throw new Error(`Table source is not a regular file: ${sourcePath}`);
+  const fd = fs.openSync(sourcePath, "r");
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`Table source is not a regular file: ${sourcePath}`);
+    const len = Math.min(st.size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    let offset = 0;
+    while (offset < len) {
+      const n = fs.readSync(fd, buf, offset, len - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { head: offset === len ? buf : buf.subarray(0, offset), fileSize: st.size };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function validateParquetFileHeaderAndFooter(sourcePath: string): void {
+  if (!fs.statSync(sourcePath).isFile()) throw new Error(`Table source is not a regular file: ${sourcePath}`);
+  const fd = fs.openSync(sourcePath, "r");
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`Table source is not a regular file: ${sourcePath}`);
+    if (st.size < 12) {
+      throw new Error("Invalid Parquet file: expected PAR1 magic bytes and a valid footer length");
+    }
+    const magicBuf = Buffer.allocUnsafe(4);
+    const tailBuf = Buffer.allocUnsafe(8);
+    if (fs.readSync(fd, magicBuf, 0, 4, 0) !== 4 || fs.readSync(fd, tailBuf, 0, 8, st.size - 8) !== 8) {
+      throw new Error("Invalid Parquet file: expected PAR1 magic bytes and a valid footer length");
+    }
+    if (
+      magicBuf.toString("ascii") !== "PAR1" ||
+      tailBuf.subarray(4).toString("ascii") !== "PAR1" ||
+      tailBuf.readUInt32LE(0) > st.size - 12
+    ) {
+      throw new Error("Invalid Parquet file: expected PAR1 magic bytes and a valid footer length");
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export async function inspectTableSource(sourcePath: string): Promise<TableSourceInspection> {
   const absSource = path.resolve(sourcePath);
-  const raw = readRegularFile(absSource);
-  const declared = detectDeclaredTableFormat(absSource);
-  const format = declared === "xlsx" ? declared : validateTableSource(raw, absSource);
-  const sheets = format === "xlsx" ? workbook(new XlsxArchive(raw)).sheets.map((sheet) => sheet.name) : [];
-  return { sourcePath: absSource, format, sheets, ...(sheets.length ? { defaultSheet: sheets[0] } : {}) };
+  if (path.extname(absSource).toLowerCase() === ".xls") {
+    throw new Error("Legacy binary .xls (Excel 97-2003) is not supported; convert to .xlsx or UTF-8 .csv.");
+  }
+  const format = detectDeclaredTableFormat(absSource);
+  if (format === "xlsx") {
+    const raw = readRegularFile(absSource);
+    const sheets = workbook(new XlsxArchive(raw)).sheets.map((sheet) => sheet.name);
+    return { sourcePath: absSource, format, sheets, ...(sheets.length ? { defaultSheet: sheets[0] } : {}) };
+  }
+  if (format === "parquet") {
+    validateParquetFileHeaderAndFooter(absSource);
+    return { sourcePath: absSource, format, sheets: [] };
+  }
+  const { head } = readFileHeadBytes(absSource, 4096);
+  assertTextTableBuffer(head, absSource);
+  return { sourcePath: absSource, format, sheets: [] };
 }
 
 export function formatParquetValue(value: unknown): string | null {

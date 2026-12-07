@@ -138,6 +138,11 @@ class MiniElement {
     return this.attributes.has(name) ? this.attributes.get(name)! : null;
   }
 
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "class") this.classList.syncFromString("");
+  }
+
   appendChild(child: MiniElement): MiniElement {
     child.parentNode = this;
     this.children.push(child);
@@ -331,6 +336,31 @@ async function makeSampleReplayPayload() {
 }
 
 describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
+  it("highlights only visible differences within each duplicate-key conflict", () => {
+    const html = renderStudioHtml({ sessionToken: "tok-test" });
+    const code = html.match(/function conflictComparison\([\s\S]*?\n  \}/)?.[0];
+    assert.ok(code);
+    const compare = vm.runInNewContext("(" + code + ")") as (
+      finding: unknown, rows: Array<Record<string, unknown>>,
+    ) => { all: Set<string>; forRow: (row: Record<string, unknown>) => Set<string> } | null;
+    const rows = [
+      { _row_id: 1, id: "A", capacity: "120", status: "open", secret: "[已脱敏]" },
+      { _row_id: 2, id: "A", capacity: "180", status: "open", secret: "可见" },
+      { _row_id: 3, id: "B", capacity: "20", status: "open" },
+      { _row_id: 4, id: "B", capacity: "20", status: "closed" },
+      { _row_id: 5, id: "***", capacity: "1" },
+      { _row_id: 6, id: "***", capacity: "2" },
+      { _row_id: 7, id: "C", capacity: "99" },
+    ];
+    const result = compare({ findingId: "nonai-dup-pk-id", columns: ["id"] }, rows)!;
+    assert.deepEqual(Array.from(result.forRow(rows[0])), ["capacity"]);
+    assert.deepEqual(Array.from(result.forRow(rows[2])), ["status"]);
+    assert.deepEqual(Array.from(result.forRow(rows[4])), []);
+    assert.deepEqual(Array.from(result.forRow(rows[6])), []);
+    assert.deepEqual(Array.from(result.all).sort(), ["capacity", "status"]);
+    assert.equal(compare({ findingId: "other", columns: ["id"] }, rows), null);
+  });
+
   it("enforces zero external URLs, zero innerHTML/document.write, zero /Users/, strict CSP, and preserved invariants", () => {
     const studioHtml = renderStudioHtml({ sessionToken: "tok-upgrade-test" });
     assertZeroExternalAndUnsafeDom(studioHtml, "Studio HTML");
@@ -338,15 +368,78 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(studioHtml.includes("default-src 'none'"));
     assert.ok(studioHtml.includes('id="presenter-toggle"'));
     assert.ok(studioHtml.includes('id="active-sheet-select"'));
-    assert.ok(studioHtml.includes("高危待裁（YOUR CALL）"));
-    assert.ok(studioHtml.includes("确定性自动归一"));
+    assert.ok(studioHtml.includes("待人工裁决"));
+    assert.ok(studioHtml.includes("已处理（自动通过 / 已裁决）"));
     assert.ok(studioHtml.includes("查看出域 JSON"));
-    assert.ok(studioHtml.includes("复制 mcp.json"));
+    assert.ok(studioHtml.includes("复制当前格式配置"));
+    assert.ok(studioHtml.includes('id="mcp-format-select"'));
+    assert.ok(studioHtml.includes("Cherry Studio"));
+    assert.ok(studioHtml.includes("Claude / Cursor / Windsurf"));
+    assert.ok(studioHtml.includes("Codex · TOML"));
+    assert.ok(studioHtml.includes("VS Code · servers"));
+    assert.ok(studioHtml.includes('apiJson("/api/mcp-config?format=ready")'));
+    assert.ok(studioHtml.includes("配置仍含占位符，已阻止复制"));
+    assert.ok(studioHtml.includes("MCP 由 AI 客户端独立拉起和关闭"));
+    assert.ok(studioHtml.includes("MCP 由 AI 客户端拉起和关闭"));
+    assert.equal(
+      studioHtml.includes('class="code-pre" id="mcp-preview-code">{"mcpServers"'),
+      false,
+      "primary MCP preview must never start with a sanitized placeholder config",
+    );
     assert.ok(studioHtml.includes("一键验真"));
     assert.ok(studioHtml.includes("导出离线校验 Replay"));
     assert.equal(studioHtml.includes("导出签名 Replay"), false, "must not claim asymmetric signature on SHA-256 integrity replay");
     assert.doesNotMatch(studioHtml, /transition\s*:\s*all\b/i, "CSS must not use transition: all");
     assert.ok(studioHtml.includes("prefers-reduced-motion: reduce"));
+
+    // Verify DeepSeek-V4.1-Flash-1017 model preset datalist, desktop card alignment, and 3-step workflow UI
+    assert.ok(studioHtml.includes('list="settings-model-presets"'));
+    assert.ok(studioHtml.includes('id="settings-model-presets"'));
+    assert.ok(studioHtml.includes('value="deepseek-flash"'));
+    assert.ok(studioHtml.includes('value="deepseek-ai/DeepSeek-V4.1-Flash-1017"'));
+    assert.match(studioHtml, /\.launcher-deck\s*\{[^}]*align-items:\s*stretch;/s);
+    assert.match(studioHtml, /\.app\s*\{[^}]*height:\s*100vh;[^}]*overflow:\s*hidden;/s);
+    assert.match(studioHtml, /\.queue-panel\s*\{[^}]*overflow-y:\s*auto;/s);
+    assert.match(studioHtml, /\.detail-panel\s*\{[^}]*overflow:\s*hidden;/s);
+    assert.match(studioHtml, /\.detail-quick-card\s*>\s*\.table-wrap\s*\{[^}]*overflow:\s*auto;/s);
+    assert.match(studioHtml, /\.actions-bar\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(148px,\s*1fr\)\);/s);
+    assert.match(studioHtml, /\.decision-btn\s*\{[^}]*min-height:\s*40px;[^}]*white-space:\s*nowrap;/s);
+    assert.match(studioHtml, /\.detail-footer\s*\{[^}]*container-type:\s*inline-size;/s);
+    assert.match(studioHtml, /@container\s*\(max-width:\s*780px\)\s*\{[\s\S]*?\.decision-btn-reject\s*\{\s*grid-column:\s*1\s*\/\s*-1;/);
+    assert.match(studioHtml, /\.rule-preview\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
+    assert.match(studioHtml, /\.rule-preview-detail-body\s*\{[^}]*max-height:\s*min\(25vh,\s*250px\);[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto;/s);
+    assert.match(studioHtml, /\.diff-box\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;[^}]*white-space:\s*pre-wrap;/s);
+    assert.match(studioHtml, /\.decision-btn-reject\s*\{\s*grid-column:\s*1\s*\/\s*-1;/s);
+    assert.ok(studioHtml.includes('id: "reject-and-distill-case-btn"'));
+    assert.ok(studioHtml.includes("回测证据与规则 JSON · "));
+    assert.match(studioHtml, /\.detail-normal-card\s*\{[^}]*min-height:\s*min\(220px,\s*32vh\);[^}]*max-height:\s*min\(46vh,\s*380px\);/s);
+    assert.match(studioHtml, /\.detail-panel\.normal-compare-mode\s+\.detail-footer\s*\{[^}]*display:\s*none;/s);
+    assert.match(studioHtml, /\.detail-panel\.normal-compare-mode\s+\.detail-normal-card\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*max-height:\s*none;/s);
+    assert.match(studioHtml, /#detail-pane-evidence\s*\{[^}]*overflow-y:\s*auto;/s);
+    assert.ok(studioHtml.includes("支持多表联合 · 最多 11 张"));
+    assert.equal(studioHtml.includes("本次体检将完成"), false, "Launcher must not reserve space for the redundant process explanation");
+    assert.match(studioHtml, /\.launcher-recent-source-section \.recent-list\s*\{[^}]*max-height:\s*clamp\(132px, 22vh, 184px\);/s);
+    assert.match(studioHtml, /\.launcher-staged-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*max-height:\s*116px;[^}]*overflow-y:\s*auto;/s);
+    assert.match(studioHtml, /\.launcher-col \.dropzone\.has-files\s*\{[^}]*min-height:\s*54px;/s);
+    assert.ok(studioHtml.includes('id: "launcher-staged-section"'));
+    assert.ok(studioHtml.includes('id="gp-debug-btn"'));
+    const latestLogoBase64 = fs.readFileSync(path.resolve("docs/showcase/media/logo-512-gallery.png")).toString("base64");
+    assert.ok(studioHtml.includes(`data:image/png;base64,${latestLogoBase64}`), "Studio header and favicon must embed the latest gallery logo");
+    assert.ok(studioHtml.includes("查看诊断 →"));
+    assert.equal(studioHtml.includes("束口"), false, "Settings UI must not contain '束口' typo");
+    assert.equal(studioHtml.includes("换主表"), false, "Multi-table upload must treat all tables equally");
+    assert.ok(studioHtml.includes('id="tab-btn-overview" role="tab" aria-selected="true"'));
+    assert.ok(studioHtml.includes('id="back-home-btn"'));
+    assert.ok(studioHtml.includes('id="overview-pane-preview"'));
+    assert.ok(studioHtml.includes('id="delivery-subnav"'));
+    assert.ok(studioHtml.includes('id="recheck-modal"'));
+    assert.ok(studioHtml.includes('id="toggle-recheck-modal-btn"'));
+    assert.equal(studioHtml.includes('id="switcher-modal"'), false);
+    assert.equal(studioHtml.includes('id="tab-btn-stage"'), false);
+    assert.equal(studioHtml.includes("现场主舞台"), false);
+    assert.equal(studioHtml.includes("自动演示"), false);
+    assert.match(studioHtml, /<details class="tool-fold" id="ner-tool-fold">/);
+    assert.match(studioHtml, /<details class="tool-fold" id="tamper-tool-fold">/);
 
     // Verify all 5 regex-extracted helpers exist with exact 2-space closing brace
     assert.ok(studioHtml.match(/function selectConflictSampleColumns\([\s\S]*?\n  \}/));
@@ -821,6 +914,8 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     const retryCompile = fetchCalls.filter((c) => c.url === "/api/compile")[1];
     assert.deepEqual(JSON.parse(retryCompile.body || "{}"), { allowPending: true });
     assert.equal(dom.byId.get("compile-confirm-modal")!.classList.contains("show"), false);
+    assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("tab-panel-delivery")!.classList.contains("hidden"), false);
 
     // 5. Tab 3: AI Fuse Arena (4 probes), Tamper Drill, Verify 6-check table, and secure Blob downloads
     dom.byId.get("tab-btn-delivery")!.click();
@@ -861,8 +956,13 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(verifyRows.length, 7, "1 header row + 6 verification check rows");
 
     // Delivery Pack: xlsx, csv, and "完整交付包" (`format: "all"`) using W2-A `fileName` & authed Blob downloads (NO ?token=!)
-    dom.byId.get("export-delivery-xlsx")!.click();
+    const xlsxButton = dom.byId.get("export-delivery-xlsx")!;
+    xlsxButton.click();
+    assert.equal(xlsxButton.disabled, true, "export button must disable immediately while the file is generated");
+    assert.equal(xlsxButton.textContent, "正在生成…");
     await flushMicrotasks();
+    assert.equal(xlsxButton.disabled, false);
+    assert.equal(xlsxButton.textContent, "XLSX");
     dom.byId.get("export-delivery-csv")!.click();
     await flushMicrotasks();
     dom.byId.get("export-delivery-bundle")!.click();
@@ -887,6 +987,21 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(replayFetch.headers["X-Studio-Token"], token);
     assert.equal(replayFetch.url.includes("token="), false);
     assert.ok(downloads.some((d) => d.download === "replay.html" && d.href.startsWith("blob:")));
+
+    // Desktop bridge receives the Blob directly. Avoid object URLs and fetch(blob:) because
+    // WKWebView can block that fetch through the page's connect-src CSP.
+    const nativeSaved: Array<{ filename: string; size: number }> = [];
+    sandbox.window = sandbox;
+    (sandbox as { __dataclinicSaveBlob?: unknown }).__dataclinicSaveBlob = async (
+      blob: { size: number },
+      filename: string,
+    ) => {
+      nativeSaved.push({ filename, size: blob.size });
+      return { status: "saved", filename };
+    };
+    dom.byId.get("export-delivery-csv")!.click();
+    await flushMicrotasks();
+    assert.deepEqual(nativeSaved, [{ filename: "parking_clean.csv", size: 10 }]);
   });
 
   it("handles legacy server /api/state gracefully when afterEstimate, columnSummaries, and /api/demo-presets are absent", async () => {
@@ -1311,6 +1426,11 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       vm.runInNewContext(verifierMatch[1], sandbox, { filename: "replay-r1-verifier.js" });
       vm.runInNewContext(appMatch[1], sandbox, { filename: "replay-r1-app.js" });
       await flushMicrotasks();
+      for (let i = 0; i < 100; i += 1) {
+        const stateAttr = dom.byId.get("verify-banner")?.getAttribute("data-verify-state");
+        if (stateAttr && stateAttr !== "pending") break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
       return { dom, sandbox };
     };
 
@@ -1770,9 +1890,9 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.equal(dom.byId.get("chain-strip")!.textContent, "", "resetSessionPanels must clear stale #chain-strip DOM");
   });
 
-  it("B-Minus warm archival design system: enforces 4-tab guided-stage layout, Help modal tokens, Replay details folding, and print purity with zero external URLs", async () => {
+  it("warm archival design system: enforces 3-step workflow layout, Help modal tokens, collapsed verification drawers, Replay details folding, and print purity with zero external URLs", async () => {
     const studioHtml = renderStudioHtml({ sessionToken: "tok-b-minus" });
-    assertZeroExternalAndUnsafeDom(studioHtml, "Studio B-Minus HTML");
+    assertZeroExternalAndUnsafeDom(studioHtml, "Studio Workflow HTML");
 
     for (const token of [
       "--bg: #f3f0e9",
@@ -1781,20 +1901,20 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       "--a: #e8714f",
       "--bg: #171614",
       "--surface: #211f1c",
-      "@keyframes lk-flow",
-      "@keyframes rr-flash",
-      "@keyframes row-tug",
       "@keyframes gh-shake",
-      "@keyframes fill-in",
       "@keyframes bar-grow",
       "@keyframes pop-in",
-      'id="tab-btn-stage"',
       'id="tab-btn-overview"',
       'id="tab-btn-review"',
       'id="tab-btn-delivery"',
-      'id="tab-panel-stage"',
-      'id="stage-step-rail"',
-      "drafting-grid",
+      'id="workflow-strip-overview"',
+      'id="overview-next-review-btn"',
+      'id="overview-pane-preview"',
+      'id="overview-pane-matrix"',
+      'id="overview-pane-privacy"',
+      'id="active-table-select"',
+      'id="ner-tool-fold"',
+      'id="tamper-tool-fold"',
       'id="help-drawer-btn"',
       'id="health-help-btn"',
       'id="help-modal"',
@@ -1808,13 +1928,23 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     for (const removed of [
       "export-delivery-replay",
       "top-pending",
+      'id="tab-btn-stage"',
+      'id="tab-panel-stage"',
+      "drafting-grid",
+      "现场主舞台",
+      'id="table-group-bar"',
+      'id="top-raw-view-btn"',
+      'id="jump-to-matrix-btn"',
+      'id="jump-to-preview-btn"',
+      'id="jump-to-privacy-btn"',
+      'id="overview-sample-panel"',
     ]) {
-      assert.equal(studioHtml.includes(removed), false, `Removed duplicate control must be absent: ${removed}`);
+      assert.equal(studioHtml.includes(removed), false, `Removed explainer/duplicate control must be absent: ${removed}`);
     }
 
     assert.ok(
-      studioHtml.includes('id="tab-btn-stage" role="tab" aria-selected="true"'),
-      "Tab 1 (现场主舞台) must be default active",
+      studioHtml.includes('id="tab-btn-overview" role="tab" aria-selected="true"'),
+      "Step 1 (1 体检与数据) must be default active",
     );
 
     const built = await makeSampleReplayPayload();
@@ -1835,21 +1965,17 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(replayHtml.slice(printIdx).includes("#ffffff"), "Replay @media print must preserve crisp white background");
   });
 
-  it("4-tab B-Minus workbench: Launcher -> Guided Stage (steps, NER, probe, tamper) -> Tab 2 Overview -> Tab 3 Review (canApprove & contextual distribution & Cross-Period Recheck) -> Tab 4 Delivery", async () => {
+  it("3-step workflow workbench: Launcher -> Step 1 Overview (trajectory, matrix, NER drawer) -> Step 2 Review (canApprove & adjudication plan & Cross-Period Recheck) -> Step 3 Delivery (SQL console, tamper fold, exports)", async () => {
     const token = "aabbccdd".repeat(8);
     const studioHtml = renderStudioHtml({ sessionToken: token });
     const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
     assert.ok(appMatch);
 
     const dom = createMiniDocumentFromHtml(studioHtml);
-    // Nest tab buttons inside main-tab-nav and step buttons inside stage-step-rail in MiniDOM
+    // Nest tab buttons inside main-tab-nav in MiniDOM
     const mainTabNav = dom.byId.get("main-tab-nav")!;
-    for (const tabBtnId of ["tab-btn-stage", "tab-btn-overview", "tab-btn-review", "tab-btn-delivery"]) {
+    for (const tabBtnId of ["tab-btn-overview", "tab-btn-review", "tab-btn-delivery"]) {
       mainTabNav.appendChild(dom.byId.get(tabBtnId)!);
-    }
-    const stageStepRail = dom.byId.get("stage-step-rail")!;
-    for (let i = 1; i <= 5; i += 1) {
-      stageStepRail.appendChild(dom.byId.get(`stage-step-btn-${i}`)!);
     }
 
     const fetchCalls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
@@ -2345,41 +2471,18 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-precision-3tab.js" });
     await flushMicrotasks();
 
-    // 1. Launcher quick-demo launch -> Tab 1 ("stage") default active
+    // 1. Launcher quick-sample launch -> Step 1 ("overview") default active + live workflow strip
     const quickBtn = dom.document.getElementById("launcher-quick-demo-btn")!;
     quickBtn.click();
     await flushMicrotasks();
     assert.equal(openDemoCalls, 1);
-    assert.equal(dom.byId.get("tab-btn-stage")!.getAttribute("aria-selected"), "true");
-    assert.equal(dom.byId.get("tab-panel-stage")!.classList.contains("hidden"), false);
-
-    // Guided Stage walkthrough: step click, NER test, rail ArrowRight, safe probe, tamper drill
-    dom.byId.get("stage-step-btn-2")!.click();
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 2 / 5");
-    dom.document.getElementById("stage-ner-test-btn")!.click();
-    await flushMicrotasks();
-    assert.ok(dom.document.getElementById("stage-ner-live-result")!.textContent.includes("[REDACTED_NAME]"));
-
-    dom.byId.get("stage-step-btn-2")!.focus();
-    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("stage-step-btn-2")! });
-    assert.equal(dom.byId.get("stage-step-badge")!.textContent, "STEP 3 / 5");
-
-    dom.byId.get("stage-step-btn-4")!.click();
-    dom.document.getElementById("stage-probe-safe-btn")!.click();
-    await flushMicrotasks();
-    assert.ok(dom.document.getElementById("stage-probe-live-result")!.textContent.includes("PASS · 返回 1 行"));
-
-    dom.byId.get("stage-step-btn-5")!.click();
-    dom.document.getElementById("stage-tamper-btn")!.click();
-    await flushMicrotasks();
-    assert.ok(dom.document.getElementById("stage-tamper-live-result")!.textContent.includes("SHA-256"));
-
-    // Keyboard ArrowRight from Stage -> Tab 2 ("overview")
-    dom.byId.get("tab-btn-stage")!.focus();
-    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-stage")! });
-    await flushMicrotasks();
     assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
     assert.equal(dom.byId.get("tab-panel-overview")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("overview-gate-status")!.textContent, "闸门已编译");
+    assert.ok(dom.byId.get("overview-next-review-btn")!.textContent.includes("查看 2 项待裁决"));
+    assert.equal(dom.byId.get("overview-pane-preview")!.tagName, "SECTION");
+    assert.equal(dom.byId.get("overview-pane-matrix")!.tagName, "DETAILS");
+    assert.equal(dom.byId.get("overview-pane-privacy")!.tagName, "DETAILS");
 
     // 2. Help modal open/Escape/re-open/close + compliance notice copy inside modal
     dom.byId.get("help-drawer-btn")!.click();
@@ -2433,27 +2536,32 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     assert.ok(nerResultText.includes("当前表样本 · 备注 #18"));
     assert.ok(nerResultText.includes("[REDACTED_NAME]"));
 
-    // 4. Keyboard Arrow navigation across Overview <-> Review <-> Delivery
-    dom.byId.get("tab-btn-overview")!.focus();
-    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-overview")! });
+    // 4. Workflow CTA & Keyboard Arrow navigation across Overview <-> Review <-> Delivery
+    dom.byId.get("overview-next-review-btn")!.click();
     await flushMicrotasks();
     assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
-    dom.byId.get("tab-btn-review")!.focus();
-    dom.dispatchDocEvent("keydown", { key: "ArrowRight", target: dom.byId.get("tab-btn-review")! });
+    dom.byId.get("tab-btn-delivery")!.click();
     assert.equal(dom.byId.get("tab-btn-delivery")!.getAttribute("aria-selected"), "true");
     dom.byId.get("tab-btn-delivery")!.focus();
     dom.dispatchDocEvent("keydown", { key: "ArrowLeft", target: dom.byId.get("tab-btn-delivery")! });
     await flushMicrotasks();
     assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
 
-    // 5. Tab 3 Review: sentinel renders compact 字段分布 + enabled Approve; unit-mix disables Approve (P1-1) & hides distribution
+    // 5. Tab 3 Review: column distribution omitted, detailed adjudication plan & Diff wrap shown; unit-mix disables Approve
     const detailPanel = dom.byId.get("detail-panel")!;
-    assert.ok(detailPanel.textContent.includes("字段分布 · 限行说明"), "Sentinel case must show compact top-value distribution");
+    assert.equal(detailPanel.textContent.includes("列分布"), false, "Review panel must remove 列分布 widget");
+    assert.equal(detailPanel.textContent.includes("字段分布"), false, "Review panel must remove 字段分布 widget");
+    assert.equal(detailPanel.textContent.includes("字段画像"), false, "Review panel must remove 字段画像 widget");
+    const planBox = dom.document.getElementById("case-adjudication-plan");
+    assert.ok(planBox, "Slim verdict strip must be rendered");
+    assert.ok(planBox!.classList.contains("verdict-strip"));
+    assert.ok(dom.document.getElementById("detail-open-evidence-btn"));
     assert.equal(detailPanel.findAll((n) => n.classList.contains("decision-btn") && n.classList.contains("tone-ok"))[0]?.disabled, false);
     assert.ok(detailPanel.findAll((n) => n.id === "case-stage2-details").length === 1);
+    assert.ok(detailPanel.findAll((n) => n.classList.contains("wrap-cell")).length >= 2);
     assert.ok(detailPanel.findAll((n) => n.classList.contains("cell-conflict-diff")).length >= 2);
     assert.ok(detailPanel.textContent.includes("订单号=20260001002 | 限行说明=暂无信息"));
-    assert.ok(dom.document.getElementById("case-conservation-impact")!.textContent.includes("隔离预估"));
+    assert.ok(dom.document.getElementById("case-conservation-impact")!.textContent.includes("隔离：移出"));
 
     const unitCaseBtn = dom.byId.get("case-queue")!.findAll((n) => n.getAttribute("data-case-id") === "case-u1")[0];
     assert.ok(unitCaseBtn, "Expected unit-mix case in queue");
@@ -2461,8 +2569,9 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     await flushMicrotasks();
     const unitApproveBtn = detailPanel.findAll((n) => n.classList.contains("decision-btn") && n.classList.contains("tone-ok"))[0];
     assert.equal(unitApproveBtn?.disabled, true, "Quarantine-only unit-mix case must disable 批准 button");
-    assert.equal(detailPanel.textContent.includes("列分布"), false, "B-Minus must omit numeric histogram on unit-mix case");
-    assert.equal(detailPanel.textContent.includes("字段分布"), false, "B-Minus must omit distribution on unit-mix case");
+    assert.ok(dom.document.getElementById("case-adjudication-plan")!.textContent.includes("建议隔离"));
+    assert.equal(detailPanel.textContent.includes("列分布"), false, "Must omit numeric histogram on unit-mix case");
+    assert.equal(detailPanel.textContent.includes("字段分布"), false, "Must omit distribution on unit-mix case");
 
     dom.byId.get("recheck-target-path")!.value = "examples/sample-data/clinic_minimal_next_month.csv";
     dom.byId.get("cross-period-recheck-btn")!.click();
@@ -2584,12 +2693,10 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     hasSession = true;
     dom.byId.get("alert-reload")!.click();
     await flushMicrotasks();
-    const gateText = dom.byId.get("stage-gate-body")!.textContent;
-    assert.ok(gateText.includes("-2.0"), `Expected stage -2.0 negative delta, got: ${gateText}`);
-    assert.equal(gateText.includes("+-"), false, "Stage must never render +- for negative health delta");
     const metaText = dom.byId.get("health-after-meta")!.textContent;
     assert.ok(metaText.includes("-2.0"), `Expected -2.0 negative delta, got: ${metaText}`);
     assert.equal(metaText.includes("+-"), false, "Must never render +- for negative health delta");
+    assert.equal(dom.byId.get("overview-gate-status")!.textContent, "闸门已编译");
   });
 
   it("renders #settings-drawer-btn and #settings-modal, tests connectivity, saves settings without leaking keys, and closes on Escape", async () => {
@@ -2611,9 +2718,9 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       },
       {
         id: "deepseek-api",
-        label: "DeepSeek 国内直连",
+        label: "DeepSeek 国内直连 · V4.1-Flash-1017 (api.deepseek.com)",
         endpoint: "https://api.deepseek.com/v1",
-        modelId: "deepseek-chat",
+        modelId: "deepseek-flash",
         recommendedMode: "redacted",
       },
     ];
@@ -2622,7 +2729,7 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
       distillMode: "offline",
       defaultPrivacyMode: "offline",
       privacyMode: "offline",
-      modelId: "deepseek-chat",
+      modelId: "deepseek-flash",
       endpoint: "http://127.0.0.1:3425/v1",
       endpointSource: "env-or-default",
       hasApiKey: false,
@@ -2650,6 +2757,22 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
             privacyMode: savedConfig.defaultPrivacyMode,
             modelId: savedConfig.modelId,
             llmConfig: savedConfig,
+            gatewayConfig: {
+              profile: "commerce",
+              billingMode: "local-key",
+              maxRows: 50,
+              maxOffset: 100,
+              maxConcurrentPerCaller: 2,
+              maxRequestsPerMinute: 60,
+              maxDailyCalls: 200,
+              maxDailyRows: 500,
+              billingVerifyEndpoint: "",
+              hasBillingSecret: true,
+              billingSecretMasked: "sec***9999",
+              meteringPushEndpoint: "",
+              meteringSecretMasked: "",
+              hasMeteringSecret: false,
+            },
             cases: [],
             rules: [],
             excludedColumns: [],
@@ -2725,26 +2848,1551 @@ describe("Studio UI & Offline Replay Wave 2-B Upgrade", () => {
     presetSel.dispatchEvent("change");
     assert.equal(dom.byId.get("settings-endpoint-input")!.value, "http://127.0.0.1:11434/v1");
     assert.equal(dom.byId.get("settings-mode-select")!.value, "local-llm");
+    assert.equal(dom.byId.get("settings-scan-mode-select")!.value, "local-llm", "Preset must sync scan default mode too");
 
-    dom.byId.get("settings-apikey-input")!.value = "sk-ui-secret-5678";
+    const allowCustomCb = dom.byId.get("settings-allow-custom-endpoint")! as MiniElement & { checked?: boolean };
+    allowCustomCb.checked = true;
+    allowCustomCb.dispatchEvent("change");
+
+    const keyInputEl = dom.byId.get("settings-apikey-input")! as MiniElement & { type?: string };
+    keyInputEl.value = "sk-ui-secret-5678";
+    dom.byId.get("settings-toggle-apikey-btn")!.click();
+    assert.equal(keyInputEl.type, "text", "Show/hide button must reveal API key input");
+    dom.byId.get("settings-toggle-apikey-btn")!.click();
+    assert.equal(keyInputEl.type, "password", "Second click must mask API key input again");
+
     dom.byId.get("settings-test-btn")!.click();
     await flushMicrotasks();
     assert.ok(dom.byId.get("settings-feedback")!.textContent.includes("连通正常"));
+    const testCall = fetchCalls.find((c) => c.url === "/api/settings/llm/test" && c.method === "POST");
+    assert.ok(testCall && JSON.parse(testCall.body ?? "{}").allowCustomEndpoint === true);
 
     dom.byId.get("settings-save-btn")!.click();
     await flushMicrotasks();
     assert.equal(settingsModal.className, "modal-backdrop", "Saving settings must close #settings-modal");
-    assert.equal(dom.byId.get("settings-apikey-input")!.value, "", "Password input must be cleared after save");
+    assert.equal(keyInputEl.value, "", "Password input must be cleared after save");
     const saveCall = fetchCalls.find((c) => c.url === "/api/settings/llm" && c.method === "POST");
     assert.ok(saveCall);
     const savedPayload = JSON.parse(saveCall.body ?? "{}") as Record<string, unknown>;
     assert.equal(savedPayload.apiKey, "sk-ui-secret-5678");
     assert.equal(savedPayload.endpoint, "http://127.0.0.1:11434/v1");
+    assert.equal(savedPayload.allowCustomEndpoint, true);
 
     settingsBtn.click();
     await flushMicrotasks();
     assert.equal(settingsModal.className, "modal-backdrop show");
+    dom.byId.get("settings-model-input")!.value = "qwen2.5:32b";
+    dom.byId.get("settings-clear-apikey-btn")!.click();
+    assert.equal(
+      dom.byId.get("settings-model-input")!.value,
+      "qwen2.5:32b",
+      "Clearing API key must not overwrite unsaved edits in other LLM fields",
+    );
+    dom.byId.get("settings-tab-gateway")!.click();
+    dom.byId.get("gw-max-rows")!.value = "35";
+    dom.byId.get("gw-max-rows")!.dispatchEvent("input");
+    assert.ok(
+      dom.byId.get("gw-cli-preview")!.value.includes("--max-rows 35"),
+      "Gateway CLI command preview must update live as limits change",
+    );
+    dom.byId.get("settings-tab-llm")!.click();
+    dom.byId.get("settings-tab-gateway")!.click();
+    assert.equal(
+      dom.byId.get("gw-max-rows")!.value,
+      "35",
+      "Switching back to Gateway tab must preserve unsaved gateway edits",
+    );
+    dom.byId.get("gw-clear-billing-secret")!.click();
+    assert.equal(
+      dom.byId.get("gw-max-rows")!.value,
+      "35",
+      "Clearing billing secret must not overwrite unsaved edits in other gateway fields",
+    );
+    assert.ok(
+      dom.byId.get("gw-status-row")!.textContent.includes("验签密钥：待清除"),
+      "Clearing billing secret must still update status pill",
+    );
     dom.dispatchDocEvent("keydown", { key: "Escape" });
     assert.equal(settingsModal.className, "modal-backdrop", "Escape must close #settings-modal");
+  });
+
+  it("supports returning Home, resuming the overview, Step 3 sub-views, and Step 2 secondary modals", async () => {
+    const token = "aa55aa55".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-home-subtabs");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const sampleState = {
+      hasSession: true,
+      sessionId: "sess-home-nav",
+      runId: "run-home-nav",
+      sourceFile: "orders_demo.csv",
+      sourceFormat: "csv",
+      sourceSha256: "a".repeat(64),
+      privacyMode: "offline",
+      distillMode: "offline",
+      gateAvailable: true,
+      healthIndex: {
+        score: 84.0,
+        grade: "B",
+        afterEstimate: { score: 94.0, grade: "A" },
+        dimensions: [{ key: "format_consistency", label: "格式一致性", score: 84 }],
+      },
+      conservation: { raw: 10, clean: 9, quarantined: 1, deduplicated: 0 },
+      excludedColumns: ["联系电话"],
+      columnSummaries: [
+        { name: "订单号", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 10, privacyDisposition: "safe" },
+        { name: "联系电话", inferredType: "text", nullCount: 0, emptyCount: 0, distinctCount: 10, isSensitive: true, privacyDisposition: "excluded" },
+      ],
+      tablePreview: {
+        columns: ["订单号", "联系电话"],
+        cleanColumns: ["订单号"],
+        excludedColumns: ["联系电话"],
+        rawRedactedRows: [{ 订单号: "A1", 联系电话: "[EXCLUDED]" }],
+        cleanPreviewRows: [{ 订单号: "A1" }],
+      },
+      cases: [
+        {
+          caseId: "case-1",
+          sourceSha256: "a".repeat(64),
+          caseVersion: "v1",
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-sentinel-备注",
+          title: "伪空值占位词",
+          affectedCount: 2,
+          canApprove: true,
+          canQuarantine: true,
+        },
+        {
+          caseId: "case-2",
+          sourceSha256: "a".repeat(64),
+          caseVersion: "v1",
+          status: "AUTO_APPROVED",
+          findingId: "nonai-float-drift-金额",
+          title: "浮点漂移",
+          affectedCount: 1,
+        },
+      ],
+      rules: [],
+      backtests: {},
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") return jsonRes(200, sampleState);
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [{ runId: "run-home-nav", sourceFile: "orders_demo.csv", pendingCount: 1, hasGate: true }] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [{ id: "d1", label: "clinic_minimal_demo.csv", fileName: "clinic_minimal_demo.csv", path: "examples/sample-data/clinic_minimal_demo.csv", available: true }], sqlProbes: [] } });
+        if (url === "/api/verify") return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
+        if (url.startsWith("/api/cases/") && url.endsWith("/evidence")) return jsonRes(200, { ok: true, data: { view: sampleState.cases[0] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-home-subtabs.js" });
+    await flushMicrotasks();
+
+    // Active session starts in workbench with #back-home-btn visible and launcher hidden
+    assert.equal(dom.byId.get("back-home-btn")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), true);
+    assert.equal(dom.byId.get("studio-tabs-root")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("brand-home-btn")!.getAttribute("data-home-nav"), "on");
+
+    // Step 1 presents the preview alongside collapsible column quality and privacy sections.
+    assert.equal(dom.byId.get("overview-pane-preview")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("overview-pane-matrix")!.tagName, "DETAILS");
+    assert.equal(dom.byId.get("overview-pane-privacy")!.tagName, "DETAILS");
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("[EXCLUDED]"));
+    dom.byId.get("preview-mode-clean")!.click();
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("A1"));
+    assert.equal(dom.byId.get("table-preview-body")!.textContent.includes("[EXCLUDED]"), false);
+
+    // Clicking #back-home-btn navigates back to Home launcher & shows #launcher-resume-session-btn
+    dom.byId.get("back-home-btn")!.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("studio-tabs-root")!.classList.contains("hidden"), true);
+    assert.equal(dom.byId.get("back-home-btn")!.classList.contains("hidden"), true);
+    assert.equal(dom.byId.get("brand-home-btn")!.getAttribute("data-home-nav"), "off");
+
+    const resumeBtn = dom.document.getElementById("launcher-resume-session-btn");
+    assert.ok(resumeBtn, "Returning Home with an active session must expose #launcher-resume-session-btn");
+
+    // Keyboard J shortcut must NOT jump into review tab while browsing Home
+    dom.dispatchDocEvent("keydown", { key: "j", target: { tagName: "BODY" } });
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
+
+    // Clicking #launcher-resume-session-btn returns to the current overview and preview mode.
+    resumeBtn.click();
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), true);
+    assert.equal(dom.byId.get("studio-tabs-root")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("overview-pane-preview")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("preview-mode-clean")!.getAttribute("aria-selected"), "true");
+
+    // Clicking #brand-home-btn also opens Home, and Escape resumes active session
+    dom.byId.get("brand-home-btn")!.click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), false);
+    dom.dispatchDocEvent("keydown", { key: "Escape" });
+    assert.equal(dom.byId.get("launcher-shell")!.classList.contains("hidden"), true);
+
+    // Step 2 secondary modals: rules drawer (#close-rules-drawer-btn) and #recheck-modal
+    dom.byId.get("tab-btn-review")!.click();
+    await flushMicrotasks();
+    dom.byId.get("toggle-recheck-modal-btn")!.click();
+    assert.equal(dom.byId.get("recheck-modal")!.className, "modal-backdrop show");
+    dom.dispatchDocEvent("keydown", { key: "Escape" });
+    assert.equal(dom.byId.get("recheck-modal")!.className, "modal-backdrop");
+
+    dom.byId.get("toggle-rules-drawer")!.click();
+    assert.equal(dom.byId.get("rules-drawer")!.classList.contains("hidden"), false);
+    dom.byId.get("close-rules-drawer-btn")!.click();
+    assert.equal(dom.byId.get("rules-drawer")!.classList.contains("hidden"), true);
+
+    // Step 3 secondary sub-views: default sql -> verify -> export
+    dom.byId.get("tab-btn-delivery")!.click();
+    assert.equal(dom.byId.get("delivery-pane-sql")!.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("delivery-pane-verify")!.classList.contains("hidden"), true);
+    assert.ok(dom.byId.get("delivery-verdict")!.textContent.includes("还不能交付"));
+    assert.ok(dom.byId.get("delivery-verdict")!.textContent.includes("原表 10"));
+    assert.equal(dom.byId.get("delivery-preview-title")!.textContent, "洁净视图抽样");
+    assert.ok(dom.byId.get("delivery-preview-stage")!.textContent.includes("A1"));
+    assert.ok(dom.byId.get("delivery-readiness-list")!.textContent.includes("已剥离 1 列"));
+    assert.equal(dom.byId.get("delivery-pane-sql")!.classList.contains("is-sparse"), false);
+    assert.equal(dom.byId.get("delivery-pane-export")!.classList.contains("hidden"), true);
+
+    dom.byId.get("delivery-subtab-verify")!.click();
+    assert.equal(dom.byId.get("delivery-subtab-verify")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("delivery-pane-verify")!.classList.contains("hidden"), false);
+    dom.byId.get("delivery-subtab-export")!.click();
+    assert.equal(dom.byId.get("delivery-subtab-export")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("delivery-pane-export")!.classList.contains("hidden"), false);
+  });
+
+  it("supports equal multi-select & continuous multi-table uploads, the table selector, and Step 2 detail sub-views", async () => {
+    const token = "cc33cc33".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-multitable-detail-subtabs");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const uploadRequests: Array<{ filename: string; role: string; runId: string }> = [];
+    const switchRequests: string[] = [];
+    let activeSession = false;
+    let currentRunId = "run-t1";
+    const makeGroupState = (runId: string) => ({
+      hasSession: true,
+      sessionId: runId === "run-t2" ? "sess-mt-2" : "sess-mt-1",
+      runId,
+      sourceFile: runId === "run-t2" ? "r2.csv" : "r1.csv",
+      sourceFormat: "csv",
+      sourceSha256: (runId === "run-t2" ? "c" : "b").repeat(64),
+      privacyMode: "offline",
+      distillMode: "offline",
+      gateAvailable: true,
+      tableGroup: {
+        groupId: "grp-1",
+        activeRunId: runId,
+        tables: [
+          { runId: "run-t1", fileName: "r1.csv", healthScore: 80, pendingCount: 1 },
+          { runId: "run-t2", fileName: "r2.csv", healthScore: 92, pendingCount: 0 },
+        ],
+      },
+      healthIndex: { score: runId === "run-t2" ? 92.0 : 80.0, grade: runId === "run-t2" ? "A" : "B", dimensions: [{ key: "format_consistency", label: "格式一致性", score: 80 }] },
+      conservation: { raw: 10, clean: 8, quarantined: 2, deduplicated: 0 },
+      excludedColumns: [],
+      cases: [
+        {
+          caseId: "case-mt-1",
+          sourceSha256: "b".repeat(64),
+          caseVersion: "v1",
+          status: "AWAITING_HUMAN",
+          findingId: "nonai-xtab-fk",
+          title: "外键关联断链",
+          affectedCount: 2,
+          canApprove: false,
+          canQuarantine: true,
+        },
+        {
+          caseId: "case-mt-2",
+          sourceSha256: "b".repeat(64),
+          caseVersion: "v1",
+          status: "AUTO_APPROVED",
+          findingId: "nonai-float-drift-数量",
+          title: "浮点漂移",
+          affectedCount: 1,
+        },
+      ],
+      rules: [],
+      backtests: {},
+    });
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { headers?: Record<string, string>; body?: unknown }) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") {
+          if (!activeSession) {
+            return jsonRes(200, { hasSession: false, distillMode: "offline", privacyMode: "offline", cases: [], rules: [], excludedColumns: [], conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 } });
+          }
+          return jsonRes(200, makeGroupState(currentRunId));
+        }
+        if (url === "/api/sources/upload") {
+          const hdrs = init?.headers || {};
+          const rawName = decodeURIComponent(hdrs["X-Filename"] || "upload.csv");
+          const role = hdrs["X-Upload-Role"] || "table";
+          const runId = hdrs["X-Run-Id"] || "run-up-1";
+          uploadRequests.push({ filename: rawName, role, runId });
+          return jsonRes(200, {
+            ok: true,
+            data: { runId: "run-up-1", role: "table", storedName: rawName, filename: rawName, format: "csv", sheets: [], defaultSheet: null, sizeBytes: 180 },
+          });
+        }
+        if (url === "/api/session/open") {
+          activeSession = true;
+          return jsonRes(200, { ok: true, data: { sourceFile: "r1.csv", runId: "run-t1" } });
+        }
+        if (url === "/api/session/switch-table") {
+          const bodyObj = JSON.parse(String(init?.body || "{}")) as { runId?: string };
+          if (bodyObj.runId) {
+            currentRunId = bodyObj.runId;
+            switchRequests.push(bodyObj.runId);
+          }
+          return jsonRes(200, { ok: true, data: { sourceFile: "r2.csv", runId: currentRunId } });
+        }
+        if (url === "/api/cases/case-mt-1/evidence") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              view: {
+                ...makeGroupState(currentRunId).cases[0],
+                rootCause: "两表在关联场站编号上存在断链记录",
+                suggestion: "隔离无匹配记录并人工核对",
+                selectorSql: "SELECT _row_id FROM dataset WHERE station_id IS NOT NULL",
+                recommendedOps: [{ op: "QuarantineRows", summary: "隔离断链记录" }],
+                conservationImpact: { approve: { cleanDelta: 0, quarantinedDelta: 0 }, quarantine: { cleanDelta: -2, quarantinedDelta: 2 } },
+                trialDiffs: [{ rowId: 1, column: "station_id", before: "S999", after: "→ quarantine_conflicts", reason: "外键缺失" }],
+                conflictDiffColumns: ["station_id"],
+                conflictSamples: [{ _row_id: 1, station_id: "S999" }],
+              },
+            },
+          });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        if (url === "/api/verify") return jsonRes(200, { ok: true, valid: true, nodes: [], gate: { available: true, ok: true, allChecksPassed: true, checks: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-multitable-detail.js" });
+    await flushMicrotasks();
+
+    // 1. Multi-select boolean attribute present, no separate ref file input
+    const fileInput = dom.document.getElementById("launcher-file-input")! as MiniElement & { multiple?: boolean; files?: unknown };
+    assert.equal(fileInput.multiple, true, "File input must set boolean .multiple = true for macOS WKWebView NSOpenPanel");
+    assert.equal(fileInput.getAttribute("multiple"), "", "File input must set multiple attribute");
+    assert.equal(dom.document.getElementById("launcher-start-btn")!.textContent, "开始体检并编译闸门");
+
+    // 2. Upload 1st table (a.csv), then drag-drop 2nd table (b.csv) -> BOTH staged equally via X-Upload-Role: table
+    fileInput.files = [{ name: "a.csv", size: 180 }];
+    fileInput.dispatchEvent("change");
+    await flushMicrotasks();
+    assert.equal(uploadRequests.length, 1);
+    assert.equal(uploadRequests[0].role, "table");
+
+    const dropzone = dom.byId.get("launcher-shell")!.findAll((n) => n.classList.contains("dropzone"))[0]!;
+    assert.ok(dropzone.classList.contains("has-files"));
+    assert.ok(dropzone.textContent.includes("添加更多表格"));
+    dropzone.dispatchEvent("drop", { dataTransfer: { files: [{ name: "b.csv", size: 180 }] } });
+    await flushMicrotasks();
+    assert.equal(uploadRequests.length, 2);
+    assert.equal(uploadRequests[1].role, "table");
+    assert.equal(uploadRequests[1].runId, "run-up-1");
+
+    const uploadListEl = dom.document.getElementById("launcher-upload-list")!;
+    const uploadListText = uploadListEl.textContent;
+    assert.ok(uploadListEl.classList.contains("launcher-staged-list"), "All staged tables must share the compact fixed-height list");
+    assert.ok(uploadListText.includes("表 1") && uploadListText.includes("a.csv") && uploadListText.includes("表 2") && uploadListText.includes("b.csv"));
+    assert.equal(uploadListText.includes("主表"), false, "Upload list must not label tables as 主表");
+    assert.equal(uploadListText.includes("ref_1"), false, "Upload list must not label tables as ref_1");
+    assert.equal(dom.document.getElementById("launcher-replace-primary-btn"), null);
+    assert.equal(dom.document.getElementById("launcher-start-btn")!.textContent, "开始多表联合体检（2 张表）");
+
+    // 3. Removing Table 1 keeps Table 2 cleanly as 表 1
+    const removeBtns = uploadListEl.findAll((n) => n.classList.contains("ref-chip-rm"));
+    assert.equal(removeBtns.length, 2);
+    removeBtns[0]!.click();
+    assert.equal(dom.document.getElementById("launcher-start-btn")!.textContent, "开始体检并编译闸门");
+
+    // 4. Adding 2 more files produces 3 equal tables -> CTA reads 开始多表联合体检（3 张表）
+    const nextFileInput = dom.document.getElementById("launcher-file-input")! as MiniElement & { files?: unknown };
+    nextFileInput.files = [{ name: "r1.csv", size: 180 }, { name: "r2.csv", size: 180 }];
+    nextFileInput.dispatchEvent("change");
+    await flushMicrotasks();
+    assert.equal(dom.document.getElementById("launcher-start-btn")!.textContent, "开始多表联合体检（3 张表）");
+
+    // 5. Open session -> switch table through the selector, then inspect Step 2 details.
+    dom.document.getElementById("launcher-start-btn")!.click();
+    await flushMicrotasks();
+
+    assert.equal(dom.document.getElementById("table-group-bar"), null);
+    const tableSelect = dom.byId.get("active-table-select")!;
+    assert.equal(tableSelect.classList.contains("hidden"), false);
+    const [firstOption, secondOption] = tableSelect.children;
+    assert.match(firstOption!.textContent, /r1\.csv.*80.*待裁.*1/);
+    assert.match(secondOption!.textContent, /r2\.csv.*92.*待裁.*0/);
+    tableSelect.value = "run-t2";
+    tableSelect.dispatchEvent("change");
+    await flushMicrotasks();
+    assert.deepEqual(switchRequests, ["run-t2"]);
+    assert.equal(dom.byId.get("active-table-select")!.value, "run-t2");
+
+    dom.byId.get("tab-btn-review")!.click();
+    await flushMicrotasks();
+
+    assert.equal(dom.document.getElementById("detail-subtab-plan")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.getElementById("detail-pane-plan")!.classList.contains("hidden"), false);
+    assert.equal(dom.document.getElementById("detail-pane-diff")!.classList.contains("hidden"), true);
+    assert.equal(dom.document.getElementById("detail-pane-evidence")!.classList.contains("hidden"), true);
+    assert.ok(dom.document.getElementById("detail-open-diff-btn"), "Plan sub-view must offer 3-row quick preview link to Diff tab");
+
+    dom.document.getElementById("detail-open-diff-btn")!.click();
+    assert.equal(dom.document.getElementById("detail-subtab-diff")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.getElementById("detail-pane-diff")!.classList.contains("hidden"), false);
+    assert.equal(dom.document.getElementById("detail-pane-plan")!.classList.contains("hidden"), true);
+
+    dom.document.getElementById("detail-subtab-evidence")!.click();
+    assert.equal(dom.document.getElementById("detail-subtab-evidence")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.getElementById("detail-pane-evidence")!.classList.contains("hidden"), false);
+
+    // Switching to another case resets detail sub-tab back to `plan`
+    const case2Btn = dom.byId.get("case-queue")!.findAll((n) => n.getAttribute("data-case-id") === "case-mt-2")[0]!;
+    case2Btn.click();
+    await flushMicrotasks();
+    assert.equal(dom.document.getElementById("detail-subtab-plan")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.getElementById("detail-pane-plan")!.classList.contains("hidden"), false);
+  });
+
+  it("translates OpenCode Go 400 x-opencode-session error and separates launcher error actions cleanly without toast duplication", async () => {
+    const token = "55aa55aa".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-launcher-error-format");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    let nextOpenErr =
+      "[single-agent] LLM failure (deepseek-v4.1-flash): 400 Request is missing x-opencode-session and cannot be routed efficiently.";
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { method?: string }) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") {
+          return jsonRes(200, {
+            hasSession: false,
+            distillMode: "redacted",
+            privacyMode: "redacted",
+            llmConfig: { mode: "redacted", defaultPrivacyMode: "redacted", allowCustomEndpoint: true, presets: [] },
+            cases: [],
+            rules: [],
+            excludedColumns: [],
+            conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+          });
+        }
+        if (url === "/api/session/open" && init?.method === "POST") {
+          return jsonRes(500, {
+            ok: false,
+            error: {
+              message: nextOpenErr,
+            },
+          });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-launcher-error.js" });
+    await flushMicrotasks();
+
+    const pathInput = dom.document.getElementById("launcher-path-input")!;
+    pathInput.value = "/Users/tmp/fake.csv";
+    pathInput.dispatchEvent("input");
+    dom.document.getElementById("launcher-start-btn")!.click();
+    await flushMicrotasks();
+
+    const errBox = dom.document.getElementById("launcher-path-err")!;
+    assert.ok(errBox, "Expected path launcher error box to render");
+    assert.ok(errBox.textContent.includes("x-opencode-session"), "Should retain x-opencode-session context");
+    assert.ok(errBox.textContent.includes("OpenCode Go"), "Should translate into clear Chinese guidance");
+    const actionRow = errBox.findAll((n) => n.classList.contains("launcher-err-actions"))[0]!;
+    assert.ok(actionRow, "Action buttons must live inside .launcher-err-actions below message");
+    assert.ok(actionRow.textContent.includes("切回纯离线重试"));
+    assert.ok(actionRow.textContent.includes("检查模型设置"));
+    assert.equal(dom.byId.get("toast")!.textContent.includes("Request is missing x-opencode-session"), false, "Toast must stay short without duplicating the full wall of text");
+
+    // Verify wall-clock timeout translation renders Chinese progress metrics cleanly via launcher UI
+    nextOpenErr =
+      "[single-agent] LLM wall-clock timeout exceeded (180000ms, model=deepseek-v4.1-flash, turns=1, llmCalls=0, toolCalls=0)";
+    dom.document.getElementById("launcher-start-btn")!.click();
+    await flushMicrotasks();
+    const timeoutErrText = dom.document.getElementById("launcher-path-err")!.textContent;
+    assert.ok(timeoutErrText.includes("180 秒"), `Expected translated timeout seconds, got: ${timeoutErrText}`);
+    assert.ok(timeoutErrText.includes("deepseek-v4.1-flash"));
+    assert.ok(timeoutErrText.includes("切回纯离线重试"));
+  });
+
+  it("opens the inline raw unmasked table viewer, paginates, searches, and triggers open-source", async () => {
+    const token = "77889900".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-raw-source-viewer");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const rawRowCalls: string[] = [];
+    const openSourceActions: string[] = [];
+    const sampleState = {
+      hasSession: true,
+      sessionId: "sess-raw-ui",
+      runId: "run-raw-ui",
+      sourceFile: "raw_demo.csv",
+      sourceFormat: "csv",
+      sourceSha256: "b".repeat(64),
+      privacyMode: "offline",
+      distillMode: "offline",
+      gateAvailable: true,
+      healthIndex: { score: 90, grade: "A", dimensions: [] },
+      conservation: { raw: 3, clean: 3, quarantined: 0, deduplicated: 0 },
+      excludedColumns: ["手机号"],
+      columnSummaries: [],
+      tablePreview: {
+        columns: ["id", "手机号", "城市"],
+        excludedColumns: ["手机号"],
+        freeTextColumns: [],
+        rawRedactedRows: [{ id: "R1", 手机号: "[物理剥离]", 城市: "杭州" }],
+        cleanColumns: ["id", "城市"],
+        cleanPreviewRows: [{ id: "R1", 城市: "杭州" }],
+      },
+      cases: [],
+      rules: [],
+      auditSummary: { entryCount: 1, headHash: "a".repeat(64), valid: true },
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") return jsonRes(200, sampleState);
+        if (url.startsWith("/api/session/raw-rows")) {
+          rawRowCalls.push(url);
+          const isPage2 = url.includes("offset=50");
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              sourceFile: "raw_demo.csv",
+              totalRows: 60,
+              filteredRows: 60,
+              offset: isPage2 ? 50 : 0,
+              limit: 50,
+              columns: ["id", "手机号", "城市"],
+              excludedColumns: ["手机号"],
+              hasLocalFile: true,
+              rows: isPage2
+                ? [{ _row_id: 51, id: "R51", 手机号: "13900002222", 城市: "宁波" }]
+                : [{ _row_id: 1, id: "R1", 手机号: "13812345678", 城市: "杭州" }],
+            },
+          });
+        }
+        if (url === "/api/session/open-source" && init?.method === "POST") {
+          openSourceActions.push(String(JSON.parse(init.body ?? "{}").action ?? ""));
+          return jsonRes(200, { ok: true, data: { action: "open", filename: "raw_demo.csv" } });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-raw-source-ui.js" });
+    await flushMicrotasks();
+
+    // Initial preview stays safe/redacted until user switches to raw source tab
+    assert.equal(rawRowCalls.length, 0);
+    assert.equal(dom.document.getElementById("top-raw-view-btn"), null);
+    dom.document.getElementById("preview-mode-source")!.click();
+    await flushMicrotasks();
+    assert.equal(rawRowCalls.length, 1);
+    assert.equal(dom.document.getElementById("preview-mode-source")!.getAttribute("aria-selected"), "true");
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("13812345678"));
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("仅本机查看"));
+
+    // Next page advances raw rows
+    dom.document.getElementById("raw-rows-next-btn")!.click();
+    await flushMicrotasks();
+    assert.equal(rawRowCalls.length, 2);
+    assert.ok(rawRowCalls[1]!.includes("offset=50"));
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("13900002222"));
+
+    // Open native source file trigger works
+    dom.document.getElementById("open-raw-source-btn")!.click();
+    await flushMicrotasks();
+    assert.deepEqual(openSourceActions, ["open"]);
+  });
+
+  it("fetches available models via #settings-fetch-models-btn, selects discovered models, and keeps discovered models on /chat/completions failure", async () => {
+    const token = "44556677".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-settings-models-ui");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+    let savedConfig = {
+      mode: "redacted",
+      distillMode: "redacted",
+      defaultPrivacyMode: "redacted",
+      privacyMode: "redacted",
+      allowCustomEndpoint: true,
+      modelId: "deepseek-flash",
+      endpoint: "https://opencode.ai/zen/go/v1",
+      endpointSource: "studio",
+      hasApiKey: true,
+      apiKeyMasked: "sk-***1234",
+      apiKeySource: "studio",
+      complianceValid: true,
+      complianceError: null as string | null,
+      presets: [
+        {
+          id: "deepseek-api",
+          label: "DeepSeek 国内直连",
+          endpoint: "https://api.deepseek.com/v1",
+          modelId: "deepseek-flash",
+          recommendedMode: "redacted",
+        },
+      ],
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        fetchCalls.push({ url, method: init?.method ?? "GET", body: init?.body });
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") {
+          return jsonRes(200, {
+            hasSession: false,
+            distillMode: savedConfig.distillMode,
+            privacyMode: savedConfig.defaultPrivacyMode,
+            modelId: savedConfig.modelId,
+            llmConfig: savedConfig,
+            gatewayConfig: {
+              profile: "commerce",
+              billingMode: "local-key",
+              maxRows: 50,
+              maxOffset: 100,
+              maxConcurrentPerCaller: 2,
+              maxRequestsPerMinute: 60,
+              maxDailyCalls: 200,
+              maxDailyRows: 500,
+            },
+            cases: [],
+            rules: [],
+            excludedColumns: [],
+            conservation: { raw: 0, clean: 0, quarantined: 0, deduplicated: 0 },
+          });
+        }
+        if (url === "/api/settings/llm" && (!init?.method || init.method === "GET")) {
+          return jsonRes(200, { ok: true, data: savedConfig });
+        }
+        if (url === "/api/settings/llm/models" && init?.method === "POST") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              reachable: true,
+              status: 200,
+              latencyMs: 25,
+              endpoint: "https://opencode.ai/zen/go/v1",
+              models: ["deepseek-v4.1-flash", "glm-4.7", "qwen3-coder"],
+            },
+          });
+        }
+        if (url === "/api/settings/llm/test" && init?.method === "POST") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              reachable: false,
+              status: 400,
+              latencyMs: 32,
+              endpoint: "https://opencode.ai/zen/go/v1",
+              discoveredModels: ["model-alpha", "model-beta"],
+              message: "HTTP 400 · unknown model bad-model",
+            },
+          });
+        }
+        if (url === "/api/settings/llm" && init?.method === "POST") {
+          const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
+          savedConfig = { ...savedConfig, modelId: String(body.modelId ?? savedConfig.modelId) };
+          return jsonRes(200, { ok: true, data: savedConfig });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-settings-models-ui.js" });
+    await flushMicrotasks();
+
+    dom.byId.get("settings-drawer-btn")!.click();
+    await flushMicrotasks();
+
+    // 1. Fetch models populates select, clickable chips, and preserves datalist static preset
+    dom.byId.get("settings-fetch-models-btn")!.click();
+    await flushMicrotasks();
+
+    const wrap = dom.byId.get("settings-discovered-models-wrap")!;
+    assert.equal(wrap.className.includes("hidden"), false, "Discovered models section must reveal after fetch");
+    const sel = dom.byId.get("settings-discovered-models-select")!;
+    assert.equal(sel.children.length, 4);
+    const chipsBox = dom.byId.get("settings-discovered-models-chips")!;
+    assert.equal(chipsBox.children.length, 3);
+    const datalist = dom.byId.get("settings-model-presets")!;
+    assert.ok(studioHtml.includes('<option value="deepseek-flash"'));
+    assert.ok(
+      datalist.children.some(
+        (opt) => (opt.value || opt.getAttribute("value")) === "glm-4.7" && opt.getAttribute("data-discovered") === "1",
+      ),
+    );
+
+    // 2. Clicking a model chip updates #settings-model-input and saving sends the chosen modelId
+    chipsBox.children[0]!.click();
+    assert.equal(dom.byId.get("settings-model-input")!.value, "deepseek-v4.1-flash");
+    assert.equal(sel.value, "deepseek-v4.1-flash");
+
+    dom.byId.get("settings-save-btn")!.click();
+    await flushMicrotasks();
+    const saveCall = fetchCalls.find((c) => c.url === "/api/settings/llm" && c.method === "POST");
+    assert.ok(saveCall);
+    assert.equal(JSON.parse(saveCall.body ?? "{}").modelId, "deepseek-v4.1-flash");
+
+    // 3. Re-open, test with failing /chat/completions that still returns discoveredModels, and pick via select
+    dom.byId.get("settings-drawer-btn")!.click();
+    await flushMicrotasks();
+    dom.byId.get("settings-model-input")!.value = "bad-model";
+    dom.byId.get("settings-test-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.byId.get("settings-feedback")!.textContent.includes("接口未就绪"));
+    assert.equal(dom.byId.get("settings-discovered-models-wrap")!.className.includes("hidden"), false);
+
+    sel.value = "model-beta";
+    sel.dispatchEvent("change");
+    assert.equal(dom.byId.get("settings-model-input")!.value, "model-beta");
+
+    // 4. Empty modelId blocks save cleanly instead of silently discarding user intent
+    const preSaveCount = fetchCalls.filter((c) => c.url === "/api/settings/llm" && c.method === "POST").length;
+    dom.byId.get("settings-model-input")!.value = "   ";
+    dom.byId.get("settings-save-btn")!.click();
+    await flushMicrotasks();
+    assert.ok(dom.byId.get("settings-feedback")!.textContent.includes("请输入或选择模型名称"));
+    assert.equal(
+      fetchCalls.filter((c) => c.url === "/api/settings/llm" && c.method === "POST").length,
+      preSaveCount,
+    );
+  });
+
+  it("renders data-first Step 1 overview sample, single-line topbar without hash clutter, and multi-column rowCells in Step 2 review", async () => {
+    const token = "8899aabb".repeat(8);
+    const studioHtml = renderStudioHtml({ sessionToken: token });
+    assertZeroExternalAndUnsafeDom(studioHtml, "studio-data-first-layout");
+    const appMatch = studioHtml.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(studioHtml);
+    const sampleState = {
+      hasSession: true,
+      sessionId: "sess-df-1",
+      runId: "run-df-1",
+      sourceFile: "patents_01.csv",
+      sourceFormat: "csv",
+      sourceSha256: "e".repeat(64),
+      privacyMode: "redacted",
+      distillMode: "redacted",
+      tableGroup: {
+        groupId: "grp-1",
+        activeRunId: "run-df-1",
+        tables: [
+          { runId: "run-df-1", fileName: "patents_01.csv", healthScore: 89.1, pendingCount: 1 },
+          { runId: "run-df-2", fileName: "patents_02.csv", healthScore: 95.0, pendingCount: 0 },
+        ],
+      },
+      conservation: { raw: 500, clean: 490, quarantined: 10, deduplicated: 0 },
+      excludedColumns: [],
+      healthIndex: {
+        score: 89.1,
+        grade: "B",
+        dimensions: [{ key: "topology_integrity", label: "拓扑与约束", score: 82 }],
+      },
+      tablePreview: {
+        columns: ["专利序号", "申请号", "申请日"],
+        cleanColumns: ["专利序号", "申请号", "申请日"],
+        excludedColumns: [],
+        rawRedactedRows: [{ 专利序号: "P-01", 申请号: "CN201210457743.2", 申请日: "2011-05-12" }],
+        cleanPreviewRows: [],
+      },
+      cases: [
+        {
+          caseId: "case-pat-1",
+          findingId: "pat-appno-vs-date",
+          status: "AWAITING_HUMAN",
+          sourceSha256: "e".repeat(64),
+          caseVersion: "v1",
+          canApprove: false,
+          canQuarantine: true,
+          title: "申请号内嵌年份与申请日矛盾",
+          affectedCount: 10,
+          columns: ["申请号", "申请日"],
+          trialDiffs: [
+            {
+              rowId: "P-01",
+              column: "申请号 / 申请日",
+              before: "申请号=CN201210457743.2 · 申请日=2011-05-12",
+              after: "[QUARANTINED]",
+              rowCells: {
+                申请号: "CN201210457743.2",
+                申请日: "2011-05-12",
+                专利序号: "P-01",
+              },
+            },
+          ],
+        },
+      ],
+      rules: [],
+      backtests: {},
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") return jsonRes(200, sampleState);
+        if (url === "/api/cases/case-pat-1/evidence") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              view: {
+                ...sampleState.cases[0],
+                rootCause: "申请号内嵌年份（2012）与申请日年份（2011）不一致。",
+                suggestion: "移入隔离表待核，不自动改写日期或编码。",
+                recommendedOps: [{ op: "QuarantineRows", summary: "移入隔离表", params: { conflictKind: "constraint_ref" } }],
+                selectorSql: "SELECT 专利序号 FROM dataset WHERE 1=1",
+                conservationImpact: { approve: { cleanDelta: 0, quarantinedDelta: 0 }, quarantine: { cleanDelta: -10, quarantinedDelta: 10 } },
+              },
+            },
+          });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-data-first-ui.js" });
+    await flushMicrotasks();
+
+    // 1. Topbar hides broken hash and redundant multi-table pill
+    assert.equal(dom.byId.get("source-hash")!.classList.contains("hidden"), true);
+    assert.equal(dom.byId.get("top-refs-pill")!.classList.contains("hidden"), true);
+
+    // 2. Step 1 Overview immediately displays the live sample table in place
+    assert.equal(dom.byId.get("overview-pane-preview")!.tagName, "SECTION");
+    assert.ok(dom.byId.get("table-preview-body")!.textContent.includes("CN201210457743.2"));
+
+    // 3. Step 2 Review shows multi-column rowCells + plain Chinese verdict & translates [QUARANTINED]
+    dom.byId.get("tab-btn-review")!.click();
+    await flushMicrotasks();
+    const detailPanel = dom.byId.get("detail-panel")!;
+    const detailText = detailPanel.textContent;
+    assert.ok(detailText.includes("CN201210457743.2"));
+    assert.ok(detailText.includes("2011-05-12"));
+    assert.ok(detailText.includes("移入隔离表"));
+    assert.equal(detailText.includes("[QUARANTINED]"), false);
+    assert.equal(detailText.includes("SQL 定位选择器"), false);
+    assert.ok(detailPanel.findAll((n) => n.classList.contains("cell-conflict-diff")).length >= 4);
+
+    // Clicking "详情与依据" opens secondary evidence tab cleanly
+    dom.document.getElementById("detail-open-evidence-btn")!.click();
+    assert.equal(dom.document.getElementById("detail-subtab-evidence")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.document.getElementById("detail-pane-evidence")!.classList.contains("hidden"), false);
+  });
+
+  it("renders global progress bar & logs on task_progress SSE, prioritizes focused columns, contrasts normalSamples, and jumps straight to raw table row", async () => {
+    const html = renderStudioHtml({ sessionToken: "tok-progress-normal" });
+    assertZeroExternalAndUnsafeDom(html, "studio-progress-normal-jump");
+    const appMatch = html.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(html);
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    const sseListeners: Record<string, Array<(ev: { data: string }) => void>> = {};
+    const rawRequests: string[] = [];
+    const hashA = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const hashCo = "6cdf5503202bc2138465965b33b5e384";
+    const hashPat = "09248ca76c0678243c90e77b04b05b40";
+
+    const sampleState = {
+      hasSession: true,
+      sessionId: "sess-patent-kind",
+      sourceFile: "patent_public.csv",
+      sourceSha256: "f".repeat(64),
+      mode: "offline",
+      scanMode: "offline",
+      distillMode: "offline",
+      strategy: "non-ai",
+      modelId: "deepseek-flash",
+      dataVersion: 1,
+      conservation: { raw: 50000, clean: 49677, quarantined: 323, deduplicated: 0, conserved: true },
+      healthIndex: { score: 89.1, grade: "B", dimensions: [{ key: "format_consistency", label: "格式一致", score: 86 }] },
+      tablePreview: {
+        columns: ["_row_id", "数据主键", "公司序号", "专利序号", "公开公告号"],
+        cleanColumns: ["数据主键", "公司序号", "专利序号", "公开公告号"],
+        excludedColumns: ["公司名称"],
+        rawRedactedRows: [{ _row_id: 1, 数据主键: hashA, 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN112345678A" }],
+        cleanPreviewRows: [],
+      },
+      cases: [
+        {
+          caseId: "case-pubno-1",
+          findingId: "pat-pubno-kind",
+          status: "AWAITING_HUMAN",
+          sourceSha256: "f".repeat(64),
+          caseVersion: "v1",
+          canApprove: false,
+          canQuarantine: true,
+          title: "公开公告号缺失公开种类代码",
+          affectedCount: 323,
+          columns: ["公开公告号"],
+          conflictDiffColumns: ["数据主键", "公司序号", "专利序号", "公开公告号"],
+          trialDiffs: [
+            {
+              rowId: hashA,
+              rawRowId: 1074,
+              column: "公开公告号",
+              before: "公开公告号=CN300809847",
+              after: "[QUARANTINED]",
+              rowCells: {
+                数据主键: hashA,
+                公司序号: hashCo,
+                专利序号: hashPat,
+                公开公告号: "CN300809847",
+              },
+            },
+          ],
+        },
+      ],
+      rules: [],
+      backtests: {},
+    };
+
+    class MockEventSource {
+      constructor(public url: string) {}
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        if (!sseListeners[type]) sseListeners[type] = [];
+        sseListeners[type].push(fn);
+      }
+    }
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      EventSource: MockEventSource,
+      fetch: async (url: string) => {
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") return jsonRes(200, sampleState);
+        if (url === "/api/progress") {
+          return jsonRes(200, { ok: true, data: { progress: { active: false, status: "idle", percent: 0, logs: [] } } });
+        }
+        if (url === "/api/cases/case-pubno-1/evidence") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              view: {
+                ...sampleState.cases[0],
+                rootCause: "公开公告号缺少末尾公开种类代码字母。",
+                suggestion: "移入隔离表待核。",
+                recommendedOps: [{ op: "QuarantineRows", summary: "移入隔离表", params: { conflictKind: "constraint_ref" } }],
+                conflictSamples: [
+                  { _row_id: 1074, 数据主键: hashA, 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN300809847" },
+                ],
+                normalSamples: [
+                  { _row_id: 1, 数据主键: "11112222333344445555666677778888", 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN112345678A" },
+                  { _row_id: 4, 数据主键: "99998888777766665555444433332222", 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN213456789U" },
+                ],
+                conservationImpact: { approve: { cleanDelta: 0, quarantinedDelta: 0 }, quarantine: { cleanDelta: -323, quarantinedDelta: 323 } },
+              },
+            },
+          });
+        }
+        if (url.startsWith("/api/session/raw-rows")) {
+          rawRequests.push(url);
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              sourceFile: "patent_public.csv",
+              totalRows: 50000,
+              filteredRows: 50000,
+              offset: 1073,
+              limit: 50,
+              columns: ["数据主键", "公司序号", "专利序号", "公开公告号"],
+              excludedColumns: [],
+              hasLocalFile: true,
+              rows: [
+                { _row_id: 1074, 数据主键: hashA, 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN300809847" },
+                { _row_id: 1075, 数据主键: "bbbb2222", 公司序号: hashCo, 专利序号: hashPat, 公开公告号: "CN112345678A" },
+              ],
+            },
+          });
+        }
+        if (url === "/api/runs") return jsonRes(200, { ok: true, data: { runs: [] } });
+        if (url === "/api/demo-presets") return jsonRes(200, { ok: true, data: { datasets: [], sqlProbes: [] } });
+        return jsonRes(200, { ok: true, data: {} });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-progress-normal-jump.js" });
+    await flushMicrotasks();
+
+    // 1. Live SSE task_progress updates #global-progress-bar & toggleable log drawer
+    assert.ok((sseListeners["task_progress"] ?? []).length >= 1, "Must register task_progress SSE listener");
+    sseListeners["task_progress"][0]({
+      data: JSON.stringify({
+        timestamp: "2026-12-07T00:00:12Z",
+        payload: {
+          active: true,
+          taskId: "t-scan-1",
+          kind: "scan",
+          status: "running",
+          stepIndex: 3,
+          stepTotal: 5,
+          percent: 62,
+          stageLabel: "AI 深度诊断",
+          detailLabel: "第 2/8 轮 · query_sql",
+          elapsedMs: 12400,
+          logs: [
+            { seq: 1, time: "12:00:01", message: "开始导入与基础体检" },
+            { seq: 2, time: "12:00:12", message: "AI 第 2 轮调用工具 query_sql" },
+          ],
+        },
+      }),
+    });
+    const gpBar = dom.byId.get("global-progress-bar")!;
+    assert.equal(gpBar.classList.contains("hidden"), false);
+    assert.equal(dom.byId.get("gp-pct")!.textContent, "62%");
+    assert.ok(dom.byId.get("gp-stage")!.textContent.includes("AI 深度诊断"));
+    assert.ok(dom.byId.get("gp-detail")!.textContent.includes("query_sql"));
+    assert.equal(dom.byId.get("gp-close-btn")!.classList.contains("hidden"), true);
+    dom.byId.get("gp-toggle-logs-btn")!.click();
+    assert.equal(dom.byId.get("gp-logs")!.classList.contains("hidden"), false);
+    assert.ok(dom.byId.get("gp-logs")!.textContent.includes("AI 第 2 轮调用工具 query_sql"));
+    sseListeners["task_progress"][0]({
+      data: JSON.stringify({
+        timestamp: "2026-12-07T00:00:18Z",
+        payload: {
+          active: false,
+          taskId: "t-scan-1",
+          kind: "scan",
+          status: "done",
+          stepIndex: 5,
+          stepTotal: 5,
+          percent: 100,
+          stageLabel: "体检完成",
+          detailLabel: "已生成 1 项待核案卷",
+          elapsedMs: 18200,
+          logs: [
+            { seq: 1, time: "12:00:01", message: "开始导入与基础体检" },
+            { seq: 2, time: "12:00:12", message: "AI 第 2 轮调用工具 query_sql" },
+            { seq: 3, time: "12:00:18", message: "已完成诊断，健康度 89.1 分" },
+          ],
+        },
+      }),
+    });
+    assert.equal(dom.byId.get("gp-pct")!.textContent, "100%");
+    assert.equal(dom.byId.get("gp-close-btn")!.classList.contains("hidden"), false);
+    dom.byId.get("gp-close-btn")!.click();
+    assert.equal(gpBar.classList.contains("hidden"), true);
+
+    sseListeners["task_progress"][0]({
+      data: JSON.stringify({
+        timestamp: "2026-12-07T00:00:19Z",
+        payload: {
+          active: true,
+          taskId: "t-compile-1",
+          kind: "compile",
+          status: "running",
+          stepIndex: 2,
+          stepTotal: 4,
+          percent: 42,
+          stageLabel: "执行守恒试算",
+          detailLabel: "校验 raw = clean + quarantined + deduplicated…",
+          elapsedMs: 8100,
+          logs: [
+            { seq: 1, time: "12:00:15", message: "开始重新编译 DuckDB 闸门" },
+            { seq: 2, time: "12:00:19", message: "开始编译不可变快照、洁净视图与隔离视图" },
+          ],
+        },
+      }),
+    });
+    assert.equal(gpBar.classList.contains("hidden"), false);
+    assert.equal(gpBar.classList.contains("is-task-fullscreen"), true);
+    assert.equal(gpBar.getAttribute("aria-label"), "闸门编译进度");
+    assert.equal(dom.byId.get("gp-heading-title")!.textContent, "正在重新编译可信闸门");
+    assert.equal(dom.byId.get("gp-log-heading-label")!.textContent, "编译实时日志");
+    assert.equal(dom.byId.get("gp-cancel-btn")!.classList.contains("hidden"), true);
+    assert.ok(dom.byId.get("gp-detail")!.textContent.includes("步骤 2/4"));
+    assert.ok(dom.byId.get("gp-logs")!.textContent.includes("不可变快照"));
+    sseListeners["task_progress"][0]({
+      data: JSON.stringify({
+        timestamp: "2026-12-07T00:00:20Z",
+        payload: {
+          active: false,
+          taskId: "t-compile-1",
+          kind: "compile",
+          status: "done",
+          stepIndex: 4,
+          stepTotal: 4,
+          percent: 100,
+          stageLabel: "闸门重编完成",
+          detailLabel: "净表 49677 · 隔离 323 · 去重 0",
+          elapsedMs: 12400,
+          logs: [
+            { seq: 1, time: "12:00:15", message: "开始重新编译 DuckDB 闸门" },
+            { seq: 2, time: "12:00:19", message: "DuckDB 容器写入完成" },
+            { seq: 3, time: "12:00:20", message: "重新编译 DuckDB 闸门成功" },
+          ],
+        },
+      }),
+    });
+    assert.equal(gpBar.classList.contains("is-task-fullscreen"), false);
+    assert.equal(dom.byId.get("gp-pct")!.textContent, "100%");
+
+    sseListeners["task_progress"][0]({
+      data: JSON.stringify({
+        timestamp: "2026-12-07T00:00:21Z",
+        payload: {
+          active: false,
+          taskId: "t-scan-privacy-1",
+          kind: "scan",
+          status: "error",
+          stepIndex: 3,
+          stepTotal: 5,
+          percent: 34,
+          stageLabel: "运行中断",
+          detailLabel: "参照表 ref.csv（ref_1）的“备注”列在脱敏后仍有敏感信息，命中 PHONE",
+          elapsedMs: 20300,
+          diagnostic: {
+            schema: "dataclinic.studio.task-diagnostic/v1",
+            code: "OUTBOUND_BLOCKED",
+            category: "outbound_privacy",
+            title: "出域隐私闸门已拦截",
+            message: "参照表 ref.csv（ref_1）的“备注”列在脱敏后仍有敏感信息，命中 PHONE。",
+            hint: "可改用纯离线模式后重试。",
+            details: { tableAlias: "ref_1", sourceFile: "ref.csv", column: "备注", detectionKinds: ["PHONE"] },
+          },
+          logs: [
+            { seq: 1, time: "12:00:19", message: "开始脱敏检查与 AI 深度诊断" },
+            { seq: 2, time: "12:00:20", message: "失败：参照表 ref.csv（ref_1）的“备注”列在脱敏后仍有敏感信息，命中 PHONE。" },
+          ],
+        },
+      }),
+    });
+    assert.equal(gpBar.classList.contains("hidden"), false);
+    assert.ok(dom.byId.get("gp-detail")!.textContent.includes("ref_1"));
+    assert.equal(dom.byId.get("gp-debug-btn")!.classList.contains("hidden"), false);
+
+    // 2. Step 2 prioritizes c.columns ("公开公告号") BEFORE 32-char hashes & displays normalSamples
+    dom.byId.get("tab-btn-review")!.click();
+    await flushMicrotasks();
+    const planPane = dom.document.getElementById("detail-pane-plan")!;
+    const quickCard = planPane.findAll((n) => n.classList.contains("detail-quick-card"))[0]!;
+    const quickHeaders = quickCard.findAll((n) => n.tagName === "TH").map((n) => n.textContent);
+    assert.equal(quickHeaders[0], "行标识");
+    assert.equal(quickHeaders[1], "公开公告号", "Focus column 公开公告号 must come immediately after 行标识");
+    assert.equal(quickHeaders[quickHeaders.length - 1], "拟处理");
+
+    assert.equal(dom.document.getElementById("detail-normal-compare-card"), null, "Affected evidence is the default view");
+    assert.match(dom.document.getElementById("detail-toggle-normal-btn")!.textContent, /对照正常样本/);
+    dom.document.getElementById("detail-toggle-normal-btn")!.click();
+    const normalCard = dom.document.getElementById("detail-normal-compare-card")!;
+    assert.ok(normalCard, "Normal comparison must replace the affected table instead of stacking below it");
+    assert.equal(dom.document.getElementById("detail-panel")!.classList.contains("normal-compare-mode"), true);
+    assert.ok(normalCard.textContent.includes("CN112345678A"));
+    assert.ok(normalCard.findAll((n) => n.classList.contains("cell-normal-ok")).length >= 2);
+    assert.equal(planPane.findAll((n) => n.classList.contains("detail-quick-card")).length, 1);
+    assert.ok(normalCard.textContent.includes("返回涉事样本"));
+    dom.document.getElementById("detail-toggle-normal-btn")!.click();
+    assert.equal(dom.document.getElementById("detail-normal-compare-card"), null);
+    assert.equal(dom.document.getElementById("detail-panel")!.classList.contains("normal-compare-mode"), false);
+    const restoredQuickCard = planPane.findAll((n) => n.classList.contains("detail-quick-card"))[0]!;
+    assert.ok(restoredQuickCard.textContent.includes("CN300809847"));
+    assert.equal(planPane.findAll((n) => n.classList.contains("detail-quick-card")).length, 1);
+
+    // 3. Diff sub-tab limits 关注列 badge to 公开公告号 & displays full normalSamples section
+    dom.document.getElementById("detail-open-diff-btn")!.click();
+    const diffPane = dom.document.getElementById("detail-pane-diff")!;
+    assert.ok(diffPane.textContent.includes("关注列：公开公告号"));
+    assert.equal(diffPane.textContent.includes("关注列：数据主键"), false);
+    const diffNormal = dom.document.getElementById("diff-normal-samples-section")!;
+    assert.ok(diffNormal.textContent.includes("CN213456789U"));
+
+    // 4. Clicking row jump button (#1074 ↗) opens Overview raw table positioned at rowId=1074 and allows back-to-review
+    const livePlanPane = dom.document.getElementById("detail-pane-plan")!;
+    const jumpBtns = livePlanPane.findAll((n) => n.classList.contains("row-jump-btn") && n.getAttribute("data-raw-row-id") === "1074");
+    assert.ok(jumpBtns.length >= 1, "Expected clickable row-jump-btn for row 1074");
+    jumpBtns[0].click();
+    await flushMicrotasks();
+    assert.equal(dom.byId.get("tab-btn-overview")!.getAttribute("aria-selected"), "true");
+    assert.equal(dom.byId.get("preview-mode-source")!.getAttribute("aria-selected"), "true");
+    assert.ok(rawRequests.some((u) => u.includes("rowId=1074")), "Jump button must query /api/session/raw-rows with rowId=1074");
+    assert.ok(dom.byId.get("table-preview-body")!.findAll((n) => n.classList.contains("raw-row-highlight")).length === 1);
+    dom.document.getElementById("raw-rows-back-review-btn")!.click();
+    assert.equal(dom.byId.get("tab-btn-review")!.getAttribute("aria-selected"), "true");
+  });
+
+  it("toggles Step 2 eye button (#detail-toggle-raw-eye-btn) between redacted cells and ?revealRaw=1 raw unmasked cells in place", async () => {
+    const html = renderStudioHtml({ sessionToken: "tok-eye-toggle" });
+    assertZeroExternalAndUnsafeDom(html, "studio-eye-toggle");
+    const appMatch = html.match(/<script id="dataclinic-studio-app">([\s\S]*?)<\/script>/);
+    assert.ok(appMatch);
+
+    const dom = createMiniDocumentFromHtml(html);
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    const requests: string[] = [];
+
+    const eyeCase = {
+      caseId: "case-note-leak",
+      findingId: "ai-note-phone-leak",
+      status: "AWAITING_HUMAN",
+      sourceSha256: "b".repeat(64),
+      caseVersion: "v1",
+      canApprove: false,
+      canQuarantine: true,
+      title: "备注列残留联系电话等手机号PII",
+      affectedCount: 1,
+      columns: ["备注", "联系电话", "订单号"],
+      trialDiffs: [
+        {
+          rowId: "R118",
+          rawRowId: 18,
+          column: "订单号",
+          before: "订单号=13800238018",
+          after: "[QUARANTINED]",
+          rowCells: { 订单号: "13800238018" },
+        },
+      ],
+    };
+
+    const sampleState = {
+      hasSession: true,
+      sessionId: "sess-eye-1",
+      sourceFile: "clinic_minimal_next_month.csv",
+      sourceSha256: "b".repeat(64),
+      mode: "redacted",
+      privacyMode: "redacted",
+      excludedColumns: ["经办人", "联系电话", "备注"],
+      conservation: { raw: 20, clean: 19, quarantined: 1, deduplicated: 0, conserved: true },
+      healthIndex: { score: 89, grade: "B", dimensions: [{ key: "privacy", label: "隐私安全", score: 92 }] },
+      tablePreview: {
+        columns: ["_row_id", "订单号", "备注"],
+        cleanColumns: ["订单号"],
+        excludedColumns: ["经办人", "联系电话", "备注"],
+        rawRedactedRows: [{ _row_id: 1, 订单号: "13800238001", 备注: "[物理剥离]" }],
+        cleanPreviewRows: [],
+      },
+      cases: [eyeCase],
+      rules: [],
+      backtests: {},
+    };
+
+    const sandbox: Record<string, unknown> = {
+      document: dom.document,
+      fetch: async (url: string) => {
+        requests.push(url);
+        const jsonRes = (status: number, data: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return data; },
+          async text() { return JSON.stringify(data); },
+        });
+        if (url === "/api/state") return jsonRes(200, sampleState);
+        if (url === "/api/cases/case-note-leak/evidence") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              view: {
+                ...eyeCase,
+                normalSamples: [{ _row_id: 1, 备注: "[REDACTED]", 联系电话: "[REDACTED]", 订单号: "13800238001" }],
+              },
+            },
+          });
+        }
+        if (url === "/api/cases/case-note-leak/evidence?revealRaw=1") {
+          return jsonRes(200, {
+            ok: true,
+            data: {
+              view: {
+                ...eyeCase,
+                rawUnmasked: true,
+                trialDiffs: [
+                  {
+                    rowId: "R118",
+                    rawRowId: 18,
+                    column: "备注 / 联系电话",
+                    before: "备注=复核联系赵明轩 13900008888",
+                    after: "[QUARANTINED]",
+                    rowCells: {
+                      备注: "复核联系赵明轩 13900008888",
+                      联系电话: "13900002018",
+                      订单号: "13800238018",
+                    },
+                  },
+                ],
+                normalSamples: [
+                  { _row_id: 1, 备注: "常规巡检通过", 联系电话: "13900002001", 订单号: "13800238001" },
+                ],
+              },
+            },
+          });
+        }
+        return jsonRes(200, { ok: true, data: { runs: [], datasets: [], sqlProbes: [] } });
+      },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      setTimeout: (fn: () => void) => { fn(); return 1; },
+      clearTimeout: () => {},
+      encodeURIComponent,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      Error,
+      Promise,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(appMatch[1], sandbox, { filename: "studio-eye-toggle.js" });
+    await flushMicrotasks();
+
+    dom.byId.get("tab-btn-review")!.click();
+    await flushMicrotasks();
+
+    const eyeBtn1 = dom.document.getElementById("detail-toggle-raw-eye-btn")!;
+    assert.ok(eyeBtn1.textContent.includes("显示原值"));
+    assert.equal(eyeBtn1.getAttribute("aria-pressed"), "false");
+    assert.equal(dom.document.getElementById("detail-pane-plan")!.textContent.includes("13900008888"), false);
+
+    // Click eye button -> fetches ?revealRaw=1 and renders unmasked values inline
+    eyeBtn1.click();
+    await flushMicrotasks();
+    assert.ok(requests.includes("/api/cases/case-note-leak/evidence?revealRaw=1"));
+    const planTextRaw = dom.document.getElementById("detail-pane-plan")!.textContent;
+    assert.ok(planTextRaw.includes("复核联系赵明轩 13900008888"));
+    assert.ok(planTextRaw.includes("13900002018"));
+    assert.equal(planTextRaw.includes("常规巡检通过"), false, "Affected and normal evidence use separate full-size views");
+    assert.ok(dom.document.getElementById("detail-raw-unmasked-pill")!.textContent.includes("原值未脱敏"));
+    const eyeBtn2 = dom.document.getElementById("detail-toggle-raw-eye-btn")!;
+    assert.ok(eyeBtn2.textContent.includes("隐藏原值"));
+    assert.equal(eyeBtn2.getAttribute("aria-pressed"), "true");
+    dom.document.getElementById("detail-toggle-normal-btn")!.click();
+    assert.ok(dom.document.getElementById("detail-normal-compare-card")!.textContent.includes("常规巡检通过"));
+    dom.document.getElementById("detail-toggle-normal-btn")!.click();
+
+    // Click again -> hides unmasked values and restores redacted display immediately
+    dom.document.getElementById("detail-toggle-raw-eye-btn")!.click();
+    const planTextRestored = dom.document.getElementById("detail-pane-plan")!.textContent;
+    assert.equal(planTextRestored.includes("13900008888"), false);
+    assert.equal(planTextRestored.includes("常规巡检通过"), false);
+    assert.equal(dom.document.getElementById("detail-raw-unmasked-pill"), null);
+    assert.ok(dom.document.getElementById("detail-toggle-raw-eye-btn")!.textContent.includes("显示原值"));
+    dom.document.getElementById("detail-toggle-normal-btn")!.click();
+    const normalTextRestored = dom.document.getElementById("detail-normal-compare-card")!.textContent;
+    assert.ok(normalTextRestored.includes("[REDACTED]"));
+    assert.equal(normalTextRestored.includes("常规巡检通过"), false);
   });
 });

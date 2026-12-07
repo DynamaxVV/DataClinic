@@ -380,13 +380,14 @@ export async function createAstrLinkRuntime(
 export function resolveAstrLinkModelDir(explicitDir?: string): string | undefined {
   const craftRoot = process.env.CRAFT_CACHE_ROOT?.trim();
   const xdgCache = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
+  const localAppData = process.env.LOCALAPPDATA?.trim();
   const candidates = [
     explicitDir,
     process.env.DATACLINIC_NER_MODEL_DIR,
     craftRoot ? join(craftRoot, 'dataclinic', 'models', 'astrlink-guard') : undefined,
     '/Volumes/E/cache/dataclinic/models/astrlink-guard',
     join(xdgCache, 'dataclinic', 'models', 'astrlink-guard'),
-    join(homedir(), '.cache', 'magpie', 'astrlink-guard', ASTRLINK_MANIFEST.revision.slice(0, 12)),
+    localAppData ? join(localAppData, 'DataClinic', 'models', 'astrlink-guard') : undefined,
   ];
   const seen = new Set<string>();
   for (const raw of candidates) {

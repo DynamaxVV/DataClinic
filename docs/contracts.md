@@ -2982,16 +2982,19 @@
     "STALE"
   ],
   "AUTO_APPROVED": [
+    "AWAITING_HUMAN",
     "REJECTED",
     "COMPILED",
     "STALE"
   ],
   "APPROVED": [
+    "AWAITING_HUMAN",
     "REJECTED",
     "COMPILED",
     "STALE"
   ],
   "QUARANTINED": [
+    "AWAITING_HUMAN",
     "REJECTED",
     "COMPILED",
     "STALE"

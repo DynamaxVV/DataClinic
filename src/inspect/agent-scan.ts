@@ -488,7 +488,6 @@ const OVER_CLAUSE_RE = /\bOVER\s*\(/gi;
 const TWO_ARG_TRIM_RE = /\b(?:LTRIM|RTRIM|TRIM)\s*\(/gi;
 const INFIX_PATTERN_RESET_KW_RE =
   /^(?:WHERE|HAVING|ON|AND|OR|WHEN|THEN|ELSE|CASE|SELECT|SET|VALUES)\b/i;
-const INFIX_PATTERN_OP_RE = /^(?:LIKE|GLOB|REGEXP|MATCH)\b|^->>?/i;
 const INFIX_PATTERN_RHS_STOP_RE =
   /^(?:AND|OR|WHEN|THEN|ELSE|END|FROM|WHERE|GROUP|HAVING|ORDER|LIMIT|UNION|INTERSECT|EXCEPT)\b/i;
 
@@ -2497,14 +2496,31 @@ async function assertRowsResidualClean(
           throw new ContractError(
             "OUTBOUND_BLOCKED",
             "Outbound privacy checks failed: residual PII detected in outbound rows",
+            {
+              category: "outbound_privacy",
+              phase: "agent_prompt",
+              location: "outbound_rows",
+              column: k,
+              detectionKinds: [...new Set(hits.map((hit) => hit.kind))],
+              detectorTiers: [...new Set(hits.map((hit) => hit.by))],
+            },
           );
         }
       } else if (typeof v === "number" && Number.isFinite(v)) {
         const numText = String(v);
-        if ((await chain.detect(numText, k, false, false)).length > 0) {
+        const numericHits = await chain.detect(numText, k, false, false);
+        if (numericHits.length > 0) {
           throw new ContractError(
             "OUTBOUND_BLOCKED",
             "Outbound privacy checks failed: residual numeric PII detected",
+            {
+              category: "outbound_privacy",
+              phase: "agent_prompt",
+              location: "outbound_rows",
+              column: k,
+              detectionKinds: [...new Set(numericHits.map((hit) => hit.kind))],
+              detectorTiers: [...new Set(numericHits.map((hit) => hit.by))],
+            },
           );
         }
       }
@@ -2666,6 +2682,13 @@ function referenceAsTableProfile(ref: ReferenceTableProfile): TableProfile {
   };
 }
 
+export interface AgentPrivacyExclusion {
+  tableAlias: string;
+  sourceFile: string;
+  column: string;
+  detectionKinds: string[];
+}
+
 async function formatReferenceTablesSummaryForAgent(
   refProfiles: readonly ReferenceTableProfile[],
   relations: readonly CrossTableRelation[],
@@ -2676,18 +2699,96 @@ async function formatReferenceTablesSummaryForAgent(
 ): Promise<{
   markdownSection: string;
   structuredRefs: Array<Record<string, unknown>>;
+  privacyExclusions: AgentPrivacyExclusion[];
 }> {
   if (refProfiles.length === 0) {
-    return { markdownSection: "", structuredRefs: [] };
+    return { markdownSection: "", structuredRefs: [], privacyExclusions: [] };
   }
-  const lines: string[] = [
-    "",
-    "## Attached Reference Tables (Read-Only JOIN Targets)",
-  ];
-  const structuredRefs: Array<Record<string, unknown>> = [];
+  const privacyExclusions: AgentPrivacyExclusion[] = [];
+  const excludedNames = new Set<string>();
+  const prepared: Array<{
+    ref: ReferenceTableProfile;
+    relations: CrossTableRelation[];
+    columns: Array<{
+      name: string;
+      type: string;
+      redacted?: boolean;
+      nonNull?: number;
+      unique?: number;
+      topValues?: string[];
+    }>;
+  }> = [];
 
   for (const ref of refProfiles) {
     const refRelations = relations.filter((rel) => rel.refAlias === ref.alias);
+    const structuredCols: (typeof prepared)[number]["columns"] = [];
+    for (const col of ref.columns.slice(0, 30)) {
+      const isRedacted =
+        !allowedExposedSet.has(col.name) &&
+        (sensitiveCols.has(col.name) || Boolean(columnKind(col.name)));
+      if (isRedacted) {
+        structuredCols.push({ name: col.name, type: col.inferredType, redacted: true });
+        continue;
+      }
+      const isFree = freeTextCols.has(col.name) || freeTextColumn.test(col.name);
+      const topStrings: string[] = [];
+      let excluded = false;
+      for (const tv of col.topValues.slice(0, 4)) {
+        let scrubbed: string;
+        let hits: Awaited<ReturnType<PrivacyChain["detect"]>>;
+        try {
+          const full = await scrubTextWithChain(tv.value, chain, col.name, isFree);
+          const truncated = truncatePromptText(full, 60);
+          scrubbed = truncated === full
+            ? full
+            : await scrubTextWithChain(truncated, chain, col.name, isFree);
+          hits = (await chain.detect(scrubbed, col.name, isFree, false)).filter(
+            (h) => !isStaticMarkerNerHit(scrubbed, h),
+          );
+        } catch {
+          throw new ContractError(
+            "OUTBOUND_BLOCKED",
+            "Reference privacy detection failed; AI diagnosis cannot proceed safely",
+            {
+              category: "outbound_privacy",
+              phase: "agent_prompt",
+              location: "reference_privacy_detector",
+              tableRole: "reference",
+              tableAlias: ref.alias,
+              sourceFile: path.basename(ref.sourceFile),
+              column: col.name,
+            },
+          );
+        }
+        if (hits.length > 0) {
+          excluded = true;
+          excludedNames.add(col.name.toLowerCase());
+          privacyExclusions.push({
+            tableAlias: ref.alias,
+            sourceFile: path.basename(ref.sourceFile),
+            column: col.name,
+            detectionKinds: [...new Set(hits.map((hit) => hit.kind))],
+          });
+          break;
+        }
+        topStrings.push(`${scrubbed}(${tv.count})`);
+      }
+      structuredCols.push(excluded
+        ? { name: col.name, type: col.inferredType, redacted: true }
+        : {
+            name: col.name,
+            type: col.inferredType,
+            nonNull: Math.max(0, ref.rowCount - col.nullCount),
+            unique: col.distinctCount,
+            topValues: topStrings,
+          });
+    }
+    prepared.push({ ref, relations: refRelations, columns: structuredCols });
+  }
+
+  const lines: string[] = ["", "## Attached Reference Tables (Read-Only JOIN Targets)"];
+  const structuredRefs: Array<Record<string, unknown>> = [];
+  for (const { ref, relations: refRelations, columns } of prepared) {
     lines.push(
       `### \`${ref.alias}\` (${ref.sourceFile}, ${ref.rowCount} rows, ${ref.columns.length} cols, PK: \`_row_id\`)`,
     );
@@ -2700,47 +2801,18 @@ async function formatReferenceTablesSummaryForAgent(
         `- Relation \`${rel.relationKind}\` (schemaOverlap=${(rel.schemaOverlapRatio * 100).toFixed(0)}%)${keyDesc ? ` via [${keyDesc}]` : ""}`,
       );
     }
-
-    const structuredCols: Array<Record<string, unknown>> = [];
-    for (const col of ref.columns.slice(0, 30)) {
-      const isRedacted =
-        !allowedExposedSet.has(col.name) &&
-        (sensitiveCols.has(col.name) || Boolean(columnKind(col.name)));
-      if (isRedacted) {
-        lines.push(`- \`${ref.alias}.${col.name}\` (${col.inferredType}): [REDACTED PII COLUMN]`);
-        structuredCols.push({ name: col.name, type: col.inferredType, redacted: true });
-        continue;
+    const structuredCols = columns.map((col) => {
+      // The SQL guard is name-based, so consistently hide a fallback column in every table.
+      if (col.redacted || excludedNames.has(col.name.toLowerCase())) {
+        lines.push(`- \`${ref.alias}.${col.name}\` (${col.type}): [REDACTED PII COLUMN]`);
+        return { name: col.name, type: col.type, redacted: true };
       }
-      const isFree = freeTextCols.has(col.name) || freeTextColumn.test(col.name);
-      const topStrings: string[] = [];
-      for (const tv of col.topValues.slice(0, 4)) {
-        const scrubbed = truncatePromptText(
-          await scrubTextWithChain(tv.value, chain, col.name),
-          60,
-        );
-        const hits = (await chain.detect(scrubbed, col.name, isFree, false)).filter(
-          (h) => !isStaticMarkerNerHit(scrubbed, h),
-        );
-        if (hits.length > 0) {
-          throw new ContractError(
-            "OUTBOUND_BLOCKED",
-            `Outbound privacy checks failed: residual PII detected in reference table '${ref.alias}' column '${col.name}'`,
-          );
-        }
-        topStrings.push(`${scrubbed}(${tv.count})`);
-      }
-      const nonNullCount = Math.max(0, ref.rowCount - col.nullCount);
+      const tops = col.topValues ?? [];
       lines.push(
-        `- \`${ref.alias}.${col.name}\` (${col.inferredType}, nonNull=${nonNullCount}, unique=${col.distinctCount})${topStrings.length > 0 ? `: top=[${topStrings.join(", ")}]` : ""}`,
+        `- \`${ref.alias}.${col.name}\` (${col.type}, nonNull=${col.nonNull}, unique=${col.unique})${tops.length > 0 ? `: top=[${tops.join(", ")}]` : ""}`,
       );
-      structuredCols.push({
-        name: col.name,
-        type: col.inferredType,
-        nonNull: nonNullCount,
-        unique: col.distinctCount,
-        topValues: topStrings,
-      });
-    }
+      return col;
+    });
     if (ref.columns.length > 30) {
       lines.push(`- ... (${ref.columns.length - 30} more columns omitted)`);
     }
@@ -2763,6 +2835,7 @@ async function formatReferenceTablesSummaryForAgent(
   return {
     markdownSection: lines.join("\n"),
     structuredRefs,
+    privacyExclusions,
   };
 }
 
@@ -2948,12 +3021,19 @@ export function createSelectorOnlyAgentTools(
     ),
     severity: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
     columns: Type.Array(Type.String(), { description: "Involved column names." }),
-    title: Type.String({ description: "Concise finding title without self-reported row counts." }),
+    title: Type.String({
+      description:
+        "Concise Simplified Chinese finding title (<=24 Chinese chars, keeping exact column names verbatim, no self-reported row counts, e.g. '申请号年份与申请日年份矛盾').",
+    }),
     sql: Type.String({
       description: `Read-only SELECT/WITH SQL selector returning unaliased '${ws.profile.primaryKey}' (or '_row_id') for every affected row.`,
     }),
-    rootCause: Type.String({ description: "Root cause and downstream impact." }),
-    suggestion: Type.String({ description: "Recommended remediation or quarantine action." }),
+    rootCause: Type.String({
+      description: "1-2 concise Simplified Chinese sentences describing the concrete contradiction or defect and involved columns.",
+    }),
+    suggestion: Type.String({
+      description: "1 concise Simplified Chinese sentence stating the actionable remediation or quarantine boundary.",
+    }),
   });
 
   const submitTool: AgentTool<typeof submitParams> = {
@@ -3055,10 +3135,14 @@ export interface AgentScanOptions {
   apiKey?: string;
   privacyMode?: "offline" | "redacted" | "local-llm";
   allowEndpointOverride?: boolean;
+  allowCustomEndpoint?: boolean;
+  wallClockTimeoutMs?: number;
+  perCallTimeoutMs?: number;
   nerBackend?: LocalNerBackend;
   freeTextColumns?: ReadonlySet<string>;
   outboundGate?: OutboundGateHook;
   outboundPayloadPath?: string;
+  signal?: AbortSignal;
   /** Injectable runner for offline/mock testing; defaults to `runBoundedAgent`. */
   agentRunner?: (opts: AgentRunnerOptions) => Promise<BoundedAgentResult>;
 }
@@ -3066,6 +3150,7 @@ export interface AgentScanOptions {
 export interface AgentScanResult extends StrategyResult {
   policyOverlays: ProbePolicyOverlays;
   outboundAudit: OutboundGateResult;
+  privacyExclusions: AgentPrivacyExclusion[];
 }
 
 function normalizeEndpoint(url: string): string {
@@ -3082,6 +3167,7 @@ export async function runAgentScan(
   ctx: StrategyContext,
   options: AgentScanOptions,
 ): Promise<AgentScanResult> {
+  options.signal?.throwIfAborted();
   const started = Date.now();
   const activeRuntimeEndpoint = resolveBaseUrl();
   const explicitEndpoint = options.endpoint?.trim() || undefined;
@@ -3102,7 +3188,9 @@ export async function runAgentScan(
     );
   }
 
-  assertCompliantLlmConfig(endpoint, options.modelId, options.privacyMode);
+  assertCompliantLlmConfig(endpoint, options.modelId, options.privacyMode, {
+    allowCustomEndpoint: options.allowCustomEndpoint,
+  });
 
   const probes = await runDeterministicProbes(ctx.ws, {
     plugin: options.plugin,
@@ -3110,10 +3198,12 @@ export async function runAgentScan(
     includeCanary: options.includeCanary,
   });
 
-  const { sensitiveCols, allowedExposedColumns } = resolveEffectivePrivacyColumns(
+  const resolvedPrivacy = resolveEffectivePrivacyColumns(
     ctx.ws.profile,
     probes.policyOverlays.columnPrivacy,
   );
+  const sensitiveCols = resolvedPrivacy.sensitiveCols;
+  let allowedExposedColumns = resolvedPrivacy.allowedExposedColumns;
 
   // Block sensitive primary keys consistently with createSingleAgentStrategy
   const pk = ctx.ws.profile.primaryKey;
@@ -3151,7 +3241,7 @@ export async function runAgentScan(
     "1. Never guess row counts or invent data. Always verify hypotheses via `query_sql`.",
     `2. Submit findings ONLY via \`submit_finding\` with a read-only SQL selector projecting ONLY unaliased \`${pk}\` from \`dataset\` (e.g. \`SELECT d.${pk} FROM dataset d JOIN ref_1 r ON ...\`). Never project a key from \`ref_*\`. The engine always recounts affected rows.`,
     "3. Do not project redacted PII columns directly.",
-    `4. Your turn budget is ${ctx.budget.maxTurnsPerAgent} turns. Do not re-submit findings already covered by deterministic probes unless pinpointing a distinct deeper defect.`,
+    `4. Your turn budget is ${ctx.budget.maxTurnsPerAgent} turns. Do not re-submit findings already covered by deterministic probes unless pinpointing a distinct deeper defect. Be concise, batch exploratory checks, and submit verified findings early so diagnosis finishes promptly.`,
     "5. Prioritize semantic defects beyond regex probes, verifying exact selectors with `query_sql`:",
     "   (a) Cross-column unit / attribute / report / magnitude contradictions (e.g., an index series with '上期=100' or '指数' mislabeled with a physical unit like '元/平方米' or '人', or values clustering near 100 incompatible with the stated unit).",
     "   (b) Part-whole / total-vs-component taxonomy mixing inside category or metric columns that causes double-counting on aggregation.",
@@ -3159,6 +3249,7 @@ export async function runAgentScan(
     refProfiles.length > 0
       ? "   (d) Cross-table JOIN consistency against attached `ref_*` tables (orphan keys, status/amount contradictions, conflicting shared attributes)."
       : "",
+    "6. Write `title`, `rootCause`, and `suggestion` in concise, plain Simplified Chinese (keep exact table/column names verbatim): `title` <= 24 Chinese characters stating the exact defect; `rootCause` 1-2 short sentences (no long prose); `suggestion` 1 direct sentence.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -3271,6 +3362,43 @@ export async function runAgentScan(
     );
   }
 
+  // Discover unresolved reference samples before constructing the primary prompt. The
+  // existing SQL guard is name-based, so every matching column must be hidden consistently.
+  const refSummary = await formatReferenceTablesSummaryForAgent(
+    refProfiles,
+    ctx.ws.profile.crossTableRelations ?? [],
+    sensitiveCols,
+    effectiveFreeTextColumns,
+    allowedExposedSet,
+    toolChain,
+  );
+  if (refSummary.privacyExclusions.length > 0) {
+    const excludedNames = new Set(refSummary.privacyExclusions.map((item) => item.column.toLowerCase()));
+    const first = refSummary.privacyExclusions[0];
+    // Arbitrary plugin output has no column lineage, and the primary key must remain
+    // available to the selector. In either case, let the caller continue offline instead.
+    if (ctx.pluginTools.length > 0 || excludedNames.has(pk.toLowerCase())) {
+      throw new ContractError(
+        "OUTBOUND_BLOCKED",
+        "Outbound privacy checks could not safely isolate a reference column for AI diagnosis",
+        {
+          category: "outbound_privacy",
+          phase: "agent_prompt",
+          location: "reference_top_values",
+          tableRole: "reference",
+          ...first,
+        },
+      );
+    }
+    for (const colName of knownSchemaColumns) {
+      if (excludedNames.has(colName.toLowerCase())) sensitiveCols.add(colName);
+    }
+    allowedExposedColumns = allowedExposedColumns.filter((col) => !excludedNames.has(col.toLowerCase()));
+    for (const col of [...allowedExposedSet]) {
+      if (excludedNames.has(col.toLowerCase())) allowedExposedSet.delete(col);
+    }
+  }
+
   const formatted = await formatRedactedProfilePromptWithChain(
     ctx.ws.profile,
     probes.findings,
@@ -3304,6 +3432,15 @@ export async function runAgentScan(
         throw new ContractError(
           "OUTBOUND_BLOCKED",
           `Outbound privacy checks failed: residual PII detected in column '${colItem.name}' topValues`,
+          {
+            category: "outbound_privacy",
+            phase: "agent_prompt",
+            location: "column_top_values",
+            tableRole: "primary",
+            column: colItem.name,
+            detectionKinds: [...new Set(hits.map((hit) => hit.kind))],
+            detectorTiers: [...new Set(hits.map((hit) => hit.by))],
+          },
         );
       }
     }
@@ -3316,20 +3453,21 @@ export async function runAgentScan(
           throw new ContractError(
             "OUTBOUND_BLOCKED",
             `Outbound privacy checks failed: residual PII detected in column '${colItem.name}' examples`,
+            {
+              category: "outbound_privacy",
+              phase: "agent_prompt",
+              location: "column_pattern_examples",
+              tableRole: "primary",
+              column: colItem.name,
+              detectionKinds: [...new Set(hits.map((hit) => hit.kind))],
+              detectorTiers: [...new Set(hits.map((hit) => hit.by))],
+            },
           );
         }
       }
     }
   }
 
-  const refSummary = await formatReferenceTablesSummaryForAgent(
-    refProfiles,
-    ctx.ws.profile.crossTableRelations ?? [],
-    sensitiveCols,
-    effectiveFreeTextColumns,
-    allowedExposedSet,
-    toolChain,
-  );
   const userPrompt = refSummary.markdownSection
     ? `${formatted.prompt}\n${refSummary.markdownSection}`
     : formatted.prompt;
@@ -3341,6 +3479,9 @@ export async function runAgentScan(
         }
       : formatted.structuredSummary;
 
+  const redactedColumns = [
+    ...new Set([...formatted.redactedColumns, ...refSummary.privacyExclusions.map((item) => item.column)]),
+  ];
   const gateHook = options.outboundGate ?? defaultOutboundGate;
   const outboundAudit = await gateHook({
     purpose: "agent_scan",
@@ -3352,7 +3493,7 @@ export async function runAgentScan(
       userPrompt,
       summary: outboundSummary,
     },
-    redactedColumns: formatted.redactedColumns,
+    redactedColumns,
     allowedExposedColumns,
     zeroRawRowsAsserted: false,
     outPath: options.outboundPayloadPath,
@@ -3362,7 +3503,12 @@ export async function runAgentScan(
     throw new ContractError(
       "OUTBOUND_BLOCKED",
       outboundAudit.reason ?? "Outbound agent scan payload blocked by privacy gate",
-      { payloadSha256: outboundAudit.payloadSha256 },
+      {
+        category: "outbound_privacy",
+        phase: "agent_prompt",
+        location: "outbound_payload",
+        payloadSha256: outboundAudit.payloadSha256,
+      },
     );
   }
 
@@ -3375,7 +3521,7 @@ export async function runAgentScan(
     endpoint,
     modelId: options.modelId,
     sourceSha256: ctx.ws.profile.sourceHash,
-    redactedColumns: formatted.redactedColumns,
+    redactedColumns,
     allowedExposedColumns,
     freeTextColumns: effectiveFreeTextColumns,
     knownSchemaColumns,
@@ -3398,10 +3544,14 @@ export async function runAgentScan(
 
   const runner: (opts: AgentRunnerOptions) => Promise<BoundedAgentResult> =
     options.agentRunner ?? ((opts) => runBoundedAgent(opts));
+  options.signal?.throwIfAborted();
   const res = await runner({
     endpoint,
     apiKey: options.apiKey,
     privacyMode: options.privacyMode,
+    allowCustomEndpoint: options.allowCustomEndpoint,
+    wallClockTimeoutMs: options.wallClockTimeoutMs,
+    perCallTimeoutMs: options.perCallTimeoutMs,
     roleName: "single-agent",
     systemPrompt,
     userPrompt,
@@ -3409,12 +3559,15 @@ export async function runAgentScan(
     tools: [...baseTools, ...gatedPluginTools],
     maxTurns: ctx.budget.maxTurnsPerAgent,
     trace: ctx.trace,
+    signal: options.signal,
   });
+  options.signal?.throwIfAborted();
 
   return {
     findings: [...probes.findings, ...agentFindings],
     policyOverlays: probes.policyOverlays,
     outboundAudit,
+    privacyExclusions: refSummary.privacyExclusions,
     metrics: aggregateMetrics(
       { "single-agent": res.metrics },
       Date.now() - started,

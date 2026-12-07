@@ -1284,6 +1284,41 @@ describe("Rule distillation: offline 5-type templates & online domestic LLM guar
     assert.ok(fs.existsSync(outPath));
     const persisted = JSON.parse(fs.readFileSync(outPath, "utf8"));
     assert.equal(persisted.zero_raw_rows_asserted, true);
+
+    // OpenCode custom endpoint receives DataClinic User-Agent + x-opencode-session during distillation
+    let capturedHeaders: Record<string, string> = {};
+    const openCodeRes = await distillRule({
+      profile: sampleProfile,
+      rationale: "合同金额不能为0",
+      mode: "redacted",
+      endpoint: "https://opencode.ai/zen/go/v1",
+      modelId: "deepseek-v4.1-flash",
+      allowCustomEndpoint: true,
+      fetchImpl: async (_url, init) => {
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    type: "numeric_guard",
+                    column: "合同金额",
+                    disallowZero: true,
+                    action: "quarantine",
+                    rationale: "合同金额不能为0",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    assert.equal(openCodeRes.source, "llm");
+    assert.match(capturedHeaders["user-agent"] ?? "", /^DataClinic\//);
+    assert.match(capturedHeaders["x-opencode-session"] ?? "", /^ses_[0-9a-f]{32}$/);
   });
 });
 

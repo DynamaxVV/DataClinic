@@ -8,7 +8,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeTextBuffer } from '../src/ingest/csv-loader.js';
 import {
-  ASTRLINK_MANIFEST,
   buildCodePointToUtf16Map,
   buildRedactedOutboundPayload,
   copyAstrLinkModelFromLocal,

@@ -4,6 +4,7 @@ import { DEFAULT_SENTINEL_TOKENS } from "../dsl.js";
 import type { PrivacyDecision } from "../contracts/privacy.js";
 import type { ClinicRule, RuleStage } from "../contracts/rule.js";
 import { isRuleActive } from "../rules/schema.js";
+import { findPremaskedPrivacyReviewFindings } from "../privacy/premasked-review.js";
 import { discoverCrossTableRelations, runCrossTableProbes } from "./cross-table.js";
 import type {
   DiagnosticPlugin,
@@ -716,17 +717,21 @@ export async function runDeterministicProbes(
   }
 
   if (trulyEmptyCols.length > 0 && profile.rowCount > 0) {
+    const allUnnamed = trulyEmptyCols.every((col) => /^Unnamed_\d+$/.test(col));
     const draft: FindingDraft = {
       id: "nonai-empty-or-unnamed-cols",
       kind: "schema_slice",
       tier: "deterministic",
       severity: "medium",
       columns: trulyEmptyCols,
-      title: `存在全空冗余列 (${trulyEmptyCols.join(", ")})`,
+      title: allUnnamed
+        ? `CSV 行尾多逗号导致多余空列 (${trulyEmptyCols.join(", ")})`
+        : `存在全空冗余列 (${trulyEmptyCols.join(", ")})`,
       selector: { type: "sql", query: `SELECT ${pkId} FROM dataset` },
-      rootCause:
-        "列内全部单元格为 NULL、空串或空白字符（含末尾多逗号生成的空 Unnamed 列），无任何有效业务信息。",
-      suggestion: "通过 DropRedundantColumns 在可信视图中剥离全空冗余列。",
+      rootCause: allUnnamed
+        ? `原文件每行末尾多了一个逗号，Excel 默认隐藏看不见，但程序解析时会多出一列无表头的全空列（临时记作 ${trulyEmptyCols.join("、")}），不含任何业务数据。`
+        : "该列全部单元格为空（若列名为 Unnamed_N，通常是 CSV 行尾多了一个逗号导致，Excel 默认隐藏但程序会解析出空列），无任何有效业务信息。",
+      suggestion: "编译可信视图时将自动剥离该全空冗余列，不影响原表已有业务字段。",
     };
     const verified = await ws.verifyDraft(draft);
     verified.routingGate = "auto_recommend";
@@ -944,7 +949,8 @@ export async function runDeterministicProbes(
         `${otherJsonExpr} AS _sig FROM dataset` +
         `), bad_keys AS (` +
         `SELECT _k FROM marked WHERE _is_blank = 0 GROUP BY _k HAVING COUNT(DISTINCT _sig) > 1` +
-        `) SELECT ${pkId} FROM marked WHERE _is_blank = 1 OR _k IN (SELECT _k FROM bad_keys)`;
+        `) SELECT ${pkId} FROM marked WHERE _is_blank = 1 OR _k IN (SELECT _k FROM bad_keys) ` +
+        `ORDER BY _is_blank ASC, TRIM(CAST(_k AS TEXT)) ASC, ${pkId} ASC`;
     } else {
       conflictSql = `SELECT ${pkId} FROM dataset WHERE ${colId} IS NULL OR TRIM(${colId}) = ''`;
     }
@@ -1676,6 +1682,26 @@ export async function runDeterministicProbes(
     }
   }
 
+  // Suppress redundant `nonai-unit-mix-<col>` findings when `nonai-metric-mix-<col>` already
+  // explains the unit/percentage split via a dimension column (e.g., `统计类型 = 同比增幅`)
+  // and enforces query-time protection through `clinic.semantic.yaml`.
+  const metricMixCoveredCols = new Set(
+    findings
+      .filter((f) => f.id.startsWith("nonai-metric-mix-"))
+      .map((f) => f.id.slice("nonai-metric-mix-".length)),
+  );
+  if (metricMixCoveredCols.size > 0) {
+    for (let i = findings.length - 1; i >= 0; i -= 1) {
+      const f = findings[i];
+      if (f.id.startsWith("nonai-unit-mix-")) {
+        const colName = f.id.slice("nonai-unit-mix-".length);
+        if (metricMixCoveredCols.has(colName)) {
+          findings.splice(i, 1);
+        }
+      }
+    }
+  }
+
   // 11. Active `numeric_guard` rules execution
   for (const rule of activeRules) {
     if (rule.type !== "numeric_guard") continue;
@@ -1796,6 +1822,20 @@ export async function runDeterministicProbes(
       xf.sourceRoles = ["non-ai"];
       findings.push(xf);
     }
+  }
+
+  // 13c. Whole-column pre-masked PII headers require an explicit human decision.
+  // This is a full DISTINCT scan, not a sample; any non-masked value keeps the
+  // column on the existing fail-closed auto-exclude path.
+  const privacyPolicyColumns = activeRules
+    .filter((rule) => rule.type === "column_privacy_policy")
+    .map((rule) => rule.column);
+  const premaskedFindings = await findPremaskedPrivacyReviewFindings(ws, {
+    skipColumns: privacyPolicyColumns,
+  });
+  for (const finding of premaskedFindings) {
+    finding.sourceRoles = ["non-ai", "privacy:premasked-review"];
+    findings.push(finding);
   }
 
   // 14. Apply active `conflict_routing_policy` overrides with distinct 4-route semantics:

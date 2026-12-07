@@ -25,7 +25,6 @@ import {
   isNonPiiColumn,
   isNonPiiScalarValue,
   isPrivacySentinel,
-  mergeSpans,
   pseudonymWithDigest,
   redactWithBoundedConvergence,
   valueRules,

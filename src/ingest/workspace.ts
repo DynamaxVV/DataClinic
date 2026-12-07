@@ -305,10 +305,11 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
     });
   }
 
+  const defaultQueryTimeoutMs = profile.rowCount >= 50_000 ? 30_000 : 15_000;
   const pool = new SqliteWorkerPool(
     cachePaths.sqlitePath,
     profile.rowCount,
-    options.queryTimeoutMs ?? 5000,
+    options.queryTimeoutMs ?? defaultQueryTimeoutMs,
   );
   const attachedTables = new Set<string>();
   const referenceProfiles: ReferenceTableProfile[] = [];
@@ -421,6 +422,17 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
         `SELECT * FROM dataset WHERE ${quoteIdent(pk)} IN (${literals}) LIMIT ${limit}`,
         limit,
       );
+      const orderByKey = new Map<string, number>();
+      slice.forEach((id, idx) => {
+        const key = String(id);
+        if (!orderByKey.has(key)) orderByKey.set(key, idx);
+      });
+      const sortRowsBySlice = (rows: Record<string, unknown>[], keyCol: string): Record<string, unknown>[] =>
+        [...rows].sort((a, b) => {
+          const ia = orderByKey.get(String(a[keyCol] ?? "")) ?? Number.MAX_SAFE_INTEGER;
+          const ib = orderByKey.get(String(b[keyCol] ?? "")) ?? Number.MAX_SAFE_INTEGER;
+          return ia - ib;
+        });
       if (
         res.rows.length === 0 &&
         pk !== "_row_id" &&
@@ -430,9 +442,9 @@ export async function createWorkspace(options: CreateWorkspaceOptions): Promise<
           `SELECT * FROM dataset WHERE _row_id IN (${slice.map(String).join(", ")}) LIMIT ${limit}`,
           limit,
         );
-        return rowIdFallback.rows;
+        return sortRowsBySlice(rowIdFallback.rows, "_row_id");
       }
-      return res.rows;
+      return sortRowsBySlice(res.rows, pk);
     },
 
     async verifyDraft(draft: FindingDraft): Promise<VerifiedFinding> {

@@ -1,6 +1,6 @@
 {
   "name": "dataclinic",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Local-first Trusted Data Gate for AI Agents: Deterministic Profiling, HITL Repair DSL, Verified DuckDB & Read-Only Metering MCP",
@@ -28,7 +28,9 @@
     "verify": "node --no-warnings --import tsx/esm src/cli.ts verify",
     "verify:export": "node --no-warnings --import tsx/esm src/cli.ts verify-export",
     "studio": "node --no-warnings --import tsx/esm src/cli.ts studio",
-    "start": "node --no-warnings --import tsx/esm src/cli.ts studio",
+    "studio:next": "node --no-warnings --import tsx/esm studio-next/server/index.ts",
+    "studio:build": "npm --prefix studio-next run build",
+    "start": "node --no-warnings --import tsx/esm studio-next/server/index.ts",
     "mcp": "node --no-warnings --import tsx/esm src/cli.ts mcp",
     "mcp:http": "node --no-warnings --import tsx/esm src/cli.ts mcp-http",
     "bench": "node --no-warnings --import tsx/esm src/cli.ts bench",

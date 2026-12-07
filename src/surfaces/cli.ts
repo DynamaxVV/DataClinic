@@ -74,8 +74,7 @@ const SCAN_OPTIONS = {
       plugin: { type: "string" },
       mode: { type: "string", default: "offline" },
       strategy: { type: "string", default: "non-ai" },
-      model: { type: "string", default: "deepseek-chat" },
-      "critic-model": { type: "string", default: "deepseek-chat" },
+      model: { type: "string", default: "deepseek-flash" },
       catalog: { type: "string" },
       goal: { type: "string" },
       pk: { type: "string" },
@@ -99,8 +98,7 @@ const COMPILE_OPTIONS = {
       report: { type: "string" },
       decisions: { type: "string" },
       catalog: { type: "string" },
-      model: { type: "string", default: "deepseek-chat" },
-      "critic-model": { type: "string", default: "deepseek-chat" },
+      model: { type: "string", default: "deepseek-flash" },
       goal: { type: "string" },
       pk: { type: "string" },
       out: { type: "string" },
@@ -1510,8 +1508,7 @@ async function cmdBench(argv: string[]): Promise<void> {
         type: "string",
         default: "non-ai,single:deepseek",
       },
-      model: { type: "string", default: "deepseek-chat" },
-      "critic-model": { type: "string", default: "deepseek-chat" },
+      model: { type: "string", default: "deepseek-flash" },
       goal: { type: "string" },
       pk: { type: "string" },
       out: { type: "string", default: "runs/bench" },
@@ -1555,7 +1552,7 @@ async function cmdBench(argv: string[]): Promise<void> {
       if (spec === "non-ai") return createNonAiStrategy(plugin);
       if (spec === "single") return createSingleAgentStrategy(values.model, plugin);
       if (spec === "single:deepseek") {
-        return createSingleAgentStrategy("deepseek-chat", plugin, "single:deepseek");
+        return createSingleAgentStrategy("deepseek-flash", plugin, "single:deepseek");
       }
       if (spec.startsWith("single:")) {
         return createSingleAgentStrategy(spec.slice("single:".length), plugin, spec);
@@ -1617,7 +1614,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
   });
   const duckdbPath = positionals[0];
   if (!duckdbPath) {
-    console.error("Usage: tsx src/cli.ts verify <verified_gate.duckdb> [--receipt gate_receipt.json]");
+    console.error("Usage: dataclinic verify <verified_gate.duckdb> [--receipt gate_receipt.json]");
     process.exitCode = 1;
     return;
   }
@@ -1636,7 +1633,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
 async function cmdVerifyExport(argv: string[]): Promise<void> {
   const filePath = argv[0];
   if (!filePath) {
-    console.error("Usage: tsx src/cli.ts verify-export <audit-chain.json|replay.json|replay.html>");
+    console.error("Usage: dataclinic verify-export <audit-chain.json|replay.json|replay.html>");
     process.exitCode = 1;
     return;
   }
@@ -1691,8 +1688,8 @@ async function cmdStudio(argv: string[]): Promise<void> {
       rules: { type: "string" },
       source: { type: "string" },
       "runs-dir": { type: "string" },
-      "distill-mode": { type: "string", default: "offline" },
-      model: { type: "string", default: "deepseek-chat" },
+      "distill-mode": { type: "string" },
+      model: { type: "string" },
       "include-canary": { type: "boolean", default: false },
       "ner-model-dir": { type: "string" },
       runbooks: { type: "string" },
@@ -1712,7 +1709,8 @@ async function cmdStudio(argv: string[]): Promise<void> {
     explicitPort = parsedPort;
   }
 
-  const distillMode = parsePrivacyMode(values["distill-mode"]);
+  const distillMode = values["distill-mode"] ? parsePrivacyMode(values["distill-mode"]) : undefined;
+  const explicitModelId = typeof values.model === "string" && values.model.trim() ? values.model.trim() : undefined;
   const runsDir = values["runs-dir"] ? path.resolve(values["runs-dir"]) : path.resolve("runs");
   const runbooksDir = values.runbooks ? path.resolve(values.runbooks) : undefined;
   let nerRuntime: LocalNerRuntime | undefined;
@@ -1733,8 +1731,8 @@ async function cmdStudio(argv: string[]): Promise<void> {
         {
           runsDir,
           runbooksDir,
-          distillMode,
-          modelId: values.model,
+          ...(distillMode !== undefined ? { distillMode } : {}),
+          ...(explicitModelId !== undefined ? { modelId: explicitModelId } : {}),
           includeCanary: values["include-canary"],
           nerBackend: nerRuntime,
           host: values.host,
@@ -1825,8 +1823,8 @@ async function cmdStudio(argv: string[]): Promise<void> {
           outDir,
           privacyMode: report?.privacyMode ?? "offline",
           outboundPayloadHash: report?.outboundPayloadHash,
-          distillMode,
-          modelId: values.model,
+          ...(distillMode !== undefined ? { distillMode } : {}),
+          ...(explicitModelId !== undefined ? { modelId: explicitModelId } : {}),
           includeCanary: values["include-canary"] || summary?.includeCanary,
           nerBackend: nerRuntime,
           host: values.host,
@@ -1899,8 +1897,40 @@ async function cmdDeliver(argv: string[]): Promise<void> {
   }
 }
 
+const CLI_USAGE = [
+  "Usage: dataclinic <diagnose|gate|deliver|verify|verify-export|studio|mcp|mcp-http|bench|execute> ...",
+  "Commands:",
+  "  diagnose <file> [--out <dir>] [--mode offline|redacted|local-llm] [--rules <dir>]",
+  "  gate <file> [--out <dir>] [--sensitive-cols <cols>] [--decisions <manifest.json>]",
+  "  deliver --run <dir> [--format xlsx|csv|both] [--out <path>]",
+  "  verify <verified_gate.duckdb> [--receipt gate_receipt.json]",
+  "  verify-export <audit-chain.json|replay.json|replay.html>",
+  "  studio [--run <dir> | --runs-dir <dir>] [--port 4318]",
+  "  mcp <verified_gate.duckdb> [--profile commerce|local] [--max-offset <n>]",
+  "  mcp-http --registry <registry.json> [--port 4320] [--keys <keys.json>]",
+].join("\n");
+
+function extractExplicitOutDir(cmd: "diagnose" | "gate", args: string[]): string | undefined {
+  const parsed = parseArgs({
+    args,
+    allowPositionals: true,
+    options: cmd === "diagnose" ? SCAN_OPTIONS : COMPILE_OPTIONS,
+  });
+  const rawOut = typeof parsed.values.out === "string" ? parsed.values.out.trim() : "";
+  return rawOut ? path.resolve(rawOut) : undefined;
+}
+
 export async function main(argv=process.argv.slice(2)): Promise<void> {
  const [cmd,...rest]=argv;
+ if(!cmd || cmd==='--help' || cmd==='-h' || cmd==='help') {
+  if(!cmd) {
+   console.error(CLI_USAGE);
+   process.exitCode=1;
+  } else {
+   console.log(CLI_USAGE);
+  }
+  return;
+ }
  // Read-only MCP, verify, deliver and benchmark processes must not need a writable current directory.
  if(cmd==='mcp'){await cmdMcp(rest);return;}
  if(cmd==='mcp-http'){await cmdMcpHttp(rest);return;}
@@ -1910,7 +1940,7 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
  if(cmd==='studio'){await cmdStudio(rest);return;}
  if(cmd==='deliver'){await cmdDeliver(rest);return;}
  if(cmd!=='execute' && cmd!=='diagnose' && cmd!=='gate') {
-  console.error('Usage: tsx src/cli.ts <diagnose|gate|deliver|verify|verify-export|studio|mcp|mcp-http|bench|execute> ...');
+  console.error(CLI_USAGE);
   process.exitCode=1;return;
  }
  if(cmd==='diagnose' || cmd==='gate') {
@@ -1922,8 +1952,11 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
    process.exitCode = 1;
    return;
   }
-  fs.mkdirSync('runs',{recursive:true});
-  const engine=new DataClinicEngine({auditPath:path.resolve('runs','engine_audit.jsonl')});
+  const explicitOutDir = extractExplicitOutDir(cmd, parsedArgs.args);
+  const auditDir = explicitOutDir ?? path.resolve('runs');
+  fs.mkdirSync(auditDir,{recursive:true});
+  const auditPath = path.join(auditDir,'engine_audit.jsonl');
+  const engine=new DataClinicEngine({auditPath});
   const {sourcePath,args}=parsedArgs;
   let command:unknown;
   let resolvedSourceSha256: string | undefined;
@@ -1949,23 +1982,26 @@ export async function main(argv=process.argv.slice(2)): Promise<void> {
     meta?: DataGateMeta & { deduplicated_rows?: number };
    } | undefined;
    if(gateData?.duckdbPath && gateData.meta && typeof gateData.cleanViewDdl === 'string' && gateData.dryRun) {
-    const outDir = path.dirname(gateData.duckdbPath);
-    await ensureRunAuditEntry({
-     outDir,
-     sourcePath,
-     sourceSha256: resolvedSourceSha256,
-     meta: gateData.meta,
-     cleanViewDdl: gateData.cleanViewDdl,
-     dryRun: gateData.dryRun,
-     duckdbPath: gateData.duckdbPath,
-     chainHeadHash: gateData.chainHeadHash ?? '',
-     conservation: {
-      raw: gateData.meta.raw_row_count,
-      clean: gateData.meta.clean_row_count,
-      quarantined: gateData.meta.quarantined_conflict_rows,
-      deduplicated: gateData.meta.deduplicated_rows ?? gateData.deduplicatedRows ?? 0,
-     },
-    });
+    const outDir = path.resolve(path.dirname(gateData.duckdbPath));
+    const expectedRunAuditPath = path.join(outDir, 'engine_audit.jsonl');
+    if (expectedRunAuditPath !== auditPath) {
+     await ensureRunAuditEntry({
+      outDir,
+      sourcePath,
+      sourceSha256: resolvedSourceSha256,
+      meta: gateData.meta,
+      cleanViewDdl: gateData.cleanViewDdl,
+      dryRun: gateData.dryRun,
+      duckdbPath: gateData.duckdbPath,
+      chainHeadHash: gateData.chainHeadHash ?? '',
+      conservation: {
+       raw: gateData.meta.raw_row_count,
+       clean: gateData.meta.clean_row_count,
+       quarantined: gateData.meta.quarantined_conflict_rows,
+       deduplicated: gateData.meta.deduplicated_rows ?? gateData.deduplicatedRows ?? 0,
+      },
+     });
+    }
    }
   }
   if(result.ok) console.log(JSON.stringify(result));

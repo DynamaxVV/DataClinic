@@ -1354,10 +1354,10 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assertZeroExternalUrls(homeHtml);
       assert.ok(homeHtml.includes('data-theme="light"'));
       assert.ok(homeHtml.includes('id="presenter-toggle"'));
-      assert.ok(homeHtml.includes("高危待裁（YOUR CALL）"));
-      assert.ok(homeHtml.includes("确定性自动归一"));
+      assert.ok(homeHtml.includes("待人工裁决"));
+    assert.ok(homeHtml.includes("已处理（自动通过 / 已裁决）"));
       assert.ok(homeHtml.includes("查看出域 JSON"));
-      assert.ok(homeHtml.includes("复制 mcp.json"));
+      assert.ok(homeHtml.includes("复制当前格式配置"));
       assert.ok(homeHtml.includes("一键验真"));
       assert.equal(homeHtml.includes("/Users/"), false);
 
@@ -2621,7 +2621,8 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(homeHtml.includes("/Users/"), false, "Studio HTML must not contain /Users/");
       assert.ok(homeHtml.includes("拖入或选择表格文件"));
       assert.ok(homeHtml.includes("开始体检并编译闸门"));
-      assert.ok(homeHtml.includes("打开 / 切换表"));
+      assert.ok(homeHtml.includes("打开数据"));
+      assert.ok(homeHtml.includes("选择数据来源"));
       assert.ok(homeHtml.includes("复制脱敏模板"));
       assert.ok(homeHtml.includes("提炼模式"));
 
@@ -2794,10 +2795,21 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
       assert.equal(readyMcpRes.status, 200);
       const readyMcpBody = (await readyMcpRes.json()) as {
         ok: true;
-        data: { format: string; snippet: { mcpServers: Record<string, { command: string; args: string[] }> } };
+        data: {
+          format: string;
+          snippet: { mcpServers: Record<string, { command: string; args: string[] }> };
+          formats: Array<{ id: string; label: string; content: string }>;
+        };
       };
       assert.equal(readyMcpBody.ok, true);
       assert.equal(readyMcpBody.data.format, "ready");
+      assert.equal(JSON.stringify(readyMcpBody.data.snippet).includes("<DATACLINIC_ROOT>"), false);
+      assert.equal(JSON.stringify(readyMcpBody.data.snippet).includes("<GATE_DB>"), false);
+      assert.deepEqual(
+        readyMcpBody.data.formats.map((format) => format.id),
+        ["cherry-studio", "claude-cursor-windsurf", "codex", "vscode"],
+      );
+      assert.ok(readyMcpBody.data.formats.every((format) => format.content.includes(path.resolve("."))));
       const serverEntry = Object.values(readyMcpBody.data.snippet.mcpServers)[0];
       assert.ok(serverEntry, "ready MCP snippet must contain a server entry");
       assert.ok(
@@ -3626,7 +3638,7 @@ describe("Local Studio HTTP + SSE server end-to-end", () => {
         cwd: os.tmpdir(),
         stderr: "pipe",
       });
-      const mcpClient = new Client({ name: "dc-cross-cwd-test", version: "0.3.0" });
+      const mcpClient = new Client({ name: "dc-cross-cwd-test", version: "0.4.0" });
       try {
         await mcpClient.connect(transport);
         const toolRes = await mcpClient.callTool({

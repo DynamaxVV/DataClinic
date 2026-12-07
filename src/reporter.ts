@@ -435,20 +435,16 @@ export function renderMarkdownReport(report: DiagnosticReport): string {
 
   findings.forEach((f, idx) => {
     const pct = (f.affectedRatio * 100).toFixed(2);
-    const criticBadge = f.criticAction ? ` ｜ Critic: ${f.criticAction}` : "";
     lines.push(
       `### ${idx + 1}. [${f.severity.toUpperCase()} | ${f.tier} | ${f.kind}] ${scrubReportText(f.title, "", knownSensitiveValues)}`,
     );
     lines.push("");
     lines.push(
-      `- **位置与实测规模**：列 \`${f.columns.join(", ") || "表级"}\` ｜ 命中 **${f.affectedCount.toLocaleString()}** 行 (${pct}%) ｜ 来源: ${(f.sourceRoles ?? []).join(", ")}${criticBadge}`,
+      `- **位置与实测规模**：列 \`${f.columns.join(", ") || "表级"}\` ｜ 命中 **${f.affectedCount.toLocaleString()}** 行 (${pct}%) ｜ 来源: ${(f.sourceRoles ?? []).join(", ")}`,
     );
     lines.push(`- **根因与影响**：${scrubReportText(f.rootCause, "", knownSensitiveValues)}`);
     if (f.externalRef) {
       lines.push(`- **外部参考佐证**（${f.externalRef.source}）：${scrubReportText(f.externalRef.detail, "", knownSensitiveValues)}`);
-    }
-    if (f.criticNote) {
-      lines.push(`- **证伪复核说明**：${scrubReportText(f.criticNote, "", knownSensitiveValues)}`);
     }
     lines.push(`- **建议排查方向**：${scrubReportText(f.suggestion, "", knownSensitiveValues)}`);
     if (f.selector.type === "sql") {

@@ -53,7 +53,7 @@ import {
   type NonAdditiveRule,
 } from "../query-gate/semantic.js";
 import { computeRulesetSha256 } from "../rules/schema.js";
-import { collectApprovedRepairOps } from "../state-machine.js";
+import { collectApprovedRepairOps, withCasePrivacyOverlays } from "../state-machine.js";
 import type {
   DataGateMeta,
   DataHealthIndex,
@@ -77,7 +77,7 @@ import {
   type GateReceipt,
 } from "./receipt.js";
 
-export const GATE_VERSION = "0.3.0";
+export const GATE_VERSION = "0.4.0";
 export const DEFAULT_MAX_MCP_ROWS = 50;
 
 export interface CompileDuckDbGateParams {
@@ -755,6 +755,7 @@ export async function compileVerifiedDuckDbGate(
   } = params;
 
   const approvedOps = collectApprovedRepairOps(cases);
+  const policyOverlays = withCasePrivacyOverlays(params.policyOverlays, cases);
   const rulesSha256 = params.rulesSha256 ?? computeRulesetSha256([]);
 
   // Step 1: Validate & preview all approved ops in a SQLite SAVEPOINT sandbox first
@@ -798,7 +799,7 @@ export async function compileVerifiedDuckDbGate(
   // deterministic `valueRules` early-exit scan while streaming `raw_immutable_snapshot`.
   const { sensitive: detectedSensitive, known, shortPiiSet } = sensitiveColumnsAndKnown(
     profile,
-    params.policyOverlays,
+    policyOverlays,
   );
   for (const col of extraSensitiveColumns) {
     if (col !== "_row_id") {
@@ -808,7 +809,7 @@ export async function compileVerifiedDuckDbGate(
   const allowedExposedCandidates = profile.columns
     .map((c) => c.name)
     .filter((name) => {
-      const policy = params.policyOverlays?.columnPrivacy[name];
+      const policy = policyOverlays.columnPrivacy[name];
       return policy?.decision === "allow_expose" && policy.stage === "enforced";
     });
   let ownedCompilerNer: LocalNerBackend | undefined;
@@ -866,7 +867,7 @@ export async function compileVerifiedDuckDbGate(
       .map((c) => c.name)
       .filter((name) => {
         if (name === "_row_id") return false;
-        const policy = params.policyOverlays?.columnPrivacy[name];
+        const policy = policyOverlays.columnPrivacy[name];
         if (policy?.decision === "allow_expose" && policy.stage === "enforced") return false;
         return Boolean(columnKind(name)) || detectedSensitive.has(name);
       }),
@@ -876,7 +877,7 @@ export async function compileVerifiedDuckDbGate(
       .map((c) => c.name)
       .filter((name) => {
         if (name === "_row_id" || !columnKind(name)) return false;
-        const policy = params.policyOverlays?.columnPrivacy[name];
+        const policy = policyOverlays.columnPrivacy[name];
         return !(policy?.decision === "allow_expose" && policy.stage === "enforced");
       }),
   );
@@ -885,7 +886,7 @@ export async function compileVerifiedDuckDbGate(
       .map((c) => c.name)
       .filter((name) => {
         if (name === "_row_id" || detectedSensitive.has(name)) return false;
-        const policy = params.policyOverlays?.columnPrivacy[name];
+        const policy = policyOverlays.columnPrivacy[name];
         return !(policy?.decision === "allow_expose" && policy.stage === "enforced");
       }),
   );
@@ -924,7 +925,7 @@ export async function compileVerifiedDuckDbGate(
   const preparedSemantic = prepareSemanticGuards(
     absDuckPath,
     params.findings ?? [],
-    params.policyOverlays,
+    policyOverlays,
   );
   const tmpDuckPath = `${absDuckPath}.${process.pid}.${randomUUID()}.tmp.duckdb`;
 
@@ -1134,7 +1135,7 @@ export async function compileVerifiedDuckDbGate(
       if (droppedColCandidateSet.has(colName)) continue;
       if (freeTextColumn.test(colName)) continue;
 
-      const policy = params.policyOverlays?.columnPrivacy[colName];
+      const policy = policyOverlays.columnPrivacy[colName];
       if (!policy || policy.stage !== "enforced") continue;
       if (policy.decision !== "pseudonymize" && policy.decision !== "mask_partial") continue;
 
@@ -1207,7 +1208,7 @@ export async function compileVerifiedDuckDbGate(
       ) {
         return false;
       }
-      const policy = params.policyOverlays?.columnPrivacy[name];
+      const policy = policyOverlays.columnPrivacy[name];
       return policy?.decision === "allow_expose" && policy.stage === "enforced";
     });
     const droppedRedundantCols = colNames.filter(

@@ -20,6 +20,8 @@ const OWNED_TRACKED_FILES = [
   "desktop/windows/launch-dataclinic.ps1",
   "desktop/README.md",
   "scripts/build-macos-app.sh",
+  "studio-next/desktop/macos/DataClinicNextApp.swift",
+  "studio-next/scripts/build-macos-app.sh",
   "package.json",
   "tests/desktop-app.test.ts",
 ] as const;
@@ -124,27 +126,32 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     assert.ok(swiftMatch?.[1], "Swift source must define listeningPattern");
     assert.ok(psMatch?.[1], "PowerShell source must define $ListeningRegex");
 
-    const expectedPattern = "DataClinic Local Studio listening on (http://127\\.0\\.0\\.1:\\d+)";
+    const nextSwiftSrc = fs.readFileSync(path.join(REPO_ROOT, "studio-next/desktop/macos/DataClinicNextApp.swift"), "utf8");
+    const nextSwiftMatch = nextSwiftSrc.match(/listeningPattern\s*=\s*#"([^"]+)"#/);
+    assert.ok(nextSwiftMatch?.[1], "DataClinicNextApp.swift must define listeningPattern");
+
+    const expectedPattern = "DataClinic Studio Next listening on (http://127\\.0\\.0\\.1:\\d+)";
     assert.equal(swiftMatch[1], expectedPattern);
+    assert.equal(nextSwiftMatch[1], expectedPattern);
     assert.equal(psMatch[1], expectedPattern);
 
     const re = new RegExp(swiftMatch[1]);
     assert.equal(
-      re.exec("DataClinic Local Studio listening on http://127.0.0.1:54245 (Local NER: AstrLink Guard CPU)")?.[1],
+      re.exec("DataClinic Studio Next listening on http://127.0.0.1:54245")?.[1],
       "http://127.0.0.1:54245",
     );
     assert.equal(
-      re.exec("DataClinic Local Studio listening on http://127.0.0.1:8765 (Local NER: off)")?.[1],
+      re.exec("DataClinic Studio Next listening on http://127.0.0.1:8765")?.[1],
       "http://127.0.0.1:8765",
     );
 
     const rejectedLines = [
-      "DataClinic Local Studio listening on http://0.0.0.0:8765 (Local NER: off)",
-      "DataClinic Local Studio listening on http://localhost:8765 (Local NER: off)",
-      "DataClinic Local Studio listening on https://127.0.0.1:8765 (Local NER: off)",
-      "DataClinic Local Studio listening on http://example.com:8765 (Local NER: off)",
-      "DataClinic Local Studio listening on http://127.0.0.1:abc (Local NER: off)",
-      "DataClinic Local Studio listening on http://127.0.0.1 (Local NER: off)",
+      "DataClinic Studio Next listening on http://0.0.0.0:8765",
+      "DataClinic Studio Next listening on http://localhost:8765",
+      "DataClinic Studio Next listening on https://127.0.0.1:8765",
+      "DataClinic Studio Next listening on http://example.com:8765",
+      "DataClinic Studio Next listening on http://127.0.0.1:abc",
+      "DataClinic Studio Next listening on http://127.0.0.1",
     ];
     for (const line of rejectedLines) {
       assert.equal(re.exec(line), null, `Loopback regex must reject: ${line}`);
@@ -156,7 +163,7 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     const psSrc = fs.readFileSync(path.join(REPO_ROOT, "desktop/windows/launch-dataclinic.ps1"), "utf8");
 
     assert.match(batSrc, /powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+"%~dp0launch-dataclinic\.ps1"/i);
-    assert.match(psSrc, /--import tsx\/esm src\/cli\.ts studio --port 0 --host 127\.0\.0\.1/);
+    assert.match(psSrc, /--import tsx\/esm studio-next\/server\/index\.ts --port 0 --host 127\.0\.0\.1/);
     assert.match(psSrc, /--app=\$studioUrl/);
     assert.match(psSrc, /--user-data-dir=/);
     assert.match(psSrc, /Format-WindowsArgument/);
@@ -194,7 +201,12 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       "isAllowedLoopbackHTTPURL",
       "decisionHandler(.cancel)",
       "applicationShouldTerminateAfterLastWindowClosed",
+      "applicationShouldTerminate(",
       "applicationWillTerminate",
+      "windowShouldClose",
+      "McpProcessMonitor",
+      "presentTerminationConfirmation",
+      "关闭应用会停止本地 Studio 工作台",
       "POSIX_SPAWN_SETPGROUP",
       "minimumPreferredMajor = 20",
       "struct SemVer",
@@ -241,6 +253,20 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       /private func handleProcessExitLocked[\s\S]*?terminateProcessGroupLocked\([\s\S]*?pgid:\s*pgid/,
     );
     assert.ok(exitHandlerMatch, "handleProcessExitLocked must clean up the entire process group (-pgid)");
+
+    // Ensure DataClinicNextApp.swift maintains identical native bridge, SemVer, and -pgid teardown contracts.
+    const nextSwiftSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "studio-next/desktop/macos/DataClinicNextApp.swift"),
+      "utf8",
+    );
+    for (const token of requiredTokens) {
+      assert.ok(nextSwiftSrc.includes(token), `DataClinicNextApp.swift must include ${token}`);
+    }
+    assert.equal(
+      nextSwiftSrc.includes("reader.onloadend"),
+      false,
+      "DataClinicNextApp.swift save-file bridge must not use reader.onloadend",
+    );
   });
 
   it("executes the injected JS save-file bridge cleanly for success, cancel, native error, and FileReader.onerror", async () => {
@@ -253,6 +279,7 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       blobSize: number;
       readerMode: "ok" | "error_then_loadend" | "abort_then_loadend" | "empty_data_url";
       dataUrl?: string;
+      directBlob?: boolean;
       postHandler: (payload: Record<string, unknown>) => unknown;
     }
 
@@ -365,20 +392,29 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       anchor.attrs.download = "replay.html";
       anchor.download = "replay.html";
       anchor.href = "blob:http://127.0.0.1:54321/test-blob";
-      anchor.click();
+      let lastPromise: Promise<unknown>;
+      if (opts.directBlob) {
+        const directSave = sandboxWindow.__dataclinicSaveBlob as (
+          blob: { size: number },
+          filename: string,
+        ) => Promise<unknown>;
+        assert.equal(typeof directSave, "function");
+        lastPromise = directSave({ size: opts.blobSize }, "replay.html");
+      } else {
+        anchor.click();
 
-      // Calling revokeObjectURL right after a.click() must defer until fetch completes.
-      (sandbox.URL as { revokeObjectURL: (u: string) => void }).revokeObjectURL(anchor.href);
-      assert.deepEqual(revokedUrls, [], "revokeObjectURL must defer while blob fetch is in flight");
+        // Calling revokeObjectURL right after a.click() must defer until fetch completes.
+        (sandbox.URL as { revokeObjectURL: (u: string) => void }).revokeObjectURL(anchor.href);
+        assert.deepEqual(revokedUrls, [], "revokeObjectURL must defer while blob fetch is in flight");
 
-      resolveFetch({
-        ok: true,
-        status: 200,
-        blob: async () => ({ size: opts.blobSize }),
-      });
-
-      const lastPromise = sandboxWindow.__dataclinicLastSavePromise as Promise<unknown>;
-      assert.ok(lastPromise, "Bridge must expose awaitable __dataclinicLastSavePromise");
+        resolveFetch({
+          ok: true,
+          status: 200,
+          blob: async () => ({ size: opts.blobSize }),
+        });
+        lastPromise = sandboxWindow.__dataclinicLastSavePromise as Promise<unknown>;
+        assert.ok(lastPromise, "Bridge must expose awaitable __dataclinicLastSavePromise");
+      }
       const result = await lastPromise;
 
       return {
@@ -455,6 +491,21 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     });
     assert.equal(writeErrRun.posted.length, 1, "Native error must not trigger a duplicate postMessage");
     assert.deepEqual(writeErrRun.result, { status: "error", filename: "replay.html", error: "Disk full" });
+
+    // 8. Direct Blob handoff avoids fetching blob: URLs, which WKWebView can reject under
+    // the Studio page's connect-src CSP before the native save bridge can read the file.
+    const directRun = await runBridgeScenario({
+      blobSize: 5,
+      readerMode: "ok",
+      dataUrl: "data:text/plain;base64,SGVsbG8=",
+      directBlob: true,
+      postHandler: () => Promise.resolve({ status: "saved", filename: "replay.html", bytes: 5 }),
+    });
+    assert.equal(directRun.origClickCalls, 0);
+    assert.deepEqual(directRun.revokedUrls, []);
+    assert.equal(directRun.fileReaderConstructed, 1);
+    assert.deepEqual(directRun.posted, [{ filename: "replay.html", base64: "SGVsbG8=", byteLength: 5 }]);
+    assert.deepEqual(directRun.result, { status: "saved", filename: "replay.html", bytes: 5 });
   });
 
   it("verifies real macOS Swift SemVer Node discovery, loopback redirect guard, and abnormal-exit process-group cleanup", {
@@ -538,7 +589,31 @@ do {
            "Expected fallback v18.20.4 to beat v9.11.2, got \\(String(describing: bestC))")
 }
 
-// 2. Strict loopback redirect containment (backing WKDownloadDelegate.willPerformHTTPRedirection)
+// 2. External MCP process detection only matches this repository's stdio MCP commands.
+do {
+    let monitorRoot = tempRoot.appendingPathComponent("monitor-repo", isDirectory: true)
+    try FileManager.default.createDirectory(at: monitorRoot, withIntermediateDirectories: true)
+    let psOutput = """
+      101 /opt/homebrew/bin/node \\(monitorRoot.path)/dist/src/cli.js mcp --db \\(tempRoot.path)/one.duckdb
+      102 /opt/homebrew/bin/node \\(monitorRoot.path)/src/cli.ts mcp --db \\(tempRoot.path)/two.duckdb
+      103 /opt/homebrew/bin/node \\(monitorRoot.path)/dist/src/cli.js studio --port 0 --host 127.0.0.1
+      104 /opt/homebrew/bin/node \\(monitorRoot.path)-other/dist/src/cli.js mcp --db \\(tempRoot.path)/wrong.duckdb
+      105 /bin/ps -axo pid=,command=
+    """
+    expect(
+        McpProcessMonitor.matchingProcessCount(psOutput: psOutput, repoRoot: monitorRoot) == 2,
+        "MCP monitor must count only stdio MCP commands belonging to the active repository"
+    )
+    expect(
+        McpProcessMonitor.matchingProcessCount(
+            psOutput: "201 /opt/homebrew/bin/node /tmp/other/dist/src/cli.js mcp --db /tmp/x.duckdb",
+            repoRoot: monitorRoot
+        ) == 0,
+        "MCP monitor must ignore processes from other repositories"
+    )
+}
+
+// 3. Strict loopback redirect containment (backing WKDownloadDelegate.willPerformHTTPRedirection)
 do {
     expect(
         StudioOriginGuard.isAllowedLoopbackHTTPURL(URL(string: "http://127.0.0.1:54321/api/export-delivery/download?file=a.csv")!, boundPort: 54321),
@@ -640,6 +715,30 @@ do {
         defer { _ = kill(gpid, SIGKILL) }
         expect(!isPidAlive(gpid), "Grandchild (pid=\\(gpid)) must be killed via -pgid on startup timeout")
     }
+}
+
+// 4. Out-of-repo CFURL-bridged Bundle URL ancestor walk terminates cleanly at /
+do {
+    let fakeAppURL = NSURL(fileURLWithPath: "/Applications/DataClinic.app", isDirectory: true) as URL
+    let ancestors = RepoDiscovery.ancestorDirectories(startingFrom: fakeAppURL).map(\\.path)
+    expect(
+        ancestors == ["/Applications", "/"],
+        "CFURL-bridged bundle ancestor walk must stop at /, got \\(ancestors)"
+    )
+
+    if let installedBundle = Bundle(path: "/Applications/DataClinic.app") {
+        let installedAncestors = RepoDiscovery.ancestorDirectories(startingFrom: installedBundle.bundleURL).map(\\.path)
+        expect(
+            installedAncestors == ["/Applications", "/"],
+            "Real Bundle(path:) ancestor walk must stop at /, got \\(installedAncestors)"
+        )
+    }
+
+    let rootAncestors = RepoDiscovery.ancestorDirectories(startingFrom: URL(fileURLWithPath: "/")).map(\\.path)
+    expect(
+        rootAncestors == ["/"],
+        "Root ancestor walk must terminate immediately at /, got \\(rootAncestors)"
+    )
 }
 
 print("SWIFT_HARNESS_OK")
@@ -749,6 +848,42 @@ print("SWIFT_HARNESS_OK")
       verifySig.status,
       0,
       `codesign verification failed:\n${verifySig.stdout}\n${verifySig.stderr}`,
+    );
+  });
+
+  it("installs and cleanly overwrites an existing DataClinic.app bundle when --install-dir is set", {
+    skip: process.platform !== "darwin",
+  }, () => {
+    const tmpApp = path.join(TEST_ROOT, "install-src", "DataClinic.app");
+    const appsDir = path.join(TEST_ROOT, "apps-dir");
+    const staleResourceDir = path.join(appsDir, "DataClinic.app", "Contents", "Resources");
+    fs.mkdirSync(staleResourceDir, { recursive: true });
+    const staleFile = path.join(staleResourceDir, "stale.txt");
+    fs.writeFileSync(staleFile, "stale", "utf8");
+
+    const build = spawnSync(
+      "bash",
+      [path.join(REPO_ROOT, "scripts/build-macos-app.sh"), "--out", tmpApp, "--install-dir", appsDir],
+      { cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000 },
+    );
+
+    assert.equal(
+      build.status,
+      0,
+      `build-macos-app.sh --install-dir failed (status=${build.status}):\nSTDOUT:\n${build.stdout}\nSTDERR:\n${build.stderr}`,
+    );
+    assert.match(build.stdout, /Installed macOS desktop bundle:/);
+
+    const installedApp = path.join(appsDir, "DataClinic.app");
+    assert.equal(fs.existsSync(path.join(installedApp, "Contents", "Resources", "stale.txt")), false);
+    assert.ok(fs.existsSync(path.join(installedApp, "Contents", "Info.plist")));
+    assert.ok(fs.existsSync(path.join(installedApp, "Contents", "Resources", "AppIcon.icns")));
+
+    const verifySig = spawnSync("codesign", ["--verify", "--deep", "--strict", installedApp], { encoding: "utf8" });
+    assert.equal(
+      verifySig.status,
+      0,
+      `Installed bundle codesign verification failed:\n${verifySig.stdout}\n${verifySig.stderr}`,
     );
   });
 });

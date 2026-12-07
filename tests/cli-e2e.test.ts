@@ -1056,6 +1056,29 @@ test('CLI security & handoff: blocks plugin path traversal, writes run audit/tri
     } finally {
       await new Promise<void>((resolve) => mockLlmServer.close(() => resolve()));
     }
+
+    // (c) `--help` exits 0 with usage, and `diagnose --out <dir>` does not write `<cwd>/runs/engine_audit.jsonl`
+    const helpRes = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--import', 'tsx/esm', 'src/cli.ts', '--help'],
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /Usage: dataclinic/);
+
+    const diagIsoCwd = path.join(dir, 'diag-iso-cwd');
+    const diagOutDir = path.join(dir, 'diag-explicit-out');
+    fs.mkdirSync(diagIsoCwd, { recursive: true });
+    const distCli = path.resolve('dist/src/cli.js');
+    assert.equal(fs.existsSync(distCli), true, 'Expected compiled dist/src/cli.js before running cli-e2e');
+    const diagIsoRes = spawnSync(
+      process.execPath,
+      [distCli, 'diagnose', partialDelCsv, '--mode', 'offline', '--out', diagOutDir],
+      { cwd: diagIsoCwd, encoding: 'utf8' },
+    );
+    assert.equal(diagIsoRes.status, 0, diagIsoRes.stderr || diagIsoRes.stdout);
+    assert.equal(fs.existsSync(path.join(diagIsoCwd, 'runs')), false, 'diagnose with --out must not create CWD ./runs');
+    assert.equal(fs.existsSync(path.join(diagOutDir, 'engine_audit.jsonl')), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

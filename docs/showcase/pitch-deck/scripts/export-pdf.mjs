@@ -17,6 +17,7 @@ if (!fs.existsSync(htmlPath)) {
   process.exit(1);
 }
 
+fs.rmSync(verifyDir, { recursive: true, force: true });
 fs.mkdirSync(verifyDir, { recursive: true });
 
 const browser = await chromium.launch({
@@ -45,74 +46,85 @@ try {
   });
   page.on('pageerror', (err) => consoleErrors.push(err.message));
 
-  // 1. Audit all 18 interactive steps for overflow, SVG wire count, and zero network calls
   const fileUrl = pathToFileURL(htmlPath).href;
-  await page.goto(`${fileUrl}?print=1#1/1`, { waitUntil: 'load' });
-  await page.waitForTimeout(350);
+  await page.goto(`${fileUrl}?print=1#1`, { waitUntil: 'load' });
+  await page.waitForTimeout(300);
 
-  const meta = await page.evaluate(() => ({
-    totalScenes: window.__DATACLINIC_DECK__?.totalScenes ?? 0,
-    pdfFrames: window.__DATACLINIC_DECK__?.pdfFrames ?? [],
-  }));
-
-  const issues = [];
-  for (let s = 0; s < meta.totalScenes; s++) {
-    for (let st = 0; st < 3; st++) {
-      await page.evaluate(
-        ([si, sti]) => window.__DATACLINIC_DECK__?.goTo(si, sti),
-        [s, st],
-      );
-      await page.waitForTimeout(320);
-
-      const audit = await page.evaluate(() => {
-        const stage = document.querySelector('.stage-frame');
-        const canvas = document.querySelector('.canvas-stage');
-        const paths = document.querySelectorAll('.flow-svg-layer path[d^="M "]').length;
-        const stageOverflowX = stage ? stage.scrollWidth - stage.clientWidth : 0;
-        const stageOverflowY = stage ? stage.scrollHeight - stage.clientHeight : 0;
-        const canvasOverflowX = canvas ? canvas.scrollWidth - canvas.clientWidth : 0;
-        const canvasOverflowY = canvas ? canvas.scrollHeight - canvas.clientHeight : 0;
-        return { paths, stageOverflowX, stageOverflowY, canvasOverflowX, canvasOverflowY };
-      });
-
-      if (
-        audit.stageOverflowX > 2 ||
-        audit.stageOverflowY > 2 ||
-        audit.canvasOverflowX > 2 ||
-        audit.canvasOverflowY > 2
-      ) {
-        issues.push(`Scene ${s + 1}.${st + 1} overflow: ${JSON.stringify(audit)}`);
-      }
-    }
+  const totalSlides = await page.evaluate(() => window.__DATACLINIC_DECK__?.totalSlides ?? 0);
+  if (totalSlides < 10) {
+    throw new Error(`Unexpected slide count: ${totalSlides}`);
   }
 
-  // Capture representative verification screenshots across all 6 scenes
-  const shotFrames = [
-    { s: 0, st: 1, name: 's1-2-failure.png' },
-    { s: 1, st: 1, name: 's2-2-awaiting-human.png' },
-    { s: 1, st: 2, name: 's2-3-privacy-4layers.png' },
-    { s: 2, st: 1, name: 's3-2-ast-red-shield.png' },
-    { s: 2, st: 2, name: 's3-3-ast-green-mcp.png' },
-    { s: 3, st: 2, name: 's4-3-rule-flywheel-offline.png' },
-    { s: 4, st: 1, name: 's5-2-chain-broken.png' },
-    { s: 5, st: 1, name: 's6-2-opc-roadmap.png' },
-    { s: 5, st: 2, name: 's6-3-closing.png' },
+  const shotNames = [
+    '01-cover.png',
+    '02-pain.png',
+    '03-ai-boundary.png',
+    '04-privacy-usability.png',
+    '05-ast-shield.png',
+    '06-rule-flywheel.png',
+    '07-tamper-verify.png',
+    '08-ablation-proof.png',
+    '09-boundaries-opc.png',
+    '10-closing.png',
+    '11-qa-scaffold.png',
+    '12-qa-privacy.png',
+    '13-qa-hash.png',
+    '14-qa-ablation.png',
   ];
 
-  for (const f of shotFrames) {
-    await page.evaluate(([si, sti]) => window.__DATACLINIC_DECK__?.goTo(si, sti), [f.s, f.st]);
-    await page.waitForTimeout(320);
-    await page.screenshot({ path: path.join(verifyDir, f.name) });
+  const issues = [];
+  for (let i = 0; i < totalSlides; i++) {
+    await page.evaluate((idx) => window.__DATACLINIC_DECK__?.goTo(idx), i);
+    await page.waitForTimeout(180);
+
+    const audit = await page.evaluate(() => {
+      const slide = document.querySelector('.ppt-slide');
+      const body = document.querySelector('.ppt-body');
+      const stage = document.querySelector('.ppt-stage');
+      return {
+        slideOverflowX: slide ? slide.scrollWidth - slide.clientWidth : 0,
+        slideOverflowY: slide ? slide.scrollHeight - slide.clientHeight : 0,
+        bodyOverflowY: body ? body.scrollHeight - body.clientHeight : 0,
+        stageOverflowY: stage ? stage.scrollHeight - stage.clientHeight : 0,
+      };
+    });
+
+    if (
+      audit.slideOverflowX > 2 ||
+      audit.slideOverflowY > 2 ||
+      audit.bodyOverflowY > 2 ||
+      audit.stageOverflowY > 2
+    ) {
+      issues.push(`Slide ${i + 1} overflow: ${JSON.stringify(audit)}`);
+    }
+
+    const shotFile = shotNames[i] ?? `slide-${i + 1}.png`;
+    await page.screenshot({ path: path.join(verifyDir, shotFile) });
   }
 
-  // 2. Export vector multi-page 16:9 PDF (?print=all)
+  // Verify interactive presenter drawer & dark mode shots
+  await page.goto(`${fileUrl}#4`, { waitUntil: 'load' });
+  await page.waitForTimeout(260);
+  await page.evaluate(() => window.__DATACLINIC_DECK__?.setNotesOpen(true));
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: path.join(verifyDir, 'interactive-notes-04.png') });
+
+  await page.evaluate(() => {
+    window.__DATACLINIC_DECK__?.setNotesOpen(false);
+    window.__DATACLINIC_DECK__?.setTheme('dark');
+    window.__DATACLINIC_DECK__?.goTo(7);
+  });
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: path.join(verifyDir, 'dark-08-ablation.png') });
+  await page.evaluate(() => window.__DATACLINIC_DECK__?.setTheme('light'));
+
   if (!verifyOnly) {
     const printPage = await browser.newPage({
       viewport: { width: 1440, height: 810 },
       deviceScaleFactor: 2,
     });
     await printPage.goto(`${fileUrl}?print=all`, { waitUntil: 'load' });
-    await printPage.waitForTimeout(500);
+    await printPage.waitForTimeout(450);
 
     const renderedPages = await printPage.locator('.print-page').count();
     await printPage.pdf({
@@ -127,6 +139,7 @@ try {
     await printPage.close();
   }
 
+  console.log(`Audited ${totalSlides} slides`);
   console.log(`External network requests: ${externalRequests.length}`);
   console.log(`Console/page errors: ${consoleErrors.length}`);
   console.log(`Layout overflow issues: ${issues.length}`);

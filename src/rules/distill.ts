@@ -7,7 +7,12 @@ import {
   type OutboundGateResult,
 } from "../inspect/agent-scan.js";
 import { PROBE_SENTINEL_TOKENS } from "../inspect/probes.js";
-import { assertCompliantLlmConfig, resolveApiKey, resolveBaseUrl } from "../llm.js";
+import {
+  assertCompliantLlmConfig,
+  buildLlmRequestHeaders,
+  resolveApiKey,
+  resolveBaseUrl,
+} from "../llm.js";
 import { columnKind, columnRules, valueRules } from "../privacy/index.js";
 import { redactProfileForPrompt, scrubInlinePii, truncatePromptText } from "../redaction.js";
 import type { TableProfile, VerifiedFinding } from "../types.js";
@@ -23,6 +28,7 @@ export interface DistillRuleInput {
   endpoint?: string;
   apiKey?: string;
   modelId?: string;
+  allowCustomEndpoint?: boolean;
   outboundGate?: OutboundGateHook;
   outboundPayloadPath?: string;
   fetchImpl?: typeof fetch;
@@ -582,9 +588,11 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
 
   const endpoint = input.endpoint?.trim() || resolveBaseUrl();
   const apiKey = input.apiKey?.trim() || resolveApiKey();
-  const modelId = input.modelId?.trim() || process.env.DATACLINIC_MODEL || "deepseek-chat";
-  // Enforce domestic/local endpoint & model allowlist before constructing or sending any request
-  assertCompliantLlmConfig(endpoint, modelId, mode);
+  const modelId = input.modelId?.trim() || process.env.DATACLINIC_MODEL || "deepseek-flash";
+  // Enforce domestic/local endpoint & model allowlist (unless allowCustomEndpoint opt-in) before constructing or sending any request
+  assertCompliantLlmConfig(endpoint, modelId, mode, {
+    allowCustomEndpoint: input.allowCustomEndpoint,
+  });
 
   const redacted = redactProfileForPrompt(input.profile);
   const sensitiveColumns = [...redacted.sensitiveColumns];
@@ -675,6 +683,7 @@ export async function distillRule(input: DistillRuleInput): Promise<DistillRuleR
       redirect: "error",
       signal: controller.signal,
       headers: {
+        ...buildLlmRequestHeaders(endpoint),
         "content-type": "application/json",
         authorization: `Bearer ${apiKey}`,
       },

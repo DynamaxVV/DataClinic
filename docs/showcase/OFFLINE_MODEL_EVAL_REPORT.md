@@ -2,7 +2,7 @@
 
 > 评测日期：2026-12-05｜代码基线：DataClinic `v0.3.0`（含宽表上下文预算护栏与 `distill.ts` 修复）  
 > 评测口径：零泄题官方目录口径（v2）＋ 纯 LLM 逐行 `_row_id` 集合 F1 ＋ SQLite 实跑真值核验 ＋ 非参评模型盲评（`opencode-go/glm-5.3`）  
-> 产物存档：本仓汇总 [summary_v2_complete.json](../../runs/eval-v2-final/summary_v2_complete.json) / [summary_v2.md](../../runs/eval-v2-final/summary_v2.md)；完整原始响应与逐表日志归档于 `dataclinic-eval/run-20261205-v2/`（918 个文件，248.01 MB）及 v1 对照归档 `dataclinic-eval/run-20261205-g4/`（2,575 个文件，240.01 MB）。
+> 产物存档：本仓汇总 `runs/eval-v2-final/summary_v2_complete.json` / `runs/eval-v2-final/summary_v2.md`；完整原始响应与逐表日志归档于 `dataclinic-eval/run-20261205-v2/`（918 个文件，248.01 MB）及 v1 对照归档 `dataclinic-eval/run-20261205-g4/`（2,575 个文件，240.01 MB）。
 
 ---
 
@@ -225,8 +225,8 @@ v2 同口径重算彻底验证了一个反直觉但关键的工程结论：**面
 ## 6. 复现与产物索引
 
 - **本地汇总产物（不含任何原始 PII）**：
-  - [runs/eval-v2-final/summary_v2_complete.json](../../runs/eval-v2-final/summary_v2_complete.json)：14 组 v2 ＋ 4 组 v1 重算 ＋ NER 全量指标、逐表 Track A F1、逐包 Track B/C 明细与模型实测权重 GiB。
-  - [runs/eval-v2-final/summary_v2.md](../../runs/eval-v2-final/summary_v2.md)：精简总表 Markdown。
+  - `runs/eval-v2-final/summary_v2_complete.json`：14 组 v2 ＋ 4 组 v1 重算 ＋ NER 全量指标、逐表 Track A F1、逐包 Track B/C 明细与模型实测权重 GiB。
+  - `runs/eval-v2-final/summary_v2.md`：精简总表 Markdown。
 - **核心代码修复与回归验证**：
   - 宽表预算护栏与规则提炼修复：[src/redaction.ts](../../src/redaction.ts)、[src/inspect/agent-scan.ts](../../src/inspect/agent-scan.ts)、[src/ingest/workspace.ts](../../src/ingest/workspace.ts)、[src/rules/distill.ts](../../src/rules/distill.ts)、[tests/rules-flywheel.test.ts](../../tests/rules-flywheel.test.ts)。
   - 仓库回归命令：`npm run contracts:check && npm run typecheck && npm test`（全量通过）。
