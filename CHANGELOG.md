@@ -1,5 +1,11 @@
 # 变更日志
 
+## v0.4.1（2026-12-08）
+
+- **Improvement**：macOS 默认命令构建、安装并启动 `DataClinic Next.app`，浏览器入口继续使用 `npm start`。
+- **Fix**：修正 Next 内置样例路径、HTTP MCP 参数示例和工作台端口说明。
+- **Improvement**：更新 Next 实机截图、9 页路演文稿和手动改表验真说明，统一源码公开与许可证待定的口径。
+
 ## v0.4.0 — 参赛封版更新（2026-12-07）
 
 - **Feature / Studio Next & Desktop Default**：正式将 `DataClinic Next`（[studio-next/](studio-next/README.md)，SolidJS + Vite + L1 LRU/ETag/Gzip 高速本地网关）切换为全平台默认工作台入口——根 `npm start`（默认回环端口 `127.0.0.1:4318`，与 `npm run studio` `4319` 及 `npm run mcp:http` `4320` 互不冲突）、macOS 原生桌面端 [DataClinicApp.swift](desktop/macos/DataClinicApp.swift) / [DataClinicNextApp.swift](studio-next/desktop/macos/DataClinicNextApp.swift) 与 Windows 启动器 [launch-dataclinic.ps1](desktop/windows/launch-dataclinic.ps1) 统一默认拉起 `studio-next`；补齐 `DeliveryView.tsx` 与 `DataClinicNextApp.swift` 的 `WKWebView` 原生 `blob:` 面板保存桥、打印桥、SemVer Node 发现、`-pgid` 进程组回收及沙箱环境 Retina `.icns` 直写兜底；全仓自动化测试扩展至 **27 个测试文件、26 个套件、318 项测试**（裸克隆直跑 314 项通过 + 4 项本地 ONNX/赛题实表条件验证，完整环境 318/318 全绿）与 `npm run eval` **9/9** 黄金场景通过。

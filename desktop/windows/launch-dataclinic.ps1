@@ -70,7 +70,7 @@ function Resolve-NodeBinary {
             return $candidate
         }
     }
-    throw "Node.js binary not found. Install Node.js 20+ or set DATACLINIC_NODE_BIN."
+    throw "Node.js binary not found. Install Node.js 22.5+ or set DATACLINIC_NODE_BIN."
 }
 
 function Resolve-AppBrowser {

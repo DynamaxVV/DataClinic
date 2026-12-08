@@ -13,15 +13,17 @@ OPEN_APP=0
 CUSTOM_OUT=0
 INSTALL_MODE="auto"
 INSTALL_DIR=""
-OUT_PATH="$REPO_ROOT/dist/DataClinic.app"
+OUT_PATH=""
+BUILD_NEXT=0
 
 usage() {
   cat <<'EOF'
 Usage: bash scripts/build-macos-app.sh [--out <path>] [--install | --no-install] [--install-dir <dir>] [--open]
 
 Options:
+  --next               Build DataClinic Next.app
   --out <path>          Output .app bundle path or parent directory (default: dist/DataClinic.app)
-  --install             Copy and overwrite the built DataClinic.app into Applications
+  --install             Install the built app into Applications
   --no-install          Skip installing into Applications (build only)
   --install-dir <dir>   Target Applications directory for install (default: /Applications, fallback ~/Applications)
   --open                Launch the built DataClinic.app after signing
@@ -31,6 +33,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --next)
+      BUILD_NEXT=1
+      shift
+      ;;
     --open)
       OPEN_APP=1
       shift
@@ -73,6 +79,30 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+APP_NAME="DataClinic"
+APP_DISPLAY_NAME="DataClinic 数诊"
+APP_IDENTIFIER="io.dataclinic.studio"
+APP_SOURCE="$REPO_ROOT/desktop/macos/DataClinicApp.swift"
+APP_ROOT_KEY="DataClinicRepoRoot"
+APP_ROOT_DIR="$REPO_ROOT"
+DEFAULT_OUT_DIR="$REPO_ROOT/dist"
+
+if [[ "$BUILD_NEXT" -eq 1 ]]; then
+  APP_NAME="DataClinicNext"
+  APP_DISPLAY_NAME="DataClinic Next"
+  APP_IDENTIFIER="io.dataclinic.studio.next"
+  APP_SOURCE="$REPO_ROOT/studio-next/desktop/macos/DataClinicNextApp.swift"
+  APP_ROOT_KEY="DataClinicStudioNextRoot"
+  APP_ROOT_DIR="$REPO_ROOT/studio-next"
+  DEFAULT_OUT_DIR="$APP_ROOT_DIR/dist"
+fi
+
+DEFAULT_BUNDLE_NAME="$APP_DISPLAY_NAME.app"
+if [[ "$BUILD_NEXT" -eq 0 ]]; then
+  DEFAULT_BUNDLE_NAME="DataClinic.app"
+fi
+OUT_PATH="${OUT_PATH:-$DEFAULT_OUT_DIR/$DEFAULT_BUNDLE_NAME}"
+
 for tool in swift swiftc iconutil codesign ditto; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf '%s\n' "Required macOS tool not found: $tool (install Xcode Command Line Tools)." >&2
@@ -81,7 +111,7 @@ for tool in swift swiftc iconutil codesign ditto; do
 done
 
 if [[ "$OUT_PATH" != *.app ]]; then
-  OUT_PATH="${OUT_PATH%/}/DataClinic.app"
+  OUT_PATH="${OUT_PATH%/}/$DEFAULT_BUNDLE_NAME"
 fi
 
 # Resolve output path to an absolute path even if parent directories do not exist yet.
@@ -101,7 +131,7 @@ fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 APP_VERSION="$(awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$REPO_ROOT/package.json")"
-APP_VERSION="${APP_VERSION:-0.4.0}"
+APP_VERSION="${APP_VERSION:-0.4.1}"
 
 xml_escape() {
   local s="$1"
@@ -115,8 +145,8 @@ xml_escape() {
 
 ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
 ICNS_PATH="$TMP_DIR/AppIcon.icns"
-BIN_PATH="$TMP_DIR/DataClinic"
-STAGE_BUNDLE="$TMP_DIR/DataClinic.app"
+BIN_PATH="$TMP_DIR/$APP_NAME"
+STAGE_BUNDLE="$TMP_DIR/$DEFAULT_BUNDLE_NAME"
 
 ARCH="$(uname -m)"
 SWIFT_TARGET="${ARCH}-apple-macosx12.0"
@@ -136,15 +166,15 @@ swiftc -O \
   -target "$SWIFT_TARGET" \
   -framework Cocoa \
   -framework WebKit \
-  "$REPO_ROOT/desktop/macos/DataClinicApp.swift" \
+  "$APP_SOURCE" \
   -o "$BIN_PATH"
 
 mkdir -p "$STAGE_BUNDLE/Contents/MacOS" "$STAGE_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$STAGE_BUNDLE/Contents/MacOS/DataClinic"
-chmod +x "$STAGE_BUNDLE/Contents/MacOS/DataClinic"
+cp "$BIN_PATH" "$STAGE_BUNDLE/Contents/MacOS/$APP_NAME"
+chmod +x "$STAGE_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$ICNS_PATH" "$STAGE_BUNDLE/Contents/Resources/AppIcon.icns"
 
-ESCAPED_ROOT="$(xml_escape "$REPO_ROOT")"
+ESCAPED_ROOT="$(xml_escape "$APP_ROOT_DIR")"
 ESCAPED_VERSION="$(xml_escape "$APP_VERSION")"
 
 cat > "$STAGE_BUNDLE/Contents/Info.plist" <<EOF
@@ -155,24 +185,24 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>DataClinic 数诊</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundleExecutable</key>
-  <string>DataClinic</string>
+  <string>${APP_NAME}</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>io.dataclinic.studio</string>
+  <string>${APP_IDENTIFIER}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>DataClinic</string>
+  <string>${DEFAULT_BUNDLE_NAME%.app}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>${ESCAPED_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${ESCAPED_VERSION}</string>
-  <key>DataClinicRepoRoot</key>
+  <key>${APP_ROOT_KEY}</key>
   <string>${ESCAPED_ROOT}</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>

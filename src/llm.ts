@@ -6,7 +6,7 @@ import type { AssistantMessage, Model } from "@mariozechner/pi-ai";
 import { ContractError } from "./contracts/envelope.js";
 import type { RoleMetrics, TraceWriter } from "./types.js";
 
-export const DATACLINIC_USER_AGENT = "DataClinic/0.4.0";
+export const DATACLINIC_USER_AGENT = "DataClinic/0.4.1";
 
 export function isOpenCodeEndpoint(baseUrl: string): boolean {
   try {

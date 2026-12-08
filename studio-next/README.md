@@ -1,6 +1,6 @@
 # DataClinic Next（`studio-next/` · 默认治数工作台）
 
-DataClinic `v0.4.0` 默认本地可视化治数工作台：基于 **Vite + SolidJS + TypeScript** 与模块化 **L1 缓存高速本地网关** 构建，已接管根仓库 `npm start`、macOS 原生桌面端 `dist/DataClinic.app`（及独立桌面壳 `studio-next/dist/DataClinic Next.app`）与 Windows 双击启动器 `desktop/windows/Launch-DataClinic.bat`，同时 100% 复用 DataClinic 核心 DuckDB 引擎、AST 语义护栏、AstrLink 本地 NER 与规则飞轮能力（原 `src/surfaces/studio/` 仍通过 `npm run studio` 保留以兼容 CLI 与自动化测试）。
+DataClinic 默认本地工作台基于 Vite、SolidJS 和 TypeScript 构建，复用核心 DuckDB 引擎、AST 查询护栏、AstrLink 本地 NER 和规则飞轮。根仓库的 `npm start`、macOS 主应用 `DataClinic Next.app` 与 Windows 启动器都使用这套界面。经典 Studio 通过 `npm run studio` 启动。
 
 ## 核心架构
 
@@ -46,14 +46,17 @@ studio-next/
 `studio-next/web/dist/` 已随仓库预构建，根仓库执行 `npm install` 后即可直接启动：
 
 ```bash
-# 从仓库根目录启动默认浏览器版工作台（默认 127.0.0.1:4318，端口占用自动回退）
-npm start
+# 从仓库根目录启动并打开工作台，默认监听 127.0.0.1:4318
+npm start -- --open
 
-# 或构建并启动 macOS 原生桌面应用（产物 dist/DataClinic.app）
-npm run desktop:build
+# 默认端口被占用时，由系统分配端口
+npm start -- --port 0 --open
+
+# 构建、安装并打开 macOS 主应用 DataClinic Next.app
 npm run desktop:open
 
-# 修改前端源码后重新构建静态产物
+# 修改前端源码后，从根目录安装前端依赖并重新构建
+npm ci --prefix studio-next
 npm run studio:build
 ```
 
@@ -68,4 +71,8 @@ npm start
 npm run start:demo
 ```
 
-支持参数：`--port <port>`、`--host <host>`、`--input <path>`、`--rules <path>`、`--sheet <name>`、`--open`。
+支持参数：`--port <port>`、`--host <host>`、`--input <path>`、`--rules <path>`、`--sheet <name>`、`--runs-dir <dir>`、`--open`。
+
+## 界面与验真
+
+[查看 Next 实机截图](../README.md#dataclinic-next-实机界面)。闸门交付页支持内置防篡改演练与导出离线审计回放。手动修改数据库副本并独立验真，见 [操作说明](../docs/showcase/roadshow/manual-table-verification.md)。

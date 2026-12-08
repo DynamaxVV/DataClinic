@@ -147,7 +147,7 @@ private enum StudioNextDiscovery {
 }
 
 private enum NodeDiscovery {
-    static let minimumPreferredMajor = 20
+    static let minimumPreferredMajor = 22
 
     struct SemVer: Comparable, Equatable {
         let major: Int
@@ -1519,7 +1519,7 @@ private final class DataClinicNextAppDelegate: NSObject,
         }
 
         guard let nodeBin = NodeDiscovery.discoverNodeBinary() else {
-            splashView.showError("未找到 Node.js 运行时", details: "请安装 Node.js 22+ 或设置 DATACLINIC_NODE_BIN。")
+            splashView.showError("未找到 Node.js 运行时", details: "请安装 Node.js 22.5+ 或设置 DATACLINIC_NODE_BIN。")
             return
         }
 
@@ -1672,7 +1672,7 @@ private final class DataClinicNextAppDelegate: NSObject,
     }
 
     @objc private func showAboutPanel() {
-        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.4.0"
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.4.1"
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "DataClinic Next v\(version)"

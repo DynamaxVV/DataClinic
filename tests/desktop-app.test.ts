@@ -107,14 +107,14 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     }
   });
 
-  it("exposes desktop:build and desktop:open scripts in package.json without altering dependencies", () => {
+  it("routes the default macOS npm scripts to DataClinic Next", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
       name: string;
       scripts: Record<string, string>;
     };
     assert.equal(pkg.name, "dataclinic");
-    assert.equal(pkg.scripts["desktop:build"], "bash scripts/build-macos-app.sh");
-    assert.equal(pkg.scripts["desktop:open"], "bash scripts/build-macos-app.sh --open");
+    assert.equal(pkg.scripts["desktop:build"], "bash scripts/build-macos-app.sh --next");
+    assert.equal(pkg.scripts["desktop:open"], "bash scripts/build-macos-app.sh --next --open");
   });
 
   it("uses identical loopback URL parsing regex in macOS Swift and Windows PowerShell launchers", () => {
@@ -208,7 +208,6 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       "presentTerminationConfirmation",
       "关闭应用会停止本地 Studio 工作台",
       "POSIX_SPAWN_SETPGROUP",
-      "minimumPreferredMajor = 20",
       "struct SemVer",
       "compareSemverDescending",
       "handleProcessExitLocked",
@@ -236,6 +235,8 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
       assert.ok(swiftSrc.includes(token), `DataClinicApp.swift must include ${token}`);
     }
 
+    assert.match(swiftSrc, /minimumPreferredMajor = 20/);
+
     // Guard against the FileReader onloadend-after-onerror 0-byte corruption trap.
     assert.equal(
       swiftSrc.includes("reader.onloadend"),
@@ -262,6 +263,7 @@ describe("DataClinic desktop workbench packaging & contracts", () => {
     for (const token of requiredTokens) {
       assert.ok(nextSwiftSrc.includes(token), `DataClinicNextApp.swift must include ${token}`);
     }
+    assert.match(nextSwiftSrc, /minimumPreferredMajor = 22/);
     assert.equal(
       nextSwiftSrc.includes("reader.onloadend"),
       false,
@@ -851,32 +853,41 @@ print("SWIFT_HARNESS_OK")
     );
   });
 
-  it("installs and cleanly overwrites an existing DataClinic.app bundle when --install-dir is set", {
+  it("installs and cleanly replaces DataClinic Next.app through the default npm command", {
     skip: process.platform !== "darwin",
   }, () => {
-    const tmpApp = path.join(TEST_ROOT, "install-src", "DataClinic.app");
+    const tmpApp = path.join(TEST_ROOT, "install-src", "DataClinic Next.app");
     const appsDir = path.join(TEST_ROOT, "apps-dir");
-    const staleResourceDir = path.join(appsDir, "DataClinic.app", "Contents", "Resources");
+    const staleResourceDir = path.join(appsDir, "DataClinic Next.app", "Contents", "Resources");
     fs.mkdirSync(staleResourceDir, { recursive: true });
     const staleFile = path.join(staleResourceDir, "stale.txt");
     fs.writeFileSync(staleFile, "stale", "utf8");
 
     const build = spawnSync(
-      "bash",
-      [path.join(REPO_ROOT, "scripts/build-macos-app.sh"), "--out", tmpApp, "--install-dir", appsDir],
+      "npm",
+      ["run", "desktop:build", "--", "--out", tmpApp, "--install-dir", appsDir],
       { cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000 },
     );
 
     assert.equal(
       build.status,
       0,
-      `build-macos-app.sh --install-dir failed (status=${build.status}):\nSTDOUT:\n${build.stdout}\nSTDERR:\n${build.stderr}`,
+      `npm run desktop:build -- --install-dir failed (status=${build.status}):\nSTDOUT:\n${build.stdout}\nSTDERR:\n${build.stderr}`,
     );
     assert.match(build.stdout, /Installed macOS desktop bundle:/);
 
-    const installedApp = path.join(appsDir, "DataClinic.app");
+    const installedApp = path.join(appsDir, "DataClinic Next.app");
     assert.equal(fs.existsSync(path.join(installedApp, "Contents", "Resources", "stale.txt")), false);
-    assert.ok(fs.existsSync(path.join(installedApp, "Contents", "Info.plist")));
+    const infoPlist = path.join(installedApp, "Contents", "Info.plist");
+    const info = spawnSync("plutil", ["-convert", "json", "-o", "-", infoPlist], { encoding: "utf8" });
+    assert.equal(info.status, 0, info.stderr);
+    const plist = JSON.parse(info.stdout) as Record<string, string>;
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
+    assert.equal(plist.CFBundleIdentifier, "io.dataclinic.studio.next");
+    assert.equal(plist.CFBundleExecutable, "DataClinicNext");
+    assert.equal(plist.CFBundleShortVersionString, pkg.version);
+    assert.equal(plist.DataClinicStudioNextRoot, path.join(REPO_ROOT, "studio-next"));
+    assert.ok(fs.existsSync(path.join(installedApp, "Contents", "MacOS", "DataClinicNext")));
     assert.ok(fs.existsSync(path.join(installedApp, "Contents", "Resources", "AppIcon.icns")));
 
     const verifySig = spawnSync("codesign", ["--verify", "--deep", "--strict", installedApp], { encoding: "utf8" });

@@ -1,44 +1,49 @@
-# DataClinic（数诊 · 本地可信数据闸门）`v0.4.0`
+# DataClinic（数诊 · 本地可信数据闸门）`v0.4.1`
 
 面向 AI Agent 的本地可信数据闸门（Local Trusted Data Gate）：打通 `Ingest -> Inspect & Privacy -> Case State Machine & Proof Gate -> Rule Flywheel -> Verified DuckDB + AST Read-Only / Streamable HTTP Metering MCP + Independent Verify + DataClinic Next / Offline Replay` 全链路，实现「来数可验、治数可管、用数可控、调用可计量、结果可独立复核」。
 
-![DataClinic v0.4.0 架构总览](docs/assets/architecture.svg)
+![DataClinic 架构总览](docs/assets/architecture.svg)
 
-## 工作台与离线签核界面预览
+## 快速体验
 
-以下截图与演示基于内置最小脱敏演示病例（`examples/sample-data/clinic_minimal_demo.csv`，22 行 × 8 列，可在 `DataClinic Next` 工作台点击载入示例即时复现）：
+需要 Node.js 22.5+。在仓库根目录运行：
 
-**1. 原始脏表 → 可信数据闸门 → AI 攻防红盾 `QUERY_REJECTED` 拦截**
-![工作台对照视图](docs/assets/studio-stage-hero-light.png)
+```bash
+npm install
+npm start -- --open
+```
 
-**2. 零外链单文件离线治理签核回放单（`replay.html`） · 断网 SHA-256 链与载荷自验、行守恒与打印/PDF 签核**
-![离线治理签核回放单 replay.html](docs/assets/replay-offline-signoff.png)
+默认监听 `127.0.0.1:4318`。如果端口已占用，用 `npm start -- --port 0 --open` 由系统分配端口。进入工作台后，可载入 [内置合成表](examples/sample-data/clinic_minimal_demo.csv) 体验体检、复核和交付。
 
-**3. 体检与隐私视图 · 四维健康度指数、行守恒与敏感列剥离矩阵**
-![体检与隐私视图](docs/assets/studio-light-histogram.png)
+macOS 主应用为 **DataClinic Next.app**。从源码安装并打开可运行 `npm run desktop:open`，后续直接从「应用程序」双击启动。[桌面安装说明](desktop/README.md) · [GitHub Releases](https://github.com/DynamaxVV/DataClinic/releases)
 
-**4. 攻防与交付视图 · AI 熔断演练、防篡改实时检出 `CHAIN_BROKEN`、独立验真与交付包导出**
-![攻防与交付视图](docs/assets/studio-trust-delivery-mcp.png)
+源码已公开供查阅，许可证待定。
 
-**5. 投屏暗色模式与 390px 移动端窄屏响应式适配**
-<table>
-  <tr>
-    <td width="72%">
-      <img src="docs/assets/studio-presenter-dark.png" alt="投屏暗色模式" />
-    </td>
-    <td width="28%">
-      <img src="docs/assets/studio-mobile-responsive.png" alt="移动端 390px 窄屏适配" />
-    </td>
-  </tr>
-</table>
+## DataClinic Next 实机界面
+
+以下截图使用内置合成演示表，22 行 × 9 列。
+
+**数据体检**
+
+![DataClinic Next 数据体检与隐私矩阵](docs/assets/next-overview.png)
+
+**案卷复核**
+
+![DataClinic Next 案卷复核与证据预览](docs/assets/next-review.png)
+
+**闸门交付**
+
+![DataClinic Next 闸门交付和语义护栏](docs/assets/next-delivery.png)
+
+另见 [工作台](docs/assets/next-workbench.png)、[深色交付界面](docs/assets/next-delivery-dark.png)和[离线审计回放](docs/assets/next-replay.png)。
 
 ## 项目入口与核心文档
 
 - [文档总索引](docs/README.md)：[黄金骨架](docs/architecture/GOLDEN_SKELETON.md)（架构唯一事实源）、[v0.3 历史设计基线](docs/architecture/DESIGN.md)、[自动生成契约清单](docs/contracts.md)、[ADR 架构决策](docs/adr/README.md)、[数据集分类与边界](docs/DATASETS.md)。
-- [参赛项目说明书](docs/showcase/submission-brief.md)、[展示墙图文稿](docs/showcase/gallery-submission.md)、[18 组离线模型与目录消融评测报告](docs/showcase/OFFLINE_MODEL_EVAL_REPORT.md) 与 [零外链单文件路演 PPT](docs/showcase/pitch-deck/dataclinic-pitch-deck.html)。
+- [参赛项目说明书](docs/showcase/submission-brief.md)、[展示墙图文稿](docs/showcase/gallery-submission.md)、[18 组离线模型与目录消融评测报告](docs/showcase/OFFLINE_MODEL_EVAL_REPORT.md)、[9 页路演主讲稿](docs/showcase/roadshow/dataclinic-roadshow.pdf)与[手动改表验真](docs/showcase/roadshow/manual-table-verification.md)。
 - [DataClinic Next 工作台说明](studio-next/README.md)、[桌面工作台使用说明](desktop/README.md) 与 [商业化与离线交付手册](docs/commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md)：四步商业化路径、物理断网交付 SOP、国产模型分级选型与 macOS / Windows 原生桌面启动指南。
-- [实表对比演示区](demos/README.md) 与 [客户端配置区](examples/README.md)：4 套端到端实表 Demo 脚本、行业预置规则模板与 5 类客户端只读 MCP 接入配置模板。
-- [变更日志](CHANGELOG.md)：`v0.4.0` 完整架构演进、实测基线与工程边界。
+- [实表对比演示区](demos/README.md) 与 [客户端配置区](examples/README.md)：3 套实表 Demo 和 1 套合成数据 HTTP MCP Demo、行业预置规则模板与 5 类客户端只读 MCP 接入配置模板。
+- [变更日志](CHANGELOG.md)：版本变更、实测基线与工程边界。
 
 ## 已实现与后续项
 
@@ -51,8 +56,8 @@
 | **S4+S7 分层隐私、预掩码复核与 AstrLink 本地 NER**：列级校验位（身份证 Mod-11 / 银行卡 Luhn / 手机号段）、值级规则与 Unicode 等长索引防护、`<8B` 已知值追踪、`AstrLink Guard`（v0.1.3 int8 ONNX）离线 CPU 真机推理（Rust `tokenizers` + `O_NOFOLLOW` 零 TOCTOU 加载）、三档字段级脱敏策略（`force_exclude` 默认物理剥离 / `pseudonymize` 无反表确定性 HMAC 假名与可选 `--pseudonym-key` / `mask_partial` 局部掩码保留号段或前 6 位行政区划）与 Fail-Closed 出域闸门 `outbound_payload.json`（`ADR-0010`） | |
 | **S5 探针升级、增强单 Agent 与规则飞轮**：全空/伪空/未命名列修复、全行重复与主键冲突拆分、科学计数法/时间倒挂/多维混指标探针、保守跨表探针（X1 分片重复 / X2 外键断链 / X3 二元状态矛盾 + 代码键优先）、增强 `--ai` 语义/跨表 `JOIN` 排查（含参照表 PII 脱敏与 `dataset` 外层主键锚定）、5 类封闭规则与哈希链回归账本 `golden_regression.jsonl`（`ADR-0011`、`ADR-0014`） | |
 | **S6 哈希链、独立验真与黄金总测**：DuckDB 流式三表内容哈希链与 `gate_receipt.json`、物理隔离的 `src/verify/`（`verify` / `verify:export`）、9 项一键黄金总测 `npm run eval`（`ADR-0012`） | |
-| **S6 DataClinic Next 默认工作台、原生桌面壳与国产办公交付包**：`npm start` 默认启动 `studio-next`（SolidJS + L1 缓存本地网关，4 视图「工作台 / 数据体检 / 案卷复核 / 闸门交付」、500 MB 流式上传、键盘驱动 `A/Q/R/U/J/K` 复核、防篡改非破坏性演练与 5 客户端 MCP 配置生成），配套 macOS 原生 `dist/DataClinic.app`（Swift+`WKWebView`，含 `blob:` 面板保存桥与打印桥）与 Windows `Launch-DataClinic.bat` 启动器、WPS/Excel 3 表 `.xlsx` + 公式转义 `UTF-8-BOM .csv`（`src/export/`）及零外链可打印 `replay.html`（`ADR-0013`、`ADR-0014`） | |
-| **实表 Demo、最小样例、行业预置规则与客户端配置**：4 套实表端到端可复现脚本（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板及 3 套行业预置（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及 5 类客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
+| **S6 DataClinic Next 默认工作台、原生桌面壳与国产办公交付包**：`npm start` 默认启动 `studio-next`（SolidJS + L1 缓存本地网关，4 视图「工作台 / 数据体检 / 案卷复核 / 闸门交付」、500 MB 流式上传、键盘驱动 `A/Q/R/U/J/K` 复核、防篡改非破坏性演练与 5 客户端 MCP 配置生成），配套 macOS 默认原生应用 `DataClinic Next.app`（Swift+`WKWebView`，含 `blob:` 面板保存桥与打印桥）与 Windows `Launch-DataClinic.bat` 启动器、WPS/Excel 3 表 `.xlsx` + 公式转义 `UTF-8-BOM .csv`（`src/export/`）及零外链可打印 `replay.html`（`ADR-0013`、`ADR-0014`） | |
+| **实表 Demo、最小样例、行业预置规则与客户端配置**：3 套实表 Demo 和 1 套合成数据 HTTP MCP Demo（[demos/](demos/README.md)）、22 行最小脱敏样例与 5 类封闭规则模板及 3 套行业预置（[examples/sample-data/](examples/sample-data/)、[examples/rules/](examples/rules/)）及 5 类客户端 MCP 配置模板（[examples/mcp-configs/](examples/mcp-configs/)） | |
 
 > 表格统计与隐私判断不走 RAG，也不允许生成式模型直接重写原表或绕过确定性闸门执行任意 SQL。
 
@@ -102,7 +107,7 @@ DataClinic/
 ├── examples/
 │   ├── mcp-configs/              # Cherry Studio / Claude / Cursor / Codex / VS Code 5 类客户端只读 MCP 配置
 │   ├── sample-data/              # 22 行最小脱敏合成 CSV 样例（可离线一键跑通 gate & verify）
-│   └── rules/                    # 5 类封闭规则模板与 3 套行业预置（政务采购 / 跨境电商 / 金融风控）
+│   └── rules/                    # 5 类封闭规则模板与 3 套行业预置（招投标合规 / 临床科研 / 财务对账）
 ├── scripts/                      # 契约生成与漂移校验（gen-contracts.ts）、桌面构建与 AstrLink 模型拉取脚本
 └── runs/                         # 本地运行产物（Git 忽略）
 ```
@@ -124,17 +129,16 @@ npm run eval
 无需记忆命令行参数，支持原生桌面应用双击启动或浏览器工作台直开，内含 4 视图闭环（「工作台 / 数据体检 / 案卷复核 / 闸门交付」）、最多 11 张表平等队列拖入（`.csv` / `.tsv` / `.jsonl` / `.xlsx` / `.parquet`）、顶栏多表/多 Sheet 即时切换、5 客户端 MCP 配置生成与一键导出 WPS/Excel 交付包和 `replay.html`：
 
 ```bash
-# 零参数启动默认浏览器版 DataClinic Next 工作台（默认 127.0.0.1:4318，端口占用自动回退）
-npm start
+# 启动并打开默认浏览器版工作台（默认 127.0.0.1:4318）
+npm start -- --open
 
-# macOS 原生 Swift + WKWebView 应用（产物输出至 dist/DataClinic.app，内置面板保存与打印桥，关闭窗口自动回收进程）
-npm run desktop:build
+# macOS 构建、安装并打开 DataClinic Next.app
 npm run desktop:open
 
-# Windows 零依赖双击启动器（无需 Electron，自动拉起独立窗口 Edge/Chrome 并在关闭后清理进程）
+# Windows 在安装 Node.js 和项目依赖后，可双击启动器打开 Edge/Chrome 独立窗口
 # 双击 desktop/windows/Launch-DataClinic.bat（底层调用 desktop/windows/launch-dataclinic.ps1）
 
-# 兼容保留的经典 CLI Studio（默认 127.0.0.1:4319，支持显式挂载已有 run 目录与参照表）
+# 兼容保留的经典 CLI Studio（默认尝试 127.0.0.1:4318，占用时自动选择空闲端口）
 npm run studio -- --run runs/demo-gate --source /path/to/data.xlsx --sheet Sheet1 --ref /path/to/ref.csv
 ```
 
@@ -168,10 +172,12 @@ npm run verify:export -- /path/to/replay.html
 npm run mcp -- --db runs/demo-gate/verified_gate.duckdb
 
 # 启动多数据集可计量 Streamable HTTP MCP 对外供数网关（默认 127.0.0.1:4320，支持配额与防拖库熔断）
-npm run mcp:http -- --dataset open-stats=runs/demo-gate/verified_gate.duckdb
+npm run mcp:http -- --db open-stats=runs/demo-gate/verified_gate.duckdb
 ```
 
-### 3. 运行 4 套端到端实表对比演示（`demos/`）
+### 3. 运行演示（`demos/`）
+
+前三套使用仓库外的赛事原表。第四套只用合成数据，可在克隆仓库并安装依赖后直接运行。具体前置条件见 [演示说明](demos/README.md)。
 
 ```bash
 # 1) 混口径 SUM 拦截、省 349,141 Token + 单 Agent 检出 4,962 行（81.8%）算术矛盾
@@ -189,7 +195,7 @@ node --no-warnings --import tsx/esm demos/http-mcp-commerce/run.ts
 
 ## 实测表现
 
-### v0.4.0 自动化回归与大样本实表核验基线（2026-12-07）
+### v0.4.0 历史回归与实表核验基线（2026-12-07）
 
 - **工程与安全门禁**：`npm run contracts:check` 通过，`npm run typecheck` + `npm run build` 0 错误；全仓 **27 个测试文件、26 个测试套件、318 项自动化测试**（零外部模型/赛题数据裸克隆环境 **314 项直跑全绿 + 4 项本地 ONNX/赛题实表条件验证**，完整环境 **318/318 通过，0 失败**）；`npm run eval` **9/9 黄金场景通过**（`GC-001`..`GC-008` + **54 条**正反 SQL 对抗用例：35 条拒绝、19 条放行）。
 - **145 张去重真实开放表批量编译与独立验真**：对去重后的 **145 张**浙江公共开放数据表进行全链路无人值守压测——精准拦截 **4 份**伪装成 `.csv` 的二进制 `.xls`（`SCHEMA_INVALID` 写入拒绝审计链），其余 **141/141 张**有效表 100% 完成纯离线编译并通过物理隔离的 `npm run verify -- --receipt` **10 项独立验真全绿**。

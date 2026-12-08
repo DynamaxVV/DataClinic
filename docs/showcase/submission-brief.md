@@ -44,7 +44,7 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
    - 下游本地 `stdio` MCP、多数据集可计量 Streamable HTTP MCP 网关（`dataclinic mcp-http`，提供 `inspect_data_contract` / `query_verified_sql` / `query_verified_metric` `2+1` 动态工具、Bearer 鉴权及单 Key 并发/RPM/日行配额与 `maxOffset` 防拖库熔断）与 `deliver` 交付导出均前置调用独立 `verifyGate`（验真失败即拒查/拒导）；查询强制 `READ_ONLY` + `enable_external_access=false` + `lock_configuration=true` + DuckDB 原生五道关 AST 白名单 + 多维混指标与不可加语义护栏 + 返回层污点追踪脱敏 + `MAX_ROWS=50` 硬截断，并输出含 `provenance` 与节省 Token 估算的计量回执。
    - `src/verify/` 与编译器物理零共享隔离，支持 `npm run verify`（库内校验）和 `npm run verify:export`（零 DuckDB 校验离线单文件 `replay.html`）。
 5. **默认 `DataClinic Next` 可视化工作台、原生桌面端与国产办公交付包（Studio Next & Delivery Pack）**：
-   - **原生桌面工作台**：提供 macOS 原生 Swift + `WKWebView` 应用（`dist/DataClinic.app`，内置 `blob:` 面板保存桥、打印桥与进程组自动回收，经 `npm run desktop:build` / `npm run desktop:open` 一键启动）与 Windows 零依赖双击启动器（`desktop/windows/Launch-DataClinic.bat` / `launch-dataclinic.ps1`），默认拉起 `DataClinic Next`（`studio-next/`，默认回环端口 `127.0.0.1:4318`）。
+   - **原生桌面工作台**：提供 macOS 原生 Swift + `WKWebView` 应用（`DataClinic Next.app`，内置 `blob:` 面板保存桥、打印桥与进程组自动回收，经 `npm run desktop:build` / `npm run desktop:open` 一键启动）与 Windows 双击启动器（`desktop/windows/Launch-DataClinic.bat` / `launch-dataclinic.ps1`），默认拉起 `DataClinic Next`（`studio-next/`，默认回环端口 `127.0.0.1:4318`）。
    - **四视图治数工作台与平等多表队列**：`DataClinic Next`（SolidJS + L1 缓存本地网关，`Host`/`Origin`/常量时间凭据防护）围绕「**工作台 → 数据体检 → 案卷复核 → 闸门交付**」组织主流程，支持最多 **11 张表**平等队列与 500 MB 流式上传、顶栏多表/多 Sheet 即时切换、`A`/`Q`/`R`/`U`/`J`/`K` 键盘驱动复核、SQL 红绿盾 5 级 AST 试探、防篡改非破坏性演练与 5 类客户端 MCP 配置生成（原 `npm run studio` 兼容保留）。
    - **国产办公交付包与离线签核**：支持一键导出 WPS/Excel 兼容 **3 表 `.xlsx`**（`洁净数据_已脱敏`、`隔离冲突核查表`、`体检与守恒验收单`）、防公式注入的 **`UTF-8-BOM` `.csv`**，以及零外链、断网用 WebCrypto / 纯 JS FIPS 180-4 SHA-256 自验哈希链与载荷摘要并支持打印/另存 PDF 的单文件 **`replay.html`**。
 
@@ -81,7 +81,7 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
 - **规则过拟合与漂移风险控制**：系统仅允许 5 类封闭声明式规则，物理杜绝模型生成任意 Python/SQL 代码；每条草案必须通过当前快照与哈希链回归账本 `golden_regression.jsonl` 的零隐性矛盾回测，并遵循 `draft -> backtested -> canary -> enforced` 灰度晋升；跨表/跨机构不强行自动套用，仅面向同一机构同构周期表或分片复用。
 
 ### 4.6 成果归属
-- **工具软件权属**：DataClinic 核心开源代码、通用架构及文档归参赛团队所有，核心通用内核计划以开源方式向社区开放。
+- **工具软件权属**：DataClinic 核心代码、通用架构及文档归参赛团队所有。源码已公开供查阅，项目许可证待定。
 - **用户数据、规则与衍生品权属**：用户基于自有或合法授权数据在本地运行 DataClinic 所生成的 `clinic.rules.json` 业务规则库、治理后的洁净视图、`replay.html` 审计材料及后续融入实质性智力劳动形成的分析报告或应用服务，全部权益归数据持有方/使用方所有；工具本身不上传、不截留也不主张对客户数据及其衍生品的任何权属。
 - **人机协同责任界定**：AI 仅承担病灶定位提示与规则草案转译，不具备最终裁决权；涉及业务口径豁免、冲突隔离或放行编译的关键操作均需由人工审核员确认并留痕，对应合规责任与业务决策归属清晰可追责。
 
@@ -94,16 +94,16 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
 
 ## 5. 商业定位与 OPC 四步现实演进路径
 
-遵循「原始数据 0 离机、加工逻辑可复核、开源建信任、先现金流造血再破单人上限」原则，DataClinic 规划为**四步先后演进的 OPC 商业路径**（而非空泛的大政企总包或违背“数据不出域”的代客洗表外包）：
+遵循「原始数据 0 离机、加工逻辑可复核、公开源码便于复核、先现金流造血再破单人上限」原则，DataClinic 规划为**四步先后演进的 OPC 商业路径**（而非空泛的大政企总包或违背“数据不出域”的代客洗表外包）：
 
-1. **第一步：开源信任底座（Day 0，永久免费）**：
-   - 将 CLI 核心、确定性探针、完整四层隐私链（含 37MB 本地离线 ONNX NER）、基础 AST 只读 MCP 与独立验真器 `verify` 作为透明可审计的公共内核免费开源，解决隐私与安全工具“敢不敢装进本地”的第一道信任门槛。
+1. **第一步：公开核心源码（Day 0）**：
+   - 将 CLI 核心、确定性探针、完整四层隐私链（含 37MB 本地离线 ONNX NER）、基础 AST 只读 MCP 与独立验真器 `verify` 的源码公开供查阅，许可证待定。这让评审方能直接复核实现，降低隐私与安全工具“敢不敢装进本地”的第一道信任门槛。
 2. **第二步：国内「迷你 FDE（微型前场部署）」（Month 1–3，近景造血）**：
    - 面向决策链短、有明确交付验收标准的**临床/高校科研课题组、中小垂类 AI 应用团队与高频财务/运营对账团队**，由人带工具在客户本机或私有环境完成 2–4 天驻场/远程协助配置（原始数据 0 离机，规避托管代洗的《个保法》风险），交付贴合其业务表的封闭规则库（内置临床科研、招投标合规、财务对账 3 套预置起点模板）、国产办公交付包、受控只读 MCP 与可核验账本，快速实现早期正向现金流并沉淀真实脏表规则。
 3. **第三步：国内可计量 Streamable HTTP MCP 对外供数网关（Month 2–6，生态连接与按次变现）**：
    - 基于已落地的 `dataclinic mcp-http` 多数据集只读网关（`/mcp/:datasetId`、`2+1` 动态工具、Bearer 鉴权、`GateAccessGuard` 单 Key 并发/RPM/日行配额与 `maxOffset` 防拖库熔断），对接魔搭/支付宝 A402、百炼等按次计费生态，帮助 OPC 与中小数商将本地表一键封装为「原表不离手、AI 算不错、按次可计量收费」的合规供数接口，以商业网关授权或轻托管变现。
 4. **第四步：海外 Local-First 桌面买断 Pro 版与 90 天止损协议（Month 3–12，打破单人线性天花板）**：
-   - 将一线验证出的高频刚需（原生桌面壳、平等多表与多 Sheet 接入、周期表批处理与漂移告警、外部时间戳锚定、GDPR/英文实体识别）封装为零命令行双击桌面软件，切入欧美成熟桌面买断市场（本土政企分层包装与断网交付细则详见 [中国政企商业化与离线交付手册](../commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md)）。同时设立 **90 天真实付费验证止损线**：赛后 90 天内若既未跑通付费迷你 FDE / HTTP MCP 试点、也未验证出海外买断意向，则停止商业化硬撑，将项目作为高质量开源基础设施持续留存社区。
+   - 将一线验证出的高频刚需（原生桌面壳、平等多表与多 Sheet 接入、周期表批处理与漂移告警、外部时间戳锚定、GDPR/英文实体识别）封装为零命令行双击桌面软件，切入欧美成熟桌面买断市场（本土政企分层包装与断网交付细则详见 [中国政企商业化与离线交付手册](../commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md)）。同时设立 **90 天真实付费验证止损线**：赛后 90 天内若既未跑通付费迷你 FDE / HTTP MCP 试点、也未验证出海外买断意向，则停止商业化硬撑，将项目作为可审计的本地数据工具持续留存社区。
 
 ---
 
@@ -114,11 +114,11 @@ DataClinic 采用「**确定性内核为主、AI 只补狭窄语义缝隙**」�
   - **145 张去重真实开放表批量压测**：精准拦下 4 份二进制伪装 `.xls`（`SCHEMA_INVALID`），其余 **141/141 张**有效表纯离线编译并通过独立只读验真（`--receipt` 10 项全绿）。
   - **18 组模型与目录消融评测**（详见 [OFFLINE_MODEL_EVAL_REPORT.md](./OFFLINE_MODEL_EVAL_REPORT.md)）：脱敏云端跨列深查 `7/7` 命中；8B–30B 本地开源及 4-bit 量化模型在 5 类封闭规则提取上 **15/15（100%）** 追平云端；37MB 离线 CPU NER 在 5 张实表正文检出 `1,599` 处隐式隐私，并在 `1,200` 格专利阴性对照与 `2,000` 行全表抽样中保持 **0 误杀**。
   - **58 张真表 × 3 轮红队对抗加固**：高敏隐私 **0 泄露**、正常业务字段留存 **97.5%–100%**。
-- **桌面工作台与交付包实测**：默认 `DataClinic Next`（`npm start` -> `studio-next`）、macOS 原生 `dist/DataClinic.app`（Swift + `WKWebView`）与 Windows 零依赖 `Launch-DataClinic.bat` 启动器均已过单测与构建校验；WPS/Excel 3 表 `.xlsx`、公式转义 `UTF-8-BOM` `.csv`（前置强制 `verifyGate` 验真）与零外链离线签核单 `replay.html` 均支持一键导出并经独立验真。
+- **桌面工作台与交付包实测**：默认 `DataClinic Next`（`npm start` -> `studio-next`）、macOS 原生 `DataClinic Next.app`（Swift + `WKWebView`）与 Windows `Launch-DataClinic.bat` 启动器均已过单测与构建校验；WPS/Excel 3 表 `.xlsx`、公式转义 `UTF-8-BOM` `.csv`（前置强制 `verifyGate` 验真）与零外链离线签核单 `replay.html` 均支持一键导出并经独立验真。
 - **4 套端到端实表 Demo**（位于 [demos/](../../demos/README.md)）：
   - **Demo 1（混指标与 AI 对比 + 语义发现 + ONNX NER）**：`第三产业行业分布信息`（10,599 行）零手动规则护住 8 列并拦下未分组 `SUM`（分组查询 7 ms 返回、估算节省 `349,141` Token），16 行原表直喂模型误算 `863,818` vs 真值 `751,716`（偏高 14.9%）；`上市企业科技投入信息`（6,067 行，SQL 真值 `4,500` 行分子为 0 却有非零占比、±0.5 百分点容差合计 `4,962` 行算术矛盾）单 Agent 发现 5 项语义异常并经本地 SQL 选择器确定性回算命中行数。
   - **Demo 2（规则飞轮）**：`中外合作办学`（175 行）与 `招投标合同` 分片 01（50,000 行）经一句中文理由提炼规则并回测过审（10 项独立验真通过）；同构分片 02（50,000 行）在 `--mode offline` 下 0 网络 0 Token 离线复诊消除 `nonai-sentinel-质量要求` 误报（`v0.3.0` 扩展哨兵词表后实测 **2,913 → 0 行**、耗时约 1.6 秒；初版基线词表口径为 `2,817 → 0 行`）。
-  - **Demo 3（魔数拦截与篡改验真）**：`镇海区公厕` OLE2 `.xls` 伪装拦截、`江山市公厕`（GB18030）`56 = 56 + 0 + 0` 编译过 **10 项独立验真**；篡改 1 格或删 1 行立即触发 `CHAIN_BROKEN` / `CONSERVATION_VIOLATED`；零外链 `replay.html`（~46.8 KB）单字节篡改即报错。
+  - **Demo 3（魔数拦截与篡改验真）**：`镇海区公厕` OLE2 `.xls` 伪装拦截、`江山市公厕`（GB18030）`56 = 56 + 0 + 0` 编译过 **10 项独立验真**；手改闸门数据库副本中的 1 格或删 1 行后，独立验真分别触发 `CHAIN_BROKEN` / `CONSERVATION_VIOLATED`；零外链 `replay.html`（~46.8 KB）单字节篡改即报错。
   - **Demo 4（可计量 Streamable HTTP MCP 供数网关）**：`dataclinic mcp-http` 多数据集网关（`/mcp/:datasetId`）验证 Bearer 鉴权、`2+1` 动态工具只读查询、单 Key RPM/并发/日行配额记账与 `maxOffset` 防拖库熔断。
   - **工作台实表审查**：`拱墅区城管局停车场基本信息`（2,479 行 × 30 列，实测 `data_health_index = 48.1` / D 级）自动剔除 5 个全伪空列与 24 条重复行（`2,479 = 2,455 + 0 + 24`，10 项独立验真全绿），将 6 个经纬度坐标列的零占位路由至人工待裁并拦截直查原表 SQL。
 

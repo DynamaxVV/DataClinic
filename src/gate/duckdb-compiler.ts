@@ -77,7 +77,7 @@ import {
   type GateReceipt,
 } from "./receipt.js";
 
-export const GATE_VERSION = "0.4.0";
+export const GATE_VERSION = "0.4.1";
 export const DEFAULT_MAX_MCP_ROWS = 50;
 
 export interface CompileDuckDbGateParams {

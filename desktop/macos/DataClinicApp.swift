@@ -2008,7 +2008,7 @@ private final class DataClinicAppDelegate: NSObject,
     // MARK: Menu Actions
 
     @objc private func showAboutPanel() {
-        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.4.0"
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.4.1"
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "DataClinic 数诊 v\(version)"

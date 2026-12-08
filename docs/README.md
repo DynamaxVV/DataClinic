@@ -16,7 +16,7 @@
 
 | 文档 | 说明 |
 |---|---|
-| [CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md](./commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md) | 四步商业化演进路径（开源信任底座 → 迷你 FDE 微型前场部署 → 可计量 Streamable HTTP MCP 供数网关 → 海外桌面买断 Pro 版）、物理断网交付 SOP 与国产模型分级选型 |
+| [CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md](./commercial/CHINA_MONETIZATION_AND_DELIVERY_MANUAL.md) | 四步商业化演进路径（公开源码供复核 → 迷你 FDE 微型前场部署 → 可计量 Streamable HTTP MCP 供数网关 → 海外桌面买断 Pro 版）、物理断网交付 SOP 与国产模型分级选型 |
 
 ## 3. 路演、模型评测与提交材料（`docs/showcase/`）
 
@@ -28,7 +28,7 @@
 | [showcase/OFFLINE_MODEL_EVAL_REPORT.md](./showcase/OFFLINE_MODEL_EVAL_REPORT.md) | 18 组云端脱敏/本地开源模型与目录消融评测报告 + 37MB 离线 CPU NER 真机实测 |
 | [showcase/DEMO_SAMPLES_AND_MCP_HUB.md](./showcase/DEMO_SAMPLES_AND_MCP_HUB.md) | 路线 B AI 边界与出域口径、赛方 `hzdata` 精确对账（46/47 命中）、路演标靶表与多源 MCP 数据集设计 |
 | [showcase/public-data-proposal.md](./showcase/public-data-proposal.md) | 《关于提升公共数据开放可用性与 AI 适配质量的改进建议》（基于 23,897 条目录与真表实测） |
-| `showcase/pitch-deck/` | 零外链单文件路演演示文稿（`dataclinic-pitch-deck.html`）与 16:9 矢量 PDF（`dataclinic-pitch-deck.pdf`） |
+| [路演主讲稿与手动验真](showcase/README.md) | 9 页离线路演 HTML 与 PDF、手动改表验真说明、14 页历史答辩稿 |
 | `assets/` | 矢量架构图（`architecture.svg`）与工作台多视角实拍截图 |
 
 ## 4. 根目录核心索引文件
@@ -36,6 +36,6 @@
 - [README.md](../README.md)：项目总览、目录结构、运行命令与 `v0.4.0` 实测基线
 - [studio-next/README.md](../studio-next/README.md)：默认 `DataClinic Next` 可视化治数工作台架构与启动指南
 - [desktop/README.md](../desktop/README.md)：macOS / Windows 原生桌面端构建与使用说明
-- [demos/README.md](../demos/README.md)：4 套端到端实表对比演示脚本
+- [demos/README.md](../demos/README.md)：3 套实表演示与 1 套合成数据 HTTP MCP 演示
 - [examples/README.md](../examples/README.md)：最小脱敏样例、行业预置规则与 5 类客户端 MCP 配置模板
 - [CHANGELOG.md](../CHANGELOG.md)：版本变更记录

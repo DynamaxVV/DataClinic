@@ -4,7 +4,7 @@
 > 配套资产：
 > - Gallery 深色模式专用头像：[logo-512-gallery.png](./media/logo-512-gallery.png)（透明矢量原版：[logo-512.png](./media/logo-512.png)）
 > - Gallery 专用无遮挡动态封面：[dataclinic-factory-loop.webp](./media/dataclinic-factory-loop.webp)（静图版：[cover-gallery-1600x900.png](./media/cover-gallery-1600x900.png)）
-> - 详情页相册推荐顺序：1）高分海报静图 [cover-gallery-1600x900.png](./media/cover-gallery-1600x900.png)；2）`docs/assets/studio-light-histogram.png`；3）`docs/assets/studio-stage2-cases-rules.png`；4）`docs/assets/studio-trust-delivery-mcp.png`；5）`docs/assets/replay-offline-signoff.png`
+> - 详情页相册推荐顺序：1）高分海报静图 [cover-gallery-1600x900.png](./media/cover-gallery-1600x900.png)；2）[数据体检](../assets/next-overview.png)；3）[案卷复核](../assets/next-review.png)；4）[闸门交付](../assets/next-delivery.png)；5）[离线审计回放](../assets/next-replay.png)
 
 ---
 
@@ -81,11 +81,11 @@
 
 ---
 
-## 5. 开源与后续演进
+## 5. 源码公开与后续演进
 
 隐私工具的第一道门槛是用户“敢不敢装进自己电脑”。我们分四步推进：
 
-1. **开源信任底座（永久免费）**：核心引擎、四层本地脱敏、基础只读 MCP 与独立验真器开源可审计；
+1. **公开源码，便于复核**：核心引擎、四层本地脱敏、基础只读 MCP 与独立验真器的源码已公开，项目许可证待定。
 2. **国内「迷你前场部署」先造血**：工具进客户本机或内网（数据 0 离机），2–4 天帮科研课题组、垂类 AI 和高频对账团队配通专属规则库与受控 MCP；
 3. **国内 MCP 对外供数出口**：基于现有多数据集只读 HTTP MCP 对接魔搭/支付宝 A402、百炼等按次计费生态，帮 OPC 与中小数商把本地表一键编成「原表不离手、AI 算不错、按次可收钱」的合规 MCP，以商业网关授权或轻托管变现；
 4. **海外 Local-First 桌面买断版**：将一线高频刚需封装成零命令行双击桌面软件，并设 90 天真实付费验证止损线。
@@ -94,4 +94,4 @@
 
 ## 6. 本地一键体验
 
-仓库内置脱敏演示病例与原生桌面启动器（macOS `npm run desktop:open`、Windows 双击 `desktop/windows/Launch-DataClinic.bat`），安装依赖后运行 `npm start` 即可在浏览器启动默认 `DataClinic Next` 工作台（`127.0.0.1:4318`），完整体验「体检 → 裁决定规 → 只读查数与断网验真」。
+仓库内置脱敏演示病例与原生桌面启动器（macOS 默认应用为 `DataClinic Next.app`，可运行 `npm run desktop:open` 安装并打开；Windows 双击 `desktop/windows/Launch-DataClinic.bat`），安装依赖后运行 `npm start -- --open` 可在浏览器打开默认 `DataClinic Next` 工作台（`127.0.0.1:4318`），完整体验「体检 → 裁决定规 → 只读查数与断网验真」。

@@ -15,13 +15,13 @@
 |---|---|---|---|---|
 | **省/市政务数据局与公共数据运营机构** | 财政信息化立项 / 运营服务外包；6–12 个月 | 开放目录与授权出库前的脏表（`.xls` 改后缀、GB18030 乱码、自由文本 PII 漏打码、跨期混指标）频发，人工抽查覆盖面低 | 招投标与供应商资质门槛高；严守“所商分离”，不接受外部无资质团队拷走原表代洗，也不采买“替官方发证”工具 | 定位为部署在供给方或受托运营方内网的**本地前置安检仪与封闭规则闸门**；早期随集成商或二级开发商项目联调切入，不作为单人团队直签大单主战场 |
 | **国企数据治理与财务内审部门** | 部门技术服务 / 内控合规专项；1–3 个月（20 万以下常见小额询价） | 月度 ERP、招投标公告、资金流水直接喂给内部 AI 助手或分析脚本时，易出现 0 元占位、科学计数法截断、银行卡/手机号泄密及口径静默错算 | 要求内网离线运行、原始表零离机、问责链条清晰；结果必须能直接用 WPS/Excel 打开并打印签字存档 | 从财务对账、招投标台账等固定周期表切入，以预置规则包 + 三表 `.xlsx` 交付包 + 离线 `replay.html` 签核单完成部门内验收 |
-| **科研院所、医院临床课题组与咨询交付团队** | 课题经费 / 项目外协与工具报销；1–4 周 | 临床随访表与调研表含大量患者姓名、现病史与住址，严禁上传公有云；手工 `Ctrl+F` 易漏掉自由文本敏感信息或破坏患者 ID 分组结构 | 缺少专职运维，排斥复杂命令行与重型部署；对误杀非敏感编号（如标本号、专利号）极其敏感 | 直接交付单机桌面工作台（macOS `DataClinic.app` / Windows 双击启动器）+ 本地 CPU 离线 NER 与确定性假名，或 2–4 天驻场/远程规则配置 |
+| **科研院所、医院临床课题组与咨询交付团队** | 课题经费 / 项目外协与工具报销；1–4 周 | 临床随访表与调研表含大量患者姓名、现病史与住址，严禁上传公有云；手工 `Ctrl+F` 易漏掉自由文本敏感信息或破坏患者 ID 分组结构 | 缺少专职运维，排斥复杂命令行与重型部署；对误杀非敏感编号（如标本号、专利号）极其敏感 | 直接交付单机桌面工作台（macOS `DataClinic Next.app` / Windows 双击启动器）+ 本地 CPU 离线 NER 与确定性假名，或 2–4 天驻场/远程规则配置 |
 | **OPC 一人公司与独立 AI/数据交付顾问** | 项目制服务毛利内部覆盖 / 客户项目工具费；即时决策 | 帮中小企业做 AI 接入、知识库建表或运营对账时，客户不敢交出涉敏原表；手工写脚本清洗后一旦下游 AI 算错数，拿不出逐行守恒凭证自证清白 | 个人主体扛不起《个保法》受托代洗赔付责任；低客单 SaaS 或通用插件在中国个人市场付费意愿极低 | 采用**「迷你 FDE（微型前场部署）」**模式：人带工具进入客户本机或内网，原始数据零离机，2–4 天配齐规则库、只读 MCP 与验真账本，按结果交付收费 |
 
 ### 采购现实中的三条红线判断
 
 1. **不做“收走原表代客洗表”外包**：把涉敏原始表拷离客户环境，不仅直接破坏 DataClinic “数据不出域”的核心价值，还会让交付方背上《个人信息保护法》受托处理赔付风险与客户内审问责。所有交付必须坚持**工具进场、原始表零离机**。
-2. **不把通用开源本地清洗工具包装成国内 C 端高价 SaaS**：国内个人端已有免费 Power Query、WPS 与低价办公插件，强卖纯个人软件订阅难以覆盖获客成本；国内现金流应优先来自**有明确验收节点的项目配置与政企离线交付套件**。
+2. **不把通用本地清洗工具包装成国内 C 端高价 SaaS**：国内个人端已有免费 Power Query、WPS 与低价办公插件，强卖纯个人软件订阅难以覆盖获客成本；国内现金流应优先来自**有明确验收节点的项目配置与政企离线交付套件**。
 3. **如实限定规则复用范围**：当前规则引擎中的 4/5 类规则按精确字符串列名绑定（见 [docs/contracts.md](../contracts.md)），**成立范围是同一机构、同一套 Schema 的周期表或跨月分片离线 0 Token 复跑**，不向客户夸大为“跨公司异构表自动零配置复用”。
 
 ---
@@ -32,14 +32,14 @@
 
 | 层级 | 产品与服务形态 | 目标买单方 | 核心交付内容 | 示意性定价区间 | 商业定位 |
 |---|---|---|---|---|---|
-| **Tier 1**<br>开源 CLI 内核 | 开源本地内核与验真工具链 | 开发者、政企安全评估人员、交付接收方 | 完整 CLI（`diagnose` / `gate` / `deliver` / `verify` / `verify-export` / `mcp` / `studio`）、全套确定性探针、完整四层隐私链（含 Apache-2.0 许可的 37MB `AstrLink Guard` 本地 CPU ONNX NER 运行时）、5 类封闭算子与规则飞轮、DuckDB AST 五道关查询闸门、物理隔离独立验真器 | **¥0（永久免费）** | 解决隐私工具“敢不敢装进本地/内网”的信任门槛；确保任何验收方都能零成本离线验真 |
-| **Tier 2**<br>单机原生桌面工作台 | `DataClinic Next`（macOS `DataClinic.app` + Windows 启动器） | 科研课题组、业务分析师、合规顾问、独立交付人员 | 默认 `DataClinic Next`（`studio-next/` SolidJS + L1 缓存本地网关）+ 原生 Swift AppKit + `WKWebView` 应用（`dist/DataClinic.app`，内置 `blob:` 面板保存与打印桥，无 Electron 体积膨胀）、Windows 零依赖启动器（`Launch-DataClinic.bat`）、最多 11 张表平等队列与多 Sheet 切换、5 客户端 MCP 配置生成、WPS/Excel 三表 `.xlsx` + `UTF-8-BOM .csv` + 离线 `replay.html` 一键导出 | **¥399 – ¥999 / 席位**<br>（单机一次性买断，含 12 个月版本更新）<br>5 席团队包 **¥1,800 – ¥4,500** | 消除终端命令行门槛，适配课题经费报销与标准化桌面采购；并为海外 Local-First 买断版统一封装形态 |
+| **Tier 1**<br>源码公开的 CLI 内核 | 本地内核与验真工具链，项目许可证待定 | 开发者、政企安全评估人员、交付接收方 | 完整 CLI（`diagnose` / `gate` / `deliver` / `verify` / `verify-export` / `mcp` / `studio`）、全套确定性探针、完整四层隐私链（含 Apache-2.0 许可的 37MB `AstrLink Guard` 本地 CPU ONNX NER 运行时）、5 类封闭算子与规则飞轮、DuckDB AST 五道关查询闸门、物理隔离独立验真器 | **¥0（永久免费）** | 解决隐私工具“敢不敢装进本地/内网”的信任门槛；确保任何验收方都能零成本离线验真 |
+| **Tier 2**<br>单机原生桌面工作台 | `DataClinic Next`（macOS `DataClinic Next.app` + Windows 启动器） | 科研课题组、业务分析师、合规顾问、独立交付人员 | 默认 `DataClinic Next`（`studio-next/` SolidJS + L1 缓存本地网关）+ 原生 Swift AppKit + `WKWebView` 应用（`studio-next/dist/DataClinic Next.app`，内置 `blob:` 面板保存与打印桥，无 Electron 体积膨胀）、Windows 零依赖启动器（`Launch-DataClinic.bat`）、最多 11 张表平等队列与多 Sheet 切换、5 客户端 MCP 配置生成、WPS/Excel 三表 `.xlsx` + `UTF-8-BOM .csv` + 离线 `replay.html` 一键导出 | **¥399 – ¥999 / 席位**<br>（单机一次性买断，含 12 个月版本更新）<br>5 席团队包 **¥1,800 – ¥4,500** | 消除终端命令行门槛，适配课题经费报销与标准化桌面采购；并为海外 Local-First 买断版统一封装形态 |
 | **Tier 3**<br>政企离线规则包、可计量 HTTP MCP 网关与迷你 FDE | 行业离线规则集 + `dataclinic mcp-http` 供数网关 + 迷你 FDE 配置 | 国企财务/内审/招投标部门、临床科研项目、中小数商与垂类 AI 团队 | 面向招投标合规、财务对账、临床科研的离线规则模板包（`examples/rules/presets/`）、多数据集可计量 Streamable HTTP MCP 供数网关（`dataclinic mcp-http`，含 `/mcp/:datasetId` 路由、`2+1` 动态工具、Bearer 鉴权、`GateAccessGuard` 单 Key 并发/RPM/日行配额与 `maxOffset` 防拖库熔断，可对接魔搭/支付宝 A402、百炼按次计费生态）、标准签核归档模板与 2–4 人日“迷你 FDE”口径对齐联调 | 迷你 FDE 单次配置交付：**¥8,000 – ¥35,000 / 项目**<br>部门级年度套件 / 商业 HTTP MCP 网关授权：**¥28,000 – ¥80,000 / 年** | 国内近景现金流与生态连接主力：2–4 天完成工具进场交付，并支持数商按次合规对外供数 |
 | **Tier 4**<br>私有化驻场集成与行业规则库定制 | 物理隔离内网集成 + 定制插件与专有文书适配器 | 省/市政务数据运营方、大型国企数据平台、集团内审与风控条线 | 客户物理隔离内网驻场部署与终端适配、定制 `DiagnosticPlugin` 领域诊断插件（挂载企业自有主数据或离线字典库）、按需研发输出侧 `ExportAdapter` 专有文书适配器（如内部预检底稿、审计工作底稿）、对接客户内网私有模型网关（vLLM / Ollama / 私有 DeepSeek 或 Qwen 节点）、二期定制外部时间戳/只追加账本对 `chain_head_hash` 的锚定集成 | **¥80,000 – ¥250,000+ / 项目**<br>（按插件数、驻场人日与内网安全评测工作量核算） | 高客单私有化专案：在现有通用内核外通过插件边界解耦行业定制，避免核心代码分叉 |
 
 ### 商业推进先后顺序（四步务实路线）
 
-1. **第一步 · 开源建信任（Day 0）**：不阉割开源权重（37MB 本地离线 ONNX NER 留在免费层），任何客户和评审方均可离线复核源码与 `replay.html` 验真逻辑。
+1. **第一步 · 公开源码供复核（Day 0）**：不阉割开源权重（37MB 本地离线 ONNX NER 留在免费层），任何客户和评审方均可离线复核源码与 `replay.html` 验真逻辑。
 2. **第二步 · 迷你 FDE 先拿现金流（Month 1–3）**：以 Tier 3「迷你 FDE」切入决策链短的临床课题组、中小垂类 AI 团队与高频财务/招投标对账部门，工具进场、原始数据 0 离机，2–4 天完成交付并沉淀一线规则经验。
 3. **第三步 · 可计量 HTTP MCP 对外供数出口（Month 2–6）**：依托 `dataclinic mcp-http` 多数据集网关与单 Key 配额防拖库机制，对接魔搭/支付宝 A402、百炼等按次计费生态，以商业网关授权或轻托管帮助中小数商合规变现。
 4. **第四步 · 桌面买断破单人上限（Month 3–12）**：将高频刚需沉淀为 Tier 2 零命令行 `DataClinic Next` 原生桌面工作台并拓展海外 Local-First 买断市场（附 90 天真实付费验证止损线）；待案例成熟后再以合作方式承接 Tier 4 政企驻场集成。
@@ -64,7 +64,7 @@ flowchart LR
 1. **离线介质核验**：将提前制备好的 Node.js 20+ 运行时、依赖包目录、DataClinic 仓库包以及可选的 37MB `AstrLink Guard` v0.1.3 int8 ONNX 模型包（由 `scripts/pull-ner-model.ts` 在外网下载并生成清单校验和）拷入内网工作机。运行时通过 `O_NOFOLLOW` 单次内存读取加载模型字节，防符号链接篡改与 TOCTOU 竞争。
 2. **源表只读权限**：将客户原始表格目录设为只读（`chmod -R a-w` 或挂载只读卷），严禁在源目录生成运行产物。
 3. **启动方式选择**：
-   - **业务/内审人员（图形界面）**：macOS 执行 `npm run desktop:open` 或直接双击 `dist/DataClinic.app`；Windows 双击 [desktop/windows/Launch-DataClinic.bat](../../desktop/windows/Launch-DataClinic.bat)（调用 [desktop/windows/launch-dataclinic.ps1](../../desktop/windows/launch-dataclinic.ps1)）。桌面壳强制监听 `127.0.0.1` 随机空闲端口，校验 `Host`、`Origin` 与 `X-Studio-Token`，拦截外部页面跳转，关闭窗口时自动清理 Node 进程组。详见 [desktop/README.md](../../desktop/README.md)。
+   - **业务/内审人员（图形界面）**：macOS 执行 `npm run desktop:open` 或直接双击 `studio-next/dist/DataClinic Next.app`；Windows 双击 [desktop/windows/Launch-DataClinic.bat](../../desktop/windows/Launch-DataClinic.bat)（调用 [desktop/windows/launch-dataclinic.ps1](../../desktop/windows/launch-dataclinic.ps1)）。桌面壳强制监听 `127.0.0.1` 随机空闲端口，校验 `Host`、`Origin` 与 `X-Studio-Token`，拦截外部页面跳转，关闭窗口时自动清理 Node 进程组。详见 [desktop/README.md](../../desktop/README.md)。
    - **交付工程师（批处理 CLI）**：全程显式携带 `--mode offline`（默认即离线），物理阻断任何外网调用。
 
 ### Step 1｜多格式只读接入与文件层拦截（Ingest）
