@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { REPO_ROOT, STUDIO_NEXT_ROOT, parseCliConfig } from "./config.js";
+import { REPO_ROOT, STUDIO_NEXT_ROOT, ensureRuntimeDirs, parseCliConfig } from "./config.js";
 import { ResponseCache } from "./middleware/cache.js";
 import { verifyApiSecurity } from "./middleware/security.js";
 import { handleApiRequest } from "./routes/api.js";
@@ -14,6 +14,7 @@ async function main(): Promise<void> {
     process.chdir(REPO_ROOT);
   }
   const config = parseCliConfig(process.argv.slice(2));
+  ensureRuntimeDirs(config);
   const sessionToken = randomBytes(32).toString("hex");
   const cache = new ResponseCache(200);
   const bridge = new EngineBridge();
@@ -26,8 +27,29 @@ async function main(): Promise<void> {
     try {
       const urlObj = new URL(req.url ?? "/", `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
+      if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        (urlObj.pathname === "/health" || urlObj.pathname === "/healthz")
+      ) {
+        const body = JSON.stringify({ ok: true });
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+          "Cache-Control": "no-store",
+        });
+        res.end(req.method === "HEAD" ? undefined : body);
+        return;
+      }
+
       if (urlObj.pathname.startsWith("/api/")) {
-        if (!verifyApiSecurity(req, res, sessionToken, urlObj)) return;
+        if (
+          !verifyApiSecurity(req, res, sessionToken, urlObj, {
+            publicOrigins: config.publicOrigins,
+            allowRequestHost: config.publicMode,
+          })
+        ) {
+          return;
+        }
         await handleApiRequest(req, res, urlObj, bridge, cache, config.runsDir);
         return;
       }
@@ -64,6 +86,10 @@ async function main(): Promise<void> {
   const url = `http://${config.host}:${actualPort}`;
   console.log(`DataClinic Studio Next listening on ${url}`);
   console.log(`[studio-next] Runs directory: ${config.runsDir}`);
+  console.log(`[studio-next] Public mode: ${config.publicMode ? "on" : "off"}`);
+  if (config.publicOrigins.length > 0) {
+    console.log(`[studio-next] Allowed public origins: ${config.publicOrigins.join(", ")}`);
+  }
 
   if (config.openBrowser) {
     execFile("open", [url], () => {});

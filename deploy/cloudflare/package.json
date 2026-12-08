@@ -1,0 +1,16 @@
+{
+  "name": "dataclinic-cloudflare",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Containers packaging for DataClinic Studio",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "dry-run": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "wrangler": "^4.54.0"
+  }
+}

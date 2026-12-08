@@ -68,4 +68,19 @@ npm start
 npm run start:demo
 ```
 
-支持参数：`--port <port>`、`--host <host>`、`--input <path>`、`--rules <path>`、`--sheet <name>`、`--open`。
+支持参数：`--port <port>`、`--host <host>`、`--input <path>`、`--rules <path>`、`--sheet <name>`、`--open`。命令行参数优先于环境变量。
+
+## 公网托管（默认仍是本机回环）
+
+不设置下列变量时，行为与原来一致：只监听 `127.0.0.1:4318`，API 只接受缺省 Origin 或 `http://127.0.0.1` / `http://localhost` / `http://[::1]`，运行目录仍是仓库 `runs/`。不会读取或发明 `DATACLINIC_API_KEY`，体检默认保持 offline。
+
+| 变量 | 作用 |
+|---|---|
+| `HOST` | 监听地址。容器里设为 `0.0.0.0` |
+| `PORT` | 平台端口。设置后（且未指定 `HOST`）改为监听 `0.0.0.0`，因为容器代理打不到回环 |
+| `STUDIO_NEXT_PORT` | 仅在未设置 `PORT` 时作为端口 |
+| `DATACLINIC_PUBLIC=1` | 监听 `0.0.0.0`，运行目录改到系统临时目录，并把缓存指到临时目录（除非已设置 `DATACLINIC_CACHE_DIR` 或 `CRAFT_CACHE_ROOT`）。同时允许「浏览器 Origin 的主机名等于本次请求的 `X-Forwarded-Host` / `Host`」 |
+| `DATACLINIC_PUBLIC_ORIGINS` | 逗号分隔的精确 Origin，例如 `https://dataclinic.dynamaxvv.me,https://dataclinic.dynamaxvv.workers.dev`。`*` 会被忽略 |
+| `DATACLINIC_RUNS_DIR` | 显式运行目录，优先于公网默认临时目录 |
+
+页面令牌和 `X-Studio-Token` 仍然必填。公网部署说明见 [deploy/cloudflare/README.md](../deploy/cloudflare/README.md)。
