@@ -1,0 +1,57 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "dataclinic",
+  "account_id": "822a4e2069eddc7f1206fa4ddd8ab6a2",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  // Browser origins the container may accept. The Worker also forwards the
+  // real Host, so a workers.dev hostname is allowed when public mode is on.
+  "vars": {
+    "DATACLINIC_PUBLIC_ORIGINS": "https://dataclinic.dynamaxvv.me,https://dataclinic.dynamaxvv.workers.dev"
+  },
+  "routes": [
+    {
+      "pattern": "dataclinic.dynamaxvv.me",
+      "custom_domain": true
+    }
+  ],
+  // durable_object scheduling: the Durable Object picks the image and instance
+  // size in ctx.container.start(). New Workers declare the class with `exports`.
+  // `migrations` is the legacy form and cannot be combined with `exports`.
+  "containers": [
+    {
+      "class_name": "StudioContainer",
+      "scheduling_policy": "durable_object",
+      "observability": {
+        "enabled": true
+      },
+      "images": {
+        "base": {
+          "dockerfile": "./Dockerfile",
+          "build_context": "../.."
+        }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "STUDIO_CONTAINER",
+        "class_name": "StudioContainer"
+      }
+    ]
+  },
+  "exports": {
+    "StudioContainer": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
